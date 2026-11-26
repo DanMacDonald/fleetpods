@@ -158,6 +158,7 @@ Item {
   property int rightBatteryLevel: -1
   property int caseBatteryLevel: -1
   property int headsetBatteryLevel: -1
+  property bool headsetCharging: false
   property color lowBatteryColor: "#f7768e"
   // The case level only arrives through a docked bud, so both buds reporting from outside it leaves it unknown.
   readonly property bool caseNeedsDockedBud: leftBatteryLevel >= 0 && rightBatteryLevel >= 0 && caseBatteryLevel < 0
@@ -500,10 +501,12 @@ Item {
       fontFamily: root.fontFamily
     }
     BatteryIndicator {
+      objectName: "headsetBatteryIndicator"
       visible: root.podsVariant === "max"
       height: implicitHeight
       width: implicitWidth
       level: root.headsetBatteryLevel
+      charging: root.headsetCharging
       foreground: root.foreground
       lowColor: root.lowBatteryColor
       fontFamily: root.fontFamily

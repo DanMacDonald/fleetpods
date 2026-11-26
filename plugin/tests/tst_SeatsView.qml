@@ -15,6 +15,21 @@ TestCase {
   SignalSpy { id: release; signalName: "appleClicked" }
   SignalSpy { id: enroll; signalName: "enrollClicked" }
 
+  function test_maxChargingBoltFollowsHeadsetReport() {
+    var item = createTemporaryObject(view, this, {
+      podsVariant: "max", headsetBatteryLevel: 8, headsetCharging: true
+    })
+    var ring = findChild(item, "headsetBatteryIndicator")
+    var bolt = findChild(ring, "chargingBolt")
+    verify(bolt.visible)
+    compare(ring.fillColor, ring.lowColor)
+    compare(ring.Accessible.description, "8% remaining, charging")
+    item.headsetCharging = false
+    verify(!bolt.visible)
+    compare(ring.Accessible.description, "8% remaining")
+    compare(ring.caption, "8%")
+  }
+
   function test_nearbyAccessoryFadesWithoutChangingMainArtwork() {
     var item = createTemporaryObject(view, this, { podsVariant: "max", headsetWorn: true })
     var secondary = findChild(item, "nearbyAccessoryArtwork")

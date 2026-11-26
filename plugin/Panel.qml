@@ -620,6 +620,7 @@ Panel {
             rightBatteryLevel: (!pods.view.bluetoothPaired || !pods.view.pairingKeysReady) ? Model.LEVEL_UNKNOWN : Model.displayedBatteryLevel(pods.view.rightPod.level, pods.view.daemonReachable, pods.view.connected, pods.view.lastAdvertisementMs, root.batteryNow)
             caseBatteryLevel: (!pods.view.bluetoothPaired || !pods.view.pairingKeysReady) ? Model.LEVEL_UNKNOWN : Model.displayedBatteryLevel(pods.view.caseBattery.level, pods.view.daemonReachable, pods.view.connected, pods.view.lastAdvertisementMs, root.batteryNow)
             headsetBatteryLevel: (!pods.view.bluetoothPaired || !pods.view.pairingKeysReady) ? Model.LEVEL_UNKNOWN : Model.displayedBatteryLevel(pods.view.headsetBattery.level, pods.view.daemonReachable, pods.view.connected, pods.view.lastAdvertisementMs, root.batteryNow)
+            headsetCharging: pods.view.headsetBattery.charging
             lowBatteryColor: root.urgent
             reconnectBusy: pods.view.controlConnection && pods.view.controlConnection.peer_reconnect === true
             reconnectEnabled: !pods.busy && !root.connectionSpinVisible && pods.view.bluetoothBonded !== false

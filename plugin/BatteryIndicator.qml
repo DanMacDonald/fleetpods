@@ -4,6 +4,7 @@ import QtQuick.Shapes
 Item {
   id: root
   property int level: -1
+  property bool charging: false
   property string label: ""
   property color foreground: "#a9b1d6"
   property color lowColor: "#f7768e"
@@ -30,7 +31,8 @@ Item {
   implicitHeight: captionInside ? ringSize : ringSize + 6 + captionText.implicitHeight
   Accessible.role: Accessible.Indicator
   Accessible.name: label + " battery"
-  Accessible.description: known ? level + "% remaining" : unknownCaption || "Battery level unavailable"
+  Accessible.description: known ? level + "% remaining" + (charging ? ", charging" : "")
+    : unknownCaption || "Battery level unavailable"
 
   Shape {
     width: root.ringSize
@@ -70,6 +72,19 @@ Item {
         centerX: root.ringSize / 2; centerY: root.ringSize / 2
         radiusX: root.bandRadius; radiusY: radiusX
         startAngle: -90; sweepAngle: 360 * root.fraction
+      }
+    }
+    Shape {
+      objectName: "chargingBolt"
+      anchors.centerIn: parent
+      width: 12
+      height: 16
+      visible: root.known && root.charging
+      preferredRendererType: Shape.CurveRenderer
+      ShapePath {
+        strokeWidth: -1
+        fillColor: root.healthyColor
+        PathSvg { path: "M 9 0 L 0.5 9.5 H 5.5 L 3 16 L 11.5 6.5 H 6.5 Z" }
       }
     }
   }
