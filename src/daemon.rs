@@ -879,24 +879,13 @@ impl Daemon {
             self.idle_claimed = None;
         }
         self.peer_playback.insert(peer, (playing, now.mono));
-        if playing {
-            if let Some((stem_peer, loss_at, sent)) = self.session.stem_contest {
-                if stem_peer == peer && sent < 3 {
-                    if now.mono.saturating_since(loss_at) > 5_000 {
-                        self.session.stem_contest = None;
-                    } else if self.ready() && !self.audio.local_playing {
-                        self.session.stem_contest = Some((stem_peer, loss_at, sent + 1));
-                        self.emit_ownership_claim();
-                    }
-                }
-            }
-            if self.membership.contains(peer)
-                && self.owns_airpods()
-                && !self.audio.local_playing
-                && self.session.stem_paused.is_some()
-            {
-                self.session.stem_resume_at = Some(now.mono.saturating_add(600));
-            }
+        if playing
+            && self.membership.contains(peer)
+            && self.owns_airpods()
+            && !self.audio.local_playing
+            && self.session.stem_paused.is_some()
+        {
+            self.session.stem_resume_at = Some(now.mono.saturating_add(600));
         }
     }
     fn remote_playback(&self, peer: Address, now: Clock) -> Option<(bool, MonoMs)> {

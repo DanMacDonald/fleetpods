@@ -155,8 +155,6 @@ pub(crate) struct Session {
     resume_players: Vec<String>,
     pub(crate) resumed_players: Vec<(String, MonoMs)>,
     release_output_until: Option<MonoMs>,
-    ownership_loss_at: Option<MonoMs>,
-    pub(super) stem_contest: Option<(Address, MonoMs, u8)>,
     pub(super) stem_paused: Option<(String, MonoMs)>,
     pub(super) stem_resume_at: Option<MonoMs>,
     pub(super) desk: Option<(bool, MonoMs)>,
@@ -928,7 +926,7 @@ impl Daemon {
         if self.session.manual_output {
             return;
         }
-        (self.activity_at, self.session.stem_contest) = (None, None);
+        self.activity_at = None;
         let candidate = self
             .tracked
             .iter()
@@ -983,8 +981,6 @@ impl Daemon {
             self.roster_probe,
             self.roster_probe_after,
             self.session.resume_output_on_grant,
-            self.session.ownership_loss_at,
-            self.session.stem_contest,
             self.session.link_ready_at,
             self.selected.priority_until,
             self.idle_claimed,
@@ -1117,9 +1113,6 @@ impl Daemon {
         }
     }
     pub(crate) fn observe_ownership(&mut self, local: bool, now: Clock) {
-        if !local && self.owns_airpods() && self.audio.local_playing && self.output.wants_output() {
-            self.session.ownership_loss_at = Some(now.mono);
-        }
         self.accessory.note_ownership(local, now.mono);
         if let (Some(local_addr), Some(other)) = (self.local_address, self.pod_pair_other()) {
             if self.membership.contains(other) {
@@ -1134,12 +1127,8 @@ impl Daemon {
             }
         }
         if local {
-            (
-                self.session.ownership_loss_at,
-                self.session.claim_sent_at,
-                self.session.setup_claim_at,
-                self.session.yield_pending,
-            ) = (None, None, None, false);
+            (self.session.claim_sent_at, self.session.setup_claim_at, self.session.yield_pending) =
+                (None, None, false);
             self.session.clear_yield_guard();
         } else {
             self.session.rearm_after_loss = true;
@@ -1188,25 +1177,9 @@ impl Daemon {
             return;
         }
         if self.ready() && self.output.wants_output() {
-            let stem_peer = (self.audio.local_playing && self.session.ownership_loss_at.is_some())
-                .then(|| {
-                    match self.resolved(now).holder {
-                        Holder::Remote { address: Some(p), .. } => Some(p),
-                        Holder::Remote { address: None, .. } => {
-                            self.accessory.remote_address.as_fresh().copied()
-                        }
-                        _ => None,
-                    }
-                    .filter(|p| self.local_address != Some(*p) && !self.membership.contains(*p))
-                })
-                .flatten();
-            self.session.ownership_loss_at = None;
             self.session.yield_pause_at = Some(now.mono);
             self.step_back(now);
             self.session.release_output_until = Some(now.mono.saturating_add(RELEASE_OUTPUT_MS));
-            if let Some(peer) = stem_peer {
-                self.session.stem_contest = Some((peer, now.mono, 0));
-            }
         }
     }
     pub(crate) fn observe_audio_graph(&mut self, graph: &Graph, now: Clock) {

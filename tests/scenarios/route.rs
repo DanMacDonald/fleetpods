@@ -98,6 +98,22 @@ fn a15_mouse_activity_does_not_take_the_iphone() {
 }
 
 #[test]
+fn iphone_takeover_from_playing_laptop_sticks() {
+    let mut w = World::single();
+    w.set_case(true);
+    w.play("gram");
+    w.settle();
+    assert_eq!(w.holder("gram"), "local");
+    w.remote_playing("iphone");
+    w.settle();
+    let st = w.status("gram");
+    assert_eq!(w.holder("gram"), "remote");
+    assert_eq!(st["reported_ownership"], 0);
+    assert_eq!(st["remote_playing"], true);
+    assert_eq!(st["want_omarchy_seat"], false);
+}
+
+#[test]
 fn a16_local_play_takes_audio_on_both_panels() {
     let mut w = World::pair();
     w.set_case(true);

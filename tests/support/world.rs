@@ -243,12 +243,28 @@ impl World {
     pub fn remote_playing(&mut self, who: &str) {
         let who = who.to_string();
         self.defer(move |w| {
-            let remote = Some(w.hosts.get(&who).map_or_else(|| w.iphone.unwrap(), Host::addr));
+            let remote = w.hosts.get(&who).map_or_else(|| w.iphone.unwrap(), Host::addr);
             for n in w.host_names() {
+                let local = w.hosts[&n].addr();
+                w.step_host(
+                    &n,
+                    Input::Observation(Observation::PodPeers {
+                        peers: vec![local, remote],
+                        owner: Some(remote),
+                    }),
+                );
                 w.step_host(&n, Input::Observation(Observation::Ownership(false)));
                 w.step_host(
                     &n,
-                    Input::Observation(Observation::Source { local: false, kind: 2, remote }),
+                    Input::Observation(Observation::Source {
+                        local: false,
+                        kind: 2,
+                        remote: Some(remote),
+                    }),
+                );
+                w.step_host(
+                    &n,
+                    Input::Observation(Observation::PeerPlaying { address: remote, playing: true }),
                 );
             }
         });
