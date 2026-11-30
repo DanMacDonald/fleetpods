@@ -317,11 +317,6 @@ impl VerifiedMessage {
     pub fn message(&self) -> &Message {
         &self.0
     }
-
-    #[cfg(test)]
-    fn unchecked(message: Message) -> Self {
-        Self(message)
-    }
 }
 
 pub fn interpret(verified: VerifiedMessage) -> Option<Notice> {
@@ -772,7 +767,7 @@ mod tests {
             Message::new_signal(path, "org.freedesktop.DBus.Properties", "PropertiesChanged")
                 .unwrap()
                 .append3("org.bluez.Device1", changed, Vec::<String>::new());
-        let Some(Notice::Patch(patch)) = interpret(VerifiedMessage::unchecked(message)) else {
+        let Some(Notice::Patch(patch)) = interpret(VerifiedMessage(message)) else {
             panic!("expected bond change");
         };
         assert_eq!(patch.bonded, Some(true));
@@ -860,7 +855,7 @@ mod tests {
         )
         .unwrap()
         .append3("org.bluez.Device1", changed, Vec::<String>::new());
-        match interpret(VerifiedMessage::unchecked(message)) {
+        match interpret(VerifiedMessage(message)) {
             Some(Notice::Patch(patch)) => {
                 assert_eq!(patch.apple.as_deref(), Some(payload.as_slice()));
                 assert_eq!(address_of_path(&patch.path).unwrap().display(), "40:11:22:83:AC:CD");
@@ -889,7 +884,7 @@ mod tests {
         )
         .unwrap()
         .append3("org.bluez.Device1", changed, Vec::<String>::new());
-        match interpret(VerifiedMessage::unchecked(message)) {
+        match interpret(VerifiedMessage(message)) {
             Some(Notice::Patch(patch)) => {
                 assert_eq!(patch.fleet.as_deref(), Some(payload.as_slice()));
                 assert!(patch.apple.is_none());
@@ -916,7 +911,7 @@ mod tests {
             Message::new_signal("/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded")
                 .unwrap()
                 .append2(path, interfaces);
-        match interpret(VerifiedMessage::unchecked(message)) {
+        match interpret(VerifiedMessage(message)) {
             Some(Notice::Upsert { device, fleet: heard_fleet, apple: heard_apple }) => {
                 assert_eq!(device.address.display(), "40:11:22:83:AC:CD");
                 assert_eq!(heard_fleet, Some(fleet));
@@ -939,10 +934,7 @@ mod tests {
         )
         .unwrap()
         .append1(true);
-        assert!(matches!(
-            interpret(VerifiedMessage::unchecked(sleeping)),
-            Some(Notice::Sleep(true))
-        ));
+        assert!(matches!(interpret(VerifiedMessage(sleeping)), Some(Notice::Sleep(true))));
 
         let waking = Message::new_signal(
             "/org/freedesktop/login1",
@@ -951,10 +943,7 @@ mod tests {
         )
         .unwrap()
         .append1(false);
-        assert!(matches!(
-            interpret(VerifiedMessage::unchecked(waking)),
-            Some(Notice::Sleep(false))
-        ));
+        assert!(matches!(interpret(VerifiedMessage(waking)), Some(Notice::Sleep(false))));
 
         let mut discovery = HashMap::new();
         discovery.insert("Discovering".to_string(), Variant(false));
@@ -966,7 +955,7 @@ mod tests {
         .unwrap()
         .append3("org.bluez.Adapter1", discovery, Vec::<String>::new());
         assert!(
-            matches!(interpret(VerifiedMessage::unchecked(stopped)), Some(Notice::DiscoveryStopped(path)) if path == "/org/bluez/hci0")
+            matches!(interpret(VerifiedMessage(stopped)), Some(Notice::DiscoveryStopped(path)) if path == "/org/bluez/hci0")
         );
 
         let mut changed = HashMap::new();
@@ -978,7 +967,7 @@ mod tests {
         )
         .unwrap()
         .append3("org.bluez.Adapter1", changed, Vec::<String>::new());
-        match interpret(VerifiedMessage::unchecked(powered)) {
+        match interpret(VerifiedMessage(powered)) {
             Some(Notice::AdapterPower { path, up: false }) => {
                 assert_eq!(path, "/org/bluez/hci0");
             }

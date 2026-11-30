@@ -1,10 +1,6 @@
-//! `cargo xtask test` runs the acceptance scenarios.
-//!
-//! Each scenario is its own test with its own world, so Cargo can run them
-//! on separate threads. They do not share files, sockets, or environment
-//! variables.
-
 use std::env;
+use std::fs;
+use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::thread::available_parallelism;
 
@@ -27,6 +23,7 @@ fn main() -> ExitCode {
         "test-unit" => unit(&args),
         "e2e" => e2e(&args),
         "verify" => verify(&args),
+        "lint" => lint(),
         "list" => list(),
         other => {
             eprintln!("unknown command {other}");
@@ -45,8 +42,95 @@ Usage: cargo xtask <command>
   test-unit          Run the library unit tests.
   e2e [filter...]    Run real-boundary E2E tests (IPC, D-Bus, seqpacket, status contract).
   verify [filter...] Run formal state-machine verification models.
+  lint               Check structural Poteto-mode invariants across src/ and plugin/.
   list               Show the acceptance scenario ids."
     );
+}
+
+fn lint() -> ExitCode {
+    let mut violations = Vec::new();
+    lint_tree(Path::new("src"), &mut violations);
+    lint_plugin(Path::new("plugin"), &mut violations);
+    if violations.is_empty() {
+        eprintln!("xtask lint: all structural invariants passed");
+        ExitCode::SUCCESS
+    } else {
+        for v in &violations {
+            eprintln!("LINT FAIL: {v}");
+        }
+        ExitCode::from(1)
+    }
+}
+
+fn lint_tree(dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            lint_tree(&path, out);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let rel = path.to_string_lossy();
+        let Ok(src) = fs::read_to_string(&path) else { continue };
+        let prod_end = src.find("\n#[cfg(test)]").unwrap_or(src.len());
+        let prod = &src[..prod_end];
+        for (idx, line) in prod.lines().enumerate() {
+            let ln = idx + 1;
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.contains("todo!(")
+                || trimmed.contains("unimplemented!(")
+                || trimmed.contains("dbg!(")
+            {
+                out.push(format!("{rel}:{ln}: debug/placeholder macro in production code — fix: implement or remove it"));
+            }
+            if trimmed.contains("#[cfg(test)]") {
+                out.push(format!("{rel}:{ln}: #[cfg(test)] backdoor in production code — fix: test through public API or #[cfg(feature = \"formal\")]"));
+            }
+            if trimmed.contains("pa_sink_state_t") && !rel.ends_with("src/linux/pipewire.rs") {
+                out.push(format!("{rel}:{ln}: raw pa_sink_state_t outside pipewire.rs — fix: use SinkState::from_raw"));
+            }
+            if trimmed.contains("Command::new(\"pw-cli\")")
+                && !rel.ends_with("src/linux/pipewire.rs")
+            {
+                out.push(format!("{rel}:{ln}: direct pw-cli spawn — fix: route through PipeWireSession / run_pw_cli"));
+            }
+            if trimmed.contains(".accessory.ownership =") {
+                out.push(format!("{rel}:{ln}: direct ownership write bypasses source retirement — fix: call Accessory::note_ownership"));
+            }
+            if trimmed.contains("Input::Radio") || trimmed.contains("b\"pf1") {
+                out.push(format!("{rel}:{ln}: unauthenticated postcard channel — fix: use authenticated fleet::crypto AEAD"));
+            }
+        }
+    }
+}
+
+fn lint_plugin(dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if path.file_name().and_then(|n| n.to_str()) != Some("artwork") {
+                lint_plugin(&path, out);
+            }
+            continue;
+        }
+        let rel = path.to_string_lossy();
+        let Ok(src) = fs::read_to_string(&path) else { continue };
+        for (idx, line) in src.lines().enumerate() {
+            if line.contains("PixelPods") {
+                out.push(format!(
+                    "{rel}:{}: references deleted PixelPods — fix: use MeshArtwork",
+                    idx + 1
+                ));
+            }
+        }
+    }
 }
 
 fn accept(args: &[String]) -> ExitCode {
@@ -123,13 +207,8 @@ fn scenarios_present() -> Result<(), String> {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
     let listed = String::from_utf8_lossy(&output.stdout);
-    let mut missing = Vec::new();
-    for id in SCENARIOS {
-        let needle = format!("::{id}_");
-        if !listed.contains(&needle) {
-            missing.push(id);
-        }
-    }
+    let missing: Vec<&str> =
+        SCENARIOS.iter().copied().filter(|id| !listed.contains(&format!("::{id}_"))).collect();
     if missing.is_empty() {
         Ok(())
     } else {
@@ -138,14 +217,11 @@ fn scenarios_present() -> Result<(), String> {
 }
 
 fn thread_count() -> usize {
-    if let Ok(value) = env::var("FLEETPODS_TEST_THREADS") {
-        if let Ok(n) = value.parse::<usize>() {
-            if n > 0 {
-                return n;
-            }
-        }
-    }
-    available_parallelism().map(|n| n.get()).unwrap_or(1)
+    env::var("FLEETPODS_TEST_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| available_parallelism().map_or(1, |n| n.get()))
 }
 
 fn passthrough(args: &[String]) -> Vec<String> {
@@ -153,8 +229,6 @@ fn passthrough(args: &[String]) -> Vec<String> {
 }
 
 fn cargo() -> Command {
-    // Cargo locates the workspace from the current directory. A compile-time
-    // manifest path becomes stale when a checkout and its target cache move.
     Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_string()))
 }
 

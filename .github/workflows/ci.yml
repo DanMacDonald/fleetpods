@@ -19,6 +19,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy -p fleetpods --all-targets --features accept -- -D warnings
       - run: cargo clippy -p xtask --all-targets -- -D warnings
+      - run: cargo xtask lint
       - run: cargo test -p fleetpods --lib --bins --test e2e
       - run: cargo build --release --bins --locked
 

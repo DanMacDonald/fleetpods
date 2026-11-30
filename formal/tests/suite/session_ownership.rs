@@ -20,6 +20,15 @@ enum Bug {
     /// report without enforcing the monotonic `(sent, session, seq)` watermark
     /// causes a second step-back / oscillation.
     ReplayIntentDoubleStepBack,
+    /// Historical bug 02890d4 (AirPods Max 2 live session): a confirming
+    /// `0x09` / `PodPeers` ownership report (`local=false`) arriving after an
+    /// active remote `0x0E` source report wiped `playing: true` because
+    /// `source_at > owner_at` rejected same-owner confirmations.
+    ConfirmingOwnershipWipesRemotePlayback,
+    /// Historical bug 02890d4 companion invariant: flipping ownership to local
+    /// and back to remote without retiring the stale `0x0E` source resurrects
+    /// phantom remote playback.
+    OwnerFlipResurrectsStalePlayback,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -314,6 +323,168 @@ fn replays_historical_session_ownership_bugs_and_catches_each_one() {
             path.into_actions().len()
         );
     }
+    for (bug, prop) in [
+        (
+            Bug::ConfirmingOwnershipWipesRemotePlayback,
+            "confirming same owner never wipes active remote playback",
+        ),
+        (
+            Bug::OwnerFlipResurrectsStalePlayback,
+            "owner flip retires prior playback so returning without fresh 0x0E stays idle",
+        ),
+    ] {
+        let checker = PodOwnershipModel { bug }.checker().threads(num_cpus()).spawn_bfs().join();
+        let path = checker
+            .discovery(prop)
+            .unwrap_or_else(|| panic!("expected counterexample for {bug:?} on {prop:?}"));
+        eprintln!(
+            "pod_ownership negative test {bug:?}: caught in {} steps",
+            path.into_actions().len()
+        );
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PodOwnershipState {
+    ownership_local: Option<(bool, u64)>,
+    source: Option<(bool, bool, u64)>,
+    now: u64,
+    expected_remote_playing: bool,
+    wiped_confirmed_remote_playing: bool,
+    resurrected_stale_remote_playing: bool,
+    steps: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PodOwnershipAction {
+    RemoteMediaStart,
+    RemoteStopped,
+    ReportOwnership { local: bool },
+}
+
+struct PodOwnershipModel {
+    bug: Bug,
+}
+
+impl Model for PodOwnershipModel {
+    type State = PodOwnershipState;
+    type Action = PodOwnershipAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![PodOwnershipState {
+            ownership_local: None,
+            source: None,
+            now: 1,
+            expected_remote_playing: false,
+            wiped_confirmed_remote_playing: false,
+            resurrected_stale_remote_playing: false,
+            steps: 0,
+        }]
+    }
+
+    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+        if state.steps >= 5 {
+            return;
+        }
+        actions.push(PodOwnershipAction::RemoteMediaStart);
+        actions.push(PodOwnershipAction::RemoteStopped);
+        actions.push(PodOwnershipAction::ReportOwnership { local: false });
+        actions.push(PodOwnershipAction::ReportOwnership { local: true });
+    }
+
+    fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
+        use fleetpods::audio::seat::{resolve, Holder};
+        use fleetpods::pods::reports::{Accessory, SourceKind};
+        let mut next = state.clone();
+        next.steps += 1;
+        next.now += 10;
+        let mut acc = Accessory::new();
+        if let Some((local, at)) = next.ownership_local {
+            acc.note_ownership(local, MonoMs(at));
+        }
+        if let Some((local, playing, at)) = next.source {
+            acc.note_source(
+                local,
+                if playing { SourceKind::Media.wire() } else { SourceKind::Inactive.wire() },
+                MonoMs(at),
+            );
+        }
+        acc.note_remote_address(peer_addr(), MonoMs(next.now));
+        match action {
+            PodOwnershipAction::RemoteMediaStart => {
+                acc.note_source(false, SourceKind::Media.wire(), MonoMs(next.now));
+                next.source = Some((false, true, next.now));
+                next.expected_remote_playing = true;
+            }
+            PodOwnershipAction::RemoteStopped => {
+                acc.note_source(false, SourceKind::Inactive.wire(), MonoMs(next.now));
+                next.source = Some((false, false, next.now));
+                next.expected_remote_playing = false;
+            }
+            PodOwnershipAction::ReportOwnership { local } => {
+                if self.bug == Bug::OwnerFlipResurrectsStalePlayback {
+                    acc.ownership =
+                        fleetpods::types::Evidence::Fresh { value: local, at: MonoMs(next.now) };
+                } else {
+                    acc.note_ownership(local, MonoMs(next.now));
+                }
+                next.ownership_local = Some((local, next.now));
+                if local {
+                    next.expected_remote_playing = false;
+                    if self.bug != Bug::OwnerFlipResurrectsStalePlayback {
+                        next.source = None;
+                    }
+                }
+            }
+        }
+        let resolved_playing = if self.bug == Bug::ConfirmingOwnershipWipesRemotePlayback {
+            matches!(
+                (acc.source.as_fresh(), acc.source.at(), acc.ownership.at()),
+                (Some(s), Some(sa), Some(oa)) if !s.local && s.kind.is_playing() && sa > oa
+            ) || matches!(
+                (acc.source.as_fresh(), acc.ownership.as_fresh()),
+                (Some(s), None) if !s.local && s.kind.is_playing()
+            )
+        } else {
+            matches!(
+                resolve(&acc.ownership, &acc.source, &acc.remote_address, None, None, false, false)
+                    .holder,
+                Holder::Remote { playing: true, .. }
+            )
+        };
+        if next.expected_remote_playing && !resolved_playing {
+            next.wiped_confirmed_remote_playing = true;
+        }
+        if !next.expected_remote_playing && resolved_playing {
+            next.resurrected_stale_remote_playing = true;
+        }
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::<Self>::always(
+                "confirming same owner never wipes active remote playback",
+                |_, s| !s.wiped_confirmed_remote_playing,
+            ),
+            Property::<Self>::always(
+                "owner flip retires prior playback so returning without fresh 0x0E stays idle",
+                |_, s| !s.resurrected_stale_remote_playing,
+            ),
+        ]
+    }
+}
+
+#[test]
+fn production_pod_ownership_preserves_confirmed_playback_and_retires_on_flip() {
+    let checker =
+        PodOwnershipModel { bug: Bug::None }.checker().threads(num_cpus()).spawn_bfs().join();
+    checker.assert_properties();
+    eprintln!(
+        "pod_ownership: verified {} unique states ({} total)",
+        checker.unique_state_count(),
+        checker.state_count()
+    );
 }
 
 fn num_cpus() -> usize {
