@@ -265,12 +265,6 @@ impl Routing {
             (self.phase, self.error) = (Phase::Failed, "interrupted");
         }
     }
-    pub fn clear_failure(&mut self) {
-        if self.phase == Phase::Failed {
-            (self.phase, self.error, self.peer, self.retain, self.admission) =
-                (Phase::Idle, "", None, None, "none");
-        }
-    }
     pub fn start(&mut self, peer: Address) -> Start {
         if self.phase.busy() {
             return if self.peer == Some(peer) { Start::Duplicate } else { Start::Busy };
@@ -343,20 +337,6 @@ impl Routing {
     }
     pub fn claim_audio(&mut self) {
         (self.want_seat, self.intent) = (true, Intent::Claim);
-    }
-    pub fn release_audio(&mut self) {
-        (self.want_seat, self.intent) = (false, Intent::Release);
-    }
-    pub fn note_alongside(&mut self, peer: Address, at: UnixMs) {
-        self.outcome = Some(Outcome { at, result: "joined_alongside", peer, retain: Some(peer) });
-        (self.phase, self.error) = (Phase::Success, "");
-    }
-    pub fn queue_claim_until_route_lands(&mut self) -> bool {
-        if self.phase != Phase::WaitingCompletion {
-            return false;
-        }
-        self.want_seat = true;
-        true
     }
 }
 

@@ -23,8 +23,11 @@ pub fn spawn(reports: Sender<Input>) -> Option<Handle> {
 
 pub fn spawn_on_address(address: String, reports: Sender<Input>) -> Option<Handle> {
     Worker::spawn("fleetpods-mpris", move |jobs, wake| {
-        if let Ok(bus) = bluez::open_bus_address(&address) {
-            run(bus, jobs, reports, wake);
+        if let Ok(mut ch) = dbus::channel::Channel::open_private(&address) {
+            if ch.register().is_ok() {
+                ch.set_watch_enabled(true);
+                run(Connection::from(ch), jobs, reports, wake);
+            }
         }
     })
 }

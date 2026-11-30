@@ -94,7 +94,6 @@ impl Accessory {
         self.sku = sku.to_string();
         self.model = Model::from_sku(sku);
     }
-
     pub fn drop_control_reports(&mut self) {
         (self.ownership, self.source, self.remote_address) =
             (Evidence::Unknown, Evidence::Unknown, Evidence::Unknown);
@@ -105,19 +104,16 @@ impl Accessory {
             self.ear_reported = false;
         }
     }
-
     pub fn note_ownership(&mut self, local: bool, at: MonoMs) {
         if self.source.known().is_some_and(|s| s.local != local) {
             self.source = Evidence::Unknown;
         }
         self.ownership = Evidence::fresh(local, at);
     }
-
     pub fn note_source(&mut self, local: bool, kind: u8, at: MonoMs) {
         self.source =
             Evidence::fresh(SourceReport { local, kind: SourceKind::from_wire(kind) }, at);
     }
-
     pub fn note_pod(&mut self, right: bool, mut pod: Pod, at: MonoMs) {
         let pl = if right { &self.right_placement } else { &self.left_placement };
         pod.in_ear = pod.in_ear.or(pl.known().and_then(|p| p.in_ear));
@@ -128,7 +124,6 @@ impl Accessory {
         *slot = Evidence::fresh(pod, at);
         self.note_placement(right, pod.in_ear, pod.in_case, at);
     }
-
     pub fn note_placement(
         &mut self,
         right: bool,
@@ -142,7 +137,6 @@ impl Accessory {
             self.ear_reported = true;
         }
     }
-
     pub fn note_model(&mut self, model: Model) {
         if model != Model::Unknown {
             self.model = model;
@@ -151,14 +145,12 @@ impl Accessory {
     pub fn note_advertisement(&mut self, at: MonoMs, connection: u8) {
         (self.advertised_at, self.ble_connection) = (Some(at), Some(connection));
     }
-
     pub fn note_head_worn(&mut self, worn: bool, at: MonoMs) {
         if !self.control_head_wear() {
             self.head_worn = Evidence::fresh(HeadWear::Advertised(worn), at);
             self.ear_reported = true;
         }
     }
-
     pub fn note_control_head_wear(
         &mut self,
         primary: Option<bool>,
@@ -168,7 +160,6 @@ impl Accessory {
         self.head_worn = Evidence::fresh(HeadWear::Control { primary, secondary }, at);
         self.ear_reported = true;
     }
-
     fn head_wear_state(&self) -> Option<(Option<bool>, Option<bool>)> {
         match self.head_worn.as_fresh()? {
             HeadWear::Advertised(w) => Some((Some(*w), Some(*w))),
@@ -178,16 +169,13 @@ impl Accessory {
             )),
         }
     }
-
     fn control_head_wear(&self) -> bool {
         matches!(self.head_worn.as_fresh(), Some(HeadWear::Control { .. }))
     }
-
     pub fn head_worn(&self) -> Option<bool> {
         let (p, s) = self.head_wear_state()?;
         any_worn(p, s)
     }
-
     pub fn wear_state(&self) -> (Option<bool>, Option<bool>) {
         if let Some(w) = self.head_wear_state() {
             return w;
@@ -200,18 +188,15 @@ impl Accessory {
             self.right_placement.as_fresh().and_then(|p| p.in_ear),
         )
     }
-
     pub fn wearing(&self) -> Option<bool> {
         let (p, s) = self.wear_state();
         any_worn(p, s)
     }
-
     pub fn connection_available(&self, now: MonoMs) -> bool {
         !self.stowed()
             && ((!self.model.is_headset() && self.lid.latest.as_fresh() == Some(&LidState::Open))
                 || self.playback_available(now))
     }
-
     pub fn playback_available(&self, now: MonoMs) -> bool {
         let recent = |at| now.saturating_since(at) <= 10_000;
         if self.model == Model::AirPodsMax2 {
@@ -225,7 +210,6 @@ impl Accessory {
                 && p.as_fresh().is_some_and(|p| p.in_ear == Some(true) || p.in_case == Some(false))
         })
     }
-
     pub fn playback_blocked(&self) -> bool {
         self.stowed()
             || self.both_docked()
@@ -235,7 +219,6 @@ impl Accessory {
                 self.wearing() == Some(false)
             }
     }
-
     fn docked_both(&self, fresh: bool) -> bool {
         let ok = |p: &Evidence<Placement>| {
             (if fresh { p.as_fresh() } else { p.known() })
@@ -243,18 +226,15 @@ impl Accessory {
         };
         !self.model.is_headset() && ok(&self.left_placement) && ok(&self.right_placement)
     }
-
     pub fn stowed(&self) -> bool {
         self.lid.last_known == Some(LidState::Closed) && self.docked_both(false)
     }
-
     pub fn both_docked(&self) -> bool {
         self.docked_both(true)
     }
-
     pub fn expire(&mut self, now: MonoMs, linked: bool) {
         macro_rules! exp {
-            ($($f:expr),+) => { $($f.expire_in_place(now, REPORT_TTL_MS);)+ };
+            ($($f:expr),+) => { $($f = std::mem::take(&mut $f).expire(now, REPORT_TTL_MS);)+ };
         }
         exp!(self.lid.latest);
         self.pairing_at.take_if(|at| now.saturating_since(*at) >= PAIRING_TTL_MS);

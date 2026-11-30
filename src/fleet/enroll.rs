@@ -58,7 +58,6 @@ impl Phase {
             Self::Cancelled => "cancelled",
         }
     }
-
     pub fn active(self) -> bool {
         !matches!(self, Self::Idle | Self::Success | Self::Error | Self::Expired | Self::Cancelled)
     }
@@ -95,7 +94,6 @@ impl Enrollment {
             .then(|| e.code.as_ref().map(Code::display))
             .flatten()
     }
-
     fn early(&self) -> bool {
         self.phase().active()
             && !matches!(
@@ -103,11 +101,9 @@ impl Enrollment {
                 Phase::WaitingAck | Phase::WaitingCommit | Phase::WaitingDone
             )
     }
-
     fn current_mut(&mut self, id: InvitationId) -> Option<&mut Exchange> {
         self.current.as_mut().filter(|e| e.id == id)
     }
-
     fn start(
         &mut self,
         id: InvitationId,
@@ -130,7 +126,6 @@ impl Enrollment {
             proposal: None,
         });
     }
-
     pub fn begin_invite(
         &mut self,
         local: Address,
@@ -146,7 +141,6 @@ impl Enrollment {
         self.start(id, peer, name, Some(code), now);
         true
     }
-
     pub fn mark_delivered(&mut self, id: InvitationId) -> bool {
         let Some(e) = self.current_mut(id).filter(|e| e.initiator && e.phase == Phase::Connecting)
         else {
@@ -155,7 +149,6 @@ impl Enrollment {
         e.phase = Phase::Inviting;
         true
     }
-
     pub fn receive_invite(
         &mut self,
         local: Address,
@@ -176,7 +169,6 @@ impl Enrollment {
         self.start(id, peer, name, None, now);
         true
     }
-
     pub fn offer(&mut self, id: InvitationId, attempt: u8) -> bool {
         let Some(e) = self.current_mut(id).filter(|e| !e.initiator) else { return false };
         if e.phase == Phase::WaitingOffer && attempt == 0 {
@@ -192,7 +184,6 @@ impl Enrollment {
         }
         false
     }
-
     pub fn submit_code(&mut self, id: InvitationId, code: Code) -> bool {
         let Some(e) = self.current_mut(id).filter(|e| !e.initiator && e.phase == Phase::Incoming)
         else {
@@ -203,7 +194,6 @@ impl Enrollment {
         e.phase = Phase::Exchanging;
         true
     }
-
     pub fn auth_rejected(&mut self, id: InvitationId, attempt: u8) -> bool {
         let Some(e) = self
             .current_mut(id)
@@ -218,7 +208,6 @@ impl Enrollment {
         }
         true
     }
-
     pub fn code_rejected(&mut self, id: InvitationId, attempt: u8) -> bool {
         let Some(e) = self
             .current_mut(id)
@@ -229,7 +218,6 @@ impl Enrollment {
         e.fail("Too many incorrect codes. Start a new invitation.");
         true
     }
-
     pub fn auth_accepted(&mut self, id: InvitationId, proposal: Proposal) -> bool {
         let Some(e) = self
             .current_mut(id)
@@ -242,7 +230,6 @@ impl Enrollment {
         e.phase = Phase::WaitingAck;
         true
     }
-
     pub fn grant_accepted(&mut self, id: InvitationId, proposal: Proposal) -> bool {
         let Some(e) = self
             .current_mut(id)
@@ -254,19 +241,11 @@ impl Enrollment {
         e.proposal = Some(proposal);
         true
     }
-
     pub fn fail(&mut self, id: InvitationId, message: &str) -> bool {
         let Some(e) = self.current_mut(id).filter(|e| e.phase.active()) else { return false };
         e.fail(message);
         true
     }
-
-    pub fn note_store_failed(&mut self, id: InvitationId) {
-        if let Some(e) = self.current_mut(id) {
-            e.fail("keyring write failed");
-        }
-    }
-
     pub fn note_persisted(&mut self, id: InvitationId) -> bool {
         let Some(e) = self.current_mut(id).filter(|e| e.proposal.is_some()) else {
             return false;
@@ -279,7 +258,6 @@ impl Enrollment {
         e.proposal = None;
         true
     }
-
     pub fn note_confirmed(&mut self, id: InvitationId) -> bool {
         let Some(e) = self.current_mut(id).filter(|e| {
             matches!(
@@ -292,13 +270,11 @@ impl Enrollment {
         e.finish(Phase::Success);
         true
     }
-
     pub fn cancel(&mut self, id: InvitationId) -> bool {
         let Some(e) = self.current_mut(id).filter(|e| e.phase.active()) else { return false };
         e.finish(Phase::Cancelled);
         true
     }
-
     pub fn on_tick(&mut self, now: MonoMs) -> bool {
         let Some(e) = self.current.as_mut().filter(|e| e.phase.active() && now.0 >= e.expiry.0)
         else {
@@ -315,7 +291,6 @@ impl Exchange {
         self.proposal = None;
         self.phase = phase;
     }
-
     fn fail(&mut self, message: &str) {
         self.error = message.to_string();
         self.finish(Phase::Error);

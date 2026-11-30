@@ -118,11 +118,11 @@ impl ReopenHold {
             }
             OwnerHold::Grace(u) => u,
         };
-        if now.0 < until.0 {
-            return true;
+        let blocked = now.0 < until.0;
+        if !blocked {
+            self.owner = OwnerHold::Idle;
         }
-        self.owner = OwnerHold::Idle;
-        false
+        blocked
     }
     pub fn outside_playing_blocks_input(&self, now: MonoMs) -> bool {
         self.displaced.flatten().is_some_and(|u| now.0 < u.0)
@@ -134,22 +134,18 @@ impl ReopenHold {
 
 #[derive(Default)]
 pub(crate) struct PendingEffects {
+    pub queued: Vec<crate::step::Effect>,
     pub control_out: Vec<(Generation, Vec<u8>)>,
-    pub secret_out: Vec<(String, Vec<u8>)>,
     pub drop_link: bool,
-    pub remove_device: Option<Address>,
-    pub select_accessory: Option<Option<Address>>,
-    pub disconnect_accessory: Option<Address>,
     pub pause_players: Vec<String>,
     pub resume_players: Vec<String>,
-    pub recheck_audio: bool,
     pub keyring_dirty: bool,
     pub follow_link: bool,
 }
 
-struct MicRing {
+pub(crate) struct MicRing {
     producer: MicProducer,
-    consumer: Option<MicConsumer>,
+    pub(crate) consumer: Option<MicConsumer>,
 }
 
 impl Default for MicRing {
@@ -246,7 +242,7 @@ pub struct Daemon {
     pub(crate) routing: Routing,
     pub(crate) microphone: Microphone,
     pub(crate) mic_path: Arc<MicPath>,
-    mic_ring: MicRing,
+    pub(crate) mic_ring: MicRing,
     mic_decoder: Option<Decoder>,
     mic_started: bool,
     mic_source: Option<(Address, u32, String)>,
@@ -299,10 +295,6 @@ impl Daemon {
             ..Self::default()
         }
     }
-
-    pub fn take_mic_consumer(&mut self) -> Option<MicConsumer> {
-        self.mic_ring.consumer.take()
-    }
     pub(crate) fn fleet_keys(&self) -> Option<FleetKeys> {
         self.membership.fleet().map(|f| FleetKeys { id: f.id.bytes(), key: *f.key.as_bytes() })
     }
@@ -324,18 +316,16 @@ impl Daemon {
     pub(crate) fn owns_airpods(&self) -> bool {
         self.accessory.ownership.as_fresh() == Some(&true)
     }
-
     pub fn select_accessory(&mut self, address: Option<Address>) {
         if self.config.accessory != address {
             self.bluetooth_bonded = None;
             self.activity_preference.select_accessory(address);
             self.pod_state.scope(None);
             self.outbound.pod_state = None;
-            self.effects.select_accessory = Some(address);
+            self.effects.queued.push(crate::step::Effect::SelectAccessory { accessory: address });
         }
         self.config.accessory = address;
     }
-
     pub(crate) fn activate_accessory(&mut self, address: Address, now: Clock) {
         if self.config.accessory == Some(address) {
             return;
@@ -348,7 +338,7 @@ impl Daemon {
             report.bluez_connected = false;
             self.tracked.insert(old, report);
             if !matches!(self.connection.stage(), Stage::Idle | Stage::Waiting) {
-                self.effects.disconnect_accessory = Some(old);
+                self.effects.queued.push(crate::step::Effect::Disconnect { accessory: old });
             }
             self.reset_selected_accessory();
         }
@@ -367,7 +357,6 @@ impl Daemon {
         self.hold.clear();
         self.select_accessory(Some(address));
     }
-
     fn reset_selected_accessory(&mut self) {
         self.drop_reports();
         self.connection.interrupt(InterruptReason::Switch);
@@ -385,22 +374,17 @@ impl Daemon {
         self.audio.reset_accessory();
         self.output_health.forget_server();
     }
-
     pub fn set_local_address(&mut self, address: Option<Address>) {
         self.local_address = address;
         if let Some(source) = address {
             self.outbound.note_source(source, os::random_array);
         }
     }
-
     pub fn set_identity(&mut self, name: impl Into<String>, sku: &str) {
         self.accessory.set_identity(name, sku);
     }
     pub fn connection(&self) -> &Connection {
         &self.connection
-    }
-    pub fn membership(&self) -> &Membership {
-        &self.membership
     }
     pub fn routing(&self) -> &Routing {
         &self.routing
@@ -417,7 +401,6 @@ impl Daemon {
     pub fn status_line(&self, now: Clock) -> String {
         format!("{}\n", self.status_value(now))
     }
-
     pub fn handle(&mut self, command: Command, now: Clock) -> Option<String> {
         let model = self.accessory.model;
         let allows = |ok: bool| model == Model::Unknown || ok;
@@ -478,9 +461,9 @@ impl Daemon {
                 reply_line("ok")
             }
             Command::Forget => reply_line(match self.config.accessory {
-                Some(a) => {
-                    self.effects.remove_device = Some(a);
-                    self.unpaired(a, now);
+                Some(accessory) => {
+                    self.effects.queued.push(crate::step::Effect::RemoveDevice { accessory });
+                    self.unpaired(accessory, now);
                     "ok"
                 }
                 None => "error: no accessory",
@@ -511,14 +494,12 @@ impl Daemon {
             | Command::Unknown => None,
         }
     }
-
     pub(crate) fn pod_pair_other(&self) -> Option<Address> {
         let local = self.local_address?;
         (self.pod_peers_known && self.pod_peers.len() == 2 && self.pod_peers.contains(&local))
             .then(|| self.pod_peers.iter().copied().find(|p| *p != local))
             .flatten()
     }
-
     pub(crate) fn note_link_returned(&mut self, at: MonoMs) {
         if self.radio_quiet()
             || self.connection.interrupt_reason() == Some(InterruptReason::LinkLost)
@@ -528,12 +509,10 @@ impl Daemon {
         }
         self.effects.follow_link = true;
     }
-
     pub(crate) fn pairing_elsewhere(&self, now: MonoMs) -> bool {
         self.config.accessory.is_some_and(|a| self.membership.accessory_keys.contains_key(&a))
             && self.accessory.pairing_at.is_some_and(|at| now.saturating_since(at) < 3_000)
     }
-
     pub(crate) fn note_letter_peer(
         &mut self,
         from: Address,
@@ -558,7 +537,6 @@ impl Daemon {
             self.discovery.observe(from, name, now.unix, false, None);
         }
     }
-
     pub(crate) fn offer_presence(&mut self, now: Clock) {
         let Some(address) = self.local_address else {
             self.outbound.presence = None;
@@ -581,14 +559,13 @@ impl Daemon {
         };
         self.outbound.presence = frame.map(|f| (f, mark.handoff));
     }
-
     pub(crate) fn presence_plan(&mut self, address: Address, now: MonoMs) -> PresenceMark {
         let fleet = self.membership.fleet().map(|f| f.id);
         let session = fleet.map(|id| self.routing_session(Some(id)));
-        let handoff = self.routing.phase.busy() || self.outbound.has_live_route(now);
+        let handoff = self.routing.phase.busy()
+            || self.outbound.route.as_ref().is_some_and(|r| now <= r.until);
         PresenceMark { address, name: self.local_name.clone(), fleet, session, handoff }
     }
-
     fn routing_session(&mut self, fleet: Option<FleetId>) -> [u8; 16] {
         if self.session_fleet != fleet {
             self.session_fleet = fleet;
@@ -596,7 +573,6 @@ impl Daemon {
         }
         self.air_session
     }
-
     pub(crate) fn offer_roster(&mut self, now: Clock) {
         let (Some(reporter), Some(fleet), Some(accessory)) =
             (self.local_address, self.membership.fleet().map(|f| f.id), self.config.accessory)
@@ -632,14 +608,19 @@ impl Daemon {
         };
         let mark =
             RosterMark { fleet, session, accessory, peers: peers.clone(), audio_source, flag };
-        let (changed, aged) = self.roster_air.assess(&mark, now.mono, presence::REFRESH_MS);
-        if !changed && (!aged || self.outbound.has_roster()) {
+        let changed = self.roster_air.mark.as_ref() != Some(&mark);
+        let aged = self
+            .roster_air
+            .aired
+            .is_none_or(|at| now.mono.saturating_since(at) >= presence::REFRESH_MS);
+        if !changed && (!aged || self.outbound.roster.is_some()) {
             return;
         }
+        self.roster_air.seq = self.roster_air.seq.saturating_add(1);
         let air = RosterSnapshot {
             reporter,
             session,
-            sequence: self.roster_air.next_seq(),
+            sequence: self.roster_air.seq,
             sent: now.unix,
             accessory,
             peers,
@@ -659,7 +640,6 @@ impl Daemon {
         self.outbound.offer_roster(frame, kind);
         self.roster_air.mark = Some(mark);
     }
-
     pub(crate) fn hear_roster(&mut self, s: RosterSnapshot, now: Clock) {
         if Some(s.reporter) == self.local_address
             || !roster_air::fresh(s.sent, now.unix)
@@ -704,25 +684,24 @@ impl Daemon {
             if !remembered.contains(&s.reporter) {
                 self.selected.peers_seated.retain(|p| *p != s.reporter);
             }
-            if let Some(local) = self.local_address {
-                if !s.flag.is_pending()
+            if let Some(local) = self.local_address.filter(|local| {
+                !s.flag.is_pending()
                     && self.ready()
                     && !self.connection.apple_reconnect()
                     && self.pod_peers_known
                     && self.pod_peers.len() == 2
-                    && self.pod_peers.contains(&local)
+                    && self.pod_peers.contains(local)
                     && remembered.len() == 2
                     && remembered.contains(&s.reporter)
-                    && !remembered.contains(&local)
+                    && !remembered.contains(local)
                     && self.roster_probe.is_none()
                     && self.roster_probe_after.is_none_or(|at| now.mono >= at)
-                {
-                    let gen = self.connection.generation;
-                    self.roster_probe = Some((gen, now.mono.saturating_add(ROSTER_PROBE_MS)));
-                    self.roster_probe_after =
-                        Some(now.mono.saturating_add(ROSTER_PROBE_INTERVAL_MS));
-                    self.effects.control_out.push((gen, setup::request_keys().to_vec()));
-                }
+            }) {
+                let _ = local;
+                let gen = self.connection.generation;
+                self.roster_probe = Some((gen, now.mono.saturating_add(ROSTER_PROBE_MS)));
+                self.roster_probe_after = Some(now.mono.saturating_add(ROSTER_PROBE_INTERVAL_MS));
+                self.effects.control_out.push((gen, setup::request_keys().to_vec()));
             }
             if s.flag.is_intent() {
                 self.note_fleet_intent(s.reporter, now);
@@ -730,14 +709,12 @@ impl Daemon {
         }
         self.roster_dirty |= outcome != Ingest::Replay;
     }
-
     pub fn import_roster_watermark(&mut self, bytes: &[u8]) {
         self.peers.import_air(bytes);
     }
     pub fn restore_activity_preference(&mut self, bytes: &[u8]) {
         self.activity_preference.restore(bytes);
     }
-
     pub(crate) fn queue_outgoing_route(&mut self, now: Clock) {
         if !self.routing.phase.busy() {
             self.route_air.clear_tx();
@@ -754,7 +731,7 @@ impl Daemon {
             .is_some_and(|at| now.mono.saturating_since(at) >= route_air::LIFETIME_MS)
         {
             let _ = self.routing.fail(tx, "timed_out", now.unix);
-            self.outbound.clear_route();
+            self.outbound.route = None;
             return;
         }
         let (kind, retain, note) = match self.routing.phase {
@@ -773,12 +750,8 @@ impl Daemon {
         };
         let cached = if note { &self.route_air.connection } else { &self.route_air.packet }.clone();
         let frame = cached.or_else(|| {
-            let (source, target, fleet, accessory) = (
-                self.local_address?,
-                self.routing.peer?,
-                self.membership.fleet()?.id,
-                self.config.accessory?,
-            );
+            let (source, target, accessory) =
+                (self.local_address?, self.routing.peer?, self.config.accessory?);
             if (note && retain.is_none())
                 || (kind == RouteKind::Request && !self.membership.contains(target))
             {
@@ -787,6 +760,7 @@ impl Daemon {
             let target_session = self.discovery.hosts().iter().find_map(|h| {
                 (h.address == target && h.authenticated).then_some(h.session).flatten()
             })?;
+            let fleet = self.membership.fleet()?.id;
             self.make_route_frame(
                 RouteMessage {
                     kind,
@@ -813,7 +787,6 @@ impl Daemon {
             }
         }
     }
-
     fn offer_route_frame(&mut self, frame: Vec<u8>, now: Clock) {
         let Some(msg) = self
             .fleet_keys()
@@ -826,7 +799,6 @@ impl Daemon {
             msg.sent.0.saturating_add(route_air::LIFETIME_MS).saturating_sub(now.unix.0);
         self.outbound.offer_route(frame, now.mono.saturating_add(remaining));
     }
-
     fn seated_members(&self) -> Vec<Address> {
         let (Some(reporter), Some(accessory)) = (self.local_address, self.config.accessory) else {
             return Vec::new();
@@ -852,7 +824,6 @@ impl Daemon {
         }
         peers
     }
-
     pub(crate) fn pod_broadcast(&self, now: Clock) -> Vec<Address> {
         let Some(local) = self.local_address else { return Vec::new() };
         if !self.ready() || !self.pod_peers.contains(&local) || self.pod_peers.len() > 2 {
@@ -869,7 +840,6 @@ impl Daemon {
             report.unwrap_or(&[]),
         )
     }
-
     pub(crate) fn note_pod_peers(&mut self, peers: Vec<Address>, now: UnixMs) {
         if self.pod_peers_known && same_set(&self.pod_peers, &peers) {
             return;
@@ -901,7 +871,6 @@ impl Daemon {
         self.pod_peers.clone_from(&self.selected.pod_order);
         self.peer_playback.retain(|p, _| self.pod_peers.contains(p));
     }
-
     pub(crate) fn note_peer_playback(&mut self, peer: Address, playing: bool, now: Clock) {
         if self.local_address == Some(peer) || !self.pod_peers.contains(&peer) {
             return;
@@ -930,7 +899,6 @@ impl Daemon {
             }
         }
     }
-
     fn remote_playback(&self, peer: Address, now: Clock) -> Option<(bool, MonoMs)> {
         let linked = self.ready();
         let relay = self.peer_playback.get(&peer).copied().filter(|(_, at)| {
@@ -950,7 +918,6 @@ impl Daemon {
             .max_by_key(|(_, at)| at.0)
             .filter(|(_, at)| self.accessory.source.at().is_none_or(|src| *at >= src))
     }
-
     fn roster_audio(&self, now: Clock) -> (Option<Address>, bool) {
         let resolved = self.resolved(now);
         if resolved.source != crate::audio::seat::Source::Direct {
@@ -962,7 +929,6 @@ impl Daemon {
             Holder::Unknown => (None, false),
         }
     }
-
     pub(crate) fn learn_apple_name(&mut self, address: Address, label: &str) {
         if self.local_address == Some(address)
             || self.config.accessory == Some(address)
@@ -984,7 +950,6 @@ impl Daemon {
         self.apple_labels.insert(address, label.to_owned());
         self.apple_labels_dirty = true;
     }
-
     pub(crate) fn introduce_peers(&mut self) {
         if !self.ready() || !self.pod_peers_known {
             return;
@@ -1016,7 +981,6 @@ impl Daemon {
             self.selected.peer_media_sent.insert(peer, playing);
         }
     }
-
     fn make_route_frame(&mut self, mut msg: RouteMessage, fleet: FleetId) -> Option<Vec<u8>> {
         let keys = self.fleet_keys()?;
         msg.source_session = self.routing_session(Some(fleet));
@@ -1027,7 +991,6 @@ impl Daemon {
         msg.sequence = self.route_air.seq;
         route_air::advertise(&msg, &keys)
     }
-
     pub(crate) fn hear_route(&mut self, msg: RouteMessage, now: Clock) {
         let Some(local) = self.local_address else { return };
         if msg.target != local || !route_air::fresh(msg.sent, now.unix) {
@@ -1093,7 +1056,6 @@ impl Daemon {
             (RouteKind::Request, _) => {}
         }
     }
-
     fn replay_saved_route(&mut self, msg: &RouteMessage, now: Clock) {
         if let Some(pkt) = self.route_air.reply.as_ref().and_then(|(src, ses, seq, pkt)| {
             (*src == msg.source && *ses == msg.source_session && *seq == msg.sequence)
@@ -1102,7 +1064,6 @@ impl Daemon {
             self.offer_route_frame(pkt, now);
         }
     }
-
     fn hear_request(&mut self, msg: RouteMessage, now: Clock) {
         if self.route_air.water.iter().any(|&(s, ses, seq)| {
             s == msg.source && ses == msg.source_session && msg.sequence <= seq
@@ -1134,10 +1095,8 @@ impl Daemon {
                 } else {
                     (Answer::RosterChanged, None, false)
                 }
-            } else if seated.len() == 1 {
-                (Answer::Ok, Some(seated[0]), true)
-            } else if let Some(local) = full_retain {
-                (Answer::Ok, Some(local), true)
+            } else if let Some(keep) = (seated.len() == 1).then(|| seated[0]).or(full_retain) {
+                (Answer::Ok, Some(keep), true)
             } else {
                 (Answer::RosterChanged, None, false)
             };
@@ -1179,7 +1138,6 @@ impl Daemon {
             push_cap(&mut self.route_air.water, mark);
         }
     }
-
     pub(crate) fn finish_admission(&mut self, result: Answer, now: Clock) {
         let Some(pending) = self.route_air.pending_admission.take() else { return };
         let req = pending.request;
@@ -1194,7 +1152,6 @@ impl Daemon {
         }
         self.reply_route(&req, RouteKind::Admission, result, retain, now);
     }
-
     fn reply_route(
         &mut self,
         incoming: &RouteMessage,
@@ -1227,7 +1184,6 @@ impl Daemon {
         self.offer_route_frame(pkt, now);
         true
     }
-
     pub fn invite(
         &mut self,
         peer: Address,
@@ -1253,14 +1209,14 @@ impl Daemon {
     pub fn saved_fleet(&self) -> Option<Fleet> {
         self.membership.fleet().cloned()
     }
-
     pub(crate) fn queue_accessory_keys(&mut self) {
         if !self.membership.accessory_keys.is_empty() {
-            let bytes = crate::linux::keyring::encode_keys(&self.membership.accessory_keys);
-            self.effects.secret_out.push((crate::linux::keyring::KEYS_ITEM.into(), bytes));
+            self.effects.queued.push(crate::step::Effect::WriteSecret {
+                name: crate::linux::keyring::KEYS_ITEM.into(),
+                bytes: crate::linux::keyring::encode_keys(&self.membership.accessory_keys),
+            });
         }
     }
-
     pub(crate) fn keyring_unlocked(
         &mut self,
         fleet: Option<Fleet>,
@@ -1282,7 +1238,6 @@ impl Daemon {
             None => self.queue_accessory_keys(),
         }
     }
-
     pub(crate) fn fleet_without(&self, peer: Address) -> Result<Option<Fleet>, &'static str> {
         if self.local_address.is_none() {
             return Err("Bluetooth adapter is not ready");
@@ -1309,7 +1264,6 @@ impl Daemon {
         }
         Ok(Some(fleet))
     }
-
     pub(crate) fn remove_fleet_member(&mut self, peer: Address, _stored: KeyringStoredFleet) {
         if self.preferred_connector().is_some_and(|r| r.owner == peer) {
             self.activity_preference.clear();
@@ -1317,18 +1271,21 @@ impl Daemon {
         self.membership.remove(peer);
         self.discovery.forget(peer);
         self.peers.forget(peer);
-        self.selected.peers_seated.retain(|a| *a != peer);
-        self.selected.held_peers.retain(|a| *a != peer);
+        for list in [
+            &mut self.selected.peers_seated,
+            &mut self.selected.held_peers,
+            &mut self.selected.introduced_peers.1,
+        ] {
+            list.retain(|a| *a != peer);
+        }
         if self.selected.held_reporter == Some(peer) {
             self.selected.held_reporter = None;
             self.selected.held_peers.clear();
         }
         self.peer_playback.remove(&peer);
         self.selected.peer_media_sent.remove(&peer);
-        self.selected.introduced_peers.1.retain(|a| *a != peer);
         self.roster_dirty = true;
     }
-
     pub(crate) fn take_invitation(
         &mut self,
         id: InvitationId,
@@ -1344,11 +1301,6 @@ impl Daemon {
         }
         Ok((std::mem::take(&mut self.enrollment), self.offer.take(), self.pake.take()))
     }
-
-    pub(crate) fn restore_invitation(&mut self, (enrollment, offer, pake): InvitationSave) {
-        (self.enrollment, self.offer, self.pake) = (enrollment, offer, pake);
-    }
-
     pub(crate) fn check_rejoin(&self, peer: Address) -> Result<(), &'static str> {
         if self.enrollment.phase().active()
             || self.local_address.is_none()
@@ -1360,14 +1312,21 @@ impl Daemon {
         }
         Ok(())
     }
-
     pub(crate) fn reset_fleet(&mut self, _cleared: KeyringCleared) {
         self.membership.mark_unlocked();
         self.membership.mark_confirmed_empty();
         (self.keyring_locked, self.effects.keyring_dirty, self.pake, self.offer, self.commit) =
-            (false, false, None, None, None);
-        (self.enrollment, self.radio_inbox, self.outbound, self.discovery, self.routing) =
             Default::default();
+        (
+            self.enrollment,
+            self.radio_inbox,
+            self.outbound,
+            self.discovery,
+            self.routing,
+            self.route_air,
+            self.roster_air,
+            self.presence_air,
+        ) = Default::default();
         self.outbox.clear();
         self.activity_preference.clear();
         self.pod_state.scope(None);
@@ -1379,16 +1338,12 @@ impl Daemon {
         if self.output.wants_output() {
             self.routing.claim_audio();
         }
-        self.route_air = Default::default();
         self.session.clear_intent();
         self.routing_session(None);
-        (self.roster_air, self.presence_air) = Default::default();
     }
-
     pub fn restore_fleet(&mut self, fleet: Fleet) {
         let _ = self.membership.apply(fleet);
     }
-
     pub fn note_lid(&mut self, open: bool, now: MonoMs) {
         if open && self.accessory.lid.last_known != Some(LidState::Open) {
             let out = |p: &Evidence<Pod>| {
@@ -1409,7 +1364,6 @@ impl Daemon {
             }
         }
     }
-
     pub(crate) fn hear_proximity(&mut self, address: Address, payload: &[u8], now: Clock) {
         if self.config.accessory.is_none() {
             if self.nearby_pods.hear(address, payload, now.mono) {
@@ -1483,7 +1437,6 @@ impl Daemon {
             self.note_lid(state == LidState::Open, now.mono);
         }
     }
-
     pub(crate) fn maybe_promote(&mut self, candidate: Address, now: Clock) {
         let bond_verified = self.tracked.get(&candidate).is_some_and(|r| r.bluez_connected);
         if self.config.accessory == Some(candidate)
@@ -1495,7 +1448,6 @@ impl Daemon {
         }
         self.activate_accessory(candidate, now);
     }
-
     pub(crate) fn note_ears(&mut self, now: MonoMs) {
         let (left, right) = self.accessory.wear_state();
         let action = self.audio.ears(
@@ -1518,7 +1470,6 @@ impl Daemon {
             _ => self.selected.worn = Some((worn, now)),
         }
     }
-
     pub(crate) fn apply_ear_action(&mut self, action: crate::audio::play::EarAction) {
         match action {
             crate::audio::play::EarAction::Hold => {}
@@ -1526,10 +1477,9 @@ impl Daemon {
             crate::audio::play::EarAction::Resume(p) => self.queue_resume(p),
         }
     }
-
     pub(crate) fn begin_capture(&mut self, now: MonoMs) {
         let on = self.accessory.conversation.as_fresh() == Some(&true);
-        self.audio.suspend_conversation(on);
+        self.audio.conversation_suspended.get_or_insert(on);
         if on {
             self.queue_setting(setup::conversation(false));
         }
@@ -1541,27 +1491,28 @@ impl Daemon {
         self.queue_setting(mic::start_command());
         self.microphone.arm(now);
     }
-
     pub(crate) fn end_capture(&mut self) {
         let started = std::mem::take(&mut self.mic_started);
         self.mic_path.delivering.store(false, Ordering::Relaxed);
         self.mic_decoder = None;
         self.mic_path.discard.store(true, Ordering::Relaxed);
         if started && self.link_up() {
-            self.effects.control_out.push((self.connection.generation, mic::stop_command()));
+            self.effects.control_out.push((
+                self.connection.generation,
+                vec![0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x01],
+            ));
         }
-        if self.audio.resume_conversation() == Some(true) {
+        if self.audio.conversation_suspended.take() == Some(true) {
             self.queue_setting(setup::conversation(true));
         }
     }
-
     pub(crate) fn hear_microphone(&mut self, packet: &[u8], now: MonoMs) -> bool {
         let Some(res) = mic::audio_units(packet) else { return false };
         if !self.microphone.capturing() {
             return true;
         }
         match res {
-            Err(()) => self.microphone.note_malformed(),
+            Err(()) => self.microphone.malformed = self.microphone.malformed.saturating_add(1),
             Ok(units) => {
                 self.microphone.note_frames(units.len() as u32, now);
                 for unit in units {
@@ -1582,7 +1533,6 @@ impl Daemon {
         }
         true
     }
-
     pub(crate) fn pace_microphone(&mut self) -> Option<crate::step::Effect> {
         let next =
             match (self.link_up(), mic::format_for_sku(&self.accessory.sku), self.config.accessory)
@@ -1611,7 +1561,6 @@ impl Daemon {
             None => crate::step::Effect::HideMicrophone,
         })
     }
-
     pub(crate) fn remember_activity(&mut self, now: Clock) {
         let (Some(fleet), Some(accessory), Some(local)) =
             (self.membership.fleet(), self.config.accessory, self.local_address)
@@ -1623,7 +1572,6 @@ impl Daemon {
             self.connection.prepare();
         }
     }
-
     pub(crate) fn preferred_connector(&self) -> Option<ActivityRecord> {
         let rec = self
             .activity_preference
@@ -1631,13 +1579,11 @@ impl Daemon {
         (Some(rec.owner) == self.local_address || self.membership.contains(rec.owner))
             .then_some(rec)
     }
-
     pub(crate) fn preferred_connection_allowed(&self) -> bool {
         !self.keyring_locked
             && (self.membership.fleet().is_none()
                 || self.preferred_connector().is_some_and(|r| Some(r.owner) == self.local_address))
     }
-
     pub(crate) fn offer_activity(&mut self, now: Clock) {
         let (Some(record), Some(local), Some(keys)) =
             (self.preferred_connector(), self.local_address, self.fleet_keys())
@@ -1649,7 +1595,6 @@ impl Daemon {
             self.outbound.offer_activity(offer);
         }
     }
-
     pub(crate) fn offer_pod_state(&mut self, now: Clock) {
         let scope =
             self.membership.fleet().zip(self.config.accessory).map(|(f, a)| (f.id.bytes(), a));
@@ -1661,8 +1606,7 @@ impl Daemon {
         let (true, Some((_, accessory)), Some(local), Some(keys)) =
             (eligible, scope, self.local_address, self.fleet_keys())
         else {
-            self.pod_state.stop_publishing();
-            self.outbound.pod_state = None;
+            (self.pod_state.offered, self.outbound.pod_state) = (None, None);
             return;
         };
         let session = self.routing_session(self.membership.fleet().map(|f| f.id));
@@ -1673,7 +1617,6 @@ impl Daemon {
             }
         }
     }
-
     pub(crate) fn fleet_pod_state(&self, now: Clock) -> Option<&PodStatePacket> {
         let (fleet, accessory) = (
             (!self.keyring_locked).then(|| self.membership.fleet()).flatten()?,
@@ -1698,7 +1641,6 @@ impl Daemon {
             now,
         )
     }
-
     fn outside_device_playing(&self, now: Clock) -> bool {
         let outside = |a: Address| Some(a) != self.local_address && !self.membership.contains(a);
         matches!(self.resolved(now).holder, Holder::Remote { address: Some(a), playing: true } if outside(a))
@@ -1708,7 +1650,6 @@ impl Daemon {
                     && r.audio_source.is_some_and(outside)
             })
     }
-
     pub(crate) fn claim_idle_on_activity(&mut self, now: Clock) -> bool {
         let Some(at) = self.activity_at else { return false };
         if now.mono.saturating_since(at) > 5_000 {
@@ -1758,7 +1699,6 @@ impl Daemon {
         self.emit_ownership_claim();
         true
     }
-
     fn activity_target(&self, now: Clock) -> ActivityTarget {
         let mut found = None;
         for host in self.discovery.hosts() {
@@ -1785,7 +1725,6 @@ impl Daemon {
         }
         found.map_or(ActivityTarget::None, ActivityTarget::One)
     }
-
     fn reconnect_peers(&self) -> Vec<Address> {
         let peers =
             if self.pod_peers_known { &self.pod_peers } else { &self.selected.peers_seated };
@@ -1795,7 +1734,6 @@ impl Daemon {
             .filter(|p| Some(*p) != self.local_address && self.membership.contains(*p))
             .collect()
     }
-
     fn fleet(&mut self, command: FleetCommand, now: Clock) -> &'static str {
         if self.routing.phase.busy() && matches!(command, FleetCommand::Invite { .. }) {
             return "error: fleet request could not be completed";
@@ -1835,7 +1773,6 @@ impl Daemon {
             "error: fleet request could not be completed"
         }
     }
-
     pub(crate) fn join_os(&mut self, peer: Address, name: &str, now: Clock) -> bool {
         let (Some(local), Some(id)) = (
             (!self.keyring_locked
@@ -1854,7 +1791,6 @@ impl Daemon {
         self.send(peer, Letter::JoinRequest { id, name: self.local_name.clone() });
         true
     }
-
     fn invite_os(&mut self, peer: Address, name: &str, now: Clock) -> bool {
         let (Some(code), Some(id)) = (
             (!self.keyring_locked).then(|| Code::from_os().ok()).flatten(),
@@ -1874,7 +1810,6 @@ impl Daemon {
         self.send(peer, Letter::Hello { id, name: self.local_name.clone() });
         true
     }
-
     pub(crate) fn follow_insertion(&mut self, now: Clock) {
         let Some(at) = self.selected.inserted_at else { return };
         if now.mono.saturating_since(at) > 15_000 || self.output.wants_output() {
@@ -1906,7 +1841,6 @@ impl Daemon {
         self.remember_activity(now);
         self.claim_playback(now);
     }
-
     pub(crate) fn playback(
         &mut self,
         event: &crate::types::PlaybackEvent,
@@ -1925,7 +1859,6 @@ impl Daemon {
             PlayReply::Duplicate => "duplicate",
         }
     }
-
     fn cycle_noise(&mut self) {
         let cur = self
             .accessory
@@ -1943,14 +1876,12 @@ impl Daemon {
             self.request_noise(next);
         }
     }
-
     fn request_noise(&mut self, mode: NoiseMode) {
         if self.accessory.model == Model::Unknown || self.accessory.model.allows(mode) {
             self.config.prefs.noise = Some(mode);
             self.queue_setting(setup::noise_mode(mode));
         }
     }
-
     pub(crate) fn unpaired(&mut self, address: Address, now: Clock) {
         if self.config.accessory != Some(address) {
             return;
@@ -1961,13 +1892,11 @@ impl Daemon {
         (self.effects.follow_link, self.effects.drop_link) = (false, false);
         self.accessory = self.nearby_pods.selected_report(now.mono).unwrap_or_default();
     }
-
     fn send_priority(&mut self, peer: Option<Address>, now: Clock) -> &'static str {
         let Some(local) = self.local_address else { return "control_unavailable" };
         let (first, second) = peer.map_or((local, None), |p| (p, Some(local)));
         self.write_priority(first, second, now).map_or_else(|e| e, |_| "written_waiting_for_ack")
     }
-
     fn incoming_route(&mut self, req: &Value, now: Clock) -> String {
         let Some(peer) = req
             .get("peer")
@@ -1992,7 +1921,6 @@ impl Daemon {
             Err(reason) => incoming_reply(false, reason, 0),
         }
     }
-
     fn write_priority(
         &mut self,
         first: Address,
@@ -2011,14 +1939,12 @@ impl Daemon {
         let pkt = setup::priority(first, second).ok_or("invalid_priority_pair")?;
         Ok(self.queue_priority(pkt, now))
     }
-
     fn queue_priority(&mut self, packet: Vec<u8>, now: Clock) -> u64 {
         self.priority_generation = self.priority_generation.saturating_add(1);
         self.selected.priority_until = Some(now.mono.saturating_add(5_000));
         self.effects.control_out.push((self.connection.generation, packet));
         self.priority_generation
     }
-
     fn queue_setting(&mut self, bytes: Vec<u8>) {
         if self.link_up() {
             self.effects.control_out.push((self.connection.generation, bytes));
@@ -2026,7 +1952,6 @@ impl Daemon {
             self.selected.staged_controls.push(bytes);
         }
     }
-
     pub(crate) fn resolved(&self, now: Clock) -> Resolved {
         let fleet = self.config.accessory.and_then(|a| self.peers.fresh(now, a));
         let media_ended = !self.selected.transport_active
@@ -2109,36 +2034,33 @@ fn apply_proximity_frame(
         }
     }
     let mut encrypted = false;
-    if apply_levels && decision.encrypted {
-        if let Some(keys) = keys {
-            let plain = air::open_block(&keys.encryption, &sight.encrypted);
-            let levels = air::levels(&plain, sight.primary_left, sight.this_in_case, headset);
-            if headset {
-                if let Some(b) = levels.headset.and_then(|c| Battery::new(c.level, c.charging)) {
-                    report.headset = Evidence::fresh(b, now);
-                }
-            } else {
-                for (right, cell) in [(false, levels.left), (true, levels.right)] {
-                    let (in_ear, in_case) = placements[usize::from(right)];
-                    let prior =
-                        if right { report.right.as_fresh() } else { report.left.as_fresh() };
-                    let battery = match cell {
-                        Some(c) => Battery::new(c.level, c.charging),
-                        None => prior.map(|p| p.battery),
-                    };
-                    if let Some(battery) = battery {
-                        let in_case = in_case.or_else(|| {
-                            cell.filter(|c| c.charging && in_ear != Some(true)).map(|_| true)
-                        });
-                        report.note_pod(right, Pod { battery, in_ear, in_case }, now);
-                    }
-                }
-                if let Some(b) = levels.case.and_then(|c| Battery::new(c.level, c.charging)) {
-                    report.case_battery = Evidence::fresh(b, now);
+    if let Some(keys) = keys.filter(|_| apply_levels && decision.encrypted) {
+        let plain = air::open_block(&keys.encryption, &sight.encrypted);
+        let levels = air::levels(&plain, sight.primary_left, sight.this_in_case, headset);
+        if headset {
+            if let Some(b) = levels.headset.and_then(|c| Battery::new(c.level, c.charging)) {
+                report.headset = Evidence::fresh(b, now);
+            }
+        } else {
+            for (right, cell) in [(false, levels.left), (true, levels.right)] {
+                let (in_ear, in_case) = placements[usize::from(right)];
+                let prior = if right { report.right.as_fresh() } else { report.left.as_fresh() };
+                let battery = cell.map_or_else(
+                    || prior.map(|p| p.battery),
+                    |c| Battery::new(c.level, c.charging),
+                );
+                if let Some(battery) = battery {
+                    let in_case = in_case.or_else(|| {
+                        cell.filter(|c| c.charging && in_ear != Some(true)).map(|_| true)
+                    });
+                    report.note_pod(right, Pod { battery, in_ear, in_case }, now);
                 }
             }
-            encrypted = true;
+            if let Some(b) = levels.case.and_then(|c| Battery::new(c.level, c.charging)) {
+                report.case_battery = Evidence::fresh(b, now);
+            }
         }
+        encrypted = true;
     }
     if decision.case_battery {
         if let Some(b) = sight.case_level.and_then(|l| Battery::new(l, sight.case_charging)) {

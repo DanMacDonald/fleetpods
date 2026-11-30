@@ -57,8 +57,7 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         "schema_version": 1, "device_name": acc.name, "model_name": model.display_name(),
         "model_int": model.wire(), "model_number": acc.sku,
         "is_pro_series": model.is_pro_series(), "is_headset": model.is_headset(),
-        "local_name": d.local_name,
-        "local_address": d.local_address.map(Address::display).unwrap_or_default(),
+        "local_name": d.local_name, "local_address": opt_addr(d.local_address),
         "supports_noise_off": model.supports_noise_off(),
         "supports_noise_control": model.supports_noise_control(),
         "supports_adaptive": model.supports_adaptive(),
@@ -90,7 +89,7 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         "audio_source_type": acc.source.known().map_or(-1, |src| i64::from(src.kind.wire())),
         "audio_owner": { "holder": holder, "playing": playing },
         "remote_playing": matches!(resolved.holder, Holder::Remote { playing: true, .. }),
-        "roster_audio_owner": owner_address.map(Address::display).unwrap_or_default(),
+        "roster_audio_owner": opt_addr(owner_address),
         "ownership_updated_ms": unix_at(now, acc.ownership.at()),
         "source_updated_ms": unix_at(now, acc.source.at()),
         "peer_list_updated_ms": peer_list_at,
@@ -129,7 +128,7 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
             "last_reset_ok": d.session.output_recovery.last_ok,
         },
         "pairing_candidates": if d.config.accessory.is_none() {
-            d.nearby_pods.pairing_count(now.mono)
+            d.nearby_pods.candidates.iter().filter(|c| c.pairing(now.mono)).count()
         } else {
             0
         },
@@ -151,7 +150,7 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
             "fleet_outcome".into(),
             json!({
                 "at_ms": o.at.0, "result": o.result, "peer": o.peer.display(),
-                "retain": o.retain.map(Address::display).unwrap_or_default(),
+                "retain": opt_addr(o.retain),
             }),
         );
     }
@@ -314,7 +313,7 @@ fn fleet_value(
             json!({
                 "reporter": r.reporter_address.display(), "accessory": r.accessory.display(),
                 "peers": r.peers.iter().map(|a| a.display()).collect::<Vec<_>>(),
-                "audio_source": r.audio_source.map(Address::display).unwrap_or_default(),
+                "audio_source": opt_addr(r.audio_source),
                 "sent_ms": r.sent.0, "pending": r.flag.is_pending(),
                 "audio_idle": r.flag.is_audio_idle(),
             })
@@ -334,8 +333,7 @@ fn fleet_value(
         "routing": {
             "phase": d.routing.phase.wire(), "busy": d.routing.phase.busy(),
             "admission": d.routing.admission, "error": d.routing.error,
-            "peer": d.routing.peer.map(Address::display).unwrap_or_default(),
-            "retain": d.routing.retain.map(Address::display).unwrap_or_default(),
+            "peer": opt_addr(d.routing.peer), "retain": opt_addr(d.routing.retain),
         },
         "roster": roster_json,
     });
@@ -390,6 +388,10 @@ fn devices(d: &Daemon) -> Vec<Value> {
     }
     rows.sort_by_key(|(a, _)| *a);
     rows.into_iter().map(|(_, v)| v).collect()
+}
+
+fn opt_addr(a: Option<Address>) -> String {
+    a.map(Address::display).unwrap_or_default()
 }
 
 fn unix_at(clock: Clock, at: Option<MonoMs>) -> u64 {

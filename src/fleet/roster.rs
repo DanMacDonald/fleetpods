@@ -180,7 +180,7 @@ pub enum Ingest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct AirMark {
+pub(crate) struct AirMark {
     session: [u8; 16],
     seq: u64,
     sent: UnixMs,
@@ -189,7 +189,7 @@ struct AirMark {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Peers {
     reports: Vec<RosterReport>,
-    air_seen: BTreeMap<Address, AirMark>,
+    pub(crate) air_seen: BTreeMap<Address, AirMark>,
 }
 
 impl Peers {
@@ -213,10 +213,6 @@ impl Peers {
     pub(crate) fn forget(&mut self, address: Address) {
         self.reports.retain(|r| r.reporter_address != address);
     }
-    pub fn has_air(&self) -> bool {
-        !self.air_seen.is_empty()
-    }
-
     pub fn ingest_air(&mut self, report: RosterReport, configured: Option<Address>) -> Ingest {
         if report.seq == 0 || report.sent.0 == 0 {
             return Ingest::Replay;
@@ -242,7 +238,6 @@ impl Peers {
         }
         Ingest::Stored
     }
-
     pub fn export_air(&self) -> Vec<u8> {
         let mut out = String::from("v1\n");
         for (a, m) in &self.air_seen {
@@ -256,7 +251,6 @@ impl Peers {
         }
         out.into_bytes()
     }
-
     pub fn import_air(&mut self, bytes: &[u8]) {
         let Ok(text) = std::str::from_utf8(bytes) else { return };
         let mut lines = text.lines();

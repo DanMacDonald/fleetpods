@@ -25,12 +25,6 @@ pub(crate) fn open_bus(bus: dbus::channel::BusType) -> Result<Connection, String
     Ok(finish_bus(dbus::channel::Channel::get_private(bus).map_err(|e| e.to_string())?))
 }
 
-pub(crate) fn open_bus_address(address: &str) -> Result<Connection, String> {
-    let mut ch = dbus::channel::Channel::open_private(address).map_err(|e| e.to_string())?;
-    ch.register().map_err(|e| e.to_string())?;
-    Ok(finish_bus(ch))
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     pub path: String,
@@ -78,7 +72,7 @@ pub fn bdaddr(address: Address) -> [u8; 6] {
 }
 
 pub struct Bus {
-    connection: Connection,
+    pub(crate) connection: Connection,
 }
 
 pub struct Inventory {
@@ -99,14 +93,9 @@ pub(crate) fn name_owner(bus: &Connection, name: &str, timeout_ms: u64) -> Optio
 }
 
 impl Bus {
-    pub fn system() -> Result<Self, String> {
-        open_bus(dbus::channel::BusType::System).map(|connection| Self { connection })
-    }
-
     fn proxy<'a>(&'a self, path: &'a str) -> dbus::blocking::Proxy<'a, &'a Connection> {
         self.connection.with_proxy("org.bluez", path, Duration::from_secs(2))
     }
-
     pub fn inventory(&self) -> Result<Inventory, String> {
         let objects: Objects = self.proxy("/").get_managed_objects().map_err(|e| e.to_string())?;
         let adapters: HashMap<_, _> = objects
@@ -131,15 +120,12 @@ impl Bus {
         }
         Ok(Inventory { adapters, devices, transports })
     }
-
-    fn get_bool(&self, path: &str, iface: &str, prop: &str) -> Result<bool, String> {
+    pub(crate) fn get_bool(&self, path: &str, iface: &str, prop: &str) -> Result<bool, String> {
         self.proxy(path).get(iface, prop).map_err(|e| e.to_string())
     }
-
     pub fn connected(&self, path: &str) -> Result<bool, String> {
         self.get_bool(path, "org.bluez.Device1", "Connected")
     }
-
     pub fn enable_pairing(&self, adapter: &str) -> Result<(), String> {
         if !self.get_bool(adapter, "org.bluez.Adapter1", "Pairable")? {
             self.proxy(adapter)
@@ -148,19 +134,12 @@ impl Bus {
         }
         Ok(())
     }
-
-    pub fn discovering(&self, adapter: &str) -> Result<bool, String> {
-        self.get_bool(adapter, "org.bluez.Adapter1", "Discovering")
-    }
-
     pub fn name_owner(&self, name: &str) -> Option<String> {
         name_owner(&self.connection, name, 2_000)
     }
-
     pub fn fd(&self) -> std::os::fd::RawFd {
         self.connection.channel().watch().fd
     }
-
     pub fn listen(&self) -> Result<(), String> {
         for rule in [
             "type='signal',sender='org.bluez'",
@@ -173,18 +152,9 @@ impl Bus {
         );
         Ok(())
     }
-
-    pub fn pull(&self) -> Result<(), String> {
-        self.connection
-            .channel()
-            .read_write(Some(Duration::ZERO))
-            .map_err(|_| "bluez read failed".into())
-    }
-
     pub fn pop(&self) -> Option<Message> {
         self.connection.channel().pop_message()
     }
-
     pub fn submit(&self, message: Message) -> Result<u32, String> {
         let serial = self
             .connection
@@ -194,7 +164,6 @@ impl Bus {
         self.connection.channel().flush();
         Ok(serial)
     }
-
     pub fn remove_device(&self, adapter: &str, device: &str) -> Result<u32, String> {
         let path = dbus::Path::new(device).map_err(|e| e.to_string())?;
         let msg =
@@ -202,7 +171,6 @@ impl Bus {
                 .append1(path);
         self.submit(msg)
     }
-
     pub fn call(&self, path: &str, method: &str, arg: Option<&str>) -> Result<u32, String> {
         let mut msg = Message::new_method_call("org.bluez", path, "org.bluez.Device1", method)?;
         if let Some(arg) = arg {
@@ -285,7 +253,6 @@ impl VerifiedMessage {
         };
         trusted.then_some(Self(message))
     }
-
     pub fn message(&self) -> &Message {
         &self.0
     }

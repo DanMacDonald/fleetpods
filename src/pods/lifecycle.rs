@@ -124,7 +124,7 @@ impl Default for AudioTask {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct CodecTask(Task);
+pub(crate) struct CodecTask(pub(crate) Task);
 impl Default for CodecTask {
     fn default() -> Self {
         Self(Task::new(CODEC_POLICY))
@@ -141,7 +141,7 @@ pub struct Lifecycle {
     audio: AudioTask,
     audio_early: bool,
     handsfree: Handsfree,
-    codec: CodecTask,
+    pub(crate) codec: CodecTask,
     codec_target: Option<(String, String)>,
     profiles: Option<Profiles>,
 }
@@ -177,10 +177,6 @@ impl Lifecycle {
             self.handsfree = Handsfree::Finished { ok };
         }
     }
-    pub fn note_codec(&mut self, id: RequestId, ok: bool, now: MonoMs) -> bool {
-        self.codec.0.reply(id, ok, now)
-    }
-
     pub fn advance(&mut self, f: &Facts<'_>, now: MonoMs) -> Vec<Action> {
         let scope = f.accessory.map(|a| (a, f.generation));
         if self.scope != scope {
@@ -324,7 +320,6 @@ impl Lifecycle {
         };
         actions
     }
-
     fn select_codec(
         &mut self,
         f: &Facts<'_>,

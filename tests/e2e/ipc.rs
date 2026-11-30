@@ -38,12 +38,12 @@ fn daemon_socket_permissions_cli_round_trip_and_sigterm_teardown() {
 
     let mut stream = UnixStream::connect(sb.socket_path()).expect("connect");
     stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    for b in b"status\n" {
+    for b in b"desktop-activity:1000\n" {
         stream.write_all(&[*b]).unwrap();
     }
     let mut reply = String::new();
     stream.read_to_string(&mut reply).unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["ear_detection_behavior"], 1);
+    assert_eq!(reply, "ignored\n");
 
     let mut big = UnixStream::connect(sb.socket_path()).expect("connect oversized");
     big.set_read_timeout(Some(Duration::from_secs(2))).unwrap();

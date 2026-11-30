@@ -77,7 +77,6 @@ impl Pake {
             message,
         )
     }
-
     pub fn finish(&mut self, message: &[u8]) -> bool {
         let Some(Ok(shared)) = self.pending.take().map(|p| p.finish(message)) else { return false };
         let shared = Zeroizing::new(shared);
@@ -87,16 +86,13 @@ impl Pake {
             .is_ok();
         self.ready
     }
-
     pub fn confirm(&self) -> Option<[u8; 32]> {
         let bytes = self.mac(self.initiator)?.finalize().into_bytes();
         bytes.as_slice().try_into().ok()
     }
-
     pub fn verify(&self, tag: &[u8]) -> bool {
         self.mac(!self.initiator).is_some_and(|mac| mac.verify_slice(tag).is_ok())
     }
-
     fn mac(&self, initiator: bool) -> Option<Hmac<Sha256>> {
         if !self.ready {
             return None;
@@ -106,14 +102,12 @@ impl Pake {
         mac.update(&self.context);
         Some(mac)
     }
-
     pub fn seal(&self, clear: &[u8]) -> Option<Vec<u8>> {
         self.crypt(true, clear)
     }
     pub fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
         self.crypt(false, sealed)
     }
-
     fn crypt(&self, encrypt: bool, input: &[u8]) -> Option<Vec<u8>> {
         if !self.ready {
             return None;

@@ -81,11 +81,9 @@ impl Running {
             Err(_) => Err(mic::spsc().1),
         }
     }
-
     pub fn stop(mut self) -> Option<MicConsumer> {
         self.halt()
     }
-
     fn halt(&mut self) -> Option<MicConsumer> {
         self.stop.store(1, Ordering::Release);
         self.thread.take().and_then(|t| t.join().ok())

@@ -6,7 +6,7 @@ const MAX_CANDIDATES: usize = 32;
 const SESSION_MS: u64 = 120_000;
 const PAIRING_MS: u64 = 3_000;
 
-struct Candidate {
+pub(crate) struct Candidate {
     address: Address,
     report: Accessory,
     seen: MonoMs,
@@ -20,14 +20,14 @@ impl Candidate {
         r.expire(now, false);
         r.lid.latest.as_fresh() == Some(&LidState::Open) && r.both_docked()
     }
-    fn pairing(&self, now: MonoMs) -> bool {
+    pub(crate) fn pairing(&self, now: MonoMs) -> bool {
         self.report.pairing_at.is_some_and(|at| now.saturating_since(at) < PAIRING_MS)
     }
 }
 
 #[derive(Default)]
 pub struct Nearby {
-    candidates: Vec<Candidate>,
+    pub(crate) candidates: Vec<Candidate>,
     selected: Option<Address>,
     focused_at: Option<MonoMs>,
 }
@@ -103,7 +103,6 @@ impl Nearby {
         self.prefer_signal(now);
         true
     }
-
     pub fn metadata(&mut self, address: Address, name: &str, rssi: Option<i16>, now: MonoMs) {
         if let Some(cand) = self.candidates.iter_mut().find(|c| c.address == address) {
             if !name.trim().is_empty() {
@@ -122,13 +121,11 @@ impl Nearby {
         }
         self.prefer_signal(now);
     }
-
     pub fn refresh(&mut self, now: MonoMs) -> bool {
         let prev = self.selected;
         self.prefer_signal(now);
         prev != self.selected
     }
-
     fn prefer_signal(&mut self, now: MonoMs) {
         if self.focused_at.is_some_and(|at| now.saturating_since(at) < PAIRING_MS) {
             return;
@@ -164,7 +161,6 @@ impl Nearby {
             }
         }
     }
-
     pub fn report_for_pairing(&self, address: Address, now: MonoMs) -> Option<Accessory> {
         if self.candidates.is_empty() {
             return None;
@@ -179,18 +175,12 @@ impl Nearby {
         r.expire(now, false);
         Some(r)
     }
-
     pub fn selected_report(&self, now: MonoMs) -> Option<Accessory> {
         let mut r =
             self.candidates.iter().find(|c| Some(c.address) == self.selected)?.report.clone();
         r.expire(now, false);
         Some(r)
     }
-
-    pub fn pairing_count(&self, now: MonoMs) -> usize {
-        self.candidates.iter().filter(|c| c.pairing(now)).count()
-    }
-
     pub fn status(&self, now: MonoMs) -> Value {
         json!(self
             .candidates

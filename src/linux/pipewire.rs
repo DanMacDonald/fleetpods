@@ -84,7 +84,6 @@ impl TemporaryMutes {
     pub fn is_empty(&self) -> bool {
         self.held.is_empty()
     }
-
     pub fn hold(
         &mut self,
         stream: StreamTarget,
@@ -99,7 +98,6 @@ impl TemporaryMutes {
         held.release = None;
         held.confirmed |= set(object_id, true);
     }
-
     pub fn release(&mut self, stream: StreamTarget) {
         if let Some(held) = self.held.get_mut(&stream.generation) {
             held.release.get_or_insert_with(|| {
@@ -112,21 +110,17 @@ impl TemporaryMutes {
             });
         }
     }
-
     pub fn release_all(&mut self) {
         for generation in self.held.keys().copied().collect::<Vec<_>>() {
             self.release(StreamTarget { id: 0, generation });
         }
     }
-
     fn live_match(cached: &HashMap<u32, StreamIdentity>, gen: u64, obj: u32) -> bool {
         cached.values().any(|&(g, o)| g == gen && o == Some(obj))
     }
-
     pub fn observe(&mut self, cached: &HashMap<u32, StreamIdentity>) {
         self.held.retain(|&gen, held| Self::live_match(cached, gen, held.object_id));
     }
-
     pub fn clean_up(
         &mut self,
         cached: &HashMap<u32, StreamIdentity>,
@@ -164,12 +158,10 @@ impl MeterState {
         self.startup_until.take_if(|u| now > *u);
         self.recheck_until.take_if(|u| now > *u);
     }
-
     fn clear_burst(&mut self) {
         (self.audible, self.initial, self.burst_since, self.last_sound) =
             (false, false, None, None);
     }
-
     fn observe_peak(&mut self, peak: f32, now: MonoMs) {
         self.expire_windows(now);
         if peak < PEAK_THRESHOLD {
@@ -191,7 +183,6 @@ impl MeterState {
             }
         }
     }
-
     fn tick(&mut self, now: MonoMs) {
         self.expire_windows(now);
         if self.audible {
@@ -230,7 +221,6 @@ impl PeakSink {
         }
         self.saw_sample.store(true, Ordering::Release);
     }
-
     fn take(&self) -> Option<f32> {
         self.saw_sample
             .swap(false, Ordering::AcqRel)
@@ -368,7 +358,6 @@ impl StreamMeters {
         self.published.clear();
         self.primed = false;
     }
-
     fn reconcile(&mut self, graph: &Graph, context: *mut pa::pa_context) {
         let now = self.origin.ms();
         let startup_until = (!std::mem::replace(&mut self.primed, true))
@@ -398,7 +387,6 @@ impl StreamMeters {
             }
         }
     }
-
     fn recheck(&mut self) {
         let now = self.origin.ms();
         for (state, _) in self.meters.values_mut() {
@@ -409,7 +397,6 @@ impl StreamMeters {
         }
         self.published.clear();
     }
-
     fn poll(&mut self) -> Option<Vec<AudibleStream>> {
         let now = self.origin.ms();
         for (state, stream) in self.meters.values_mut() {
@@ -575,7 +562,6 @@ impl Query {
         });
         Self { picture, _sinks: sink_op, _streams: stream_op, _server: server_op, _cards: card_op }
     }
-
     fn ready(&self) -> bool {
         self.picture.lock().ok().is_some_and(|p| {
             p.sinks.finished()
@@ -584,7 +570,6 @@ impl Query {
                 && p.cards.finished()
         })
     }
-
     fn finish(self) -> Option<(Graph, Vec<Output>, HashMap<u32, StreamIdentity>)> {
         let p = self.picture.lock().ok()?;
         let (raw_sinks, raw_streams) = (p.sinks.as_done()?, p.streams.as_done()?);
@@ -969,7 +954,6 @@ impl PwCli {
         let stdin = child.stdin.take()?;
         Some((child, stdin))
     }
-
     fn close(&mut self) {
         if let Some((mut child, stdin)) = self.0.take() {
             drop(stdin);
@@ -977,12 +961,10 @@ impl PwCli {
             let _ = child.wait();
         }
     }
-
     fn reset(&mut self) {
         self.close();
         self.0 = Self::spawn();
     }
-
     fn set_soft_mute(&mut self, object_id: u32, muted: bool) -> bool {
         use std::io::Write;
         let line = format!("set-param {object_id} Props {{ softMute: {muted} }}\n");
@@ -1007,7 +989,6 @@ impl SinkContext {
             unsafe { pa::pa_context_new(mainloop.get_api().as_ref(), c"FleetPods sinks".as_ptr()) };
         (!raw.is_null()).then_some(Self { raw })
     }
-
     fn state(&self) -> pa::pa_context_state_t {
         unsafe { pa::pa_context_get_state(self.raw) }
     }

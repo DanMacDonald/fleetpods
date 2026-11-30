@@ -75,7 +75,6 @@ impl OutputRecovery {
         self.task.reset();
         self.repair_requested = false;
     }
-
     pub(crate) fn started(&mut self, serial: u64, now: MonoMs) {
         if let TaskState::Running { id, .. } = self.task.state() {
             if id.serial == serial {
@@ -84,7 +83,6 @@ impl OutputRecovery {
             }
         }
     }
-
     fn retry_due(&mut self, granted: bool, streaming: bool, playing: bool, now: MonoMs) -> bool {
         let checking =
             matches!(self.task.state(), TaskState::Confirming { until, .. } if now >= until);
@@ -98,7 +96,6 @@ impl OutputRecovery {
         }
         matches!(self.task.state(), TaskState::Backoff { .. }) && playing
     }
-
     fn begin(
         &mut self,
         requested: bool,
@@ -172,7 +169,6 @@ impl Session {
         self.rebuild_pause_until = None;
         self.output_recovery.cancel();
     }
-
     fn clear_yield_guard(&mut self) {
         self.yield_pause_at = None;
         self.yield_paused.clear();
@@ -219,7 +215,6 @@ impl Daemon {
         }
         effects.push(Effect::ResumePlayers(players));
     }
-
     pub(crate) fn advance_session(&mut self, now: Clock, tick: bool) -> Vec<Effect> {
         if tick {
             self.tick_session(now);
@@ -302,7 +297,6 @@ impl Daemon {
         self.finish_session(now, &mut effects);
         effects
     }
-
     fn tick_session(&mut self, now: Clock) {
         if let Some((gen, deadline)) = self.roster_probe {
             if gen != self.connection.generation || !self.ready() {
@@ -373,7 +367,11 @@ impl Daemon {
         }
         self.selected.priority_until.take_if(|at| now.mono.0 >= at.0);
         if self.microphone.capturing()
-            && self.microphone.quiet_for(now.mono).is_some_and(|q| q >= mic::STALL_MS)
+            && self
+                .microphone
+                .last_packet
+                .or(self.microphone.started_at)
+                .is_some_and(|at| now.mono.saturating_since(at) >= mic::STALL_MS)
         {
             match self.microphone.stalled() {
                 mic::Phase::Capturing => {
@@ -412,7 +410,6 @@ impl Daemon {
             }
         }
     }
-
     pub fn note_socket(&mut self, up: bool, generation: Generation, now: MonoMs) {
         if generation != self.connection.generation {
             return;
@@ -442,7 +439,6 @@ impl Daemon {
             self.drop_reports();
         }
     }
-
     fn advance_rejoin(&mut self, now: Clock) {
         let Some(rejoin) = &self.session.rejoin else { return };
         match rejoin {
@@ -476,7 +472,6 @@ impl Daemon {
             self.open_connection(now.mono);
         }
     }
-
     fn reconnect_preferred(&mut self, now: Clock) {
         let available = self.accessory.connection_available(now.mono);
         self.activity_preference.observe_availability(available, now.mono);
@@ -515,7 +510,6 @@ impl Daemon {
             self.begin_background_open(now);
         }
     }
-
     pub(super) fn activity(&mut self, observed_at: Option<UnixMs>, now: Clock) -> &'static str {
         let reported = observed_at.is_some();
         let observed_at = observed_at.unwrap_or(now.unix);
@@ -578,7 +572,6 @@ impl Daemon {
             }
         }
     }
-
     fn background_connection_allowed(&self, now: MonoMs) -> bool {
         self.preferred_connection_allowed()
             && self.config.accessory.is_some()
@@ -586,20 +579,25 @@ impl Daemon {
             && !self.disconnected()
             && self.accessory.connection_available(now)
     }
-
     pub(super) fn open_background_connection(&mut self, now: Clock) {
         self.session.background_requested = self.background_connection_allowed(now.mono);
         if self.session.background_requested {
             self.begin_background_open(now);
         }
     }
-
     fn begin_background_open(&mut self, now: Clock) {
-        self.routing.clear_failure();
+        if self.routing.phase == Phase::Failed {
+            (
+                self.routing.phase,
+                self.routing.error,
+                self.routing.peer,
+                self.routing.retain,
+                self.routing.admission,
+            ) = (Phase::Idle, "", None, None, "none");
+        }
         self.hold.clear_displacement();
         self.open_connection(now.mono);
     }
-
     fn connection_hold(&self, now: MonoMs) -> Option<ConnectionHold> {
         if self.pairing_elsewhere(now) {
             Some(ConnectionHold::Pairing)
@@ -609,7 +607,6 @@ impl Daemon {
             None
         }
     }
-
     fn cancel_connection_attempt(&mut self, hold: ConnectionHold) {
         self.session.background_requested = false;
         let requested = self.lifecycle.link_requested(self.connection.generation);
@@ -631,19 +628,16 @@ impl Daemon {
             self.route_air.pending_admission = None;
         }
     }
-
     pub(crate) fn enforce_connection_admission(&mut self, now: MonoMs) -> bool {
         let Some(hold) = self.connection_hold(now) else { return true };
         self.cancel_connection_attempt(hold);
         false
     }
-
     fn connection_intended(&self) -> bool {
         self.session.background_requested
             || self.routing.intent == crate::fleet::route::Intent::Claim
             || matches!(self.routing.phase, Phase::Connecting | Phase::WaitingCompletion)
     }
-
     fn route_owned_playback(&mut self, new_stream: bool, now: Clock) {
         if self.session.manual_output {
             return;
@@ -675,7 +669,6 @@ impl Daemon {
         }
         self.claim_seat(now, false);
     }
-
     pub(crate) fn attach_available(&mut self, generation: Generation, now: MonoMs) {
         if !self.preferred_connection_allowed() {
             if generation == self.connection.generation
@@ -699,7 +692,6 @@ impl Daemon {
         self.session.background_requested = true;
         self.open_connection(now);
     }
-
     pub(super) fn open_connection(&mut self, now: MonoMs) {
         if self.config.accessory.is_none() || !self.enforce_connection_admission(now) {
             return;
@@ -708,9 +700,8 @@ impl Daemon {
             .selected
             .case_opened_at
             .map_or(now, |at| at.saturating_add(crate::pods::link::CASE_WAKE_GRACE_MS));
-        self.connection.claim_after(now, not_before);
+        self.connection.claim_with_budget(now, not_before, crate::pods::link::RETRY_LIMIT);
     }
-
     pub(crate) fn free_slot(&mut self, peer: Address, now: Clock) {
         if self.local_address == Some(peer)
             || self.connection.apple_reconnect()
@@ -722,7 +713,6 @@ impl Daemon {
         self.effects.drop_link = true;
         self.hold.hold_slot(now.mono.saturating_add(SLOT_HOLD_MS));
     }
-
     pub(super) fn claim_handoff(&mut self, now: Clock) -> &'static str {
         self.remember_activity(now);
         if self.routing.phase.busy() && self.routing.phase != Phase::WaitingCompletion {
@@ -746,7 +736,6 @@ impl Daemon {
         self.open_connection(now.mono);
         "queued"
     }
-
     pub(super) fn connect(&mut self, now: Clock) -> &'static str {
         self.remember_activity(now);
         if self.pairing_elsewhere(now.mono) {
@@ -757,10 +746,8 @@ impl Daemon {
             return "error: reconnect already in progress";
         }
         if self.routing.phase.busy() {
-            if self.routing.phase == Phase::WaitingCompletion
-                && self.routing.queue_claim_until_route_lands()
-            {
-                self.session.manual_output = false;
+            if self.routing.phase == Phase::WaitingCompletion {
+                (self.routing.want_seat, self.session.manual_output) = (true, false);
                 return "accepted";
             }
             return "error: fleet routing in progress";
@@ -774,7 +761,6 @@ impl Daemon {
         self.open_connection(now.mono);
         "accepted"
     }
-
     pub(crate) fn link_failed(&mut self, generation: Generation, busy: bool, now: Clock) {
         if generation != self.connection.generation {
             return;
@@ -789,7 +775,6 @@ impl Daemon {
         let reason = if busy { FailReason::Busy } else { FailReason::Transport };
         self.connection.setup_failed(generation, reason, now.mono, self.connection_intended());
     }
-
     pub(crate) fn control_socket_changed(&mut self, up: bool, generation: Generation, now: Clock) {
         if generation != self.connection.generation {
             return;
@@ -829,7 +814,6 @@ impl Daemon {
             }
         }
     }
-
     pub(super) fn claim_seat(&mut self, now: Clock, user: bool) {
         if user {
             self.session.manual_output = false;
@@ -847,7 +831,6 @@ impl Daemon {
         self.output.extend_takeover(now.mono);
         self.audio.clear_yield();
     }
-
     pub(crate) fn roster_intent(&self, now: Clock) -> bool {
         let pending = match self.session.claim {
             PlaybackClaim::Active => true,
@@ -856,7 +839,6 @@ impl Daemon {
         };
         pending && !self.owns_airpods() && !self.accessory.playback_blocked()
     }
-
     pub(crate) fn note_fleet_intent(&mut self, _reporter: Address, now: Clock) {
         if self.session.intent_until.is_some()
             || !self.owns_airpods()
@@ -870,19 +852,18 @@ impl Daemon {
         self.session.release_output_until = Some(now.mono.saturating_add(RELEASE_OUTPUT_MS));
         self.step_back(now);
     }
-
     pub(crate) fn step_back(&mut self, now: Clock) {
         (self.session.yield_pause_at, self.session.rejoin, self.session.background_requested) =
             (Some(now.mono), None, false);
         self.session.claim = PlaybackClaim::Idle;
         self.release_playback(Release::Handoff, now);
     }
-
     fn release_playback(&mut self, how: Release, now: Clock) {
         self.lifecycle.reset_audio();
         self.session.retire_player_work();
         self.session.resume_output_on_grant = false;
-        self.routing.release_audio();
+        (self.routing.want_seat, self.routing.intent) =
+            (false, crate::fleet::route::Intent::Release);
         let pause = matches!(how, Release::Handoff);
         if !matches!(how, Release::AwaitAvailability) {
             self.session.claim = PlaybackClaim::Idle;
@@ -899,11 +880,11 @@ impl Daemon {
             return;
         }
         self.seat.step_back(now);
-        let players = if matches!(how, Release::Speakers) {
-            self.audio.step_aside()
-        } else {
-            self.audio.yield_playback()
-        };
+        if !matches!(how, Release::Speakers) {
+            let _ = self.audio.release_ear_pause();
+            self.audio.audible_streams.values_mut().for_each(|v| *v = false);
+        }
+        let players = self.audio.step_aside();
         if pause {
             self.session.yield_paused.clone_from(&players);
             if !players.is_empty() {
@@ -911,7 +892,6 @@ impl Daemon {
             }
         }
     }
-
     pub(super) fn queue_resume(&mut self, players: Vec<String>) {
         for p in players {
             if !self.session.resume_players.contains(&p) {
@@ -919,7 +899,6 @@ impl Daemon {
             }
         }
     }
-
     pub(super) fn release(&mut self, now: Clock) -> &'static str {
         (self.activity_at, self.idle_claimed) = (None, None);
         if self.routing.phase.busy() {
@@ -928,7 +907,6 @@ impl Daemon {
         self.step_back(now);
         "ok"
     }
-
     pub(super) fn reconnect_peer(&mut self, now: Clock) -> &'static str {
         if self.bluetooth_bonded == Some(false) {
             return "error: Bluetooth pairing was not saved. Pair the AirPods again before reconnecting.";
@@ -946,7 +924,6 @@ impl Daemon {
             Err(message) => message.trim_end(),
         }
     }
-
     pub(crate) fn claim_playback(&mut self, now: Clock) {
         if self.session.manual_output {
             return;
@@ -1001,7 +978,6 @@ impl Daemon {
             self.request_playback_ownership(now);
         }
     }
-
     pub(super) fn drop_reports(&mut self) {
         (
             self.roster_probe,
@@ -1023,7 +999,6 @@ impl Daemon {
         self.peer_playback.clear();
         self.pod_peers.clear();
     }
-
     pub fn interrupt(&mut self, reason: InterruptReason, now: Clock) {
         self.session.background_requested = false;
         self.session.clear_intent();
@@ -1032,14 +1007,13 @@ impl Daemon {
         if reason == InterruptReason::Disconnect {
             self.step_back(now);
         }
-        if reason.resets_fleet_routing() {
+        if reason.is_service_outage() || reason == InterruptReason::Disconnect {
             self.routing.restart();
             self.route_air.pending_admission = None;
-            self.roster_dirty |= self.peers.has_air();
+            self.roster_dirty |= !self.peers.air_seen.is_empty();
             self.peers.invalidate();
         }
     }
-
     fn claim_rejoin(&mut self, now: Clock) {
         let Some(Rejoin::Opened(_, players)) =
             self.session.rejoin.take_if(|r| matches!(r, Rejoin::Opened(_, _)))
@@ -1051,7 +1025,6 @@ impl Daemon {
             self.queue_resume(players);
         }
     }
-
     fn advance_connection_tasks(&mut self, now: MonoMs) -> Vec<Effect> {
         let mut lifecycle = std::mem::take(&mut self.lifecycle);
         let facts = Facts {
@@ -1097,11 +1070,9 @@ impl Daemon {
             })
             .collect()
     }
-
     pub(crate) fn emit_ownership_claim(&mut self) {
         self.effects.control_out.push((self.connection.generation, setup::ownership(true)));
     }
-
     fn request_playback_ownership(&mut self, now: Clock) -> bool {
         if !self.seat.wants_local_confirm(
             self.output.wants_output(),
@@ -1116,7 +1087,6 @@ impl Daemon {
         self.session.claim_sent_at = Some(now.mono);
         true
     }
-
     pub(crate) fn control_ready(&mut self, generation: Generation, now: Clock) {
         if !self.connection.mark_ready(generation) {
             return;
@@ -1125,7 +1095,13 @@ impl Daemon {
         self.session.background_requested = false;
         self.microphone.set_control_ready(true);
         if let Some(peer) = self.selected.peers_seated.first().copied() {
-            self.routing.note_alongside(peer, now.unix);
+            self.routing.outcome = Some(crate::fleet::route::Outcome {
+                at: now.unix,
+                result: "joined_alongside",
+                peer,
+                retain: Some(peer),
+            });
+            (self.routing.phase, self.routing.error) = (Phase::Success, "");
         }
         self.session.link_ready_at = Some(now.mono);
         self.output.extend_takeover(now.mono);
@@ -1140,7 +1116,6 @@ impl Daemon {
             self.effects.control_out.push((generation, bytes));
         }
     }
-
     pub(crate) fn observe_ownership(&mut self, local: bool, now: Clock) {
         if !local && self.owns_airpods() && self.audio.local_playing && self.output.wants_output() {
             self.session.ownership_loss_at = Some(now.mono);
@@ -1154,7 +1129,9 @@ impl Daemon {
         if local && self.idle_claimed.is_some_and(|(_, req)| now.mono >= req) {
             self.idle_claimed = None;
             self.audio.clear_yield();
-            self.seat.mark_local_owned();
+            if self.seat.state == crate::audio::seat::SeatState::Yielded {
+                self.seat.state = crate::audio::seat::SeatState::Neutral;
+            }
         }
         if local {
             (
@@ -1170,7 +1147,6 @@ impl Daemon {
             self.yield_to_remote_report(now);
         }
     }
-
     pub(crate) fn observe_source(
         &mut self,
         local: bool,
@@ -1194,7 +1170,6 @@ impl Daemon {
             self.yield_to_remote_report(now);
         }
     }
-
     fn yield_to_remote_report(&mut self, now: Clock) {
         if self.seat.user_intent_fresh(now.mono) {
             return;
@@ -1234,7 +1209,6 @@ impl Daemon {
             }
         }
     }
-
     pub(crate) fn observe_audio_graph(&mut self, graph: &Graph, now: Clock) {
         let is_pods = |g: &Graph| {
             g.sinks.iter().any(|s| {
@@ -1250,7 +1224,10 @@ impl Daemon {
                     && graph.sinks.iter().any(|s| s.name == prev.default_sink)
             });
         if switched {
-            let own = self.output.own_default(&graph.default_sink, now.mono);
+            let own = self.output.asked_sink.take().is_some_and(|(asked, at)| {
+                asked == graph.default_sink
+                    && now.mono.saturating_since(at) <= crate::audio::route::ASKED_SINK_TTL_MS
+            });
             if self.session.manual_output && selected_pods {
                 self.claim_seat(now, true);
             } else if self.output.wants_output()
@@ -1283,7 +1260,6 @@ impl Daemon {
         );
         self.last_graph = Some(graph.clone());
     }
-
     pub(crate) fn output_recovery_failed(&mut self, failure: &'static str, now: Clock) {
         self.session.retire_player_work();
         self.session.resumed_players.clear();
@@ -1299,7 +1275,6 @@ impl Daemon {
             self.session.claim = PlaybackClaim::Idle;
         }
     }
-
     pub(crate) fn player_changed(&mut self, service: String, playing: Option<bool>, now: Clock) {
         let was_playing = self.audio.player_playing(&service);
         if playing == Some(false)
@@ -1335,9 +1310,9 @@ impl Daemon {
             }
         }
         if playing == Some(false) && was_playing {
-            if !self.audio.any_mpris_playing() && self.audio.has_audible_streams() {
+            if !self.audio.any_mpris_playing() && !self.audio.audible_streams.is_empty() {
                 self.audio.clear_audible_streams(false);
-                self.effects.recheck_audio = true;
+                self.effects.queued.push(Effect::RecheckAudio);
             }
             if !self.audio.local_playing
                 && self.ready()
@@ -1354,7 +1329,6 @@ impl Daemon {
             (self.session.stem_paused, self.session.stem_resume_at) = (None, None);
         }
     }
-
     fn replay_after_yield(&mut self, service: &str, now: Clock) -> bool {
         let Some(at) = self.session.yield_pause_at else { return false };
         let input = self
@@ -1394,20 +1368,18 @@ impl Daemon {
         self.effects.pause_players.push(service.to_string());
         true
     }
-
     pub(super) fn can_repair_output(&self) -> bool {
         self.ready()
             && !self.radio_quiet()
             && !self.routing.phase.busy()
             && !self.accessory.playback_blocked()
             && self.output.wants_output()
-            && self.output.held_streams().is_empty()
+            && self.output.state.held.is_empty()
             && !self.output.holding_takeover()
             && !self.output.recovering()
             && self.owns_airpods()
             && !self.session.output_recovery.repair_requested
     }
-
     pub(super) fn reset_audio_output(&mut self) -> &'static str {
         if !self.can_repair_output() {
             return "error: this machine must own the ready AirPods output, with no handoff or reset in progress";
@@ -1419,16 +1391,12 @@ impl Daemon {
         self.session.output_recovery.repair_requested = true;
         "accepted: rebuilding AirPods audio output"
     }
-
     fn finish_session(&mut self, now: Clock, effects: &mut Vec<Effect>) {
         let accessory = self.config.accessory;
         let players = std::mem::take(&mut self.effects.pause_players);
         if !players.is_empty() {
             self.session.resume_players.clear();
             effects.push(Effect::PausePlayers(players));
-        }
-        if std::mem::take(&mut self.effects.recheck_audio) {
-            effects.push(Effect::RecheckAudio);
         }
         if let Some(until) = self.session.release_output_until {
             if self.output.wants_output()
@@ -1447,9 +1415,6 @@ impl Daemon {
             if let Some(accessory) = accessory {
                 effects.push(Effect::Disconnect { accessory });
             }
-        }
-        if let Some(accessory) = self.effects.remove_device.take() {
-            effects.push(Effect::RemoveDevice { accessory });
         }
         if let Some(effect) = self.pace_microphone() {
             effects.push(effect);

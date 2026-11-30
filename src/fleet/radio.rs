@@ -16,17 +16,14 @@ pub struct PresenceMark {
 
 #[derive(Default)]
 pub struct PresenceAir {
-    mark: Option<PresenceMark>,
-    aired: Option<MonoMs>,
+    pub(crate) mark: Option<PresenceMark>,
+    pub(crate) aired: Option<MonoMs>,
 }
 
 impl PresenceAir {
     pub fn due(&self, mark: &PresenceMark, now: MonoMs, refresh_ms: u64) -> bool {
         self.mark.as_ref() != Some(mark)
             || self.aired.is_none_or(|at| now.saturating_since(at) >= refresh_ms)
-    }
-    pub fn note_aired(&mut self, mark: PresenceMark, now: MonoMs) {
-        (self.aired, self.mark) = (Some(now), Some(mark));
     }
 }
 
@@ -45,19 +42,6 @@ pub struct RosterAir {
     pub mark: Option<RosterMark>,
     pub aired: Option<MonoMs>,
     pub seq: u64,
-}
-
-impl RosterAir {
-    pub fn assess(&self, mark: &RosterMark, now: MonoMs, refresh_ms: u64) -> (bool, bool) {
-        (
-            self.mark.as_ref() != Some(mark),
-            self.aired.is_none_or(|at| now.saturating_since(at) >= refresh_ms),
-        )
-    }
-    pub fn next_seq(&mut self) -> u64 {
-        self.seq = self.seq.saturating_add(1);
-        self.seq
-    }
 }
 
 pub const CHUNK: usize = 112;
@@ -180,17 +164,17 @@ pub enum RosterKind {
     Intent,
 }
 
-struct RosterSlot {
+pub(crate) struct RosterSlot {
     frame: Vec<u8>,
     remaining: u8,
     urgent: bool,
     kind: RosterKind,
 }
 
-struct RouteSlot {
+pub(crate) struct RouteSlot {
     frame: Vec<u8>,
     urgent: bool,
-    until: MonoMs,
+    pub(crate) until: MonoMs,
     slot: u8,
 }
 
@@ -205,10 +189,10 @@ pub struct Schedule {
     pub(crate) presence: Option<(Vec<u8>, bool)>,
     pub(crate) activity: Option<super::activity::Offer>,
     pub(crate) pod_state: Option<Vec<u8>>,
-    roster: Option<RosterSlot>,
+    pub(crate) roster: Option<RosterSlot>,
     pub(crate) defer_routine: bool,
     roster_next: bool,
-    route: Option<RouteSlot>,
+    pub(crate) route: Option<RouteSlot>,
 }
 
 impl Schedule {
@@ -224,9 +208,6 @@ impl Schedule {
     pub fn clear_roster(&mut self) {
         self.roster = None;
     }
-    pub fn has_roster(&self) -> bool {
-        self.roster.is_some()
-    }
     pub fn offer_route(&mut self, frame: Vec<u8>, until: MonoMs) {
         if let Some(existing) = self.route.as_mut().filter(|e| e.frame == frame) {
             existing.until = until;
@@ -234,13 +215,6 @@ impl Schedule {
             self.route = Some(RouteSlot { frame, urgent: true, until, slot: 2 });
         }
     }
-    pub fn clear_route(&mut self) {
-        self.route = None;
-    }
-    pub fn has_live_route(&self, now: MonoMs) -> bool {
-        self.route.as_ref().is_some_and(|r| now <= r.until)
-    }
-
     pub fn push(&mut self, to: Address, frame: Vec<u8>) {
         while self.waiting.len() + self.parts.len() >= MAX_LETTERS {
             if self.waiting.pop_front().is_none() {
@@ -250,7 +224,6 @@ impl Schedule {
         }
         self.waiting.push_back((to, frame));
     }
-
     pub fn note_source(&mut self, source: Address, mut ident: impl FnMut() -> Option<[u8; 8]>) {
         for (to, frame) in std::mem::take(&mut self.waiting) {
             let Some(id) = ident() else {
@@ -264,7 +237,6 @@ impl Schedule {
             }
         }
     }
-
     pub fn due(&mut self, now: MonoMs) -> Duty {
         self.route.take_if(|r| now.0 > r.until.0);
         self.repeat.take_if(|r| now.0 > r.until.0);
@@ -282,16 +254,13 @@ impl Schedule {
         }
         Duty::Hold
     }
-
     fn air_busy(&self, now: MonoMs) -> bool {
         self.on_air.is_some_and(|at| now.saturating_since(at) < AIR_MS)
     }
-
     fn emit(&mut self, now: MonoMs, item: Item) -> Option<Item> {
         self.on_air = Some(now);
         Some(item)
     }
-
     fn take_part(&mut self, now: MonoMs) -> Option<Vec<u8>> {
         if self.parts.is_empty() || self.air_busy(now) {
             return None;
@@ -314,7 +283,6 @@ impl Schedule {
         self.on_air = Some(now);
         Some(part)
     }
-
     fn take_repeat(&mut self, now: MonoMs) -> Option<Item> {
         if self.air_busy(now) {
             return None;
@@ -324,7 +292,6 @@ impl Schedule {
         r.next = (r.next + 1) % r.parts.len();
         self.emit(now, Item::Letter(part))
     }
-
     fn take_idle(&mut self, now: MonoMs) -> Option<Item> {
         if self.air_busy(now) {
             return None;
@@ -382,20 +349,17 @@ impl Schedule {
         }
         .or_else(|| self.emit(now, Item::Route(bytes)))
     }
-
     fn take_announcement(&mut self, now: MonoMs) -> Option<Item> {
         if self.roster_next && self.roster.is_some() {
             return self.take_roster(now);
         }
         self.take_presence(now).or_else(|| self.take_roster(now))
     }
-
     fn take_presence(&mut self, now: MonoMs) -> Option<Item> {
         let (frame, _) = self.presence.take()?;
         self.roster_next = self.roster.is_some();
         self.emit(now, Item::Presence(frame))
     }
-
     fn take_roster(&mut self, now: MonoMs) -> Option<Item> {
         let slot = self.roster.as_mut()?;
         let bytes = slot.frame.clone();

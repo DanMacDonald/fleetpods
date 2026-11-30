@@ -72,21 +72,17 @@ impl Task {
     pub fn new(policy: Policy) -> Self {
         Self { policy, state: State::Idle, attempts: 0, first_failure: None }
     }
-
     pub fn state(&self) -> State {
         self.state
     }
-
     pub fn budget(&self) -> (u32, Limit) {
         (self.attempts, self.policy.limit)
     }
-
     pub fn reset(&mut self) {
         self.state = State::Idle;
         self.attempts = 0;
         self.first_failure = None;
     }
-
     pub fn tick(&mut self, now: MonoMs) {
         let until = match self.state {
             State::Running { until, .. } => until,
@@ -97,7 +93,6 @@ impl Task {
             self.failed(now);
         }
     }
-
     pub fn launch(
         &mut self,
         requests: &mut Requests,
@@ -106,7 +101,6 @@ impl Task {
     ) -> Option<RequestId> {
         self.try_launch(requests, generation, now, |_| true)
     }
-
     pub fn try_launch(
         &mut self,
         requests: &mut Requests,
@@ -140,7 +134,6 @@ impl Task {
         };
         Some(id)
     }
-
     pub fn reply(&mut self, id: RequestId, ok: bool, now: MonoMs) -> bool {
         if !ok {
             return self.fail(id, Failure::Retry, now);
@@ -155,7 +148,6 @@ impl Task {
         };
         true
     }
-
     pub fn fail(&mut self, id: RequestId, failure: Failure, now: MonoMs) -> bool {
         self.tick(now);
         if !matches!(self.state, State::Running { id: current, .. } if current == id) {
@@ -168,7 +160,6 @@ impl Task {
         };
         true
     }
-
     pub fn observed_success(&mut self) {
         let id = match self.state {
             State::Running { id, .. } | State::Confirming { id, .. } => Some(id),
@@ -177,7 +168,6 @@ impl Task {
         };
         self.state = State::Succeeded { id };
     }
-
     fn failed(&mut self, now: MonoMs) {
         let first = *self.first_failure.get_or_insert(now);
         let exhausted = match self.policy.limit {

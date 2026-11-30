@@ -83,17 +83,14 @@ impl Wake {
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         Ok((Wake(owned.try_clone()?), Wake(owned)))
     }
-
     pub fn poke(&self) {
         let one = 1u64.to_ne_bytes();
         unsafe { libc::write(self.0.as_raw_fd(), one.as_ptr().cast(), one.len()) };
     }
-
     pub fn drain(&self) {
         let mut buf = [0u8; 8];
         while unsafe { libc::read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
     }
-
     pub fn raw(&self) -> RawFd {
         self.0.as_raw_fd()
     }
@@ -118,7 +115,6 @@ impl<J: Send + 'static> Worker<J> {
             .ok()?;
         Some(Self { jobs, wake, thread: Some(thread) })
     }
-
     pub fn send(&self, job: J) {
         let _ = self.jobs.send(Some(job));
         self.wake.poke();
@@ -130,7 +126,6 @@ impl<J> Worker<J> {
         let _ = self.jobs.send(None);
         self.wake.poke();
     }
-
     pub fn stop(&mut self) {
         self.signal_stop();
         if let Some(t) = self.thread.take() {

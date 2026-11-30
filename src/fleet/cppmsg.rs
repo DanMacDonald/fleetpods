@@ -70,11 +70,6 @@ pub fn encode(
     serde_json::to_vec(&value).ok()
 }
 
-pub fn sender_name(payload: &[u8]) -> Option<String> {
-    let value: Value = serde_json::from_slice(payload).ok()?;
-    value.get("name")?.as_str().filter(|n| crate::types::valid_name(n)).map(str::to_string)
-}
-
 pub fn decode(payload: &[u8], pake: Option<&Pake>) -> Option<Letter> {
     let v: Value = serde_json::from_slice(payload).ok()?;
     let id = InvitationId::parse_hex(v.get("id")?.as_str()?)?;
@@ -93,11 +88,11 @@ pub fn decode(payload: &[u8], pake: Option<&Pake>) -> Option<Letter> {
             id,
             attempt: attempt(&v),
             public: field_b64("public")?,
-            confirm: fixed(&field_b64("confirm")?)?,
+            confirm: field_b64("confirm")?.try_into().ok()?,
         }),
         "grant" => Some(Letter::Grant {
             id,
-            confirm: fixed(&field_b64("confirm")?)?,
+            confirm: field_b64("confirm")?.try_into().ok()?,
             proposal: decode_fleet(&pake?.open(&field_b64("sealed")?)?)?,
         }),
         "saved" => {
@@ -155,10 +150,6 @@ fn parse_members(v: &Value) -> Option<Vec<Member>> {
             })
         })
         .collect()
-}
-
-fn fixed<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
-    bytes.try_into().ok()
 }
 
 pub(crate) fn b64(bytes: &[u8]) -> String {

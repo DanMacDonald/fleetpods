@@ -121,7 +121,6 @@ impl Daemon {
         };
         StepOutcome { reply, effects: self.advance_session(now, tick) }
     }
-
     fn apply(&mut self, input: Input, now: Clock) {
         match input {
             Input::Outputs(outputs) => self.output_health.observe(outputs),
@@ -215,9 +214,13 @@ impl Daemon {
             }
             Input::Bluez(up) => {
                 if !up {
-                    (self.selected.transport_active, self.selected.pods_volume) = (false, None);
                     self.selected.pod_order.clear();
-                    (self.selected.pod_order_seen, self.selected.acl_up_at) = (false, None);
+                    (
+                        self.selected.transport_active,
+                        self.selected.pods_volume,
+                        self.selected.pod_order_seen,
+                        self.selected.acl_up_at,
+                    ) = Default::default();
                 } else if self.connection.bluez == Some(false) {
                     self.selected.acl_up_at = Some(now.unix);
                 }
@@ -265,14 +268,15 @@ impl Daemon {
             Input::KeyringUnlocked { fleet, keys } => self.keyring_unlocked(fleet, keys),
             Input::KeyringFailed => {
                 if let Some(p) = self.commit.take() {
-                    self.enrollment.note_store_failed(p.id());
+                    let _ = self.enrollment.fail(p.id(), "keyring write failed");
                 }
             }
             Input::ProfilePending(pending) => self.connection.profile_pending = pending,
             Input::Observation(obs) => self.apply_observation(obs, self.connection.generation, now),
             Input::Profiles(profiles) => self.audio.offers = profiles,
             Input::ActivateAudio => {
-                let _ = self.audio.activate();
+                self.audio.selected =
+                    crate::audio::play::best_playback(&self.audio.offers).map(|p| p.name.clone());
             }
             Input::Proximity { address, payload } => self.hear_proximity(address, &payload, now),
             Input::NearbyMetadata { address, name, rssi } => {
@@ -329,7 +333,7 @@ impl Daemon {
                 self.audio.clear_audible_streams(true);
             }
             Input::ProfileResult { id, ok } => {
-                if self.lifecycle.note_codec(id, ok, now.mono)
+                if self.lifecycle.codec.0.reply(id, ok, now.mono)
                     && !ok
                     && self.seat.failure.is_empty()
                 {
@@ -345,7 +349,7 @@ impl Daemon {
             }
             Input::BluetoothProfiles(profiles) => self.lifecycle.note_profiles(profiles),
             Input::HandsfreeReply { id, ok } => self.lifecycle.note_handsfree(id, ok),
-            Input::Streams(streams) => self.output.hold_streams(&streams),
+            Input::Streams(streams) => self.output.state.adopt_quieted(streams),
             Input::Players(players) => self.audio.startup_players(&players),
             Input::Player { service, playing } => self.player_changed(service, playing, now),
             Input::Audio(graph) => self.observe_audio_graph(&graph, now),
@@ -357,7 +361,6 @@ impl Daemon {
             }
         }
     }
-
     fn apply_advertisement(&mut self, bytes: &[u8], now: Clock) {
         if bytes.first() == Some(&1) && bytes.len() >= 13 {
             if let Some(source) = bytes[1..7].try_into().ok().and_then(Address::new) {
@@ -367,29 +370,14 @@ impl Daemon {
         if let Some((source, frame)) = self.radio_inbox.accept(bytes, self.local_address, now.mono)
         {
             if let Some(letter) = crate::fleet::cppmsg::decode(&frame, self.pake.as_ref()) {
-                let name = crate::fleet::cppmsg::sender_name(&frame);
+                let name = serde_json::from_slice::<serde_json::Value>(&frame).ok().and_then(|v| {
+                    v.get("name")?
+                        .as_str()
+                        .filter(|n| crate::types::valid_name(n))
+                        .map(str::to_string)
+                });
                 self.note_letter_peer(source, name, false, now);
                 self.deliver(source, letter, now);
-            }
-        } else if bytes.first() == Some(&crate::fleet::pod_state::VERSION) {
-            if let (Some(keys), Some(fleet), Some(accessory)) = (
-                (!self.keyring_locked).then(|| self.fleet_keys()).flatten(),
-                self.membership.fleet(),
-                self.config.accessory,
-            ) {
-                let local = self.local_address;
-                self.pod_state.hear(bytes, &keys, accessory, now, |r| {
-                    Some(r) != local && fleet.members.iter().any(|m| m.address == r)
-                });
-            }
-        } else if bytes.first() == Some(&crate::fleet::activity::VERSION) {
-            if let (Some(keys), Some(fleet), Some(accessory)) =
-                (self.fleet_keys(), self.membership.fleet(), self.config.accessory)
-            {
-                let local = self.local_address;
-                self.activity_preference.hear(bytes, &keys, accessory, now.unix, |a| {
-                    Some(a) == local || fleet.members.iter().any(|m| m.address == a)
-                });
             }
         } else if let Some(sight) = crate::fleet::presence::observe(
             bytes,
@@ -403,17 +391,27 @@ impl Daemon {
             {
                 self.discovery.observe_presence(sight);
             }
-        } else if let Some(snapshot) =
-            self.fleet_keys().and_then(|k| crate::fleet::roster::read(bytes, &k))
-        {
-            self.hear_roster(snapshot, now);
-        } else if let Some(message) =
-            self.fleet_keys().and_then(|k| crate::fleet::route::read(bytes, &k))
-        {
-            self.hear_route(message, now);
+        } else if let Some(keys) = self.fleet_keys() {
+            let local = self.local_address;
+            if bytes.first() == Some(&crate::fleet::pod_state::VERSION) && !self.keyring_locked {
+                if let (Some(f), Some(a)) = (self.membership.fleet(), self.config.accessory) {
+                    self.pod_state.hear(bytes, &keys, a, now, |r| {
+                        Some(r) != local && f.members.iter().any(|m| m.address == r)
+                    });
+                }
+            } else if bytes.first() == Some(&crate::fleet::activity::VERSION) {
+                if let (Some(f), Some(a)) = (self.membership.fleet(), self.config.accessory) {
+                    self.activity_preference.hear(bytes, &keys, a, now.unix, |a| {
+                        Some(a) == local || f.members.iter().any(|m| m.address == a)
+                    });
+                }
+            } else if let Some(s) = crate::fleet::roster::read(bytes, &keys) {
+                self.hear_roster(s, now);
+            } else if let Some(m) = crate::fleet::route::read(bytes, &keys) {
+                self.hear_route(m, now);
+            }
         }
     }
-
     fn apply_observation(&mut self, obs: Observation, generation: Generation, now: Clock) {
         self.roster_probe.take_if(|(g, _)| *g == generation);
         match obs {
@@ -497,7 +495,6 @@ impl Daemon {
             Observation::Ready => self.control_ready(generation, now),
         }
     }
-
     pub(crate) fn collect_background_effects(&mut self, now: Clock) -> Vec<Effect> {
         let mut effects = Vec::new();
         if std::mem::take(&mut self.apple_labels_dirty) {
@@ -550,7 +547,8 @@ impl Daemon {
                 Duty::Publish(Item::Presence(b)) => {
                     if let Some(address) = self.local_address {
                         let mark = self.presence_plan(address, now.mono);
-                        self.presence_air.note_aired(mark, now.mono);
+                        (self.presence_air.aired, self.presence_air.mark) =
+                            (Some(now.mono), Some(mark));
                     }
                     effects.push(Effect::Advertise(b));
                 }
@@ -579,12 +577,7 @@ impl Daemon {
                 effects.push(Effect::WriteKeyring(fleet));
             }
         }
-        if let Some(accessory) = self.effects.disconnect_accessory.take() {
-            effects.push(Effect::Disconnect { accessory });
-        }
-        if let Some(accessory) = self.effects.select_accessory.take() {
-            effects.push(Effect::SelectAccessory { accessory });
-        }
+        effects.append(&mut self.effects.queued);
         let controls = std::mem::take(&mut self.effects.control_out);
         if let Some(accessory) = self.config.accessory {
             effects.extend(controls.into_iter().map(|(generation, bytes)| Effect::WriteControl {
@@ -593,11 +586,6 @@ impl Daemon {
                 bytes,
             }));
         }
-        effects.extend(
-            std::mem::take(&mut self.effects.secret_out)
-                .into_iter()
-                .map(|(name, bytes)| Effect::WriteSecret { name, bytes }),
-        );
         effects
     }
 }

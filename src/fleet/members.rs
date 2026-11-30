@@ -13,7 +13,6 @@ impl GroupKey {
     pub fn new(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
-
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -111,7 +110,6 @@ impl Membership {
         self.store = Store::None;
         true
     }
-
     pub fn prepare(&self, proposal: Proposal) -> Result<Fleet, Reject> {
         if proposal.members.is_empty() {
             return Err(Reject::Empty);
@@ -142,7 +140,6 @@ impl Membership {
             }
         }
     }
-
     pub fn apply(&mut self, proposal: Proposal) -> Result<&Fleet, Reject> {
         self.store = Store::Open(self.prepare(proposal)?);
         Ok(self.fleet().expect("just stored"))

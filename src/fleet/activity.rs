@@ -35,13 +35,11 @@ impl Preference {
     pub fn record(&self, fleet: [u8; 16], accessory: Address) -> Option<Record> {
         self.record.filter(|r| r.fleet == fleet && r.accessory == accessory)
     }
-
     pub fn note_local(&mut self, fleet: [u8; 16], accessory: Address, owner: Address, now: UnixMs) {
         let previous = self.record(fleet, accessory).map(|r| r.at.0).unwrap_or(0);
         let at = UnixMs(now.0.max(previous.saturating_add(1)));
         self.merge(Record { fleet, accessory, owner, at });
     }
-
     fn merge(&mut self, record: Record) -> bool {
         if self
             .record(record.fleet, record.accessory)
@@ -54,11 +52,9 @@ impl Preference {
         self.offered_at = None;
         true
     }
-
     pub fn clear(&mut self) {
         *self = Self { dirty: true, ..Self::default() };
     }
-
     pub fn select_accessory(&mut self, accessory: Option<Address>) {
         if accessory.is_none() || self.record.is_some_and(|r| Some(r.accessory) != accessory) {
             self.clear();
@@ -66,7 +62,6 @@ impl Preference {
         self.available_since = None;
         self.attempted = None;
     }
-
     pub fn observe_availability(&mut self, available: bool, now: MonoMs) {
         if available {
             self.available_since.get_or_insert(now);
@@ -75,7 +70,6 @@ impl Preference {
             self.attempted = None;
         }
     }
-
     pub fn take_wake(&mut self, record: Record, local: Address, now: MonoMs) -> bool {
         if record.owner != local
             || self.attempted == Some(record)
@@ -86,7 +80,6 @@ impl Preference {
         self.attempted = Some(record);
         true
     }
-
     pub fn offer(
         &mut self,
         record: Record,
@@ -108,7 +101,6 @@ impl Preference {
         self.offered_at = Some(now.mono);
         Some(Offer { frame, changed })
     }
-
     pub fn hear(
         &mut self,
         bytes: &[u8],
@@ -143,7 +135,6 @@ impl Preference {
         }
         self.merge(Record { fleet: keys.id, accessory, owner, at })
     }
-
     pub fn take_save(&mut self) -> Option<Vec<u8>> {
         if !std::mem::take(&mut self.dirty) {
             return None;
@@ -157,7 +148,6 @@ impl Preference {
         }
         Some(bytes)
     }
-
     pub fn restore(&mut self, bytes: &[u8]) {
         if bytes == MAGIC {
             *self = Self::default();

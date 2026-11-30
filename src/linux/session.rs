@@ -93,6 +93,28 @@ pub struct Session {
 }
 
 impl Session {
+    fn shell(mut daemon: Daemon, reports: Receiver<Input>) -> Self {
+        let mic_path = Arc::clone(&daemon.mic_path);
+        let mic_consumer = daemon.mic_ring.consumer.take();
+        Self {
+            daemon,
+            radio: None,
+            reports,
+            reports_wake: None,
+            reports_thread: None,
+            audio: None,
+            players: None,
+            secrets: None,
+            secret_thread: None,
+            warned: false,
+            watermark: None,
+            mic_path,
+            mic_consumer,
+            mic_source: None,
+            mic_picture: None,
+            keyring_retry_at: None,
+        }
+    }
     pub fn start(name: impl Into<String>) -> Self {
         let (reports_tx, reports_rx, reports_wake, reports_thread) = waking_reports();
         let configured = configured_accessory();
@@ -105,8 +127,6 @@ impl Session {
         let (secrets, secret_thread) = spawn_secrets(reports_tx);
         let mut daemon = Daemon::new(name);
         daemon.apple_labels = crate::devices::load();
-        let mic_path = Arc::clone(&daemon.mic_path);
-        let mic_consumer = daemon.take_mic_consumer();
         match keyring::load() {
             Ok(Load::Open(fleet)) => daemon.restore_fleet(fleet),
             Ok(Load::Missing) => {}
@@ -121,26 +141,18 @@ impl Session {
         if let Some(keys) = load_accessory_keys() {
             daemon.membership.accessory_keys.extend(keys);
         }
-        Self {
-            daemon,
-            radio,
-            reports: reports_rx,
-            reports_wake,
-            reports_thread,
-            audio,
-            players,
-            secrets,
-            secret_thread,
-            warned: false,
-            watermark: None,
-            mic_path,
-            mic_consumer,
-            mic_source: None,
-            mic_picture: None,
-            keyring_retry_at: None,
-        }
+        let mut s = Self::shell(daemon, reports_rx);
+        (
+            s.radio,
+            s.reports_wake,
+            s.reports_thread,
+            s.audio,
+            s.players,
+            s.secrets,
+            s.secret_thread,
+        ) = (radio, reports_wake, reports_thread, audio, players, secrets, secret_thread);
+        s
     }
-
     pub fn use_roster_file(&mut self, path: &Path) {
         self.watermark = Some(path.to_path_buf());
         if let Ok(b) = fs::read(path) {
@@ -150,13 +162,11 @@ impl Session {
             self.daemon.activity_preference.restore(&b);
         }
     }
-
     fn step_and_perform(&mut self, input: Input, now: Clock) -> Option<String> {
         let out = self.daemon.step(input, now);
         self.perform(&out.effects);
         out.reply
     }
-
     pub fn command(&mut self, command: Command, now: Clock) -> Option<String> {
         match command {
             Command::FleetReset => Some(self.reset_fleet(now)),
@@ -169,7 +179,7 @@ impl Session {
                     Err(e) => return Some(e.into()),
                 };
                 let res = self.reset_fleet(now);
-                self.daemon.restore_invitation(save);
+                (self.daemon.enrollment, self.daemon.offer, self.daemon.pake) = save;
                 Some(if res.starts_with("error:") { res } else { "ok\n".into() })
             }
             Command::Fleet(Ok(FleetCommand::Join { address, name, leave: true })) => {
@@ -190,7 +200,6 @@ impl Session {
             }
         }
     }
-
     fn secret_rpc<T>(
         &self,
         make: impl FnOnce(Sender<Result<T, String>>) -> SecretJob,
@@ -206,7 +215,6 @@ impl Session {
             Err(_) => Err(format!("error: keyring worker stopped during {fail}\n")),
         }
     }
-
     fn reset_fleet(&mut self, now: Clock) -> String {
         let cleared = match self.secret_rpc(
             SecretJob::ResetFleet,
@@ -223,7 +231,6 @@ impl Session {
         self.step_and_perform(Input::Tick, now);
         "Fleet reset on this machine. AirPods pairing preserved.\n".into()
     }
-
     fn remove_fleet_member(&mut self, address: Address, now: Clock) -> String {
         let fleet = match self.daemon.fleet_without(address) {
             Ok(Some(f)) => f,
@@ -246,7 +253,6 @@ impl Session {
             address.display()
         )
     }
-
     fn drain_prior_keyring_reports(&mut self, now: Clock) {
         for input in self.reports.try_iter().collect::<Vec<_>>() {
             match input {
@@ -263,11 +269,9 @@ impl Session {
             }
         }
     }
-
     pub fn wake_fd(&self) -> Option<std::os::fd::RawFd> {
         self.reports_wake.as_ref().map(Wake::raw)
     }
-
     pub fn poll(&mut self, now: Clock) {
         if let Some(wake) = &self.reports_wake {
             wake.drain();
@@ -284,7 +288,6 @@ impl Session {
             self.secret(SecretJob::Reload);
         }
     }
-
     fn observe_microphone(&mut self, now: Clock) {
         let pic = (
             self.mic_path.streaming.load(Ordering::Relaxed),
@@ -295,11 +298,9 @@ impl Session {
             self.step_and_perform(Input::Microphone { streaming: pic.0, muted: pic.1 }, now);
         }
     }
-
     pub fn status(&self, now: Clock) -> String {
         self.daemon.status_line(now)
     }
-
     pub fn shutdown(&mut self) {
         self.park_microphone();
         if let Some(r) = &self.radio {
@@ -321,9 +322,13 @@ impl Session {
             let _ = t.join();
         }
     }
-
     fn perform(&mut self, effects: &[Effect]) {
         let mut ops = Vec::new();
+        let send_players = |p: &Option<players::Handle>, verb: &'static str, names: &[String]| {
+            if let (Some(p), false) = (p, names.is_empty()) {
+                p.send((verb, names.to_vec()));
+            }
+        };
         for effect in effects {
             match effect {
                 Effect::MuteStreams(s) => ops.extend(s.iter().copied().map(Op::Mute)),
@@ -391,16 +396,8 @@ impl Session {
                         Effect::RestartOutput { id, accessory, .. } => {
                             self.radio(Job::RestartOutput { id: *id, address: *accessory })
                         }
-                        Effect::PausePlayers(names) if !names.is_empty() => {
-                            if let Some(p) = &self.players {
-                                p.send(("Pause", names.clone()));
-                            }
-                        }
-                        Effect::ResumePlayers(names) if !names.is_empty() => {
-                            if let Some(p) = &self.players {
-                                p.send(("Play", names.clone()));
-                            }
-                        }
+                        Effect::PausePlayers(n) => send_players(&self.players, "Pause", n),
+                        Effect::ResumePlayers(n) => send_players(&self.players, "Play", n),
                         Effect::Disconnect { accessory } => {
                             self.radio(Job::Disconnect { address: *accessory })
                         }
@@ -418,14 +415,14 @@ impl Session {
                         Effect::ReleaseAir => self.radio(Job::ReleaseAir),
                         Effect::Listen => self.radio(Job::Listen),
                         Effect::StopListen => self.radio(Job::StopListen),
-                        Effect::StoreWatermark(bytes) => {
+                        Effect::StoreWatermark(b) => {
                             if let Some(p) = &self.watermark {
-                                store_state(p, bytes);
+                                store_state(p, b);
                             }
                         }
-                        Effect::StoreActivity(bytes) => {
+                        Effect::StoreActivity(b) => {
                             if let Some(p) = &self.watermark {
-                                store_state(&p.with_file_name("activity.preference"), bytes);
+                                store_state(&p.with_file_name("activity.preference"), b);
                             }
                         }
                         Effect::StoreDevices(labels) => {
@@ -440,7 +437,6 @@ impl Session {
         }
         self.flush_audio(&mut ops);
     }
-
     fn park_microphone(&mut self) {
         if let Some(consumer) = self.mic_source.take().and_then(|r| r.stop()) {
             self.mic_consumer = Some(consumer);
@@ -450,7 +446,6 @@ impl Session {
         self.mic_path.format_ok.store(false, Ordering::Relaxed);
         self.mic_picture = Some((false, false));
     }
-
     fn flush_audio(&mut self, ops: &mut Vec<Op>) {
         if ops.is_empty() {
             return;
@@ -465,13 +460,11 @@ impl Session {
             }
         }
     }
-
     fn radio(&mut self, job: Job) {
         if let Some(r) = &self.radio {
             r.send(job);
         }
     }
-
     fn secret(&mut self, job: SecretJob) {
         if let Some(s) = &self.secrets {
             let _ = s.send(job);
@@ -609,8 +602,8 @@ fn worker(
     mut configured: Option<Address>,
     wake: Wake,
 ) {
-    let bus = match Bus::system() {
-        Ok(bus) => bus,
+    let bus = match bluez::open_bus(dbus::channel::BusType::System) {
+        Ok(connection) => Bus { connection },
         Err(err) => {
             eprintln!("fleetpodsd: bluetooth is unavailable: {err}");
             while matches!(jobs.recv(), Ok(Some(_))) {}
@@ -637,7 +630,11 @@ fn worker(
                 fail_call(call.kind, true, &reports, &mut live, now);
             }
         }
-        if live.link.connect_expired(Instant::now()) {
+        if matches!(
+            live.link.state,
+            crate::linux::control::LinkState::Connecting { since, .. }
+                if since.elapsed() >= crate::linux::control::CONNECT_DEADLINE
+        ) {
             drop_socket(&mut live, &reports);
             let _ = reports.send(Input::LinkFailed { generation: live.generation, busy: false });
         }
@@ -656,7 +653,7 @@ fn worker(
             break;
         }
         if dbus_ready {
-            if bus.pull().is_err() {
+            if bus.connection.channel().read_write(Some(Duration::ZERO)).is_err() {
                 eprintln!("fleetpodsd: bluetooth bus closed");
                 release_air(&bus, &mut live);
                 break;
@@ -745,15 +742,12 @@ impl Live {
     fn has_call(&self, f: impl Fn(&CallKind) -> bool) -> bool {
         self.calls.iter().any(|c| f(&c.kind))
     }
-
     fn push_call(&mut self, serial: u32, kind: CallKind) {
         self.calls.push(PendingCall { serial, kind, sent: Instant::now() });
     }
-
     fn has_adv_call(&self) -> bool {
         self.has_call(|k| matches!(k, CallKind::Advertise { .. } | CallKind::Unadvertise { .. }))
     }
-
     fn has_scan_call(&self) -> bool {
         self.has_call(|k| {
             matches!(
@@ -762,7 +756,6 @@ impl Live {
             )
         })
     }
-
     fn profile_busy(&self, include_handsfree: bool) -> bool {
         self.has_call(|k| {
             matches!(
@@ -879,7 +872,6 @@ impl Air {
         self.pairing_until.is_some_and(|u| now < u)
             || self.foreign_pairing_until.is_some_and(|u| now < u)
     }
-
     fn observe_foreign_pairing(
         &mut self,
         address: Address,
@@ -898,39 +890,31 @@ impl Air {
             self.foreign_pairing_until = Some(now + Duration::from_secs(10));
         }
     }
-
     pub fn instant(&self, now: MonoMs) -> Instant {
         self.clock_origin.0 + Duration::from_millis(now.0)
     }
-
     pub fn budget(&self) -> u32 {
         self.advertisement.0.budget().0
     }
-
     pub fn reset_advertisement(&mut self) {
         self.advertisement.0.reset();
     }
-
     fn monotonic(&self, now: Instant) -> MonoMs {
         MonoMs(now.saturating_duration_since(self.clock_origin.0).as_millis() as u64)
     }
-
     pub fn request_advertisement(&mut self, bytes: Vec<u8>) {
         if !self.wanted {
             self.advertisement.0.reset();
         }
         (self.current, self.wanted) = (bytes, true);
     }
-
     fn updates_settle_at(&self, now: Instant) -> Option<Instant> {
         self.updated_at.map(|at| at + UPDATE_SETTLE).filter(|u| now < *u)
     }
-
     pub fn release_advertisement(&mut self) {
         (self.wanted, self.update_after_registration) = (false, false);
         self.advertisement.0.reset();
     }
-
     pub fn advance_advertisement(
         &mut self,
         now: Instant,
@@ -959,7 +943,6 @@ impl Air {
             .launch(&mut self.requests, Generation(0), at)
             .map(AdvertisementAction::Register)
     }
-
     pub fn advertisement_reply(&mut self, id: RequestId, accepted: bool, now: Instant) {
         let current = self.advertisement.0.reply(id, accepted, self.monotonic(now));
         if accepted {
@@ -969,18 +952,15 @@ impl Air {
             }
         }
     }
-
     pub fn retire_advertisement(&mut self) {
         self.removal.get_or_insert_with(|| Task::new(ADVERTISEMENT_POLICY));
     }
-
     pub fn advertisement_removal_reply(&mut self, id: RequestId, removed: bool, now: Instant) {
         let at = self.monotonic(now);
         if self.removal.as_mut().is_some_and(|t| t.reply(id, removed, at)) && removed {
             self.advertisement_removed();
         }
     }
-
     pub fn advertisement_removed(&mut self) {
         (self.registered, self.update_after_registration, self.removal) = (false, false, None);
         if matches!(
@@ -990,7 +970,6 @@ impl Air {
             self.advertisement.0.reset();
         }
     }
-
     fn advertisement_wake(&self, now: Instant) -> Option<Instant> {
         if let Some(removal) = &self.removal {
             let due = match removal.state() {
@@ -1013,13 +992,11 @@ impl Air {
             _ => None,
         }
     }
-
     fn scan_result(&mut self, accepted: bool, now: Instant) {
         self.scanned = accepted;
         self.scan_checked_at = accepted.then_some(now);
         self.scan_retry_at = (!accepted).then_some(now + Duration::from_secs(1));
     }
-
     fn scan_filter_result(
         &mut self,
         transport: Option<&'static str>,
@@ -1321,17 +1298,16 @@ fn on_notice(
             }
             sync(reports, configured, live);
         }
-        Notice::Name { present: false } => {
-            (live.restoring_bluez, live.bluez_back_pending, live.defer_attach) =
-                (true, false, true);
+        Notice::Name { present } => {
+            (live.restoring_bluez, live.bluez_back_pending) = (!present, present);
             reset_bluez_state(reports, live);
-            let _ = reports.send(Input::BluezLost);
-            note_connected(live, reports, false);
-        }
-        Notice::Name { present: true } => {
-            live.bluez_back_pending = true;
-            reset_bluez_state(reports, live);
-            bluez_returned(reports, configured, live, bus.inventory().ok());
+            if present {
+                bluez_returned(reports, configured, live, bus.inventory().ok());
+            } else {
+                live.defer_attach = true;
+                let _ = reports.send(Input::BluezLost);
+                note_connected(live, reports, false);
+            }
         }
         Notice::Sleep(sleeping) => {
             let _ = reports.send(if sleeping { Input::Suspend } else { Input::Resume });
@@ -1502,14 +1478,13 @@ fn reset_bluez_state(reports: &Sender<Input>, live: &mut Live) {
     }
     live.air.advertisement_removed();
     live.air.reset_advertisement();
-    live.air.scan_transport = None;
     live.air.scan_result(false, now);
+    (live.air.scan_transport, live.air.foreign_pairing_until, live.reported_profiles) =
+        (None, None, None);
     live.air.foreign_pairing.clear();
-    live.air.foreign_pairing_until = None;
     live.devices.clear();
     live.paths.clear();
     live.adapters.clear();
-    live.reported_profiles = None;
     report_known_accessories(reports, live);
 }
 
@@ -1704,31 +1679,32 @@ fn service_advertisement(bus: &Bus, live: &mut Live) {
         return;
     };
     let Ok(obj) = dbus::Path::new(ADVERTISEMENT) else { return };
-    match action {
+    let (method, kind, reg) = match action {
         AdvertisementAction::Register(id) => {
-            if let Some(msg) =
-                adapter_msg(live, "org.bluez.LEAdvertisingManager1", "RegisterAdvertisement")
-            {
-                let opts: HashMap<String, Variant<Box<dyn RefArg>>> = HashMap::new();
-                if submit_call(bus, live, msg.append2(obj, opts), CallKind::Advertise { id })
-                    .is_err()
-                {
-                    live.air.advertisement_reply(id, false, Instant::now());
-                }
-            }
+            ("RegisterAdvertisement", CallKind::Advertise { id }, true)
         }
         AdvertisementAction::Unregister(id)
             if !live.has_call(|k| matches!(k, CallKind::Unadvertise { .. })) =>
         {
-            if let Some(msg) =
-                adapter_msg(live, "org.bluez.LEAdvertisingManager1", "UnregisterAdvertisement")
-            {
-                if submit_call(bus, live, msg.append1(obj), CallKind::Unadvertise { id }).is_err() {
-                    live.air.advertisement_removal_reply(id, false, Instant::now());
-                }
+            ("UnregisterAdvertisement", CallKind::Unadvertise { id }, false)
+        }
+        AdvertisementAction::Unregister(_) => return,
+    };
+    let Some(msg) = adapter_msg(live, "org.bluez.LEAdvertisingManager1", method) else { return };
+    let msg = if reg {
+        msg.append2(obj, HashMap::<String, Variant<Box<dyn RefArg>>>::new())
+    } else {
+        msg.append1(obj)
+    };
+    if submit_call(bus, live, msg, kind).is_err() {
+        match action {
+            AdvertisementAction::Register(id) => {
+                live.air.advertisement_reply(id, false, Instant::now())
+            }
+            AdvertisementAction::Unregister(id) => {
+                live.air.advertisement_removal_reply(id, false, Instant::now())
             }
         }
-        AdvertisementAction::Unregister(_) => {}
     }
 }
 
@@ -1821,7 +1797,7 @@ fn verify_scan(bus: &Bus, live: &mut Live) {
     }
     let Some(path) = live.adapter_path.as_deref() else { return };
     live.air.scan_checked_at = Some(now);
-    if matches!(bus.discovering(path), Ok(false)) {
+    if matches!(bus.get_bool(path, "org.bluez.Adapter1", "Discovering"), Ok(false)) {
         stop_discovery(bus, live);
     }
 }
@@ -1993,26 +1969,8 @@ mod fleet_reset_tests {
         let (jobs, worker) = mpsc::channel();
         let mut daemon = Daemon::new("test-host");
         daemon.restore_fleet(fleet());
-        let mic_path = Arc::clone(&daemon.mic_path);
-        let mic_consumer = daemon.take_mic_consumer();
-        let mut s = Session {
-            daemon,
-            radio: None,
-            reports: inbox,
-            reports_wake: None,
-            reports_thread: None,
-            audio: None,
-            players: None,
-            secrets: Some(jobs),
-            secret_thread: None,
-            warned: false,
-            watermark: None,
-            mic_path,
-            mic_consumer,
-            mic_source: None,
-            mic_picture: None,
-            keyring_retry_at: Some(MonoMs(1)),
-        };
+        let mut s = Session::shell(daemon, inbox);
+        (s.secrets, s.keyring_retry_at) = (Some(jobs), Some(MonoMs(1)));
         let acc = Address::parse("02:00:00:00:00:09").unwrap();
         let keys = AccessoryKeys { irk: [3; 16], encryption: [4; 16] };
         s.daemon.membership.accessory_keys.insert(acc, keys.clone());
@@ -2032,7 +1990,7 @@ mod fleet_reset_tests {
             .unwrap()
             .starts_with("Fleet reset"));
         assert!(s.daemon.saved_fleet().is_none());
-        assert_eq!(s.daemon.membership().accessory_keys.get(&acc), Some(&keys));
+        assert_eq!(s.daemon.membership.accessory_keys.get(&acc), Some(&keys));
         t.join().unwrap();
     }
 }

@@ -19,7 +19,7 @@ struct Reading<T> {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct State {
+pub(crate) struct State {
     left: Option<Reading<Battery>>,
     right: Option<Reading<Battery>>,
     left_place: Option<Reading<Placement>>,
@@ -47,7 +47,6 @@ impl State {
                 .filter(|r| now.unix.0.saturating_sub(r.observed.0) <= REPORT_TTL_MS),
         }
     }
-
     fn same_values(&self, other: &Self) -> bool {
         self.left.map(|r| r.value) == other.left.map(|r| r.value)
             && self.right.map(|r| r.value) == other.right.map(|r| r.value)
@@ -56,7 +55,6 @@ impl State {
             && self.case.map(|r| r.value) == other.case.map(|r| r.value)
             && self.lid.map(|r| r.value) == other.lid.map(|r| r.value)
     }
-
     fn apply(&self, direct: &mut Accessory, linked: bool, now: Clock) -> Vec<&'static str> {
         let mut used = Vec::new();
         let later = |observed: UnixMs, prior: Option<MonoMs>| {
@@ -226,7 +224,7 @@ fn read(bytes: &[u8], keys: &FleetKeys, now: UnixMs) -> Option<Packet> {
 #[derive(Default)]
 pub struct Sharing {
     scope: Option<([u8; 16], Address)>,
-    offered: Option<(Identity, State, MonoMs)>,
+    pub(crate) offered: Option<(Identity, State, MonoMs)>,
     sequence: u64,
     received: HashMap<Address, (Packet, MonoMs)>,
 }
@@ -237,11 +235,6 @@ impl Sharing {
             *self = Self { scope, ..Self::default() };
         }
     }
-
-    pub fn stop_publishing(&mut self) {
-        self.offered = None;
-    }
-
     pub fn offer(
         &mut self,
         identity: Identity,
@@ -268,7 +261,6 @@ impl Sharing {
         self.offered = Some((identity, state, now.mono));
         Some(frame)
     }
-
     pub fn hear(
         &mut self,
         bytes: &[u8],
@@ -295,7 +287,6 @@ impl Sharing {
         self.received.insert(id.reporter, (packet, now.mono));
         Some(id.reporter)
     }
-
     pub fn current(&self, keys: [u8; 16], identity: Identity, now: Clock) -> Option<&Packet> {
         if self.scope != Some((keys, identity.accessory)) {
             return None;
@@ -306,7 +297,6 @@ impl Sharing {
             && now.mono.saturating_since(*at) < TTL_MS)
             .then_some(packet)
     }
-
     pub fn project(
         packet: &Packet,
         direct: &Accessory,

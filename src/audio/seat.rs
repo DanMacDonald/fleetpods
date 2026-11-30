@@ -37,7 +37,7 @@ pub struct Inputs<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SeatState {
+pub(crate) enum SeatState {
     #[default]
     Neutral,
     Held,
@@ -46,7 +46,7 @@ enum SeatState {
 
 #[derive(Clone, Debug, Default)]
 pub struct Seat {
-    state: SeatState,
+    pub(crate) state: SeatState,
     pub failure: &'static str,
     pub updated: Option<UnixMs>,
     pub ownership_at_claim: Option<MonoMs>,
@@ -60,33 +60,22 @@ impl Seat {
     pub fn yielded(&self) -> bool {
         self.state == SeatState::Yielded
     }
-
     pub fn claim(&mut self, now: Clock, user: bool) {
         if user {
             self.user_claimed_at = Some(now.mono);
         }
         (self.state, self.failure, self.updated) = (SeatState::Held, "", Some(now.unix));
     }
-
     pub fn user_intent_fresh(&self, now: MonoMs) -> bool {
         self.user_claimed_at.is_some_and(|at| now.saturating_since(at) < USER_WINDOW_MS)
     }
-
     pub fn step_back(&mut self, now: Clock) {
         (self.state, self.failure, self.updated, self.user_claimed_at) =
             (SeatState::Yielded, "", Some(now.unix), None);
     }
-
     pub fn note_failure(&mut self, reason: &'static str, now: Clock) {
         (self.failure, self.updated) = (reason, Some(now.unix));
     }
-
-    pub fn mark_local_owned(&mut self) {
-        if self.state == SeatState::Yielded {
-            self.state = SeatState::Neutral;
-        }
-    }
-
     pub fn wants_local_confirm(
         &self,
         want: bool,
@@ -105,7 +94,6 @@ impl Seat {
             _ => true,
         }
     }
-
     pub fn resolve(
         &self,
         i: Inputs<'_>,

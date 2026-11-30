@@ -127,12 +127,7 @@ pub fn parse_peer_relay(packet: &[u8]) -> Option<PeerReport> {
     if packet.len() < 16 || packet.len() > 2048 || !packet.starts_with(&[4, 0, 4, 0, 0x11, 0]) {
         return None;
     }
-    let mut bytes: [u8; 6] = packet[6..12].try_into().ok()?;
-    bytes.reverse();
-    if bytes[0] & 1 != 0 {
-        return None;
-    }
-    let sender = Address::new(bytes)?;
+    let sender = rev_addr(&packet[6..12]).filter(|a| a.bytes()[0] & 1 == 0)?;
     let length = usize::from(u16::from_le_bytes([packet[12], packet[13]]));
     if packet.len() != 14 + length || packet[14] != 1 {
         return None;
@@ -318,11 +313,9 @@ impl Setup {
             Phase::Notifications | Phase::Live => Stage::Notifications,
         }
     }
-
     pub fn deadline(&self) -> Option<MonoMs> {
         self.deadline
     }
-
     fn enter(&mut self, phase: Phase, now: MonoMs) {
         self.phase = phase;
         self.deadline = match phase {
@@ -332,18 +325,15 @@ impl Setup {
             Phase::Live => self.deadline,
         };
     }
-
     pub fn connect(&mut self, not_before: MonoMs) {
         *self = Self::default();
         self.enter(Phase::Connecting, not_before);
     }
-
     pub fn start(&mut self, now: MonoMs) -> &'static [u8] {
         *self = Self::default();
         self.enter(Phase::Handshake, now);
         HANDSHAKE
     }
-
     pub fn observe(
         &mut self,
         p: &[u8],
@@ -377,11 +367,12 @@ impl Setup {
         }
         if p.len() >= 12 && p.starts_with(&[4, 0, 4, 0, 0x11, 0]) {
             let marker = b"omarchyReconnect";
-            if let Some(at) = p.windows(marker.len()).position(|w| w == marker) {
-                if p.get(at + marker.len()) == Some(&1) {
-                    if let Some(peer) = Address::new([p[11], p[10], p[9], p[8], p[7], p[6]]) {
-                        events.push(Observation::PeerReconnect(peer));
-                    }
+            if p.windows(marker.len())
+                .position(|w| w == marker)
+                .is_some_and(|at| p.get(at + marker.len()) == Some(&1))
+            {
+                if let Some(peer) = rev_addr(&p[6..12]) {
+                    events.push(Observation::PeerReconnect(peer));
                 }
             }
         }
@@ -397,7 +388,6 @@ impl Setup {
         }
         (None, events)
     }
-
     fn parse_report(&mut self, p: &[u8], local: Option<Address>, events: &mut Vec<Observation>) {
         if !p.starts_with(&[4, 0, 4, 0]) || p.len() < 7 {
             return;
@@ -415,7 +405,7 @@ impl Setup {
                 _ => {}
             },
             0x0e if p[5] == 0 && p.len() == 13 && p[12] <= 2 => {
-                if let Some(address) = Address::new([p[11], p[10], p[9], p[8], p[7], p[6]]) {
+                if let Some(address) = rev_addr(&p[6..12]) {
                     let mine = local == Some(address);
                     events.push(Observation::Source {
                         local: mine,
@@ -453,7 +443,6 @@ impl Setup {
             _ => {}
         }
     }
-
     fn apply_battery(&mut self, p: &[u8], events: &mut Vec<Observation>) {
         let count = p[6] as usize;
         if count > 3 || p.len() != 7 + 5 * count {
@@ -499,7 +488,6 @@ impl Setup {
             self.apply_ears(p, s, events);
         }
     }
-
     fn apply_ears(&mut self, primary: u8, secondary: u8, events: &mut Vec<Observation>) {
         let Some(primary_bud) = self.primary else {
             self.pending_ears = Some((primary, secondary));
@@ -546,6 +534,10 @@ impl Setup {
             }
         }
     }
+}
+
+fn rev_addr(b: &[u8]) -> Option<Address> {
+    Address::new([b[5], b[4], b[3], b[2], b[1], b[0]])
 }
 
 fn place_of(b: u8) -> Option<Place> {

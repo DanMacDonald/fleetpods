@@ -6,13 +6,10 @@ use crate::types::Address;
 
 pub fn load() -> HashMap<Address, String> {
     let mut labels = HashMap::new();
-    if let Some(path) = fleet_path() {
+    if let Some(cfg) = crate::linux::os::xdg_dir("XDG_CONFIG_HOME", ".config") {
+        let path = cfg.join("fleetpods/devices.json");
         merge(&mut labels, &path, false);
-    }
-    if let Some(path) = legacy_path() {
-        merge(&mut labels, &path, true);
-    }
-    if let Some(path) = fleet_path() {
+        merge(&mut labels, &cfg.join("omnipods/devices.json"), true);
         let _ = save(&path, &labels);
     }
     labels
@@ -106,7 +103,4 @@ fn save(path: &Path, labels: &HashMap<Address, String>) -> std::io::Result<()> {
 
 fn fleet_path() -> Option<PathBuf> {
     Some(crate::linux::os::xdg_dir("XDG_CONFIG_HOME", ".config")?.join("fleetpods/devices.json"))
-}
-fn legacy_path() -> Option<PathBuf> {
-    Some(crate::linux::os::xdg_dir("XDG_CONFIG_HOME", ".config")?.join("omnipods/devices.json"))
 }

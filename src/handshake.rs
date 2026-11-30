@@ -108,11 +108,9 @@ impl Daemon {
             _ => {}
         }
     }
-
     fn matches_enrolled_peer(&self, from: Address, id: InvitationId) -> bool {
         self.enrollment.current.as_ref().is_some_and(|e| e.id == id && e.peer == from)
     }
-
     pub(crate) fn answer_submit(&mut self) {
         let (Some(offer), Some(e)) = (self.offer.clone(), self.enrollment.current.as_ref()) else {
             return;
@@ -127,7 +125,6 @@ impl Daemon {
         self.pake = Some(pake);
         self.send(peer, Letter::Response { id, attempt, public, confirm });
     }
-
     fn on_response(&mut self, id: InvitationId, attempt: u8, public: &[u8], confirm: [u8; 32]) {
         if !self
             .enrollment
@@ -167,7 +164,6 @@ impl Daemon {
             Some(crate::fleet::enroll::Pending::Grant { to: peer, id, confirm: tag, proposal });
         self.effects.keyring_dirty = true;
     }
-
     fn on_grant(&mut self, from: Address, id: InvitationId, confirm: [u8; 32], proposal: Proposal) {
         if !self.pake.as_ref().is_some_and(|p| p.verify(&confirm))
             || !self.enrollment.grant_accepted(id, proposal.clone())
@@ -180,11 +176,9 @@ impl Daemon {
             self.effects.keyring_dirty = true;
         }
     }
-
     fn prepare_enrollment(&mut self, id: InvitationId, proposal: Proposal) -> Option<Proposal> {
         self.membership.prepare(proposal).map_err(|r| self.reject_enrollment(id, r)).ok()
     }
-
     pub(crate) fn reject_enrollment(&mut self, id: InvitationId, reject: Reject) {
         let message = match reject {
             Reject::ForeignFleet | Reject::KeyMismatch => "This device already belongs to a different fleet. Reset its fleet before joining this one. Its saved fleet was not replaced.",
@@ -200,7 +194,6 @@ impl Daemon {
             eprintln!("fleetpodsd: fleet enrollment rejected: {reject:?}");
         }
     }
-
     fn send_offer(&mut self) {
         let Some(e) = self.enrollment.current.as_ref() else { return };
         let Some(code) = e.code.as_ref() else { return };
@@ -209,7 +202,6 @@ impl Daemon {
         self.pake = Some(pake);
         self.send(peer, Letter::Offer { id, attempt, public });
     }
-
     fn proposal_for_peer(&self) -> Option<Proposal> {
         let ((peer, peer_name), local) = (self.enrollment.peer()?, self.local_address?);
         let pair = [
@@ -233,7 +225,6 @@ impl Daemon {
             members: pair.into(),
         })
     }
-
     fn pake_context(&self) -> Vec<u8> {
         let (Some(e), Some(local)) = (self.enrollment.current.as_ref(), self.local_address) else {
             return Vec::new();
@@ -248,7 +239,6 @@ impl Daemon {
             e.code_attempt,
         )
     }
-
     pub(crate) fn send(&mut self, to: Address, body: Letter) {
         self.outbox.push(Outbound { to, body });
     }

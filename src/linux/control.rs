@@ -30,7 +30,7 @@ struct SockAddrL2 {
 }
 
 #[derive(Default)]
-enum LinkState {
+pub(crate) enum LinkState {
     #[default]
     Closed,
     Connecting {
@@ -44,7 +44,7 @@ enum LinkState {
 
 #[derive(Default)]
 pub struct ControlLink {
-    state: LinkState,
+    pub(crate) state: LinkState,
     serial: u64,
 }
 
@@ -69,35 +69,25 @@ impl ControlLink {
     pub fn from_open_fd(fd: OwnedFd) -> Self {
         Self { state: LinkState::Open { fd }, serial: 0 }
     }
-
-    pub fn connect_expired(&self, now: Instant) -> bool {
-        matches!(self.state, LinkState::Connecting { since, .. } if now.saturating_duration_since(since) >= CONNECT_DEADLINE)
-    }
-
     pub fn is_open(&self) -> bool {
         matches!(self.state, LinkState::Open { .. })
     }
-
     pub fn connecting(&self) -> bool {
         matches!(self.state, LinkState::Connecting { .. })
     }
-
     pub fn fd(&self) -> Option<RawFd> {
         match &self.state {
             LinkState::Closed => None,
             LinkState::Connecting { fd, .. } | LinkState::Open { fd } => Some(fd.as_raw_fd()),
         }
     }
-
     pub fn identity(&self) -> Option<(RawFd, u64)> {
         self.fd().map(|fd| (fd, self.serial))
     }
-
     pub fn close(&mut self) {
         self.serial = self.serial.wrapping_add(1);
         self.state = LinkState::Closed;
     }
-
     pub fn attach(&mut self, address: Address) -> io::Result<Attach> {
         match &self.state {
             LinkState::Connecting { .. } => return Ok(Attach::Connecting),
@@ -145,7 +135,6 @@ impl ControlLink {
             Err(e) => Err(e),
         }
     }
-
     pub fn finish_connect(&mut self) -> io::Result<bool> {
         let fd = match &self.state {
             LinkState::Closed => return Ok(false),
@@ -174,7 +163,6 @@ impl ControlLink {
             Err(io::Error::from_raw_os_error(err))
         }
     }
-
     pub fn send(&self, bytes: &[u8]) -> io::Result<()> {
         let fd = self.fd().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "control socket is closed")
@@ -186,7 +174,6 @@ impl ControlLink {
             Err(io::Error::last_os_error())
         }
     }
-
     pub fn read_packets(&mut self) -> io::Result<Vec<Vec<u8>>> {
         let Some(fd) = self.fd() else { return Ok(Vec::new()) };
         let (mut packets, mut buf) = (Vec::new(), [0u8; 4096]);

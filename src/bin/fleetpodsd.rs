@@ -87,7 +87,6 @@ impl Boot {
     fn now() -> Self {
         Self(Instant::now(), std::cell::Cell::new(None))
     }
-
     fn clock(&self) -> Clock {
         let mono_us = self.0.elapsed().as_micros() as i64;
         let unix_us =

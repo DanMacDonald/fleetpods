@@ -30,10 +30,6 @@ pub fn start_command() -> Vec<u8> {
     ]
 }
 
-pub fn stop_command() -> Vec<u8> {
-    vec![0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x01]
-}
-
 pub fn audio_units(packet: &[u8]) -> Option<Result<Vec<&[u8]>, ()>> {
     if !packet.starts_with(&AUDIO_PREFIX) {
         return None;
@@ -64,12 +60,6 @@ pub struct Format {
     pub coding_hz: u32,
     pub delivery_hz: u32,
     pub samples_per_frame: u32,
-}
-
-impl Format {
-    pub fn prime_samples(self) -> u32 {
-        self.delivery_hz / 1000 * PRIME_MS
-    }
 }
 
 pub fn format_for_sku(sku: &str) -> Option<Format> {
@@ -108,8 +98,8 @@ pub enum Motion {
 pub struct Microphone {
     pub phase: Phase,
     restarts: u8,
-    started_at: Option<MonoMs>,
-    last_packet: Option<MonoMs>,
+    pub(crate) started_at: Option<MonoMs>,
+    pub(crate) last_packet: Option<MonoMs>,
     pub frames: u32,
     pub malformed: u32,
     pub max_gap_ms: u64,
@@ -119,7 +109,6 @@ impl Microphone {
     pub fn capturing(&self) -> bool {
         self.phase == Phase::Capturing
     }
-
     pub fn phase_wire(&self) -> &'static str {
         match self.phase {
             Phase::Down => "down",
@@ -128,7 +117,6 @@ impl Microphone {
             Phase::NeedsReopen => "needs_reopen",
         }
     }
-
     pub fn set_control_ready(&mut self, ready: bool) {
         if !ready {
             (self.phase, self.restarts, self.started_at, self.last_packet) =
@@ -137,7 +125,6 @@ impl Microphone {
             (self.phase, self.restarts) = (Phase::Idle, 0);
         }
     }
-
     pub fn note_live(&mut self, live: bool) -> Motion {
         if self.phase == Phase::Down {
             return Motion::None;
@@ -154,7 +141,6 @@ impl Microphone {
         self.phase = Phase::Capturing;
         Motion::Start
     }
-
     pub fn stalled(&mut self) -> Phase {
         if self.phase == Phase::Capturing {
             if self.restarts < RESTART_BUDGET {
@@ -165,26 +151,16 @@ impl Microphone {
         }
         self.phase
     }
-
     pub fn arm(&mut self, now: MonoMs) {
         self.started_at = Some(now);
         self.last_packet = None;
     }
-
-    pub fn quiet_for(&self, now: MonoMs) -> Option<u64> {
-        Some(now.saturating_since(self.last_packet.or(self.started_at)?))
-    }
-
     pub fn note_frames(&mut self, frames: u32, now: MonoMs) {
         if let Some(prev) = self.last_packet {
             self.max_gap_ms = self.max_gap_ms.max(now.saturating_since(prev));
         }
         self.last_packet = Some(now);
         self.frames = self.frames.saturating_add(frames);
-    }
-
-    pub fn note_malformed(&mut self) {
-        self.malformed = self.malformed.saturating_add(1);
     }
 }
 
@@ -255,12 +231,10 @@ impl MicConsumer {
         self.inner.prefill.store(prefill, Ordering::Relaxed);
         self.inner.primed.store(false, Ordering::Relaxed);
     }
-
     pub fn discard(&mut self) {
         self.inner.read.store(self.inner.written.load(Ordering::Acquire), Ordering::Release);
         self.inner.primed.store(false, Ordering::Relaxed);
     }
-
     pub fn pop(&mut self, out: &mut [f32]) -> u32 {
         let count = u32::try_from(out.len()).unwrap_or(u32::MAX);
         let start = self.inner.read.load(Ordering::Relaxed);
@@ -331,7 +305,6 @@ impl Decoder {
             rate: format.coding_hz as i32,
         })
     }
-
     pub fn decode(&mut self, unit: &[u8]) -> Option<Vec<f32>> {
         if unit.is_empty() || unit.len() > i32::MAX as usize {
             return None;
@@ -376,7 +349,7 @@ mod tests {
                     f.coding_hz,
                     f.delivery_hz,
                     f.samples_per_frame,
-                    f.prime_samples(),
+                    f.delivery_hz / 1000 * PRIME_MS,
                     f.audio_specific_config
                 ),
                 (model, 48_000, 64_000, 480, 12_800, [0xf8, 0xe6, 0x30, 0x00])

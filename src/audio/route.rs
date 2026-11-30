@@ -37,9 +37,6 @@ impl SinkState {
             Self::Other(other) => other,
         }
     }
-    pub const fn is_unhealthy(self) -> bool {
-        matches!(self, Self::Unlinked | Self::Init | Self::Invalid | Self::Idle | Self::Suspended)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -103,7 +100,7 @@ impl Health {
             .and_then(|a| self.output(a))
             .filter(|o| {
                 eligible
-                    && o.state.is_unhealthy()
+                    && !matches!(o.state, SinkState::Running | SinkState::Other(_))
                     && !o.muted
                     && o.volume_percent > 0.0
                     && graph.is_some_and(|g| {
@@ -140,7 +137,7 @@ const HANDOFF_DRAIN_MS: u64 = 500;
 const HANDOFF_MUTE_MS: u64 = 1_000;
 const _: () = assert!(HANDOFF_MUTE_MS > HANDOFF_DRAIN_MS);
 const RETRY_MS: u64 = 1_000;
-const ASKED_SINK_TTL_MS: u64 = 5_000;
+pub(crate) const ASKED_SINK_TTL_MS: u64 = 5_000;
 const TAKEOVER_HOLD_MS: u64 = 12_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -259,10 +256,10 @@ impl Recovery {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-struct RouteState {
+pub(crate) struct RouteState {
     want: bool,
     from: Option<String>,
-    held: Vec<StreamSnap>,
+    pub(crate) held: Vec<StreamSnap>,
     quieted: BTreeSet<(u32, u64)>,
     quiet_at: Option<MonoMs>,
     asked_default: Option<MonoMs>,
@@ -285,7 +282,6 @@ impl RouteState {
             self.from = Some(graph.default_sink.clone());
         }
     }
-
     fn prune_sets(&mut self) {
         let held = &self.held;
         let has = |k: &(u32, u64)| held.iter().any(|s| (s.id, s.generation) == *k);
@@ -293,7 +289,6 @@ impl RouteState {
         self.quieted.retain(has);
         self.restore_sent.retain(has);
     }
-
     fn retire_missing(&mut self, graph: &Graph, now: MonoMs) {
         self.held.retain(|saved| {
             let key = (saved.id, saved.generation);
@@ -306,15 +301,13 @@ impl RouteState {
         });
         self.prune_sets();
     }
-
-    fn adopt_quieted(&mut self, streams: Vec<StreamSnap>) {
+    pub(crate) fn adopt_quieted(&mut self, streams: Vec<StreamSnap>) {
         for saved in streams {
             if self.quieted.insert((saved.id, saved.generation)) {
                 self.held.push(saved);
             }
         }
     }
-
     fn quiet_due(&mut self, hot: Vec<StreamTarget>, now: MonoMs, work: &mut Vec<Work>) {
         if !hot.is_empty() && due(&self.quiet_at, now) {
             self.quiet_at = Some(now);
@@ -332,46 +325,34 @@ struct Handoff {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Router {
-    state: RouteState,
+    pub(crate) state: RouteState,
     pending: Vec<Work>,
     restores: Vec<StreamSnap>,
     handoff: Option<Handoff>,
     handoff_quiet: Vec<StreamTarget>,
-    asked_sink: Option<(String, MonoMs)>,
+    pub(crate) asked_sink: Option<(String, MonoMs)>,
 }
 
 impl Router {
-    pub fn own_default(&mut self, sink: &str, now: MonoMs) -> bool {
-        self.asked_sink.take().is_some_and(|(asked, at)| {
-            asked == sink && now.saturating_since(at) <= ASKED_SINK_TTL_MS
-        })
-    }
-
     pub fn claim(&mut self) {
         (self.state.want, self.state.returning) = (true, false);
         if let Some(h) = self.handoff.take() {
             self.state.adopt_quieted(h.streams);
         }
     }
-
     pub fn release(&mut self) {
         (self.state.want, self.state.recovery, self.state.direct, self.state.takeover_started) =
             (false, Recovery::Idle, false, None);
     }
-
     pub fn return_to_speakers(&mut self) {
         self.release();
         self.state.returning = true;
     }
-
     pub fn wants_output(&self) -> bool {
         self.state.want
     }
     pub fn source_sink(&self) -> Option<&str> {
         self.state.from.as_deref()
-    }
-    pub fn held_streams(&self) -> &[StreamSnap] {
-        &self.state.held
     }
     pub fn recovering(&self) -> bool {
         !matches!(self.state.recovery, Recovery::Idle)
@@ -384,14 +365,10 @@ impl Router {
             *started = now;
         }
     }
-    pub fn hold_streams(&mut self, streams: &[StreamSnap]) {
-        self.state.adopt_quieted(streams.to_vec());
-    }
     pub fn fail_acquisition(&mut self) {
         self.restores.extend(std::mem::take(&mut self.state.held));
         self.state.quieted.clear();
     }
-
     pub fn forget_server(&mut self) {
         let (want, returning, asked_return) =
             (self.state.want, self.state.returning, self.state.asked_return);
@@ -400,7 +377,6 @@ impl Router {
             ..Self::default()
         };
     }
-
     pub fn begin_recovery(
         &mut self,
         id: u64,
@@ -415,33 +391,14 @@ impl Router {
             return false;
         }
         let Some(sink) = sink_for(graph, accessory) else { return false };
-        let via = self
-            .state
-            .from
-            .as_ref()
-            .and_then(|from| graph.sinks.iter().find(|s| &s.name == from && s.name != sink.name))
-            .or_else(|| graph.sinks.iter().find(|s| s.name == "omarchy_speaker_tuning"))
-            .or_else(|| {
-                graph.sinks.iter().find(|s| s.address.is_none() && follows_seat(&s.name, None))
-            })
-            .or_else(|| {
-                graph.sinks.iter().find(|s| {
-                    let n = s.name.to_ascii_lowercase();
-                    s.address.is_none()
-                        && s.name != sink.name
-                        && !n.contains("hdmi")
-                        && !n.contains("displayport")
-                })
-            });
-        let Some(via) = via else {
+        let Some(via) = speaker_sink(graph, self.state.from.as_deref(), Some(&sink.name), false)
+        else {
             eprintln!("fleetpodsd: no local output to park streams on; cannot re-arm AirPods");
             return false;
         };
-        self.state.from = Some(via.name.clone());
-        for s in graph
-            .streams
-            .iter()
-            .filter(|s| s.sink == sink.name || (s.sink == via.name && managed(s)))
+        self.state.from = Some(via.clone());
+        for s in
+            graph.streams.iter().filter(|s| s.sink == sink.name || (s.sink == via && managed(s)))
         {
             push_unique_snap(&mut self.state.held, snap(s));
             self.state.quieted.insert((s.id, s.generation));
@@ -451,7 +408,7 @@ impl Router {
         self.state.recovery = Recovery::Parking {
             id,
             sink: sink.name.clone(),
-            via: via.name.clone(),
+            via,
             started: now,
             until: now.saturating_add(5_000),
         };
@@ -460,7 +417,6 @@ impl Router {
         });
         true
     }
-
     pub fn begin_output(
         &mut self,
         id: u64,
@@ -484,7 +440,6 @@ impl Router {
         self.state.direct = true;
         true
     }
-
     pub fn finish_recovery(&mut self, id: u64, ok: bool) -> bool {
         let Recovery::Resetting { output, until, .. } = &self.state.recovery else { return false };
         if output.id != id {
@@ -499,7 +454,6 @@ impl Router {
         self.state.asked_move = None;
         true
     }
-
     pub fn finish_start(&mut self, id: u64, ok: bool) -> bool {
         if !matches!(self.state.recovery, Recovery::Starting { id: cur, .. } if cur == id) {
             return false;
@@ -510,7 +464,6 @@ impl Router {
         }
         true
     }
-
     fn push_handoff(&mut self, saved: StreamSnap, now: MonoMs) {
         let h = self.handoff.get_or_insert_with(|| Handoff {
             streams: Vec::new(),
@@ -519,7 +472,6 @@ impl Router {
         });
         push_unique_snap(&mut h.streams, saved);
     }
-
     pub fn handoff(&mut self, accessory: Option<Address>, graph: Option<&Graph>, now: MonoMs) {
         self.restores.extend(std::mem::take(&mut self.state.held));
         self.defer_restores(now);
@@ -542,13 +494,11 @@ impl Router {
         self.pending.clear();
         self.release();
     }
-
     fn defer_restores(&mut self, now: MonoMs) {
         for saved in std::mem::take(&mut self.restores) {
             self.push_handoff(saved, now);
         }
     }
-
     fn set_default_if_due(&mut self, sink: String, now: MonoMs, work: &mut Vec<Work>) {
         if due(&self.state.asked_default, now) {
             self.state.asked_default = Some(now);
@@ -556,7 +506,6 @@ impl Router {
             work.push(Work::SetDefault(sink));
         }
     }
-
     pub fn on_graph(
         &mut self,
         accessory: Option<Address>,
@@ -576,7 +525,6 @@ impl Router {
         }
         outcome
     }
-
     fn hold_for_takeover(
         &mut self,
         accessory: Option<Address>,
@@ -623,7 +571,6 @@ impl Router {
         }
         Outcome::default()
     }
-
     fn plan(
         &mut self,
         accessory: Option<Address>,
@@ -636,24 +583,19 @@ impl Router {
         if !self.state.want {
             return self.release_route(accessory_sink, graph, now, work, None);
         }
-        if self.state.recovery.deadline().is_some_and(|u| now >= u) {
-            return self.release_route(
-                accessory_sink,
-                graph,
-                now,
-                work,
-                Some("audio relink/start timed out"),
-            );
-        }
-        if matches!(self.state.recovery, Recovery::Parking { started, .. } | Recovery::Resetting { started, .. } if now.saturating_since(started) >= 1_500)
-        {
-            return self.release_route(
-                accessory_sink,
-                graph,
-                now,
-                work,
-                Some("audio recovery timed out"),
-            );
+        let timeout = if self.state.recovery.deadline().is_some_and(|u| now >= u) {
+            Some("audio relink/start timed out")
+        } else if matches!(
+            self.state.recovery,
+            Recovery::Parking { started, .. } | Recovery::Resetting { started, .. }
+            if now.saturating_since(started) >= 1_500
+        ) {
+            Some("audio recovery timed out")
+        } else {
+            None
+        };
+        if timeout.is_some() {
+            return self.release_route(accessory_sink, graph, now, work, timeout);
         }
         if matches!(self.state.recovery, Recovery::Resetting { .. }) {
             return Outcome::default();
@@ -797,7 +739,6 @@ impl Router {
         };
         Outcome { routed: true, failure: None }
     }
-
     fn release_route(
         &mut self,
         accessory_sink: Option<&Sink>,
@@ -813,29 +754,16 @@ impl Router {
         (self.state.quiet_at, self.state.asked_move) = (None, None);
         let on_accessory = accessory_sink.is_some_and(|s| s.name == graph.default_sink);
         let speakers = if self.state.returning {
-            graph
-                .sinks
-                .iter()
-                .find(|s| !on_accessory && s.name == graph.default_sink)
+            (!on_accessory && graph.sinks.iter().any(|s| s.name == graph.default_sink))
+                .then(|| graph.default_sink.clone())
                 .or_else(|| {
-                    self.state.from.as_ref().and_then(|n| {
-                        graph
-                            .sinks
-                            .iter()
-                            .find(|s| &s.name == n && !accessory_sink.is_some_and(|p| &p.name == n))
-                    })
+                    speaker_sink(
+                        graph,
+                        self.state.from.as_deref(),
+                        accessory_sink.map(|s| s.name.as_str()),
+                        true,
+                    )
                 })
-                .or_else(|| {
-                    graph
-                        .sinks
-                        .iter()
-                        .filter(|s| {
-                            !accessory_sink.is_some_and(|p| p.name == s.name)
-                                && follows_seat(&s.name, None)
-                        })
-                        .min_by_key(|s| s.name.starts_with("alsa_output"))
-                })
-                .map(|s| s.name.clone())
         } else {
             self.state.from.clone()
         };
@@ -869,7 +797,6 @@ impl Router {
         }
         Outcome { routed: false, failure }
     }
-
     pub fn take_work(&mut self, now: MonoMs, playing: bool) -> Vec<Work> {
         if let Some(h) = &mut self.handoff {
             let done = self.state.want
@@ -899,6 +826,46 @@ impl Router {
         work.sort_by_key(|item| u8::from(!matches!(item, Work::Quiet(_))));
         work
     }
+}
+
+fn speaker_sink(
+    graph: &Graph,
+    from: Option<&str>,
+    exclude: Option<&str>,
+    for_return: bool,
+) -> Option<String> {
+    let not_ex = |s: &&Sink| exclude != Some(s.name.as_str());
+    from.and_then(|f| graph.sinks.iter().find(|s| s.name == f && not_ex(s)))
+        .or_else(|| {
+            if for_return {
+                graph
+                    .sinks
+                    .iter()
+                    .filter(|s| not_ex(s) && follows_seat(&s.name, None))
+                    .min_by_key(|s| s.name.starts_with("alsa_output"))
+            } else {
+                graph
+                    .sinks
+                    .iter()
+                    .find(|s| s.name == "omarchy_speaker_tuning")
+                    .or_else(|| {
+                        graph
+                            .sinks
+                            .iter()
+                            .find(|s| s.address.is_none() && follows_seat(&s.name, None))
+                    })
+                    .or_else(|| {
+                        graph.sinks.iter().find(|s| {
+                            let n = s.name.to_ascii_lowercase();
+                            s.address.is_none()
+                                && not_ex(s)
+                                && !n.contains("hdmi")
+                                && !n.contains("displayport")
+                        })
+                    })
+            }
+        })
+        .map(|s| s.name.clone())
 }
 
 fn push_unique_snap(list: &mut Vec<StreamSnap>, item: StreamSnap) {
