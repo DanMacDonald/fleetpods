@@ -130,6 +130,13 @@ struct Ears {
     resume_at: u8,
 }
 
+impl Default for Ears {
+    fn default() -> Self {
+        Self { settled: None, pending: None, paused_by_us: false, paused: Vec::new(), resume_at: 2 }
+    }
+}
+
+#[derive(Default)]
 pub struct Audio {
     offers: Vec<Profile>,
     selected: Option<String>,
@@ -161,41 +168,14 @@ pub struct AudibleStream {
 
 impl Audio {
     pub fn new() -> Self {
-        Self {
-            offers: Vec::new(),
-            selected: None,
-            local_playing: false,
-            routed: false,
-            tokens: VecDeque::new(),
-            token_set: BTreeSet::new(),
-            ears: Ears {
-                settled: None,
-                pending: None,
-                paused_by_us: false,
-                paused: Vec::new(),
-                resume_at: 2,
-            },
-            conversation_suspended: None,
-            known_players: BTreeMap::new(),
-            audible_streams: BTreeMap::new(),
-            stream_observed: false,
-            socket_playing: false,
-            players_primed: false,
-            yielded: false,
-        }
+        Self::default()
     }
 
     pub fn reset_accessory(&mut self) {
         self.offers.clear();
         self.selected = None;
         self.routed = false;
-        self.ears = Ears {
-            settled: None,
-            pending: None,
-            paused_by_us: false,
-            paused: Vec::new(),
-            resume_at: 2,
-        };
+        self.ears = Ears::default();
         self.conversation_suspended = None;
         self.yielded = false;
     }
@@ -553,12 +533,6 @@ impl Audio {
     fn forget_ear_pause(&mut self) {
         self.ears.paused_by_us = false;
         self.ears.paused.clear();
-    }
-}
-
-impl Default for Audio {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

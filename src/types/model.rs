@@ -1,6 +1,7 @@
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(i32)]
 pub enum Model {
+    #[default]
     Unknown = 0,
     AirPods1 = 1,
     AirPods2 = 2,

@@ -57,6 +57,10 @@ impl<T> Evidence<T> {
             other => other,
         }
     }
+
+    pub fn expire_in_place(&mut self, now: MonoMs, ttl_ms: u64) {
+        *self = std::mem::take(self).expire(now, ttl_ms);
+    }
 }
 
 #[cfg(test)]

@@ -164,8 +164,9 @@ const EARS: &[u8] = &[0x04, 0x00, 0x04, 0x00, 0x06, 0x00];
 const OWNERSHIP: &[u8] = &[0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x06];
 const SOURCE: &[u8] = &[0x04, 0x00, 0x04, 0x00, 0x0e, 0x00];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum Phase {
+    #[default]
     Connecting,
     Handshake,
     Features,
@@ -195,7 +196,7 @@ struct Half {
     place: Option<Place>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Setup {
     phase: Phase,
     deadline: Option<MonoMs>,
@@ -210,17 +211,7 @@ pub struct Setup {
 
 impl Setup {
     pub fn new() -> Self {
-        Self {
-            phase: Phase::Connecting,
-            deadline: None,
-            primary: None,
-            secondary: None,
-            pending_ears: None,
-            saw_battery: false,
-            saw_ears: false,
-            saw_roster: false,
-            halves: [None, None],
-        }
+        Self::default()
     }
 
     pub fn stage(&self) -> super::link::Stage {
@@ -432,12 +423,6 @@ fn place_of(byte: u8) -> Option<Place> {
     }
 }
 
-impl Default for Setup {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Report {
     Battery(Vec<Cell>),
@@ -602,36 +587,22 @@ fn c_string(packet: &[u8], pos: &mut usize) -> Option<String> {
     Some(text)
 }
 
+fn parse_key_tlv(packet: &[u8], at: usize, tag: u8) -> Option<[u8; 16]> {
+    if packet.get(at) != Some(&tag) || u16::from_be_bytes([packet[at + 1], packet[at + 2]]) != 16 {
+        return None;
+    }
+    packet[at + 4..at + 20].try_into().ok()
+}
+
 fn parse_keys(packet: &[u8]) -> Option<Report> {
     const HEADER: &[u8] = &[0x04, 0x00, 0x04, 0x00, 0x31, 0x00, 0x02];
     if packet.len() < 47 || !packet.starts_with(HEADER) {
         return None;
     }
-    let mut index = HEADER.len();
-    if packet[index] != 0x01 {
-        return None;
-    }
-    index += 1;
-    let len = u16::from_be_bytes([packet[index], packet[index + 1]]);
-    if len != 16 {
-        return None;
-    }
-    index += 3;
-    let mut irk = [0u8; 16];
-    irk.copy_from_slice(&packet[index..index + 16]);
-    index += 16;
-    if packet[index] != 0x04 {
-        return None;
-    }
-    index += 1;
-    let len = u16::from_be_bytes([packet[index], packet[index + 1]]);
-    if len != 16 {
-        return None;
-    }
-    index += 3;
-    let mut encryption = [0u8; 16];
-    encryption.copy_from_slice(&packet[index..index + 16]);
-    Some(Report::Keys { irk, encryption })
+    Some(Report::Keys {
+        irk: parse_key_tlv(packet, 7, 0x01)?,
+        encryption: parse_key_tlv(packet, 27, 0x04)?,
+    })
 }
 
 fn parse_noise(packet: &[u8]) -> Option<NoiseMode> {

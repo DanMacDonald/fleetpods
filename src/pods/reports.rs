@@ -62,7 +62,7 @@ enum HeadWear {
     Control { primary: Option<bool>, secondary: Option<bool> },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Accessory {
     pub name: String,
     pub model: Model,
@@ -92,32 +92,7 @@ pub struct Accessory {
 
 impl Accessory {
     pub fn new() -> Self {
-        Self {
-            name: String::new(),
-            model: Model::Unknown,
-            sku: String::new(),
-            ownership: Evidence::Unknown,
-            source: Evidence::Unknown,
-            remote_address: Evidence::Unknown,
-            left: Evidence::Unknown,
-            right: Evidence::Unknown,
-            left_placement: Evidence::Unknown,
-            right_placement: Evidence::Unknown,
-            case_battery: Evidence::Unknown,
-            headset: Evidence::Unknown,
-            head_worn: Evidence::Unknown,
-            lid: Lid::default(),
-            noise: Evidence::Unknown,
-            adaptive: Evidence::Unknown,
-            conversation: Evidence::Unknown,
-            one_bud: Evidence::Unknown,
-            ear: Evidence::Unknown,
-            ear_reported: false,
-            advertised_at: None,
-            pairing_at: None,
-            ble_connection: None,
-            bluez_connected: false,
-        }
+        Self::default()
     }
 
     pub fn set_identity(&mut self, name: impl Into<String>, sku: &str) {
@@ -308,33 +283,33 @@ impl Accessory {
     }
 
     pub fn expire(&mut self, now: MonoMs, linked: bool) {
-        self.lid.latest = std::mem::take(&mut self.lid.latest).expire(now, REPORT_TTL_MS);
+        self.lid.latest.expire_in_place(now, REPORT_TTL_MS);
         if self.pairing_at.is_some_and(|at| now.saturating_since(at) >= PAIRING_TTL_MS) {
             self.pairing_at = None;
         }
         if !linked || !self.control_head_wear() {
-            self.head_worn = std::mem::take(&mut self.head_worn).expire(now, REPORT_TTL_MS);
+            self.head_worn.expire_in_place(now, REPORT_TTL_MS);
         }
         if linked {
             return;
         }
-        self.ownership = std::mem::take(&mut self.ownership).expire(now, REPORT_TTL_MS);
-        self.source = std::mem::take(&mut self.source).expire(now, REPORT_TTL_MS);
-        self.remote_address = std::mem::take(&mut self.remote_address).expire(now, REPORT_TTL_MS);
-        self.left = std::mem::take(&mut self.left).expire(now, REPORT_TTL_MS);
-        self.right = std::mem::take(&mut self.right).expire(now, REPORT_TTL_MS);
-        self.left_placement = std::mem::take(&mut self.left_placement).expire(now, REPORT_TTL_MS);
-        self.right_placement = std::mem::take(&mut self.right_placement).expire(now, REPORT_TTL_MS);
+        self.ownership.expire_in_place(now, REPORT_TTL_MS);
+        self.source.expire_in_place(now, REPORT_TTL_MS);
+        self.remote_address.expire_in_place(now, REPORT_TTL_MS);
+        self.left.expire_in_place(now, REPORT_TTL_MS);
+        self.right.expire_in_place(now, REPORT_TTL_MS);
+        self.left_placement.expire_in_place(now, REPORT_TTL_MS);
+        self.right_placement.expire_in_place(now, REPORT_TTL_MS);
         if self.wear_state() == (None, None) {
             self.ear_reported = false;
         }
-        self.case_battery = std::mem::take(&mut self.case_battery).expire(now, REPORT_TTL_MS);
-        self.headset = std::mem::take(&mut self.headset).expire(now, REPORT_TTL_MS);
-        self.noise = std::mem::take(&mut self.noise).expire(now, REPORT_TTL_MS);
-        self.adaptive = std::mem::take(&mut self.adaptive).expire(now, REPORT_TTL_MS);
-        self.conversation = std::mem::take(&mut self.conversation).expire(now, REPORT_TTL_MS);
-        self.one_bud = std::mem::take(&mut self.one_bud).expire(now, REPORT_TTL_MS);
-        self.ear = std::mem::take(&mut self.ear).expire(now, REPORT_TTL_MS);
+        self.case_battery.expire_in_place(now, REPORT_TTL_MS);
+        self.headset.expire_in_place(now, REPORT_TTL_MS);
+        self.noise.expire_in_place(now, REPORT_TTL_MS);
+        self.adaptive.expire_in_place(now, REPORT_TTL_MS);
+        self.conversation.expire_in_place(now, REPORT_TTL_MS);
+        self.one_bud.expire_in_place(now, REPORT_TTL_MS);
+        self.ear.expire_in_place(now, REPORT_TTL_MS);
     }
 }
 
@@ -343,12 +318,6 @@ fn any_worn(primary: Option<bool>, secondary: Option<bool>) -> Option<bool> {
         (Some(true), _) | (_, Some(true)) => Some(true),
         (Some(false), Some(false)) => Some(false),
         _ => None,
-    }
-}
-
-impl Default for Accessory {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
