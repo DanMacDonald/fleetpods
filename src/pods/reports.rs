@@ -83,6 +83,7 @@ pub struct Accessory {
     pub ear: Evidence<EarBehavior>,
     pub ear_reported: bool,
     pub advertised_at: Option<MonoMs>,
+    pub advertised_self_at: [Option<MonoMs>; 2],
     pub pairing_at: Option<MonoMs>,
     pub ble_connection: Option<u8>,
     pub bluez_connected: bool,

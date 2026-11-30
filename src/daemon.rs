@@ -161,7 +161,6 @@ pub(crate) struct SelectedAccessory {
     pub(crate) priority_until: Option<MonoMs>,
     pub(crate) transport_active: bool,
     pub(crate) pods_volume: Option<(u8, Option<UnixMs>)>,
-    pub(crate) advertised_self_at: [Option<MonoMs>; 2],
     pub(crate) pair_audio_owner: Option<Address>,
     pub(crate) peers_seated: Vec<Address>,
     pub(crate) held_peers: Vec<Address>,
@@ -1389,7 +1388,7 @@ impl Daemon {
         if Some(owner) != selected {
             let was_worn = self.tracked.get(&owner).is_some_and(|r| r.wearing() == Some(true));
             let report = self.tracked.entry(owner).or_default();
-            if apply_proximity_frame(report, &sight, keys.as_ref(), irk_match, true, None, now.mono)
+            if apply_proximity_frame(report, &sight, keys.as_ref(), irk_match, true, now.mono)
                 .is_some()
             {
                 if let Some(state) = sight.lid {
@@ -1411,7 +1410,6 @@ impl Daemon {
             keys.as_ref(),
             irk_match,
             apply_levels,
-            Some(&mut self.selected.advertised_self_at),
             now.mono,
         ) else {
             return;
@@ -1976,7 +1974,6 @@ fn apply_proximity_frame(
     keys: Option<&AccessoryKeys>,
     irk_match: bool,
     apply_levels: bool,
-    mut advertised_self_at: Option<&mut [Option<MonoMs>; 2]>,
     now: MonoMs,
 ) -> Option<(bool, bool)> {
     let recognized = sight.model != Model::Unknown;
@@ -1996,27 +1993,25 @@ fn apply_proximity_frame(
     let mut placements = [(None, None); 2];
     if buds {
         let sender_right = !sight.primary_left;
-        if let Some(self_at) = advertised_self_at.as_deref_mut() {
-            self_at[usize::from(sender_right)] = Some(now);
-        }
+        report.advertised_self_at[usize::from(sender_right)] = Some(now);
         for right in [false, true] {
             let slot = if right { &report.right_placement } else { &report.left_placement };
-            let prior =
-                if advertised_self_at.is_some() { slot.as_fresh() } else { slot.known() }.copied();
-            let spoke = advertised_self_at.as_deref().is_some_and(|s| {
-                s[usize::from(right)]
-                    .is_some_and(|at| now.saturating_since(at) < ADVERTISED_SELF_MS)
-            });
+            let prior = slot.as_fresh().copied();
+            let spoke = report.advertised_self_at[usize::from(right)]
+                .is_some_and(|at| now.saturating_since(at) < ADVERTISED_SELF_MS);
             let p = if let Some(p) = prior.filter(|_| right != sender_right && spoke) {
                 (p.in_ear, p.in_case)
-            } else if (right != sight.primary_left) && sight.this_in_case {
+            } else if right == sender_right && sight.this_in_case {
                 (Some(false), Some(true))
             } else if sight.both_in_case {
                 let worn = prior.is_some_and(|p| p.in_ear == Some(true));
                 (Some(worn), Some(!worn))
             } else {
                 let in_ear = if right { sight.right_in_ear } else { sight.left_in_ear };
-                (Some(in_ear), (in_ear || right != sight.primary_left).then_some(false))
+                (
+                    Some(in_ear),
+                    (in_ear || right == sender_right || sight.this_in_case).then_some(false),
+                )
             };
             placements[usize::from(right)] = p;
             report.note_placement(right, p.0, p.1, now);
@@ -2194,5 +2189,34 @@ mod tests {
         (daemon.offer, daemon.pake) = (Some(offer), Some(pake));
         daemon.step(Input::Tick, Clock::new(now.mono.0 + 600_000, now.unix.0 + 600_000));
         assert!(daemon.pake.is_none() && daemon.offer.is_none());
+    }
+
+    #[test]
+    fn secondary_accessory_removal_does_not_flicker_across_bud_advertisements() {
+        let mut daemon = make_daemon("xps", 1, None, Some(addr(9)));
+        let pro = addr(8);
+        daemon.tracked.insert(pro, Accessory::default());
+        let frame = |status: u8| {
+            let mut p = vec![0x07, 0x19, 0x01, 0x27, 0x20, status, 0x00, 0x0a, 0x00, 0x00, 0x00];
+            p.extend_from_slice(&[0u8; 16]);
+            p
+        };
+        let left_out = frame(0x20); // primary_left=true, this_in_case=false, both_in_case=false
+        let right_in = frame(0x40); // primary_left=false, this_in_case=true, both_in_case=false
+        for (dt, pkt) in [
+            (0, &left_out),
+            (200, &right_in),
+            (400, &left_out),
+            (600, &right_in),
+            (2_600, &right_in),
+        ] {
+            let at = Clock::new(1_000 + dt, 1_700_000_000_000 + dt);
+            daemon.step(Input::Proximity { address: pro, payload: pkt.clone() }, at);
+            let acc = &daemon.tracked[&pro];
+            assert_eq!(acc.left_placement.as_fresh().and_then(|p| p.in_case), Some(false));
+            if dt >= 200 {
+                assert_eq!(acc.right_placement.as_fresh().and_then(|p| p.in_case), Some(true));
+            }
+        }
     }
 }
