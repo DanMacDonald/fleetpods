@@ -1,9 +1,11 @@
+use fleetpods::step::Input;
+
 use crate::support::World;
 
 #[test]
 fn a11_both_laptops_fill_seats_without_cancelling() {
     let mut w = World::pair();
-    w.open_case();
+    w.set_case(true);
     w.settle();
     w.command("gram", "activity");
     w.command("xps", "activity");
@@ -21,7 +23,7 @@ fn a11_both_laptops_fill_seats_without_cancelling() {
 #[test]
 fn a12_a_transient_connect_retries_in_the_open() {
     let mut w = World::single();
-    w.open_case();
+    w.set_case(true);
     w.settle();
     w.command("gram", "activity");
     w.settle();
@@ -41,9 +43,9 @@ fn a12_a_transient_connect_retries_in_the_open() {
 #[test]
 fn an_idle_laptop_observes_an_open_case_without_joining_the_active_peer() {
     let mut w = World::joined_pair();
-    w.close_case();
+    w.set_case(false);
     w.settle();
-    w.open_case();
+    w.set_case(true);
     w.settle();
     w.command("xps", "activity");
     w.run_for(60_000);
@@ -98,7 +100,7 @@ fn a15_mouse_activity_does_not_take_the_iphone() {
 #[test]
 fn a16_local_play_takes_audio_on_both_panels() {
     let mut w = World::pair();
-    w.open_case();
+    w.set_case(true);
     w.remote_playing("iphone");
     w.settle();
     w.step_ms(2_000);
@@ -112,7 +114,7 @@ fn a16_local_play_takes_audio_on_both_panels() {
 #[test]
 fn a17_repeated_switches_do_not_loop() {
     let mut w = World::pair();
-    w.open_case();
+    w.set_case(true);
     w.settle();
     w.step_ms(2_000);
     for _ in 0..3 {
@@ -132,9 +134,9 @@ fn a17_repeated_switches_do_not_loop() {
 #[test]
 fn a18_profile_in_progress_is_not_a_control_failure() {
     let mut w = World::single();
-    w.open_case();
+    w.set_case(true);
     w.command("gram", "connect");
-    w.activate_audio("gram");
+    w.defer_input("gram", Input::ActivateAudio);
     w.settle();
     assert_eq!(w.stage("gram"), "ready");
     assert_eq!(w.status("gram")["control_connection"]["reason"], "");
@@ -143,7 +145,7 @@ fn a18_profile_in_progress_is_not_a_control_failure() {
 #[test]
 fn a19_apple_reconnect_drop_is_not_an_unexpected_failure() {
     let mut w = World::single();
-    w.open_case();
+    w.set_case(true);
     w.command("gram", "connect");
     w.settle();
     assert_eq!(w.command("gram", "reconnect-peer").trim(), "accepted");

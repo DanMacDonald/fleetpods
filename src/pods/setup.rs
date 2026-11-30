@@ -49,15 +49,13 @@ pub enum Observation {
 }
 
 pub fn classify_outgoing(bytes: &[u8]) -> Option<Outgoing> {
-    if bytes.starts_with(HANDSHAKE) {
-        Some(Outgoing::Handshake)
-    } else if bytes.starts_with(FEATURES) {
-        Some(Outgoing::Features)
-    } else if bytes.starts_with(NOTIFICATIONS) {
-        Some(Outgoing::Notifications)
-    } else {
-        None
-    }
+    [
+        (HANDSHAKE, Outgoing::Handshake),
+        (FEATURES, Outgoing::Features),
+        (NOTIFICATIONS, Outgoing::Notifications),
+    ]
+    .into_iter()
+    .find_map(|(prefix, kind)| bytes.starts_with(prefix).then_some(kind))
 }
 
 pub fn request_keys() -> &'static [u8] {
@@ -532,20 +530,21 @@ impl Setup {
                 return self.apply_ears(primary, secondary, events);
             }
         }
-        self.place(primary_bud, primary, events);
-        if let Some(bud) = self.secondary {
-            self.place(bud, secondary, events);
+        for (bud, byte) in [(Some(primary_bud), primary), (self.secondary, secondary)] {
+            if let Some(bud) = bud {
+                if let Some(Some(half)) =
+                    self.halves.iter_mut().find(|h| h.is_some_and(|h| h.bud == bud))
+                {
+                    half.place = place_of(byte);
+                    events.push(Observation::Bud {
+                        bud,
+                        level: half.level,
+                        charging: half.charging,
+                        place: half.place,
+                    });
+                }
+            }
         }
-    }
-
-    fn place(&mut self, bud: Bud, byte: u8, events: &mut Vec<Observation>) {
-        let place = place_of(byte);
-        let Some(Some(half)) = self.halves.iter_mut().find(|h| h.is_some_and(|h| h.bud == bud))
-        else {
-            return;
-        };
-        half.place = place;
-        events.push(Observation::Bud { bud, level: half.level, charging: half.charging, place });
     }
 }
 

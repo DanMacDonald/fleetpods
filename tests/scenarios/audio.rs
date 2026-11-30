@@ -1,4 +1,5 @@
 use fleetpods::audio::play::StreamSnap;
+use fleetpods::step::Input;
 
 use crate::support::{default_profiles, Slot, World};
 
@@ -9,8 +10,8 @@ fn a21_activation_reselects_the_highest_ranked_stereo_profile() {
         if restart {
             w.restart("gram");
         }
-        w.offer_profiles("gram", default_profiles());
-        w.activate_audio("gram");
+        w.defer_input("gram", Input::Profiles(default_profiles()));
+        w.defer_input("gram", Input::ActivateAudio);
         w.settle();
         assert_eq!(w.selected_profile("gram").as_deref(), Some("a2dp-sink-sbc_xq"));
     }
@@ -19,12 +20,18 @@ fn a21_activation_reselects_the_highest_ranked_stereo_profile() {
 #[test]
 fn a22_a_reused_stream_id_does_not_restore_the_wrong_stream() {
     let mut w = World::single();
-    w.open_case();
+    w.set_case(true);
     w.play("gram");
-    w.hold_streams("gram", vec![StreamSnap { id: 4, generation: 1, mute: false, volume: 1.4 }]);
+    w.defer_input(
+        "gram",
+        Input::Streams(vec![StreamSnap { id: 4, generation: 1, mute: false, volume: 1.4 }]),
+    );
     w.fail_connect("gram");
     w.settle();
-    w.hold_streams("gram", vec![StreamSnap { id: 4, generation: 2, mute: true, volume: 0.2 }]);
+    w.defer_input(
+        "gram",
+        Input::Streams(vec![StreamSnap { id: 4, generation: 2, mute: true, volume: 0.2 }]),
+    );
     w.settle();
     let r = w.restorations("gram");
     assert!(r.iter().any(|s| s.id == 4 && s.generation == 1 && s.volume == 1.4));
@@ -34,7 +41,7 @@ fn a22_a_reused_stream_id_does_not_restore_the_wrong_stream() {
 #[test]
 fn a23_ear_removal_and_conversation_awareness_restore_volume() {
     let mut w = World::single();
-    w.open_case();
+    w.set_case(true);
     w.play("gram");
     w.command("gram", "ca:on");
     w.settle();
@@ -56,8 +63,8 @@ fn a23_ear_removal_and_conversation_awareness_restore_volume() {
 #[test]
 fn a24_recording_uses_the_airpods_input_and_keeps_stereo() {
     let mut w = World::single();
-    w.open_case();
-    w.offer_profiles("gram", default_profiles());
+    w.set_case(true);
+    w.defer_input("gram", Input::Profiles(default_profiles()));
     w.play("gram");
     w.mic("gram", 1, false);
     w.tone("gram", 1_000);
@@ -70,22 +77,22 @@ fn a24_recording_uses_the_airpods_input_and_keeps_stereo() {
 #[test]
 fn a25_sustained_capture_counts_gaps_without_sleeping() {
     let mut w = World::pair();
-    w.open_case();
-    w.offer_profiles("gram", default_profiles());
+    w.set_case(true);
+    w.defer_input("gram", Input::Profiles(default_profiles()));
     w.play("gram");
     w.mic("gram", 1, false);
     w.tone("gram", 120_000);
     w.step_ms(120_000);
     assert!(w.mic_samples("gram") > 0);
     assert_eq!(w.selected_profile("gram").as_deref(), Some("a2dp-sink-sbc_xq"));
-    assert!(w.discovered("gram", "xps"));
+    assert!(w.has_device("gram", "xps", true));
 }
 
 #[test]
 fn a26_mute_stop_and_reconnect_follow_the_control_link() {
     let mut w = World::single();
-    w.open_case();
-    w.offer_profiles("gram", default_profiles());
+    w.set_case(true);
+    w.defer_input("gram", Input::Profiles(default_profiles()));
     w.play("gram");
     w.mic("gram", 1, false);
     w.tone("gram", 200);
@@ -106,7 +113,7 @@ fn a26_mute_stop_and_reconnect_follow_the_control_link() {
 #[test]
 fn a27_missing_battery_is_not_zero_and_a_stale_lid_is_not_live() {
     let mut w = World::single();
-    w.close_case();
+    w.set_case(false);
     w.settle();
     assert!(w.status("gram").get("left").is_none());
     w.battery("gram", Slot::Left, 0, false);
@@ -126,9 +133,9 @@ fn a27_missing_battery_is_not_zero_and_a_stale_lid_is_not_live() {
 #[test]
 fn a28_a_restart_discards_old_callbacks() {
     let mut w = World::single();
-    w.open_case();
+    w.set_case(true);
     w.command("gram", "connect");
-    w.suspend("gram");
+    w.defer_input("gram", Input::Suspend);
     w.settle();
     w.restart("gram");
     w.fail_connect("gram");

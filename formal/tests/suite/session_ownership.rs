@@ -49,9 +49,7 @@ enum Act {
     Tick(u64),
 }
 
-struct SessionOwnershipModel {
-    bug: Bug,
-}
+struct SessionOwnershipModel(Bug);
 
 fn peer_addr() -> fleetpods::types::Address {
     super::addr([0x22, 0x22, 0x22, 0x22, 0x22, 0x02])
@@ -124,7 +122,7 @@ impl Model for SessionOwnershipModel {
                     let start = *next.owner_grace_started_at.get_or_insert(next.now);
                     next.now.0 < start.saturating_add(REOPEN_HOLD_MS).0
                 };
-                let blocked = match self.bug {
+                let blocked = match self.0 {
                     Bug::DisplacementAllowsPassiveReopen => {
                         let _ = next.hold.passive_blocked(next.now);
                         false
@@ -142,7 +140,7 @@ impl Model for SessionOwnershipModel {
             }
             Act::TryInputClaim => {
                 let active = next.displaced_until.is_some_and(|u| next.now.0 < u.0);
-                let blocked = self.bug != Bug::InputClaimStealsFromPlayingAppleDevice
+                let blocked = self.0 != Bug::InputClaimStealsFromPlayingAppleDevice
                     && next.hold.outside_playing_blocks_input(next.now);
                 next.stole_outside_player |= !blocked && active;
             }
@@ -164,7 +162,7 @@ impl Model for SessionOwnershipModel {
                     flag: RosterFlag::Intent,
                     air_session,
                 };
-                let ingest = if self.bug == Bug::ReplayIntentDoubleStepBack {
+                let ingest = if self.0 == Bug::ReplayIntentDoubleStepBack {
                     Ingest::Stored
                 } else {
                     next.peers.ingest_air(report, Some(super::accessory()))
@@ -226,9 +224,7 @@ enum PodAct {
     ReportOwnership(bool),
 }
 
-struct PodOwnershipModel {
-    bug: Bug,
-}
+struct PodOwnershipModel(Bug);
 
 impl Model for PodOwnershipModel {
     type State = PodOwnershipState;
@@ -276,7 +272,7 @@ impl Model for PodOwnershipModel {
                     (Some((false, false, next.now)), false);
             }
             PodAct::ReportOwnership(local) => {
-                if self.bug == Bug::OwnerFlipResurrectsStalePlayback {
+                if self.0 == Bug::OwnerFlipResurrectsStalePlayback {
                     acc.ownership = Evidence::Fresh { value: local, at: MonoMs(next.now) };
                 } else {
                     acc.note_ownership(local, MonoMs(next.now));
@@ -284,13 +280,13 @@ impl Model for PodOwnershipModel {
                 next.ownership_local = Some((local, next.now));
                 if local {
                     next.expected_remote_playing = false;
-                    if self.bug != Bug::OwnerFlipResurrectsStalePlayback {
+                    if self.0 != Bug::OwnerFlipResurrectsStalePlayback {
                         next.source = None;
                     }
                 }
             }
         }
-        let resolved_playing = if self.bug == Bug::ConfirmingOwnershipWipesRemotePlayback {
+        let resolved_playing = if self.0 == Bug::ConfirmingOwnershipWipesRemotePlayback {
             matches!((acc.source.as_fresh(), acc.source.at(), acc.ownership.at()), (Some(s), Some(sa), Some(oa)) if !s.local && s.kind.is_playing() && sa > oa)
                 || matches!((acc.source.as_fresh(), acc.ownership.as_fresh()), (Some(s), None) if !s.local && s.kind.is_playing())
         } else {
@@ -332,34 +328,23 @@ impl Model for PodOwnershipModel {
     }
 }
 
-#[test]
-fn production_session_ownership_satisfies_all_invariants() {
-    super::verify("session_ownership", SessionOwnershipModel { bug: Bug::None });
-}
+suite_tests!(
+    "session_ownership",
+    SessionOwnershipModel,
+    [
+        (Bug::DisplacementAllowsPassiveReopen, "displacement always blocks passive reopen"),
+        (
+            Bug::InputClaimStealsFromPlayingAppleDevice,
+            "outside playing Apple device blocks automatic input claims during hold window",
+        ),
+        (Bug::OwnerFirstNoGrace, "owner-first hold blocks passive reopen for REOPEN_HOLD_MS"),
+        (Bug::ReplayIntentDoubleStepBack, "BLE roster watermark rejects replayed fleet intents",),
+    ]
+);
 
 #[test]
-fn production_pod_ownership_preserves_confirmed_playback_and_retires_on_flip() {
-    super::verify("pod_ownership", PodOwnershipModel { bug: Bug::None });
-}
-
-#[test]
-fn replays_historical_session_ownership_bugs_and_catches_each_one() {
-    super::replay(
-        "session_ownership",
-        [
-            (Bug::DisplacementAllowsPassiveReopen, "displacement always blocks passive reopen"),
-            (
-                Bug::InputClaimStealsFromPlayingAppleDevice,
-                "outside playing Apple device blocks automatic input claims during hold window",
-            ),
-            (Bug::OwnerFirstNoGrace, "owner-first hold blocks passive reopen for REOPEN_HOLD_MS"),
-            (
-                Bug::ReplayIntentDoubleStepBack,
-                "BLE roster watermark rejects replayed fleet intents",
-            ),
-        ]
-        .map(|(b, p)| (b, p, SessionOwnershipModel { bug: b })),
-    );
+fn pod_ownership_production_and_replays() {
+    super::verify("pod_ownership", PodOwnershipModel(Bug::None));
     super::replay(
         "pod_ownership",
         [
@@ -372,6 +357,6 @@ fn replays_historical_session_ownership_bugs_and_catches_each_one() {
                 "owner flip retires prior playback so returning without fresh 0x0E stays idle",
             ),
         ]
-        .map(|(b, p)| (b, p, PodOwnershipModel { bug: b })),
+        .map(|(b, p)| (b, p, PodOwnershipModel(b))),
     );
 }

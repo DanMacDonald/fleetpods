@@ -126,47 +126,42 @@ pub fn push(bytes: &[u8]) -> Incoming {
 }
 
 fn parse_text(text: &str) -> Command {
-    if let Some(at) = text.strip_prefix("desktop-activity:") {
-        return at
-            .parse()
-            .ok()
-            .map(|at| Command::ActivityAt(UnixMs(at)))
-            .unwrap_or(Command::Unknown);
-    }
-    if let Some(report) = text.strip_prefix("desktop-idle:") {
-        return report
-            .split_once(':')
-            .and_then(|(idle, at)| {
-                match idle {
-                    "1" => Some(true),
-                    "0" => Some(false),
-                    _ => None,
-                }
-                .zip(at.parse().ok())
-                .map(|(idle, at)| Command::DeskIdle { idle, at: UnixMs(at) })
-            })
-            .unwrap_or(Command::Unknown);
-    }
-    if let Some(json) = text.strip_prefix("fleet:") {
-        return Command::Fleet(parse_fleet(json));
-    }
-    if let Some(json) = text.strip_prefix("incoming:") {
-        return Command::Incoming(serde_json::from_str(json).map_err(|_| ()));
-    }
-    if let Some(json) = text.strip_prefix("playback:") {
-        return Command::Playback(parse_playback(json));
-    }
-    if let Some(level) = text.strip_prefix("adaptive:") {
-        let parsed = (!level.is_empty() && level.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| level.parse::<u8>().ok().filter(|n| *n <= 100))
-            .flatten();
-        return parsed.map_or(Command::Unknown, Command::Adaptive);
-    }
-    if let Some(payload) = text.strip_prefix("priority:") {
-        return Command::Priority(payload.trim().to_string());
-    }
-    if let Some(payload) = text.strip_prefix("select:") {
-        return Address::parse(payload.trim()).map_or(Command::Unknown, Command::Select);
+    if let Some((prefix, rest)) = text.split_once(':') {
+        match prefix {
+            "desktop-activity" => {
+                return rest
+                    .parse()
+                    .ok()
+                    .map_or(Command::Unknown, |at| Command::ActivityAt(UnixMs(at)));
+            }
+            "desktop-idle" => {
+                return rest
+                    .split_once(':')
+                    .and_then(|(idle, at)| {
+                        let idle = match idle {
+                            "1" => Some(true),
+                            "0" => Some(false),
+                            _ => None,
+                        }?;
+                        Some(Command::DeskIdle { idle, at: UnixMs(at.parse().ok()?) })
+                    })
+                    .unwrap_or(Command::Unknown);
+            }
+            "fleet" => return Command::Fleet(parse_fleet(rest)),
+            "incoming" => return Command::Incoming(serde_json::from_str(rest).map_err(|_| ())),
+            "playback" => return Command::Playback(parse_playback(rest)),
+            "adaptive" => {
+                return (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| rest.parse::<u8>().ok().filter(|n| *n <= 100))
+                    .flatten()
+                    .map_or(Command::Unknown, Command::Adaptive);
+            }
+            "priority" => return Command::Priority(rest.trim().to_string()),
+            "select" => {
+                return Address::parse(rest.trim()).map_or(Command::Unknown, Command::Select)
+            }
+            _ => {}
+        }
     }
     SIMPLE.iter().find(|(wire, _, _)| *wire == text).map_or(Command::Unknown, |(_, _, make)| make())
 }

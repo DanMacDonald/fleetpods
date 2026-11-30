@@ -1,12 +1,27 @@
 use std::fmt::Debug;
 use std::hash::Hash;
 
+use fleetpods::audio::route::{Card, Graph, LiveStream, Sink};
 use fleetpods::types::Address;
 use stateright::{Checker, Model};
 
 macro_rules! prop {
     ($name:expr, |$s:ident| $body:expr $(,)?) => {
         stateright::Property::<Self>::always($name, |_, $s| $body)
+    };
+}
+
+macro_rules! suite_tests {
+    ($name:expr, $model:ident, [$(($bug:expr, $prop:expr $(,)?)),* $(,)?]) => {
+        #[test]
+        fn production() {
+            super::verify($name, $model(Bug::None));
+        }
+
+        #[test]
+        fn replays() {
+            super::replay($name, [$(($bug, $prop, $model($bug))),*]);
+        }
     };
 }
 
@@ -23,6 +38,43 @@ pub fn addr(bytes: [u8; 6]) -> Address {
 
 pub fn accessory() -> Address {
     addr([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01])
+}
+
+pub fn pods_graph(
+    pods_sink: &str,
+    speakers: &str,
+    profile: &str,
+    default_on_pods: bool,
+    has_pods: bool,
+    include_speakers: bool,
+    stream: Option<LiveStream>,
+) -> Graph {
+    let acc = accessory();
+    let mut sinks = Vec::new();
+    if include_speakers {
+        sinks.push(Sink { name: speakers.into(), address: None, profile: None });
+    }
+    if has_pods {
+        sinks.push(Sink {
+            name: pods_sink.into(),
+            address: Some(acc),
+            profile: Some(profile.into()),
+        });
+    }
+    Graph {
+        default_sink: if default_on_pods { pods_sink } else { speakers }.into(),
+        sinks,
+        streams: stream.into_iter().collect(),
+        cards: has_pods
+            .then(|| Card {
+                name: "bluez_card.AA_BB_CC_DD_EE_01".into(),
+                address: Some(acc),
+                profiles: vec![profile.into()],
+                active: Some(profile.into()),
+            })
+            .into_iter()
+            .collect(),
+    }
 }
 
 fn threads() -> usize {

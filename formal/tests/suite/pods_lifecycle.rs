@@ -1,4 +1,3 @@
-use fleetpods::audio::route::{Card, Graph, Sink};
 use fleetpods::pods::lifecycle::{
     Action, Facts, Handsfree, Intent, Lifecycle, Profiles, RequestId, State, RETRY_MS,
     RETRY_WINDOW_MS,
@@ -52,34 +51,7 @@ enum Act {
     Tick(u64),
 }
 
-struct PodsLifecycleModel {
-    bug: Bug,
-}
-
-fn build_graph(has_sink: bool) -> Graph {
-    let acc = super::accessory();
-    Graph {
-        default_sink: if has_sink { "pods" } else { "speakers" }.into(),
-        sinks: has_sink
-            .then(|| Sink {
-                name: "pods".into(),
-                address: Some(acc),
-                profile: Some("a2dp-sink".into()),
-            })
-            .into_iter()
-            .collect(),
-        streams: Vec::new(),
-        cards: has_sink
-            .then(|| Card {
-                name: "bluez_card.pods".into(),
-                address: Some(acc),
-                profiles: vec!["a2dp-sink".into()],
-                active: Some("a2dp-sink".into()),
-            })
-            .into_iter()
-            .collect(),
-    }
-}
+struct PodsLifecycleModel(Bug);
 
 impl Model for PodsLifecycleModel {
     type State = LifecycleState;
@@ -143,13 +115,21 @@ impl Model for PodsLifecycleModel {
                         busy,
                     });
                 }
-                let graph = build_graph(next.has_sink);
+                let graph = super::pods_graph(
+                    "pods",
+                    "speakers",
+                    "a2dp-sink",
+                    next.has_sink,
+                    next.has_sink,
+                    false,
+                    None,
+                );
                 let facts = Facts {
                     accessory: Some(acc),
                     generation: Generation(1),
                     control: if next.control_ready { Stage::Ready } else { Stage::Connecting },
                     bluetooth: Some(
-                        (self.bug == Bug::PreBluetoothAudio
+                        (self.0 == Bug::PreBluetoothAudio
                             && !next.bluetooth_up
                             && !next.control_ready)
                             || next.bluetooth_up,
@@ -169,7 +149,7 @@ impl Model for PodsLifecycleModel {
                         Action::ConnectAudio(id) => {
                             next.pre_bt_audio_violation |=
                                 !next.bluetooth_up && !next.control_ready;
-                            if self.bug == Bug::DualConnectedBusyDeadlock
+                            if self.0 == Bug::DualConnectedBusyDeadlock
                                 && next.has_sink
                                 && !next.transport_active
                                 && next.lifecycle.progress().audio.budget().0 > 0
@@ -194,7 +174,7 @@ impl Model for PodsLifecycleModel {
                         Action::OpenLink(_) | Action::SelectCodec { .. } => {}
                     }
                 }
-                next.hfp_early_violation |= self.bug == Bug::HandsfreeBeforeDiscovery
+                next.hfp_early_violation |= self.0 == Bug::HandsfreeBeforeDiscovery
                     && next.bluetooth_up
                     && !next.services_resolved
                     && matches!(next.lifecycle.progress().handsfree, Handsfree::Waiting { .. });
@@ -255,26 +235,18 @@ impl Model for PodsLifecycleModel {
     }
 }
 
-#[test]
-fn production_pods_lifecycle_satisfies_all_invariants() {
-    super::verify("pods_lifecycle", PodsLifecycleModel { bug: Bug::None });
-}
-
-#[test]
-fn replays_historical_pods_lifecycle_bugs_and_catches_each_one() {
-    super::replay(
-        "pods_lifecycle",
-        [
-            (Bug::PreBluetoothAudio, "never asks for A2DP before Bluetooth ACL or control ready"),
-            (
-                Bug::DualConnectedBusyDeadlock,
-                "dual-connected sink with Busy reply never wedges in Backoff",
-            ),
-            (
-                Bug::HandsfreeBeforeDiscovery,
-                "HFP waits for service discovery, A2DP success, and idle worker",
-            ),
-        ]
-        .map(|(b, p)| (b, p, PodsLifecycleModel { bug: b })),
-    );
-}
+suite_tests!(
+    "pods_lifecycle",
+    PodsLifecycleModel,
+    [
+        (Bug::PreBluetoothAudio, "never asks for A2DP before Bluetooth ACL or control ready"),
+        (
+            Bug::DualConnectedBusyDeadlock,
+            "dual-connected sink with Busy reply never wedges in Backoff",
+        ),
+        (
+            Bug::HandsfreeBeforeDiscovery,
+            "HFP waits for service discovery, A2DP success, and idle worker",
+        ),
+    ]
+);

@@ -134,14 +134,11 @@ impl InterruptReason {
             Self::Switch => "switch",
         }
     }
-    pub const fn is_resumable(self) -> bool {
-        !matches!(self, Self::Disconnect | Self::LinkLost | Self::Switch)
-    }
     pub const fn is_service_outage(self) -> bool {
         matches!(self, Self::Suspend | Self::Bluez | Self::Adapter)
     }
     pub const fn resets_fleet_routing(self) -> bool {
-        matches!(self, Self::Suspend | Self::Bluez | Self::Adapter | Self::Disconnect)
+        self.is_service_outage() || matches!(self, Self::Disconnect)
     }
 }
 
@@ -187,10 +184,6 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn apple_reconnect(&self) -> bool {
         !matches!(self.reconnect, Reconnect::Idle | Reconnect::Complete)
     }
@@ -319,18 +312,21 @@ impl Connection {
         self.live = Live::Setup { failure: None };
     }
 
+    fn reset_live(&mut self, live: Live, resumable: bool) {
+        self.generation = Generation(self.generation.0 + 1);
+        (self.socket, self.reconnect, self.resumable, self.resume_at, self.live) =
+            (Some(false), Reconnect::Idle, resumable, None, live);
+        self.task.0.reset();
+    }
+
     pub fn wait_for_request(&mut self) -> bool {
         if matches!(self.live, Live::Waiting | Live::Ready) {
             return false;
         }
         let s = self.stage();
         let cancel = s.is_opening() || s == Stage::Retrying;
-        self.generation = Generation(self.generation.0 + 1);
-        self.socket = Some(false);
-        self.reconnect = Reconnect::Idle;
-        (self.resumable, self.resume_at, self.reopen_at) = (false, None, None);
-        self.task.0.reset();
-        self.live = Live::Waiting;
+        self.reopen_at = None;
+        self.reset_live(Live::Waiting, false);
         cancel
     }
 
@@ -486,17 +482,11 @@ impl Connection {
         }
         let s = self.stage();
         let active = s.is_opening() || matches!(s, Stage::Ready | Stage::Retrying);
-        self.resume_at = None;
         if !active && reason != InterruptReason::Disconnect {
-            self.resumable = false;
+            (self.resumable, self.resume_at) = (false, None);
             return;
         }
-        self.generation = Generation(self.generation.0 + 1);
-        self.socket = Some(false);
-        self.reconnect = Reconnect::Idle;
-        self.resumable = active && reason.is_resumable();
-        self.task.0.reset();
-        self.live = Live::Interrupted { reason };
+        self.reset_live(Live::Interrupted { reason }, active && reason.is_service_outage());
     }
 
     pub fn begin_apple_reconnect(&mut self, now: MonoMs) -> Result<(), &'static str> {

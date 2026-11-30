@@ -120,9 +120,12 @@ pub(super) fn clear_fleet() -> Result<KeyringCleared, String> {
     Ok(KeyringCleared(()))
 }
 
+fn secrets_proxy(bus: &Connection) -> dbus::blocking::Proxy<'_, &Connection> {
+    bus.with_proxy(SERVICE, "/org/freedesktop/secrets", TIMEOUT)
+}
+
 fn open_session(bus: &Connection) -> Result<Path<'static>, String> {
-    let proxy = bus.with_proxy(SERVICE, "/org/freedesktop/secrets", TIMEOUT);
-    let (_output, session): (Variant<Box<dyn RefArg>>, Path<'static>) = proxy
+    let (_output, session): (Variant<Box<dyn RefArg>>, Path<'static>) = secrets_proxy(bus)
         .method_call(
             "org.freedesktop.Secret.Service",
             "OpenSession",
@@ -168,7 +171,7 @@ fn search(
     bus: &Connection,
     name: &str,
 ) -> Result<(Vec<Path<'static>>, Vec<Path<'static>>), String> {
-    bus.with_proxy(SERVICE, "/org/freedesktop/secrets", TIMEOUT)
+    secrets_proxy(bus)
         .method_call("org.freedesktop.Secret.Service", "SearchItems", (attributes(name),))
         .map_err(|e| e.to_string())
 }

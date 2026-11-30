@@ -34,16 +34,14 @@ enum Act {
     Tick(u64),
 }
 
-struct SuspendWakeModel {
-    bug: Bug,
-}
+struct SuspendWakeModel(Bug);
 
 impl Model for SuspendWakeModel {
     type State = WakeState;
     type Action = Act;
 
     fn init_states(&self) -> Vec<Self::State> {
-        let mut conn = Connection::new();
+        let mut conn = Connection::default();
         let Claim::Started(gen) = conn.claim(MonoMs(0)) else { unreachable!() };
         conn.bluez = Some(true);
         conn.note_socket(true, gen);
@@ -79,12 +77,12 @@ impl Model for SuspendWakeModel {
 
     fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
         let mut next = state.clone();
-        let grace = if self.bug == Bug::SkipWakeGrace { 0 } else { RESUME_GRACE_MS };
+        let grace = if self.0 == Bug::SkipWakeGrace { 0 } else { RESUME_GRACE_MS };
         match action {
             Act::Suspend => {
                 next.sleeping = true;
                 next.conn.bluez = Some(false);
-                if self.bug == Bug::SocketCloseBeforeSuspend {
+                if self.0 == Bug::SocketCloseBeforeSuspend {
                     if let Some(gen) = next.pending_close_gen.take() {
                         next.conn.note_socket(false, gen);
                     }
@@ -114,7 +112,7 @@ impl Model for SuspendWakeModel {
             }
             Act::DeliverDelayedSocketClose => {
                 let old_gen = next.pending_close_gen.take()?;
-                if self.bug == Bug::UnfencedSocketClose {
+                if self.0 == Bug::UnfencedSocketClose {
                     next.conn.note_socket(false, next.conn.generation);
                     if next.conn.stage() == Stage::Interrupted {
                         next.conn.interrupt(InterruptReason::LinkLost);
@@ -164,26 +162,18 @@ impl Model for SuspendWakeModel {
     }
 }
 
-#[test]
-fn production_suspend_wake_recovers_and_honors_disconnect_and_grace() {
-    super::verify("suspend_wake", SuspendWakeModel { bug: Bug::None });
-}
-
-#[test]
-fn replays_historical_suspend_wake_bugs_and_catches_each_one() {
-    super::replay(
-        "suspend_wake",
-        [
-            (
-                Bug::UnfencedSocketClose,
-                "resumed link with ACL past wake grace opens unless disconnected",
-            ),
-            (
-                Bug::SocketCloseBeforeSuspend,
-                "resumed link with ACL past wake grace opens unless disconnected",
-            ),
-            (Bug::SkipWakeGrace, "wake reconnect respects RESUME_GRACE_MS"),
-        ]
-        .map(|(b, p)| (b, p, SuspendWakeModel { bug: b })),
-    );
-}
+suite_tests!(
+    "suspend_wake",
+    SuspendWakeModel,
+    [
+        (
+            Bug::UnfencedSocketClose,
+            "resumed link with ACL past wake grace opens unless disconnected",
+        ),
+        (
+            Bug::SocketCloseBeforeSuspend,
+            "resumed link with ACL past wake grace opens unless disconnected",
+        ),
+        (Bug::SkipWakeGrace, "wake reconnect respects RESUME_GRACE_MS"),
+    ]
+);

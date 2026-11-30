@@ -180,16 +180,14 @@ impl MeterState {
             (Some(s), Some(last)) if now.saturating_since(last) <= AUDIO_GAP_MS => s,
             _ => now,
         };
-        self.burst_since = Some(start);
-        self.last_sound = Some(now);
+        (self.burst_since, self.last_sound) = (Some(start), Some(now));
         if !self.audible {
             let rechecking = self.recheck_until.is_some_and(|u| now <= u);
             let needed = if rechecking { AUDIO_RECHECK_MS } else { AUDIO_SUSTAIN_MS };
             if now.saturating_since(start) >= needed {
                 self.audible = true;
                 self.initial = rechecking || self.startup_until.is_some_and(|u| now <= u);
-                self.startup_until = None;
-                self.recheck_until = None;
+                (self.startup_until, self.recheck_until) = (None, None);
             }
         }
     }
@@ -206,8 +204,7 @@ impl MeterState {
                 self.clear_burst();
             }
         } else if self.last_sound.is_some_and(|last| now.saturating_since(last) > AUDIO_GAP_MS) {
-            self.burst_since = None;
-            self.last_sound = None;
+            (self.burst_since, self.last_sound) = (None, None);
         }
     }
 }
@@ -957,11 +954,7 @@ impl Default for PwCli {
 
 impl Drop for PwCli {
     fn drop(&mut self) {
-        if let Some((mut child, stdin)) = self.0.take() {
-            drop(stdin);
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.close();
     }
 }
 
@@ -977,12 +970,16 @@ impl PwCli {
         Some((child, stdin))
     }
 
-    fn reset(&mut self) {
+    fn close(&mut self) {
         if let Some((mut child, stdin)) = self.0.take() {
             drop(stdin);
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    fn reset(&mut self) {
+        self.close();
         self.0 = Self::spawn();
     }
 

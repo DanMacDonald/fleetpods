@@ -127,23 +127,10 @@ impl ControlLink {
                 std::mem::size_of::<BtSecurity>() as libc::socklen_t,
             )
         })?;
-        let any = l2_addr(0, [0; 6]);
-        check(unsafe {
-            libc::bind(
-                r,
-                std::ptr::from_ref(&any).cast(),
-                std::mem::size_of::<SockAddrL2>() as libc::socklen_t,
-            )
-        })?;
-        let peer = l2_addr(CONTROL_PSM, bdaddr(address));
-        let conn = check(unsafe {
-            libc::connect(
-                r,
-                std::ptr::from_ref(&peer).cast(),
-                std::mem::size_of::<SockAddrL2>() as libc::socklen_t,
-            )
-        });
-        match conn {
+        let (any, peer) = (l2_addr(0, [0; 6]), l2_addr(CONTROL_PSM, bdaddr(address)));
+        let l2_len = std::mem::size_of::<SockAddrL2>() as libc::socklen_t;
+        check(unsafe { libc::bind(r, std::ptr::from_ref(&any).cast(), l2_len) })?;
+        match check(unsafe { libc::connect(r, std::ptr::from_ref(&peer).cast(), l2_len) }) {
             Ok(()) => {
                 self.state = LinkState::Open { fd };
                 Ok(Attach::Up)

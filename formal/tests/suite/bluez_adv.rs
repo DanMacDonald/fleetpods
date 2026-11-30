@@ -45,9 +45,7 @@ enum Act {
     Tick(u64),
 }
 
-struct BluezAdvModel {
-    bug: Bug,
-}
+struct BluezAdvModel(Bug);
 
 impl Model for BluezAdvModel {
     type State = AdvState;
@@ -100,7 +98,7 @@ impl Model for BluezAdvModel {
             Act::Request(p) => {
                 next.req_ops += 1;
                 next.adv.request_advertisement(vec![p]);
-                let can_update = if self.bug == Bug::MutateInFlight {
+                let can_update = if self.0 == Bug::MutateInFlight {
                     next.adv.registered || next.in_flight.is_some()
                 } else {
                     next.adv.registered && next.in_flight.is_none()
@@ -116,7 +114,7 @@ impl Model for BluezAdvModel {
             Act::Release => {
                 next.req_ops += 1;
                 next.adv.release_advertisement();
-                next.withdrew_before_settle |= self.bug == Bug::SkipUpdateSettle
+                next.withdrew_before_settle |= self.0 == Bug::SkipUpdateSettle
                     && next.in_flight.is_none()
                     && next.adv.registered
                     && next
@@ -156,7 +154,7 @@ impl Model for BluezAdvModel {
                 let Some(InFlight::Register(id)) = next.in_flight.take() else { return None };
                 next.bluez_has_slot |= kept;
                 next.adv.advertisement_reply(id, false, at);
-                if self.bug != Bug::SkipTimeoutCleanup {
+                if self.0 != Bug::SkipTimeoutCleanup {
                     next.adv.retire_advertisement();
                 }
             }
@@ -198,20 +196,12 @@ impl Model for BluezAdvModel {
     }
 }
 
-#[test]
-fn production_bluez_advertisement_satisfies_all_invariants() {
-    super::verify("bluez_adv", BluezAdvModel { bug: Bug::None });
-}
-
-#[test]
-fn replays_historical_bluez_adv_bugs_and_catches_each_one() {
-    super::replay(
-        "bluez_adv",
-        [
-            (Bug::MutateInFlight, "never mutate or overlap in-flight adv call"),
-            (Bug::SkipUpdateSettle, "never withdraw inside 1s update settle window"),
-            (Bug::SkipTimeoutCleanup, "never re-register over an uncleared BlueZ slot"),
-        ]
-        .map(|(b, p)| (b, p, BluezAdvModel { bug: b })),
-    );
-}
+suite_tests!(
+    "bluez_adv",
+    BluezAdvModel,
+    [
+        (Bug::MutateInFlight, "never mutate or overlap in-flight adv call"),
+        (Bug::SkipUpdateSettle, "never withdraw inside 1s update settle window"),
+        (Bug::SkipTimeoutCleanup, "never re-register over an uncleared BlueZ slot"),
+    ]
+);

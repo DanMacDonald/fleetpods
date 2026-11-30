@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 
-use fleetpods::audio::route::{
-    playback_started, Card, Graph, LiveStream, Router, Sink, StreamTarget, Work,
-};
+use fleetpods::audio::route::{playback_started, Graph, LiveStream, Router, StreamTarget, Work};
 use fleetpods::linux::pipewire::TemporaryMutes;
 use fleetpods::types::MonoMs;
 use stateright::{Model, Property};
@@ -76,55 +74,31 @@ enum Act {
     Tick(u64),
 }
 
-struct AudioRecoveryModel {
-    bug: Bug,
-}
+struct AudioRecoveryModel(Bug);
+
+const SPEAKERS: &str = "alsa_output.speakers";
+const PODS: &str = "bluez_output.AA_BB_CC_DD_EE_01.1";
 
 fn build_graph(s: &AudioState) -> Graph {
-    let acc = super::accessory();
     let (id, generation) = s.gen.pair();
     let sink = match s.loc {
-        Loc::Speakers => Some("alsa_output.speakers"),
-        Loc::Pods => Some("bluez_output.AA_BB_CC_DD_EE_01.1"),
+        Loc::Speakers => Some(SPEAKERS),
+        Loc::Pods => Some(PODS),
         Loc::Gone => None,
     };
-    Graph {
-        default_sink: if s.default_on_pods {
-            "bluez_output.AA_BB_CC_DD_EE_01.1"
-        } else {
-            "alsa_output.speakers"
-        }
-        .into(),
-        sinks: vec![
-            Sink { name: "alsa_output.speakers".into(), address: None, profile: None },
-            Sink {
-                name: "bluez_output.AA_BB_CC_DD_EE_01.1".into(),
-                address: Some(acc),
-                profile: Some("a2dp-sink-sbc_xq".into()),
-            },
-        ],
-        streams: sink
-            .map(|sink| LiveStream {
-                id,
-                generation,
-                sink: sink.into(),
-                role: "Music".into(),
-                node: "firefox".into(),
-                mute: false,
-                temporarily_muted: s.soft_muted,
-                volume: 1.0,
-                corked: false,
-                pinned: false,
-            })
-            .into_iter()
-            .collect(),
-        cards: vec![Card {
-            name: "bluez_card.AA_BB_CC_DD_EE_01".into(),
-            address: Some(acc),
-            profiles: vec!["a2dp-sink-sbc_xq".into()],
-            active: Some("a2dp-sink-sbc_xq".into()),
-        }],
-    }
+    let stream = sink.map(|sink| LiveStream {
+        id,
+        generation,
+        sink: sink.into(),
+        role: "Music".into(),
+        node: "firefox".into(),
+        mute: false,
+        temporarily_muted: s.soft_muted,
+        volume: 1.0,
+        corked: false,
+        pinned: false,
+    });
+    super::pods_graph(PODS, SPEAKERS, "a2dp-sink-sbc_xq", s.default_on_pods, true, true, stream)
 }
 
 fn live_mutes(s: &AudioState) -> HashMap<u32, (u64, Option<u32>)> {
@@ -177,7 +151,7 @@ impl AudioRecoveryModel {
                             Loc::Speakers
                         };
                     }
-                    if self.bug == Bug::PrematureResumeDuringRecovery
+                    if self.0 == Bug::PrematureResumeDuringRecovery
                         && next.paused_for_recovery
                         && mv.sink.contains("bluez_output")
                         && next.router.recovering()
@@ -287,8 +261,8 @@ impl Model for AudioRecoveryModel {
                 next.router.handoff(Some(super::accessory()), Some(&graph), next.now);
                 next.paused_for_recovery = false;
                 let mut work = next.router.take_work(next.now, true);
-                if self.bug == Bug::PauseBeforeQuietOnHandoff && !work.is_empty() {
-                    work.insert(0, Work::SetDefault("alsa_output.speakers".into()));
+                if self.0 == Bug::PauseBeforeQuietOnHandoff && !work.is_empty() {
+                    work.insert(0, Work::SetDefault(SPEAKERS.into()));
                 }
                 self.apply_work(&mut next, work);
             }
@@ -300,7 +274,7 @@ impl Model for AudioRecoveryModel {
             Act::CleanUpMutes => {
                 let live = live_mutes(&next);
                 let idx = usize::from(next.gen == Gen::Gen2RecycledObj);
-                if self.bug == Bug::UnmuteRecycledObjectId && idx == 1 && !next.muted_by_us[1] {
+                if self.0 == Bug::UnmuteRecycledObjectId && idx == 1 && !next.muted_by_us[1] {
                     next.unmuted_wrong_gen = true;
                 } else {
                     next.mutes.clean_up(&live, next.now, |obj_id, mute| {
@@ -319,7 +293,7 @@ impl Model for AudioRecoveryModel {
                 let prev = build_graph(&next);
                 next.soft_muted = false;
                 let curr = build_graph(&next);
-                next.false_play_started |= if self.bug == Bug::SoftMuteReleaseTriggersPlayback {
+                next.false_play_started |= if self.0 == Bug::SoftMuteReleaseTriggersPlayback {
                     curr.streams.iter().any(|s| {
                         !s.mute
                             && !s.temporarily_muted
@@ -370,30 +344,19 @@ impl Model for AudioRecoveryModel {
     }
 }
 
-#[test]
-fn production_audio_recovery_satisfies_all_invariants() {
-    super::verify("audio_recovery", AudioRecoveryModel { bug: Bug::None });
-}
-
-#[test]
-fn replays_historical_audio_recovery_bugs_and_catches_each_one() {
-    super::replay(
-        "audio_recovery",
-        [
-            (
-                Bug::PrematureResumeDuringRecovery,
-                "players are never resumed while Router::recovering() is true",
-            ),
-            (
-                Bug::UnmuteRecycledObjectId,
-                "TemporaryMutes never unmutes a recycled PipeWire object_id",
-            ),
-            (Bug::PauseBeforeQuietOnHandoff, "Work::Quiet always precedes non-quiet work"),
-            (
-                Bug::SoftMuteReleaseTriggersPlayback,
-                "releasing FleetPods softMute never triggers playback_started",
-            ),
-        ]
-        .map(|(b, p)| (b, p, AudioRecoveryModel { bug: b })),
-    );
-}
+suite_tests!(
+    "audio_recovery",
+    AudioRecoveryModel,
+    [
+        (
+            Bug::PrematureResumeDuringRecovery,
+            "players are never resumed while Router::recovering() is true",
+        ),
+        (Bug::UnmuteRecycledObjectId, "TemporaryMutes never unmutes a recycled PipeWire object_id",),
+        (Bug::PauseBeforeQuietOnHandoff, "Work::Quiet always precedes non-quiet work"),
+        (
+            Bug::SoftMuteReleaseTriggersPlayback,
+            "releasing FleetPods softMute never triggers playback_started",
+        ),
+    ]
+);

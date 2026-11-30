@@ -35,9 +35,7 @@ enum Act {
     Tick(u64),
 }
 
-struct FleetHandoffModel {
-    bug: Bug,
-}
+struct FleetHandoffModel(Bug);
 
 impl Model for FleetHandoffModel {
     type State = HandoffState;
@@ -89,7 +87,7 @@ impl Model for FleetHandoffModel {
             Act::DeliverStaleAdmissionFailure => {
                 let stale = next.stale_tx.take()?;
                 let (cur, before) = (next.routing.tx, next.routing.phase);
-                if self.bug == Bug::StaleAdmissionRewindsConnecting {
+                if self.0 == Bug::StaleAdmissionRewindsConnecting {
                     next.routing.restart();
                 } else {
                     let _ = next.routing.fail(stale, "busy", UnixMs(next.now.0));
@@ -117,7 +115,7 @@ impl Model for FleetHandoffModel {
                 assert!(helper.accept_request(local, 1));
                 let seated = if stale_cache { vec![peer, local] } else { vec![peer] };
                 let retain = seated.into_iter().find(|&p| {
-                    p != peer && (self.bug == Bug::SelfRetainOnStaleSeatedCache || p != local)
+                    p != peer && (self.0 == Bug::SelfRetainOnStaleSeatedCache || p != local)
                 });
                 assert!(helper.grant(1, retain));
                 next.retained_self |= helper.retain == Some(local);
@@ -136,7 +134,7 @@ impl Model for FleetHandoffModel {
         {
             next.open_count = next.open_count.saturating_add(1);
         }
-        if self.bug != Bug::InfiniteRedialOnFailedLink
+        if self.0 != Bug::InfiniteRedialOnFailedLink
             && next.conn.stage() == Stage::Failed
             && matches!(next.routing.phase, Phase::Connecting | Phase::WaitingCompletion)
         {
@@ -162,26 +160,18 @@ impl Model for FleetHandoffModel {
     }
 }
 
-#[test]
-fn production_fleet_handoff_satisfies_all_invariants() {
-    super::verify("fleet_handoff", FleetHandoffModel { bug: Bug::None });
-}
-
-#[test]
-fn replays_historical_fleet_handoff_bugs_and_catches_each_one() {
-    super::replay(
-        "fleet_handoff",
-        [
-            (
-                Bug::InfiniteRedialOnFailedLink,
-                "unreachable pods bound link opens to retry budget (<= 5)",
-            ),
-            (
-                Bug::StaleAdmissionRewindsConnecting,
-                "stale admission failure never rewinds Connecting phase",
-            ),
-            (Bug::SelfRetainOnStaleSeatedCache, "helper never retains the requester itself"),
-        ]
-        .map(|(b, p)| (b, p, FleetHandoffModel { bug: b })),
-    );
-}
+suite_tests!(
+    "fleet_handoff",
+    FleetHandoffModel,
+    [
+        (
+            Bug::InfiniteRedialOnFailedLink,
+            "unreachable pods bound link opens to retry budget (<= 5)",
+        ),
+        (
+            Bug::StaleAdmissionRewindsConnecting,
+            "stale admission failure never rewinds Connecting phase",
+        ),
+        (Bug::SelfRetainOnStaleSeatedCache, "helper never retains the requester itself"),
+    ]
+);

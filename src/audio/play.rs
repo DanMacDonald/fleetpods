@@ -54,10 +54,8 @@ pub struct StreamSnap {
 
 impl PartialEq for StreamSnap {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-            && self.generation == other.generation
-            && self.mute == other.mute
-            && self.volume.to_bits() == other.volume.to_bits()
+        (self.id, self.generation, self.mute, self.volume.to_bits())
+            == (other.id, other.generation, other.mute, other.volume.to_bits())
     }
 }
 
@@ -140,15 +138,12 @@ pub struct Audio {
 impl Audio {
     pub fn reset_accessory(&mut self) {
         self.offers.clear();
-        self.selected = None;
-        self.routed = false;
-        self.ears = Ears::default();
-        self.conversation_suspended = None;
-        self.yielded = false;
+        (self.selected, self.routed, self.ears, self.conversation_suspended, self.yielded) =
+            (None, false, Ears::default(), None, false);
     }
 
     pub fn yield_playback(&mut self) -> Vec<String> {
-        self.forget_ear_pause();
+        let _ = self.release_ear_pause();
         self.audible_streams.values_mut().for_each(|v| *v = false);
         self.step_aside()
     }
@@ -221,7 +216,7 @@ impl Audio {
                 }
                 if event.kind == PlayKind::Play {
                     self.yielded = false;
-                    self.forget_ear_pause();
+                    let _ = self.release_ear_pause();
                 }
                 self.socket_playing = match event.kind {
                     PlayKind::Play => true,
@@ -263,7 +258,7 @@ impl Audio {
                 let fresh = now_playing && was != Some(true);
                 self.known_players.insert(service.to_string(), now_playing);
                 if fresh {
-                    self.forget_ear_pause();
+                    let _ = self.release_ear_pause();
                     self.yielded = false;
                 }
                 fresh
@@ -295,7 +290,7 @@ impl Audio {
             next.insert(s.target, active);
         }
         if fresh {
-            self.forget_ear_pause();
+            let _ = self.release_ear_pause();
             self.yielded = false;
         }
         self.audible_streams = next;
@@ -406,8 +401,5 @@ impl Audio {
     pub fn release_ear_pause(&mut self) -> Vec<String> {
         self.ears.paused_by_us = false;
         std::mem::take(&mut self.ears.paused)
-    }
-    fn forget_ear_pause(&mut self) {
-        let _ = self.release_ear_pause();
     }
 }

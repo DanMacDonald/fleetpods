@@ -3,15 +3,15 @@ use crate::support::World;
 fn both_hold_each_other(w: &World) -> bool {
     w.enrolled("gram")
         && w.enrolled("xps")
-        && w.lists_member("gram", "xps")
-        && w.lists_member("xps", "gram")
+        && w.has_device("gram", "xps", false)
+        && w.has_device("xps", "gram", false)
         && !w.seat_up("gram")
         && !w.seat_up("xps")
 }
 
 fn closed_pair() -> World {
     let mut w = World::pair();
-    w.close_case();
+    w.set_case(false);
     w
 }
 
@@ -20,7 +20,7 @@ fn a01_closed_case_shows_hosts_and_invites_without_a_seat() {
     let mut w = closed_pair();
     w.run_for(12_000);
     assert!(!w.seat_up("gram") && !w.seat_up("xps"));
-    assert!(w.discovered("gram", "xps") && w.discovered("xps", "gram"));
+    assert!(w.has_device("gram", "xps", true) && w.has_device("xps", "gram", true));
     w.invite("gram", "xps");
     w.run_for(12_000);
     assert_eq!(w.phase("xps"), "incoming");
@@ -78,7 +78,7 @@ fn a06_wrong_code_then_right_code_on_the_same_invitation() {
     let mut w = closed_pair();
     w.invite("gram", "xps");
     w.run_for(12_000);
-    let code = w.displayed_code("gram").expect("invitation code");
+    let code = w.fleet_str("gram", "code").expect("invitation code");
     w.submit("xps", "gram", if code == "999999" { "999998" } else { "999999" });
     w.run_for(12_000);
     assert!(w.status("xps")["fleet"]["code_attempt"].as_u64().unwrap_or(0) >= 1);
@@ -93,7 +93,7 @@ fn a07_five_wrong_codes_and_a_replay_do_not_enroll() {
     let mut w = closed_pair();
     w.invite("gram", "xps");
     w.run_for(12_000);
-    let code = w.displayed_code("gram").expect("invitation code");
+    let code = w.fleet_str("gram", "code").expect("invitation code");
     let wrong = if code == "000000" { "000001" } else { "000000" };
     for _ in 0..5 {
         w.submit("xps", "gram", wrong);
@@ -112,7 +112,7 @@ fn a08_opposing_invites_and_a_late_cancel_stay_isolated() {
     w.invite("gram", "xps");
     w.invite("xps", "gram");
     w.run_for(12_000);
-    let stale = w.invitation_id("gram").unwrap_or_default();
+    let stale = w.fleet_str("gram", "id").unwrap_or_default();
     w.command("xps", &format!(r#"fleet:{{"action":"cancel","id":"{stale}"}}"#));
     w.run_for(12_000);
     assert_ne!(w.phase("gram"), "success");
@@ -149,7 +149,7 @@ fn a10_populated_inaccessible_and_empty_keyrings_differ() {
     pop.restart("gram");
     pop.run_for(12_000);
     assert!(pop.invite("gram", "xps").starts_with("error:"));
-    assert!(pop.lists_member("gram", "xps"));
+    assert!(pop.has_device("gram", "xps", false));
 
     let mut empty = closed_pair();
     empty.restart("gram");

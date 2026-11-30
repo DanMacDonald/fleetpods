@@ -99,7 +99,7 @@ impl World {
     pub fn enroll(&mut self, from: &str, to: &str) {
         self.invite(from, to);
         self.run_for(12_000);
-        if let Some(code) = self.displayed_code(from) {
+        if let Some(code) = self.fleet_str(from, "code") {
             self.submit(to, from, &code);
             self.run_for(12_000);
         }
@@ -118,7 +118,7 @@ impl World {
     fn defer(&mut self, f: impl FnOnce(&mut Self) + 'static) {
         self.pending.push(Box::new(f));
     }
-    fn defer_host(&mut self, host: &str, input: Input) {
+    pub fn defer_input(&mut self, host: &str, input: Input) {
         let h = host.to_string();
         self.defer(move |w| {
             w.step_host(&h, input);
@@ -181,12 +181,14 @@ impl World {
         )
     }
     pub fn submit(&mut self, host: &str, inviter: &str, code: &str) -> String {
-        let id =
-            self.invitation_id(host).or_else(|| self.invitation_id(inviter)).unwrap_or_default();
+        let id = self
+            .fleet_str(host, "id")
+            .or_else(|| self.fleet_str(inviter, "id"))
+            .unwrap_or_default();
         self.command(host, &format!(r#"fleet:{{"action":"submit","id":"{id}","code":"{code}"}}"#))
     }
     pub fn cancel(&mut self, host: &str) -> String {
-        let id = self.invitation_id(host).unwrap_or_default();
+        let id = self.fleet_str(host, "id").unwrap_or_default();
         self.command(host, &format!(r#"fleet:{{"action":"cancel","id":"{id}"}}"#))
     }
     pub fn play(&mut self, host: &str) -> String {
@@ -196,7 +198,7 @@ impl World {
         self.command(host, &format!(r#"playback:{{"kind":"play","application":"Browser","time":{now},"player":"tab","token":"{tok}"}}"#))
     }
 
-    fn set_case(&mut self, open: bool) {
+    pub fn set_case(&mut self, open: bool) {
         self.defer(move |w| {
             w.case_open = open;
             for n in w.host_names() {
@@ -204,29 +206,11 @@ impl World {
             }
         });
     }
-    pub fn close_case(&mut self) {
-        self.set_case(false);
-    }
-    pub fn open_case(&mut self) {
-        self.set_case(true);
-    }
     pub fn fail_connect(&mut self, host: &str) {
         let h = host.to_string();
         self.defer(move |w| {
             w.faults.insert(h);
         });
-    }
-    pub fn offer_profiles(&mut self, host: &str, offers: Vec<Profile>) {
-        self.defer_host(host, Input::Profiles(offers));
-    }
-    pub fn activate_audio(&mut self, host: &str) {
-        self.defer_host(host, Input::ActivateAudio);
-    }
-    pub fn hold_streams(&mut self, host: &str, streams: Vec<StreamSnap>) {
-        self.defer_host(host, Input::Streams(streams));
-    }
-    pub fn suspend(&mut self, host: &str) {
-        self.defer_host(host, Input::Suspend);
     }
     pub fn battery(&mut self, host: &str, slot: Slot, level: u8, charging: bool) {
         let obs = match slot {
@@ -236,7 +220,7 @@ impl World {
                 Observation::Bud { bud: setup::Bud::Right, level, charging, place: None }
             }
         };
-        self.defer_host(host, Input::Observation(obs));
+        self.defer_input(host, Input::Observation(obs));
     }
 
     pub fn ears(&mut self, host: &str, left: Option<bool>, right: Option<bool>) {
@@ -348,11 +332,8 @@ impl World {
     pub fn status(&self, host: &str) -> serde_json::Value {
         self.hosts[host].daemon.status_value(Clock::new(self.mono, self.unix))
     }
-    pub fn displayed_code(&self, host: &str) -> Option<String> {
-        self.status(host)["fleet"]["code"].as_str().filter(|s| !s.is_empty()).map(str::to_string)
-    }
-    pub fn invitation_id(&self, host: &str) -> Option<String> {
-        self.status(host)["fleet"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string)
+    pub fn fleet_str(&self, host: &str, key: &str) -> Option<String> {
+        self.status(host)["fleet"][key].as_str().filter(|s| !s.is_empty()).map(str::to_string)
     }
     pub fn phase(&self, host: &str) -> String {
         text(&self.status(host), &["fleet", "phase"])
@@ -367,11 +348,12 @@ impl World {
         let s = self.status(host);
         s["connected"] == true || s["bluez_connected"] == true
     }
-    pub fn discovered(&self, host: &str, label: &str) -> bool {
-        devices(&self.status(host)).any(|d| d["label"] == label && d["discovered"] == true)
-    }
-    pub fn lists_member(&self, host: &str, label: &str) -> bool {
-        devices(&self.status(host)).any(|d| d["label"] == label && d["discovered"] != true)
+    pub fn has_device(&self, host: &str, label: &str, discovered: bool) -> bool {
+        self.status(host)["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|d| d["label"] == label && (d["discovered"] == true) == discovered)
     }
     pub fn holder(&self, host: &str) -> String {
         text(&self.status(host), &["audio_owner", "holder"])
@@ -573,10 +555,6 @@ pub fn default_profiles() -> Vec<Profile> {
         profile("a2dp-sink-sbc_xq", "High Fidelity Playback (A2DP Sink, codec SBC-XQ)", 10, 0),
         profile("headset-head-unit-msbc", "Headset Head Unit (HSP/HFP, codec mSBC)", 100, 1),
     ]
-}
-
-fn devices(status: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
-    status["devices"].as_array().into_iter().flatten()
 }
 
 fn text(value: &serde_json::Value, path: &[&str]) -> String {

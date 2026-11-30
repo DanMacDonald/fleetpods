@@ -12,7 +12,7 @@ use crate::support::{accessory, World};
 #[test]
 fn a29_the_panel_and_observer_drive_the_daemon_unchanged() {
     let mut w = World::pair();
-    w.close_case();
+    w.set_case(false);
     assert!(w.command("gram", "status").contains("\"schema_version\":1"));
     assert_eq!(w.command("gram", "activity").trim(), "accepted");
     assert_eq!(w.play("gram").trim(), "accepted");
@@ -135,7 +135,7 @@ fn advertised_route(effects: &[Effect]) -> &[u8] {
 #[test]
 fn a31_disagreement_keeps_provenance_and_one_snapshot() {
     let mut w = World::pair();
-    w.open_case();
+    w.set_case(true);
     w.play("gram");
     w.settle();
     w.remote_playing("iphone");
@@ -160,7 +160,7 @@ fn a31_disagreement_keeps_provenance_and_one_snapshot() {
 #[test]
 fn a32_only_the_current_operation_moves() {
     let mut w = World::single();
-    w.open_case();
+    w.set_case(true);
     w.command("gram", "connect");
     w.fail_connect("gram");
     w.settle();
