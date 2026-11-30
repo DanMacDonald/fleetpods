@@ -33,7 +33,7 @@ Panel {
     })
   }
 
-  property string shownFleetId: ""; property string dismissedFleetId: "-"; property bool fleetAutoOpened: false; property var fleetChoicePeer: null
+  property string shownFleetId: ""; property string dismissedFleetId: "-"; property var fleetChoicePeer: null
   readonly property bool incomingInvitePending: pods.view.fleet.phase === "incoming" && String(pods.view.fleet.id || "") !== dismissedFleetId
   readonly property bool fleetVisible: fleetChoicePeer !== null || (pods.view.fleet.phase !== "idle" && !!pods.view.fleet.phase && String(pods.view.fleet.id || "") !== dismissedFleetId)
   function chooseFleet(address, name, peerEnrolled) {
@@ -64,11 +64,9 @@ Panel {
       if (st.phase === "incoming" && st.enrolled === true && !(known && known.discovered !== true)) {
         fleetChoice.stage = "leave"; fleetChoice.error = ""; root.fleetChoicePeer = { address: addr, name: st.peer_name, invitationId: st.id }
       }
-      if (st.phase === "inviting") { fleetAutoOpened = !opened; root.open() }
-      else fleetAutoOpened = false
       if (opened) Qt.callLater(function() { if (!root.fleetChoicePeer) fleetPane.codeInput.forceActiveFocus() })
     }
-    if (st.phase === "cancelled" || st.phase === "expired") { dismissedFleetId = String(st.id || ""); if (fleetAutoOpened) root.close(); fleetAutoOpened = false }
+    if (st.phase === "cancelled" || st.phase === "expired") dismissedFleetId = String(st.id || "")
   }
 
   property int cursorIndex: 0; property bool cursorActive: false
@@ -320,7 +318,7 @@ Panel {
               foreground: root.foreground; background: Commons.Color.popups.background; accent: Commons.Color.accent; urgent: root.urgent; codeFontFamily: root.fontFamily; busy: pods.fleetBusy
               onSubmit: function(code) { pods.fleetCommand({ action: "submit", id: pods.view.fleet.id, code: code }) }
               onCancel: pods.fleetCommand({ action: "cancel", id: pods.view.fleet.id })
-              onDismiss: { root.dismissedFleetId = String(pods.view.fleet.id || ""); root.fleetAutoOpened = false }
+              onDismiss: { root.dismissedFleetId = String(pods.view.fleet.id || "") }
             }
           }
         }
