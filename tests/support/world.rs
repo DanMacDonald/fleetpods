@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use fleetpods::audio::play::{Profile, StreamSnap};
 use fleetpods::fleet::members::Fleet;
 use fleetpods::panel::ipc::{self, Incoming};
-use fleetpods::pods::observe::Observation;
+use fleetpods::pods::setup::Observation;
 use fleetpods::pods::setup::{self, Outgoing};
 use fleetpods::step::{Effect, Input};
 use fleetpods::types::{Address, Clock, Generation, MonoMs};

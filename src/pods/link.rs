@@ -1,12 +1,8 @@
 use crate::retry::{Delay, Failure, Limit, Policy, Requests, State as TaskState, Task};
 use crate::types::{Address, Generation, MonoMs};
 
+use super::setup::{FollowUp, Observation, Setup};
 pub use super::setup::{HANDSHAKE_WAIT_MS, NOTIFY_WAIT_MS, SETUP_BUDGET_MS};
-use super::{
-    observe::Observation,
-    reconnect::{Advance, Facts as ReconnectFacts, Reconnect},
-    setup::{FollowUp, Setup},
-};
 
 pub const RETRY_LIMIT: u8 = 5;
 pub const RESUME_GRACE_MS: u64 = 2_000;
@@ -15,6 +11,13 @@ const BACKOFF_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 16_000];
 const BUSY_WAIT_MS: u64 = 5_000;
 pub(crate) const BACKGROUND_REOPEN_DELAY_MS: u64 = 3_000;
 const BACKGROUND_REOPEN_LIMIT: u8 = 3;
+const PAUSE_WAIT_MS: u64 = 3_000;
+const PEER_LEAVE_MS: u64 = 5_000;
+const DROP_WAIT_MS: u64 = 5_000;
+const REJOIN_DELAY_MS: u64 = 5_000;
+const RETURN_WAIT_MS: u64 = 15_000;
+const PEER_STAYED: &str =
+    "Omarchy peer did not disconnect; update that peer or disconnect it manually";
 
 fn opening_task(limit: u8) -> Task {
     Task::new(Policy {
@@ -83,6 +86,31 @@ impl FailReason {
 pub enum Claim {
     Started(Generation),
     AlreadyUnderway,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Advance {
+    None,
+    SendRequests,
+    DropLink,
+    Rejoin,
+    Done,
+    Fail(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum Reconnect {
+    #[default]
+    Idle,
+    Complete,
+    Pausing(MonoMs),
+    Awaiting(MonoMs),
+    Dropping(MonoMs),
+    Waiting {
+        rejoin_at: MonoMs,
+        until: MonoMs,
+        sent: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -163,7 +191,7 @@ impl Connection {
             task: opening_task(RETRY_LIMIT),
             requests: Requests::default(),
             profile_pending: false,
-            reconnect: Reconnect::new(),
+            reconnect: Reconnect::Idle,
             peer_reconnect_error: "",
             resumable: false,
             resume_at: None,
@@ -181,10 +209,16 @@ impl Connection {
         self.socket
     }
     pub fn apple_reconnect(&self) -> bool {
-        self.reconnect.active()
+        !matches!(self.reconnect, Reconnect::Idle | Reconnect::Complete)
     }
     pub fn apple_reconnect_releasing(&self) -> bool {
-        self.reconnect.releasing()
+        matches!(
+            self.reconnect,
+            Reconnect::Pausing(_)
+                | Reconnect::Awaiting(_)
+                | Reconnect::Dropping(_)
+                | Reconnect::Waiting { sent: false, .. }
+        )
     }
     pub fn peer_reconnect_error(&self) -> &'static str {
         self.peer_reconnect_error
@@ -232,17 +266,13 @@ impl Connection {
         let (attempts, Limit::Attempts(limit)) = self.task.budget() else {
             unreachable!("link attempts always have a count budget");
         };
-        let count = if self.stage().is_opening() || self.stage() == Stage::Retrying {
-            attempts as u8
-        } else {
-            0
-        };
-        (count, limit as u8)
+        let s = self.stage();
+        (if s.is_opening() || s == Stage::Retrying { attempts as u8 } else { 0 }, limit as u8)
     }
 
     pub fn recovering(&self) -> bool {
-        matches!(self.stage(), Stage::Retrying | Stage::Interrupted)
-            || (self.stage().is_opening() && self.retry().0 > 1)
+        let s = self.stage();
+        matches!(s, Stage::Retrying | Stage::Interrupted) || (s.is_opening() && self.retry().0 > 1)
     }
 
     pub fn deadline(&self) -> Option<MonoMs> {
@@ -265,9 +295,8 @@ impl Connection {
     }
 
     pub fn prepare(&mut self) {
-        if !self.stage().is_opening()
-            && !matches!(self.stage(), Stage::Retrying | Stage::Ready | Stage::Waiting)
-        {
+        let s = self.stage();
+        if !s.is_opening() && !matches!(s, Stage::Retrying | Stage::Ready | Stage::Waiting) {
             self.task.reset();
             self.live = Live::Waiting;
         }
@@ -282,11 +311,9 @@ impl Connection {
     pub fn claim(&mut self, now: MonoMs) -> Claim {
         self.claim_with_budget(now, now, RETRY_LIMIT)
     }
-
     pub fn claim_after(&mut self, now: MonoMs, not_before: MonoMs) -> Claim {
         self.claim_with_budget(now, not_before, RETRY_LIMIT)
     }
-
     pub(crate) fn reopen_background(&mut self, now: MonoMs) -> Claim {
         if self.interrupt_reason() == Some(InterruptReason::Disconnect) {
             return Claim::AlreadyUnderway;
@@ -299,10 +326,8 @@ impl Connection {
     }
 
     fn claim_with_budget(&mut self, now: MonoMs, not_before: MonoMs, limit: u8) -> Claim {
-        if self.apple_reconnect()
-            || self.stage().is_opening()
-            || matches!(self.stage(), Stage::Retrying | Stage::Ready)
-        {
+        let s = self.stage();
+        if self.apple_reconnect() || s.is_opening() || matches!(s, Stage::Retrying | Stage::Ready) {
             return Claim::AlreadyUnderway;
         }
         self.task = opening_task(limit);
@@ -325,13 +350,12 @@ impl Connection {
         if matches!(self.live, Live::Waiting | Live::Ready) {
             return false;
         }
-        let cancel = self.stage().is_opening() || self.stage() == Stage::Retrying;
+        let s = self.stage();
+        let cancel = s.is_opening() || s == Stage::Retrying;
         self.generation = Generation(self.generation.0 + 1);
         self.socket = Some(false);
-        self.reconnect.cancel();
-        self.resumable = false;
-        self.resume_at = None;
-        self.reopen_at = None;
+        self.reconnect = Reconnect::Idle;
+        (self.resumable, self.resume_at, self.reopen_at) = (false, None, None);
         self.task.reset();
         self.live = Live::Waiting;
         cancel
@@ -374,7 +398,7 @@ impl Connection {
         let setup_time = (matches!(self.live, Live::Setup { .. })
             && matches!(self.task.state(), TaskState::Running { .. }))
         .then_some(now);
-        super::observe::translate(&mut self.setup, packet, local, setup_time)
+        self.setup.observe(packet, local, setup_time)
     }
 
     pub fn mark_ready(&mut self, generation: Generation) -> bool {
@@ -387,7 +411,9 @@ impl Connection {
         }
         self.task.observed_success();
         self.live = Live::Ready;
-        self.reconnect.connected();
+        if self.apple_reconnect() {
+            self.reconnect = Reconnect::Complete;
+        }
         self.peer_reconnect_error = "";
         true
     }
@@ -478,16 +504,14 @@ impl Connection {
     pub fn interrupt(&mut self, reason: InterruptReason) {
         if let Live::Interrupted { reason: current } = &mut self.live {
             if reason == InterruptReason::Disconnect {
-                self.resumable = false;
-                self.resume_at = None;
-                *current = reason;
+                (self.resumable, self.resume_at, *current) = (false, None, reason);
             } else if self.resumable {
                 *current = reason;
             }
             return;
         }
-        let active =
-            self.stage().is_opening() || matches!(self.stage(), Stage::Ready | Stage::Retrying);
+        let s = self.stage();
+        let active = s.is_opening() || matches!(s, Stage::Ready | Stage::Retrying);
         self.resume_at = None;
         if !active && reason != InterruptReason::Disconnect {
             self.resumable = false;
@@ -495,7 +519,7 @@ impl Connection {
         }
         self.generation = Generation(self.generation.0 + 1);
         self.socket = Some(false);
-        self.reconnect.cancel();
+        self.reconnect = Reconnect::Idle;
         self.resumable = active && reason.is_resumable();
         self.task.reset();
         self.live = Live::Interrupted { reason };
@@ -511,31 +535,65 @@ impl Connection {
         {
             return Err("error: wait for the AirPods connection\n");
         }
-        self.reconnect.begin(now);
+        self.reconnect = Reconnect::Pausing(now.saturating_add(PAUSE_WAIT_MS));
         self.peer_reconnect_error = "";
         Ok(())
     }
 
     pub fn advance_reconnect(&mut self, now: MonoMs, quiet: bool, peers_left: bool) -> Advance {
-        let action = self.reconnect.advance(
-            now,
-            ReconnectFacts {
-                quiet,
-                peers_left,
-                link_down: self.socket != Some(true) || self.bluez == Some(false),
-                link_ready: self.stage() == Stage::Ready
-                    && self.socket == Some(true)
-                    && self.bluez != Some(false),
-                attempting: self.stage().is_opening() || self.stage() == Stage::Retrying,
-            },
-        );
+        let s = self.stage();
+        let link_down = self.socket != Some(true) || self.bluez == Some(false);
+        let link_ready =
+            s == Stage::Ready && self.socket == Some(true) && self.bluez != Some(false);
+        let attempting = s.is_opening() || s == Stage::Retrying;
+        let action = match self.reconnect {
+            Reconnect::Idle => Advance::None,
+            Reconnect::Complete => {
+                self.reconnect = Reconnect::Idle;
+                Advance::Done
+            }
+            Reconnect::Pausing(until) if !quiet && now.0 < until.0 => Advance::None,
+            Reconnect::Pausing(_) if !quiet => Advance::Fail("local audio did not pause"),
+            Reconnect::Pausing(_) => {
+                self.reconnect = Reconnect::Awaiting(now.saturating_add(PEER_LEAVE_MS));
+                Advance::SendRequests
+            }
+            Reconnect::Awaiting(_) if peers_left => {
+                self.reconnect = Reconnect::Dropping(now.saturating_add(DROP_WAIT_MS));
+                Advance::DropLink
+            }
+            Reconnect::Awaiting(until) if now.0 >= until.0 => Advance::Fail(PEER_STAYED),
+            Reconnect::Awaiting(_) => Advance::None,
+            Reconnect::Dropping(_) if link_down => {
+                self.reconnect = Reconnect::Waiting {
+                    rejoin_at: now.saturating_add(REJOIN_DELAY_MS),
+                    until: now.saturating_add(RETURN_WAIT_MS),
+                    sent: false,
+                };
+                Advance::None
+            }
+            Reconnect::Dropping(until) if now.0 >= until.0 => Advance::Fail("link did not drop"),
+            Reconnect::Dropping(_) => Advance::None,
+            Reconnect::Waiting { .. } if link_ready => {
+                self.reconnect = Reconnect::Idle;
+                Advance::Done
+            }
+            Reconnect::Waiting { rejoin_at, until, sent: false } if now.0 >= rejoin_at.0 => {
+                self.reconnect = Reconnect::Waiting { rejoin_at, until, sent: true };
+                Advance::Rejoin
+            }
+            Reconnect::Waiting { until, .. } if now.0 >= until.0 && !attempting => {
+                Advance::Fail("link did not return")
+            }
+            Reconnect::Waiting { .. } => Advance::None,
+        };
         match action {
             Advance::Rejoin => {
                 self.task = opening_task(RETRY_LIMIT);
                 self.launch(Generation(self.generation.0 + 1), now, now);
             }
             Advance::Fail(reason) => {
-                self.reconnect.cancel();
+                self.reconnect = Reconnect::Idle;
                 if self.socket != Some(true) {
                     self.interrupt(InterruptReason::LinkLost);
                 }

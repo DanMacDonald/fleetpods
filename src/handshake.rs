@@ -1,6 +1,6 @@
+use crate::fleet::cppmsg::{Letter, Outbound};
 use crate::fleet::crypto::Pake;
 use crate::fleet::enroll::Phase;
-use crate::fleet::letter::Letter;
 use crate::fleet::members::{Member, Proposal, Reject};
 use crate::fleet::wire::enrollment_context;
 use crate::linux::os;
@@ -263,14 +263,14 @@ impl Daemon {
     }
 
     pub(crate) fn send(&mut self, to: Address, body: Letter) {
-        self.outbox.push(crate::fleet::letter::Outbound { to, body });
+        self.outbox.push(Outbound { to, body });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::enroll::Phase;
+    use crate::fleet::enroll::{Pending, Phase};
     use crate::fleet::members::{Fleet, GroupKey};
     use crate::step::{Effect, Input};
     use crate::types::Code;
@@ -313,9 +313,7 @@ mod tests {
         assert!(inviter.commit.is_staged());
         // The inviter's write is complete before its grant is sent.
         inviter.persist_enrollment(id).unwrap();
-        let crate::fleet::commit::Pending::Grant { to, id, confirm, proposal } =
-            inviter.commit.take().unwrap()
-        else {
+        let Pending::Grant { to, id, confirm, proposal } = inviter.commit.take().unwrap() else {
             panic!("expected grant")
         };
         inviter.effects.keyring_dirty = false;

@@ -1,10 +1,7 @@
 pub mod activity;
-pub mod airtime;
-pub mod commit;
 pub mod cppmsg;
 pub mod crypto;
 pub mod enroll;
-pub mod letter;
 pub mod members;
 pub mod nearby;
 pub mod pod_state;

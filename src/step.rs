@@ -9,9 +9,8 @@ use crate::fleet::radio::{Duty, Item};
 use crate::panel::ipc::Command;
 use crate::pods::lifecycle::{Profiles, RequestId};
 use crate::pods::link::{InterruptReason, Stage};
-use crate::pods::observe::Observation;
 use crate::pods::reports::Pod;
-use crate::pods::setup::{self, Bud, Place};
+use crate::pods::setup::{self, Bud, Observation, Place};
 use crate::types::{Address, Battery, Clock, Evidence, Generation};
 
 pub enum Input {
@@ -128,9 +127,6 @@ impl Daemon {
         match input {
             Input::Outputs(outputs) => self.output_health.observe(outputs),
             Input::Transport { accessory, active } if self.config.accessory == Some(accessory) => {
-                if self.selected.transport_active != active {
-                    eprintln!("fleetpodsd: AirPods audio transport active={active}");
-                }
                 self.selected.transport_active = active;
             }
             Input::Volume { accessory, level } if self.config.accessory == Some(accessory) => {
@@ -185,8 +181,7 @@ impl Daemon {
             }
             Input::Bluez(up) => {
                 if !up {
-                    self.selected.transport_active = false;
-                    self.selected.pods_volume = None;
+                    (self.selected.transport_active, self.selected.pods_volume) = (false, None);
                 }
                 self.note_acl(up, now.unix);
                 self.connection.note_bluez(up);
@@ -237,8 +232,7 @@ impl Daemon {
                 self.note_link_returned(now.mono);
             }
             Input::BluezLost => {
-                self.selected.transport_active = false;
-                self.selected.pods_volume = None;
+                (self.selected.transport_active, self.selected.pods_volume) = (false, None);
                 self.interrupt(InterruptReason::Bluez, now);
             }
             Input::BluezBack => self.note_link_returned(now.mono),
@@ -272,13 +266,8 @@ impl Daemon {
         if let Some((source, frame)) = self.radio_inbox.accept(bytes, self.local_address, now.mono)
         {
             if let Some(letter) = crate::fleet::cppmsg::decode(&frame, self.pake.as_ref()) {
-                eprintln!("fleetpodsd: fleet letter from {source}");
-                self.note_letter_peer(
-                    source,
-                    crate::fleet::cppmsg::sender_name(&frame),
-                    false,
-                    now,
-                );
+                let name = crate::fleet::cppmsg::sender_name(&frame);
+                self.note_letter_peer(source, name, false, now);
                 self.deliver(source, letter, now);
             }
         } else if bytes.first() == Some(&crate::fleet::pod_state::VERSION) {
@@ -330,15 +319,8 @@ impl Daemon {
                 }
             }
             Observation::HeadWear { primary, secondary } => {
-                let prev = self.accessory.wear_state();
                 self.accessory.note_control_head_wear(primary, secondary, now.mono);
                 self.note_ears(now.mono);
-                if prev != self.accessory.wear_state() {
-                    eprintln!(
-                        "fleetpodsd: {} control head wear primary={primary:?} secondary={secondary:?}",
-                        self.accessory.model.display_name()
-                    );
-                }
             }
             Observation::CaseBattery { level, charging } => {
                 if let Some(b) = Battery::new(level, charging) {
@@ -378,7 +360,6 @@ impl Daemon {
                         }
                         self.accessory.note_remote_address(owner, now.mono);
                     }
-                    eprintln!("fleetpodsd: media event source=airpods-roster owner={owner}");
                     self.observe_ownership(owner == local, now);
                 }
             }
@@ -402,24 +383,20 @@ impl Daemon {
         }
         if let Some(from) = self.local_address {
             for outbound in self.take_letters() {
-                let Some(bytes) = crate::fleet::cppmsg::encode(
+                if let Some(bytes) = crate::fleet::cppmsg::encode(
                     from,
                     outbound.to,
                     &self.local_name,
                     &outbound.body,
                     self.pake.as_ref(),
-                ) else {
-                    eprintln!("fleetpodsd: fleet letter to {} was not sealed", outbound.to);
-                    continue;
-                };
-                eprintln!("fleetpodsd: fleet letter to {}", outbound.to);
-                self.outbound.push(outbound.to, bytes.clone());
-                effects.push(Effect::Send { to: outbound.to, bytes });
+                ) {
+                    self.outbound.push(outbound.to, bytes.clone());
+                    effects.push(Effect::Send { to: outbound.to, bytes });
+                }
             }
         }
         if !self.enrollment.phase().active() {
-            self.pake = None;
-            self.offer = None;
+            (self.pake, self.offer) = (None, None);
         } else {
             self.outbox.clear();
         }
@@ -439,12 +416,7 @@ impl Daemon {
                 && self.connection.may_open(now.mono)
                 && self.connection.bluez() != Some(true)
                 && self.connection.socket_up() != Some(true);
-            if self.outbound.defer_routine(connecting) {
-                eprintln!(
-                    "fleetpodsd: routine fleet advertisements {}",
-                    if connecting { "deferred while Bluetooth connects" } else { "resumed" }
-                );
-            }
+            self.outbound.defer_routine(connecting);
             self.offer_presence(now);
             self.offer_roster(now);
             self.offer_activity(now);
@@ -459,23 +431,10 @@ impl Daemon {
                     self.note_roster_aired(now.mono);
                     effects.push(Effect::Advertise(b));
                 }
-                Duty::Publish(Item::Activity(b)) => {
-                    if connecting {
-                        eprintln!("fleetpodsd: airing changed connector preference while Bluetooth connects");
-                    }
-                    effects.push(Effect::Advertise(b));
-                }
-                Duty::Publish(Item::PodState(b) | Item::Letter(b) | Item::Route(b)) => {
-                    effects.push(Effect::Advertise(b));
-                }
-                Duty::Release => {
-                    if connecting {
-                        eprintln!(
-                            "fleetpodsd: released fleet advertisement while Bluetooth connects"
-                        );
-                    }
-                    effects.push(Effect::ReleaseAir);
-                }
+                Duty::Publish(
+                    Item::Activity(b) | Item::PodState(b) | Item::Letter(b) | Item::Route(b),
+                ) => effects.push(Effect::Advertise(b)),
+                Duty::Release => effects.push(Effect::ReleaseAir),
                 Duty::Hold => {}
             }
         }
@@ -522,7 +481,7 @@ impl Daemon {
             self.reject_enrollment(id, reject);
             return;
         }
-        use crate::fleet::{commit::Pending, letter::Letter};
+        use crate::fleet::{cppmsg::Letter, enroll::Pending};
         match pending {
             Pending::Grant { to, id, confirm, proposal } => {
                 self.send(to, Letter::Grant { id, confirm, proposal });

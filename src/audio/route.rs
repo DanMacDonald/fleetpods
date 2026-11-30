@@ -206,34 +206,11 @@ pub struct Router {
     handoff: Option<Handoff>,
     handoff_quiet: Vec<StreamTarget>,
     asked_sink: Option<(String, MonoMs)>,
-    traced: String,
 }
 
 impl Router {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn trace_unrouted(&mut self, routed: bool, context: &str) {
-        let text = if routed || !self.state.want {
-            String::new()
-        } else {
-            format!(
-                "{context} from={:?} held={} quieted={} takeover={} asked_default={} recovery={:?}",
-                self.state.from,
-                self.state.held.len(),
-                self.state.quieted.len(),
-                self.state.takeover_started.is_some(),
-                self.state.asked_default.is_some(),
-                self.state.recovery,
-            )
-        };
-        if text != self.traced {
-            if !text.is_empty() {
-                eprintln!("fleetpodsd: stream route incomplete: {text}");
-            }
-            self.traced = text;
-        }
     }
 
     pub fn own_default(&mut self, sink: &str, now: MonoMs) -> bool {

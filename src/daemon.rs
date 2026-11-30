@@ -11,16 +11,16 @@ use crate::audio::queue::{MicConsumer, MicPath, MicProducer};
 use crate::audio::route::{Graph, Router};
 use crate::audio::seat::{Holder, Inputs as SeatInputs, Resolved, Seat};
 use crate::fleet::activity::{Preference as ActivityPref, Record as ActivityRecord};
-use crate::fleet::airtime::{PresenceAir, PresenceDue, PresenceMark, RosterAir, RosterMark};
-use crate::fleet::commit::Commit;
+use crate::fleet::cppmsg::{Letter, Outbound};
 use crate::fleet::crypto::Pake;
-use crate::fleet::enroll::{Enrollment, Phase as EnrollPhase};
-use crate::fleet::letter::{Letter, Outbound};
-use crate::fleet::members::{AccessoryKeys, Fleet, Membership, Proposal, Reject};
+use crate::fleet::enroll::{Commit, Enrollment, Phase as EnrollPhase};
+use crate::fleet::members::{AccessoryKeys, Fleet, Membership, Reject};
 use crate::fleet::nearby::Discovery;
 use crate::fleet::pod_state::{Identity as PodStateId, Packet as PodStatePacket, Sharing};
 use crate::fleet::presence::{self, FleetKeys, Sight};
-use crate::fleet::radio::{Inbox, Schedule};
+use crate::fleet::radio::{
+    Inbox, PresenceAir, PresenceDue, PresenceMark, RosterAir, RosterMark, Schedule,
+};
 use crate::fleet::roster::{Ingest, Peers, RosterReport};
 use crate::fleet::roster_air::{self, RosterFlag, Snapshot as RosterSnapshot};
 use crate::fleet::route::{Admit, Phase, Routing};
@@ -33,32 +33,108 @@ use crate::pods::air;
 use crate::pods::lifecycle::Lifecycle;
 use crate::pods::link::{Connection, InterruptReason, Stage};
 use crate::pods::nearby::Nearby;
-use crate::pods::prefs::{Config, PairPrefs};
-use crate::pods::reports::{Accessory, Placement, Pod, SourceKind};
+use crate::pods::reports::{Accessory, Config, PairPrefs, Placement, Pod, SourceKind};
 use crate::pods::setup;
 use crate::types::{
     code, Address, Battery, Clock, Code, Evidence, FleetId, Generation, HostId, InvitationId,
     LidState, Model, MonoMs, NoiseMode, SessionId, UnixMs,
 };
 
-mod reopen;
 mod session;
 
-#[cfg(feature = "formal")]
-pub mod formal_reopen {
-    pub use super::reopen::{ReopenHold, OUTSIDE_PLAYING_HOLD_MS};
-    pub const REOPEN_HOLD_MS: u64 = super::REOPEN_HOLD_MS;
-}
-
+pub const OUTSIDE_PLAYING_HOLD_MS: u64 = 10 * 60_000;
+const REOPEN_HOLD_MS: u64 = 15_000;
 const ADVERTISED_SELF_MS: u64 = 1_500;
 const SLOT_HOLD_MS: u64 = 30_000;
 const DISPLACEMENT_HOLD_MS: u64 = 5_000;
 const ROSTER_PROBE_MS: u64 = 5_000;
 const ROSTER_PROBE_INTERVAL_MS: u64 = 15_000;
-const REOPEN_HOLD_MS: u64 = 15_000;
 const REJOIN_DELAY_MS: u64 = 2_000;
 const REJOIN_WINDOW_MS: u64 = 20_000;
 const JOIN_WITNESS_MS: u64 = 30_000;
+
+#[cfg(feature = "formal")]
+pub mod formal_reopen {
+    pub use super::{ReopenHold, OUTSIDE_PLAYING_HOLD_MS};
+    pub const REOPEN_HOLD_MS: u64 = super::REOPEN_HOLD_MS;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum OwnerHold {
+    #[default]
+    Idle,
+    Pending,
+    Grace(MonoMs),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ReopenHold {
+    displaced: Option<Option<MonoMs>>,
+    slot_until: Option<MonoMs>,
+    owner: OwnerHold,
+}
+
+impl ReopenHold {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+    pub fn is_displaced(&self) -> bool {
+        self.displaced.is_some()
+    }
+    #[cfg(feature = "formal")]
+    pub fn slot_until(&self) -> Option<MonoMs> {
+        self.slot_until
+    }
+    pub fn mark_displaced(&mut self, outside_playing_until: Option<MonoMs>) {
+        self.displaced = Some(outside_playing_until);
+    }
+    pub fn clear_displacement(&mut self) {
+        self.displaced = None;
+    }
+    pub fn clear_slot_loss(&mut self) {
+        (self.displaced, self.slot_until) = (None, None);
+    }
+    pub fn hold_slot(&mut self, until: MonoMs) {
+        if self.slot_until.is_none_or(|h| h.0 < until.0) {
+            self.slot_until = Some(until);
+        }
+    }
+    pub fn wait_for_owner(&mut self) {
+        self.owner = OwnerHold::Pending;
+    }
+    pub fn owner_landed(&mut self) {
+        self.owner = OwnerHold::Idle;
+    }
+    pub fn slot_held(&mut self, now: MonoMs) -> bool {
+        if self.slot_until.is_some_and(|u| now.0 < u.0) {
+            return true;
+        }
+        self.slot_until = None;
+        false
+    }
+    pub fn owner_blocked(&mut self, now: MonoMs) -> bool {
+        let until = match self.owner {
+            OwnerHold::Idle => return false,
+            OwnerHold::Pending => {
+                let u = now.saturating_add(REOPEN_HOLD_MS);
+                self.owner = OwnerHold::Grace(u);
+                u
+            }
+            OwnerHold::Grace(u) => u,
+        };
+        if now.0 < until.0 {
+            return true;
+        }
+        self.owner = OwnerHold::Idle;
+        false
+    }
+    pub fn outside_playing_blocks_input(&self, now: MonoMs) -> bool {
+        self.displaced.flatten().is_some_and(|u| now.0 < u.0)
+    }
+    pub fn passive_blocked(&mut self, now: MonoMs) -> bool {
+        self.is_displaced() || self.slot_held(now) || self.owner_blocked(now)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct PendingEffects {
@@ -141,24 +217,17 @@ pub(crate) struct RouteAirState {
     reply: Option<(Address, [u8; 16], u64, Vec<u8>)>,
     pub(crate) pending_admission: Option<PendingAdmission>,
     packet: Option<Vec<u8>>,
-    block: Option<&'static str>,
     connection: Option<Vec<u8>>,
 }
 
 impl RouteAirState {
     fn clear_tx(&mut self) {
-        self.tx = None;
-        self.air_at = None;
-        self.wait_from = None;
-        self.packet = None;
-        self.block = None;
-        self.connection = None;
+        (self.tx, self.air_at, self.wait_from, self.packet, self.connection) =
+            (None, None, None, None, None);
     }
-
     fn reset(&mut self) {
         *self = Self::default();
     }
-
     fn retry_due(&self, now: MonoMs) -> bool {
         self.air_at.is_none_or(|at| now.saturating_since(at) >= route_air::RETRY_MS)
     }
@@ -221,7 +290,7 @@ pub struct Daemon {
     pub(crate) commit: Commit,
     priority_generation: u64,
     pub(crate) seat: Seat,
-    pub(crate) hold: reopen::ReopenHold,
+    pub(crate) hold: ReopenHold,
     pub(crate) lifecycle: Lifecycle,
     pub(crate) selected: SelectedAccessory,
     pub(crate) output: Router,
@@ -237,7 +306,6 @@ pub struct Daemon {
     air_session: [u8; 16],
     session_fleet: Option<FleetId>,
     roster_air: RosterAir,
-    roster_change_queued: Option<MonoMs>,
     pub(crate) roster_dirty: bool,
     local_use: Option<UnixMs>,
     pub(crate) pod_peers: Vec<Address>,
@@ -265,13 +333,29 @@ impl Daemon {
     pub fn take_mic_consumer(&mut self) -> Option<MicConsumer> {
         self.mic_ring.consumer.take()
     }
-
     pub fn load_apple_names(&mut self) {
         self.apple_labels = crate::devices::load();
     }
-
     fn fleet_keys(&self) -> Option<FleetKeys> {
         self.membership.fleet().map(|f| FleetKeys { id: f.id.bytes(), key: *f.key.as_bytes() })
+    }
+    pub(crate) fn ready(&self) -> bool {
+        self.connection.stage() == Stage::Ready
+    }
+    pub(crate) fn link_up(&self) -> bool {
+        self.ready() && self.connection.socket_up() == Some(true)
+    }
+    pub(crate) fn radio_quiet(&self) -> bool {
+        self.suspending || self.adapter_down
+    }
+    pub(crate) fn routing_busy(&self) -> bool {
+        self.routing.phase().busy() || self.connection.apple_reconnect()
+    }
+    pub(crate) fn disconnected(&self) -> bool {
+        self.connection.interrupt_reason() == Some(InterruptReason::Disconnect)
+    }
+    pub(crate) fn owns_airpods(&self) -> bool {
+        self.accessory.ownership.as_fresh() == Some(&true)
     }
 
     pub fn select_accessory(&mut self, address: Option<Address>) {
@@ -309,7 +393,7 @@ impl Daemon {
         }
         match self.config.saved_prefs.remove(&address) {
             Some(prefs) => self.config.apply_prefs(prefs),
-            None if switched => self.config.apply_prefs(PairPrefs::new()),
+            None if switched => self.config.apply_prefs(PairPrefs::default()),
             None => {}
         }
         self.accessory.pairing_at = None;
@@ -323,15 +407,13 @@ impl Daemon {
         self.connection.wait_for_request();
         self.connection.note_bluez(false);
         self.session.reset_accessory();
-        self.seat = Seat::new();
-        self.lifecycle = Lifecycle::default();
+        (self.seat, self.lifecycle, self.selected) = Default::default();
         self.output.release();
         self.output.fail_acquisition();
         self.routing.restart();
         self.route_air.pending_admission = None;
         self.route_air.clear_tx();
         self.effects.control_out.clear();
-        self.selected = SelectedAccessory::default();
         self.hold.clear();
         self.audio.reset_accessory();
         self.output_health.forget_server();
@@ -350,17 +432,9 @@ impl Daemon {
         });
     }
 
-    pub(crate) fn ready(&self) -> bool {
-        self.connection.stage() == Stage::Ready
-    }
-    pub(crate) fn link_up(&self) -> bool {
-        self.ready() && self.connection.socket_up() == Some(true)
-    }
-
     pub fn set_identity(&mut self, name: impl Into<String>, sku: &str) {
         self.accessory.set_identity(name, sku);
     }
-
     pub fn connection(&self) -> &Connection {
         &self.connection
     }
@@ -379,7 +453,6 @@ impl Daemon {
     pub fn status_value(&self, now: Clock) -> Value {
         status::project(self, now)
     }
-
     pub fn status_line(&self, now: Clock) -> String {
         format!("{}\n", self.status_value(now))
     }
@@ -470,8 +543,7 @@ impl Daemon {
     pub(crate) fn note_acl(&mut self, up: bool, now: UnixMs) {
         if !up {
             self.selected.pod_order.clear();
-            self.selected.pod_order_seen = false;
-            self.selected.acl_up_at = None;
+            (self.selected.pod_order_seen, self.selected.acl_up_at) = (false, None);
         } else if self.connection.bluez() == Some(false) {
             self.selected.acl_up_at = Some(now);
         }
@@ -530,9 +602,7 @@ impl Daemon {
         }
         if let Some(other) = self.pod_pair_other().filter(|o| !self.membership.contains(*o)) {
             let playing = self.peer_playback.get(&other).is_some_and(|(p, _)| *p);
-            self.hold.mark_displaced(
-                playing.then(|| now.saturating_add(reopen::OUTSIDE_PLAYING_HOLD_MS)),
-            );
+            self.hold.mark_displaced(playing.then(|| now.saturating_add(OUTSIDE_PLAYING_HOLD_MS)));
         }
     }
 
@@ -552,10 +622,6 @@ impl Daemon {
             return;
         }
         self.effects.follow_link = true;
-    }
-
-    pub(crate) fn radio_quiet(&self) -> bool {
-        self.suspending || self.adapter_down
     }
 
     pub fn note_ownership(&mut self, local: bool, at: MonoMs) {
@@ -594,8 +660,7 @@ impl Daemon {
         match self.selected.worn {
             Some((prev, _)) if prev == worn => {}
             Some((false, since)) if at.saturating_since(since) >= 1_000 => {
-                self.selected.inserted_at = Some(at);
-                self.selected.worn = Some((true, at));
+                (self.selected.inserted_at, self.selected.worn) = (Some(at), Some((true, at)));
             }
             _ => self.selected.worn = Some((worn, at)),
         }
@@ -710,20 +775,11 @@ impl Daemon {
             return;
         }
         air.sequence = self.roster_air.next_seq();
-        let Some(keys) = self.fleet_keys() else {
+        let Some(frame) = self.fleet_keys().and_then(|k| roster_air::advertise(&air, &k)) else {
             self.outbound.clear_roster();
             return;
         };
-        let Some(frame) = roster_air::advertise(&air, &keys) else {
-            self.outbound.clear_roster();
-            return;
-        };
-        if assessment.peers_changed {
-            let names: Vec<_> = air.peers.iter().copied().map(Address::display).collect();
-            eprintln!("fleetpodsd: telling the fleet the roster is {}", names.join(" "));
-        }
         if assessment.changed && self.roster_air.has_mark() {
-            self.roster_change_queued = Some(now.mono);
             if air.flag.is_intent() {
                 self.outbound.offer_roster_intent(frame);
             } else {
@@ -749,14 +805,10 @@ impl Daemon {
         };
         let (audio_source, audio_idle) = self.roster_audio(now);
         let audio_source = audio_source.filter(|owner| peers.contains(owner));
-        if let (Some(report), Some(at)) =
-            (self.accessory.source.known(), self.accessory.source.at())
-        {
-            if report.local {
-                let observed = now.unix_at(at);
-                if self.local_use.is_none_or(|prev| observed > prev) {
-                    self.local_use = Some(observed);
-                }
+        if let (Some(r), Some(at)) = (self.accessory.source.known(), self.accessory.source.at()) {
+            let observed = now.unix_at(at);
+            if r.local && self.local_use.is_none_or(|prev| observed > prev) {
+                self.local_use = Some(observed);
             }
         }
         let last_use = UnixMs(self.local_use.unwrap_or(UnixMs(0)).0.min(now.unix.0));
@@ -785,71 +837,53 @@ impl Daemon {
 
     pub(crate) fn note_roster_aired(&mut self, now: MonoMs) {
         self.roster_air.note_aired(now);
-        if let Some(queued) = self.roster_change_queued.take() {
-            eprintln!(
-                "fleetpodsd: changed roster published sequence={} queue_ms={}",
-                self.roster_air.seq(),
-                now.saturating_since(queued)
-            );
-        }
     }
 
     pub(crate) fn read_roster(&self, bytes: &[u8]) -> Option<RosterSnapshot> {
         roster_air::read(bytes, &self.fleet_keys()?)
     }
 
-    pub(crate) fn hear_roster(&mut self, snapshot: RosterSnapshot, now: Clock) {
-        if Some(snapshot.reporter) == self.local_address
-            || !roster_air::fresh(snapshot.sent, now.unix)
-            || !self.membership.contains(snapshot.reporter)
-            || !self.discovery.refresh_session(snapshot.reporter, snapshot.session, snapshot.sent)
+    pub(crate) fn hear_roster(&mut self, s: RosterSnapshot, now: Clock) {
+        if Some(s.reporter) == self.local_address
+            || !roster_air::fresh(s.sent, now.unix)
+            || !self.membership.contains(s.reporter)
+            || !self.discovery.refresh_session(s.reporter, s.session, s.sent)
         {
             return;
         }
-        let remembered = snapshot.peers.clone();
+        let remembered = s.peers.clone();
         let outcome = self.peers.ingest_air(
             RosterReport {
-                reporter: host_id(Some(snapshot.reporter)),
-                reporter_address: snapshot.reporter,
-                accessory: snapshot.accessory,
+                reporter: host_id(Some(s.reporter)),
+                reporter_address: s.reporter,
+                accessory: s.accessory,
                 session: SessionId(0),
-                seq: snapshot.sequence,
+                seq: s.sequence,
                 at: now.mono,
-                sent: snapshot.sent,
-                peers: snapshot.peers,
-                audio_source: snapshot.audio_source,
-                flag: snapshot.flag,
-                air_session: snapshot.session,
-                last_use: snapshot.last_use,
+                sent: s.sent,
+                peers: s.peers,
+                audio_source: s.audio_source,
+                flag: s.flag,
+                air_session: s.session,
+                last_use: s.last_use,
             },
             self.config.accessory,
         );
         if outcome == Ingest::Stored {
-            eprintln!(
-                "fleetpodsd: accepted fleet roster reporter={} age_ms={} pending={} peers={remembered:?}",
-                snapshot.reporter,
-                now.unix.0.saturating_sub(snapshot.sent.0),
-                snapshot.flag.is_pending()
-            );
             if !remembered.is_empty() {
                 self.follow_roster_order(&remembered);
                 self.selected.held_peers = remembered.clone();
-                self.selected.held_reporter = Some(snapshot.reporter);
-            } else if self.selected.held_reporter == Some(snapshot.reporter) {
+                self.selected.held_reporter = Some(s.reporter);
+            } else if self.selected.held_reporter == Some(s.reporter) {
                 self.selected.held_peers.clear();
                 self.selected.held_reporter = None;
             }
-            if !remembered.contains(&snapshot.reporter) {
-                self.selected.peers_seated.retain(|p| *p != snapshot.reporter);
+            if !remembered.contains(&s.reporter) {
+                self.selected.peers_seated.retain(|p| *p != s.reporter);
             }
-            self.probe_roster_conflict(
-                snapshot.reporter,
-                &remembered,
-                snapshot.flag.is_pending(),
-                now,
-            );
-            if snapshot.flag.is_intent() {
-                self.note_fleet_intent(snapshot.reporter, now);
+            self.probe_roster_conflict(s.reporter, &remembered, s.flag.is_pending(), now);
+            if s.flag.is_intent() {
+                self.note_fleet_intent(s.reporter, now);
             }
         }
         self.roster_dirty |= outcome != Ingest::Replay;
@@ -881,16 +915,11 @@ impl Daemon {
         self.roster_probe = Some((gen, now.mono.saturating_add(ROSTER_PROBE_MS)));
         self.roster_probe_after = Some(now.mono.saturating_add(ROSTER_PROBE_INTERVAL_MS));
         self.effects.control_out.push((gen, setup::request_keys().to_vec()));
-        eprintln!(
-            "fleetpodsd: checking control liveness generation={} conflicting_reporter={reporter}",
-            gen.0
-        );
     }
 
     pub(crate) fn note_control_response(&mut self, generation: Generation) {
         if self.roster_probe.is_some_and(|(expected, _)| generation == expected) {
             self.roster_probe = None;
-            eprintln!("fleetpodsd: control liveness confirmed generation={}", generation.0);
         }
     }
 
@@ -899,10 +928,6 @@ impl Daemon {
         if gen != self.connection.generation() || !self.ready() {
             self.roster_probe = None;
         } else if now.mono >= deadline {
-            eprintln!(
-                "fleetpodsd: silent control connection after roster conflict generation={}",
-                gen.0
-            );
             let was_busy = self.routing.phase().busy();
             self.note_socket(false, gen, now.mono);
             if !was_busy {
@@ -922,8 +947,33 @@ impl Daemon {
     pub(crate) fn queue_outgoing_route(&mut self, now: Clock) {
         self.expire_route(now);
         match self.routing.phase() {
-            Phase::WaitingAdmission => self.queue_request(now),
-            Phase::Connecting => self.queue_connection(now),
+            Phase::WaitingAdmission if self.route_air.retry_due(now.mono) => {
+                if self.route_air.packet.is_none() {
+                    self.route_air.packet = self
+                        .seal_route(RouteKind::Request, Answer::Ok, self.routing.tx(), None, now)
+                        .ok();
+                }
+                if let Some(frame) = self.route_air.packet.clone() {
+                    self.route_air.air_at = Some(now.mono);
+                    self.offer_route_frame(frame, now);
+                }
+            }
+            Phase::Connecting if self.ready() => {
+                if self.route_air.connection.is_none() {
+                    if let Some(retain) = self.routing.retain() {
+                        let tx = self.routing.tx();
+                        self.route_air.connection = self
+                            .seal_route(RouteKind::Connection, Answer::Ok, tx, Some(retain), now)
+                            .ok();
+                    }
+                }
+                if let Some(frame) = self.route_air.connection.clone() {
+                    if self.routing.note_connecting(self.routing.tx()) {
+                        self.route_air.air_at = Some(now.mono);
+                        self.offer_route_frame(frame, now);
+                    }
+                }
+            }
             Phase::WaitingCompletion if self.route_air.retry_due(now.mono) => {
                 if let Some(frame) = self.route_air.connection.clone() {
                     self.route_air.air_at = Some(now.mono);
@@ -952,8 +1002,7 @@ impl Daemon {
         let tx = self.routing.tx();
         if self.route_air.tx != Some(tx) {
             self.route_air.clear_tx();
-            self.route_air.tx = Some(tx);
-            self.route_air.wait_from = Some(now.mono);
+            (self.route_air.tx, self.route_air.wait_from) = (Some(tx), Some(now.mono));
         }
         if self
             .route_air
@@ -965,70 +1014,18 @@ impl Daemon {
         }
     }
 
-    fn queue_request(&mut self, now: Clock) {
-        if !self.route_air.retry_due(now.mono) {
-            return;
-        }
-        if self.route_air.packet.is_none() {
-            match self.seal_route(RouteKind::Request, Answer::Ok, self.routing.tx(), None, now) {
-                Ok(frame) => {
-                    let peer = self.routing.peer().map(Address::display).unwrap_or_default();
-                    eprintln!("fleetpodsd: asking {peer} for the AirPods");
-                    self.route_air.block = None;
-                    self.route_air.packet = Some(frame);
-                }
-                Err(reason) => {
-                    if self.route_air.block != Some(reason) {
-                        eprintln!("fleetpodsd: AirPods request not sent: {reason}");
-                        self.route_air.block = Some(reason);
-                    }
-                    return;
-                }
-            }
-        }
-        if let Some(frame) = self.route_air.packet.clone() {
-            self.route_air.air_at = Some(now.mono);
-            self.offer_route_frame(frame, now);
-        }
-    }
-
-    fn queue_connection(&mut self, now: Clock) {
-        if !self.ready() {
-            return;
-        }
-        if self.route_air.connection.is_none() {
-            if let Some(retain) = self.routing.retain() {
-                self.route_air.connection = self
-                    .seal_route(
-                        RouteKind::Connection,
-                        Answer::Ok,
-                        self.routing.tx(),
-                        Some(retain),
-                        now,
-                    )
-                    .ok();
-            }
-        }
-        if let Some(frame) = self.route_air.connection.clone() {
-            if self.routing.note_connecting(self.routing.tx()) {
-                self.route_air.air_at = Some(now.mono);
-                self.offer_route_frame(frame, now);
-            }
-        }
-    }
-
     fn seated_members(&self) -> Vec<Address> {
         let (Some(reporter), Some(accessory)) = (self.local_address, self.config.accessory) else {
             return Vec::new();
         };
         let mut peers = Vec::new();
-        let mut add = |peer: Address| {
-            if peer != accessory
-                && self.membership.contains(peer)
-                && !peers.contains(&peer)
+        let mut add = |p: Address| {
+            if p != accessory
+                && self.membership.contains(p)
+                && !peers.contains(&p)
                 && peers.len() < 2
             {
-                peers.push(peer);
+                peers.push(p);
             }
         };
         if self.ready() {
@@ -1065,11 +1062,10 @@ impl Daemon {
             return;
         }
         let peers = self.join_order(&peers, now);
-        self.pod_peers_known = true;
-        self.selected.pod_list_seen = true;
+        (self.pod_peers_known, self.selected.pod_list_seen, self.pod_peers_at) =
+            (true, true, Some(now));
         self.peer_playback.retain(|p, _| peers.contains(p));
         self.pod_peers = peers;
-        self.pod_peers_at = Some(now);
     }
 
     pub(crate) fn note_peer_playback(&mut self, peer: Address, playing: bool, now: Clock) {
@@ -1077,7 +1073,6 @@ impl Daemon {
             return;
         }
         if self.peer_playback.get(&peer).is_none_or(|old| old.0 != playing) {
-            eprintln!("fleetpodsd: peer {} media playing={playing}", peer.display());
             self.idle_claimed = None;
         }
         self.peer_playback.insert(peer, (playing, now.mono));
@@ -1179,11 +1174,8 @@ impl Daemon {
     ) -> Result<Vec<u8>, &'static str> {
         let keys = self.fleet_keys().ok_or("no fleet")?;
         msg.source_session = self.routing_session(Some(fleet));
-        if msg.source_session == [0; 16] {
-            return Err("local routing session is empty");
-        }
-        if msg.sent.0 == 0 {
-            return Err("clock is unset");
+        if msg.source_session == [0; 16] || msg.sent.0 == 0 {
+            return Err("session or clock unset");
         }
         self.route_air.seq = self.route_air.seq.saturating_add(1);
         if self.route_air.seq == 0 {
@@ -1242,17 +1234,10 @@ impl Daemon {
             return;
         }
         let Some(fleet) = self.membership.fleet().map(|f| f.id) else { return };
-        let reject = if msg.target_session != self.routing_session(Some(fleet)) {
-            Some("session does not match")
-        } else if !self.membership.contains(msg.source) {
-            Some("not a fleet member")
-        } else if !self.discovery.refresh_session(msg.source, msg.source_session, msg.sent) {
-            Some("sender session is not the one heard")
-        } else {
-            None
-        };
-        if let Some(reason) = reject {
-            eprintln!("fleetpodsd: route from {} ignored: {reason}", msg.source.display());
+        if msg.target_session != self.routing_session(Some(fleet))
+            || !self.membership.contains(msg.source)
+            || !self.discovery.refresh_session(msg.source, msg.source_session, msg.sent)
+        {
             return;
         }
         if msg.kind == RouteKind::Request {
@@ -1270,17 +1255,11 @@ impl Daemon {
         push_cap(&mut self.route_air.seen, seen);
         match (msg.kind, msg.result) {
             (RouteKind::Admission, Answer::Ok | Answer::VerifyConnection) => {
-                eprintln!(
-                    "fleetpodsd: {} admitted the AirPods request ({})",
-                    msg.source.display(),
-                    msg.result.text()
-                );
                 if self.routing.admit(tx, true, msg.retain) == Admit::Stale {
                     return;
                 }
                 if self.seat.user_intent_fresh(now.mono) {
                     self.claim_seat_user(now);
-                    eprintln!("fleetpodsd: finishing an explicit user switch after admission");
                 }
                 self.open_connection(now.mono);
             }
@@ -1318,11 +1297,6 @@ impl Daemon {
         }
         let mut seated = self.seated_members();
         seated.retain(|p| *p != msg.source);
-        eprintln!(
-            "fleetpodsd: fleet seat request from {} control={}",
-            msg.source,
-            self.connection.stage().wire()
-        );
         let holder = self.resolved(now).holder;
         let full_retain = self.local_address.filter(|local| {
             seated.len() == 2
@@ -1330,43 +1304,34 @@ impl Daemon {
                 && !seated.contains(&msg.source)
                 && !matches!(holder, Holder::Remote { playing: true, .. })
         });
-        let (answer, retain, take) = if self.routing.phase().busy()
-            || self.selected.priority_until.is_some()
-            || self.connection.apple_reconnect()
-        {
-            (Answer::Busy, None, false)
-        } else if !self.ready() {
-            (Answer::Unavailable, None, false)
-        } else if let Holder::Remote { address: Some(peer), playing: true } = holder {
-            if self.pod_peers_known
-                && self.pod_peers.contains(&peer)
-                && Some(peer) != self.local_address
-                && peer != msg.source
-            {
-                (Answer::Ok, Some(peer), true)
+        let (answer, retain, take) =
+            if self.routing_busy() || self.selected.priority_until.is_some() {
+                (Answer::Busy, None, false)
+            } else if !self.ready() {
+                (Answer::Unavailable, None, false)
+            } else if let Holder::Remote { address: Some(peer), playing: true } = holder {
+                if self.pod_peers_known
+                    && self.pod_peers.contains(&peer)
+                    && Some(peer) != self.local_address
+                    && peer != msg.source
+                {
+                    (Answer::Ok, Some(peer), true)
+                } else {
+                    (Answer::RosterChanged, None, false)
+                }
+            } else if seated.len() == 1 {
+                (Answer::Ok, Some(seated[0]), true)
+            } else if let Some(local) = full_retain {
+                (Answer::Ok, Some(local), true)
             } else {
                 (Answer::RosterChanged, None, false)
-            }
-        } else if seated.len() == 1 {
-            (Answer::Ok, Some(seated[0]), true)
-        } else if let Some(local) = full_retain {
-            (Answer::Ok, Some(local), true)
-        } else {
-            (Answer::RosterChanged, None, false)
-        };
-        if !take {
-            eprintln!(
-                "fleetpodsd: fleet seat request from {} refused answer={answer:?} holder={holder:?} seated={seated:?} pod_peers={:?} known={}",
-                msg.source, self.pod_peers, self.pod_peers_known
-            );
-        } else {
+            };
+        let mark = (msg.source, msg.source_session, msg.sequence);
+        if take {
             let tx = u64::from_be_bytes(msg.transaction);
             if !self.routing.accept_request(msg.source, tx) || !self.routing.grant(tx, retain) {
                 if self.reply_route(&msg, RouteKind::Admission, Answer::Busy, None, now) {
-                    push_cap(
-                        &mut self.route_air.water,
-                        (msg.source, msg.source_session, msg.sequence),
-                    );
+                    push_cap(&mut self.route_air.water, mark);
                 }
                 return;
             }
@@ -1374,20 +1339,12 @@ impl Daemon {
                 let prereq = if Some(stay) != self.local_address {
                     self.step_back(now);
                     self.effects.drop_link = true;
-                    eprintln!(
-                        "fleetpodsd: waiting for Bluetooth release before admitting {}",
-                        msg.source
-                    );
                     Some((8_000, Some(self.connection.generation())))
                 } else if self.pod_peers_known
                     && self.pod_peers.len() == 2
                     && !self.pod_peers.contains(&msg.source)
                 {
                     self.queue_priority(setup::priority(stay, Some(msg.source)).unwrap(), now);
-                    eprintln!(
-                        "fleetpodsd: reserving pair {stay} {} before fleet admission",
-                        msg.source
-                    );
                     Some((5_000, None))
                 } else {
                     None
@@ -1396,18 +1353,15 @@ impl Daemon {
                     self.route_air.pending_admission = Some(PendingAdmission {
                         until: now.mono.saturating_add(timeout_ms),
                         release,
-                        request: msg.clone(),
+                        request: msg,
                     });
-                    push_cap(
-                        &mut self.route_air.water,
-                        (msg.source, msg.source_session, msg.sequence),
-                    );
+                    push_cap(&mut self.route_air.water, mark);
                     return;
                 }
             }
         }
         if self.reply_route(&msg, RouteKind::Admission, answer, retain, now) {
-            push_cap(&mut self.route_air.water, (msg.source, msg.source_session, msg.sequence));
+            push_cap(&mut self.route_air.water, mark);
         }
     }
 
@@ -1423,7 +1377,6 @@ impl Daemon {
         if result != Answer::Ok {
             self.routing.fail(tx, result.text(), now.unix);
         }
-        eprintln!("fleetpodsd: fleet admission prerequisite {} for {}", result.text(), req.source);
         self.reply_route(&req, RouteKind::Admission, result, retain, now);
     }
 
@@ -1518,11 +1471,9 @@ impl Daemon {
             self.enrollment.begin_invite(local, peer, name, code, id, now.mono)
         })
     }
-
     pub fn deliver_invite(&mut self, id: InvitationId) -> bool {
         self.enrollment.mark_delivered(id)
     }
-
     pub fn receive_invite(
         &mut self,
         peer: Address,
@@ -1533,23 +1484,19 @@ impl Daemon {
         self.local_address
             .is_some_and(|local| self.enrollment.receive_invite(local, peer, name, id, now.mono))
     }
-
     pub fn persist_enrollment(&mut self, id: InvitationId) -> Result<(), Reject> {
         let proposal = self.enrollment.proposal().cloned().ok_or(Reject::Empty)?;
         self.membership.apply(proposal)?;
         self.enrollment.note_persisted(id).then_some(()).ok_or(Reject::Empty)
     }
-
     pub fn set_accessory_keys(&mut self, address: Address, keys: AccessoryKeys) {
         self.membership.set_accessory_keys(address, keys);
     }
-
     pub fn set_accessory_key_map(&mut self, keys: BTreeMap<Address, AccessoryKeys>) {
-        for (address, keys) in keys {
-            self.membership.set_accessory_keys(address, keys);
+        for (a, k) in keys {
+            self.membership.set_accessory_keys(a, k);
         }
     }
-
     pub fn mark_secrets_unavailable(&mut self) {
         self.membership.mark_unavailable();
     }
@@ -1583,7 +1530,6 @@ impl Daemon {
         }
         self.keyring_locked = false;
         self.membership.mark_unlocked();
-        let restored = fleet.is_some();
         if let Some(fleet) = fleet {
             self.restore_fleet(fleet);
         }
@@ -1592,10 +1538,6 @@ impl Daemon {
             Some(_) => {}
             None => self.queue_accessory_keys(),
         }
-        eprintln!(
-            "fleetpodsd: the keyring is unlocked; {}",
-            if restored { "the fleet is restored" } else { "it holds no fleet" }
-        );
     }
 
     pub(crate) fn fleet_without(&self, peer: Address) -> Result<Option<Fleet>, &'static str> {
@@ -1662,9 +1604,7 @@ impl Daemon {
     }
 
     pub(crate) fn restore_invitation(&mut self, save: InvitationSave) {
-        self.enrollment = save.enrollment;
-        self.offer = save.offer;
-        self.pake = save.pake;
+        (self.enrollment, self.offer, self.pake) = (save.enrollment, save.offer, save.pake);
     }
 
     pub(crate) fn check_rejoin(&self, peer: Address) -> Result<(), &'static str> {
@@ -1682,16 +1622,12 @@ impl Daemon {
     pub(crate) fn reset_fleet(&mut self, _cleared: KeyringCleared) {
         self.membership.mark_unlocked();
         self.membership.mark_confirmed_empty();
-        self.keyring_locked = false;
-        self.effects.keyring_dirty = false;
+        (self.keyring_locked, self.effects.keyring_dirty, self.pake, self.offer) =
+            (false, false, None, None);
         self.commit.clear();
-        self.enrollment = Enrollment::new();
-        self.pake = None;
-        self.offer = None;
+        (self.enrollment, self.radio_inbox, self.outbound, self.discovery, self.routing) =
+            Default::default();
         self.outbox.clear();
-        self.radio_inbox = Inbox::new();
-        self.outbound = Schedule::new();
-        self.discovery = Discovery::new();
         self.activity_preference.clear();
         self.pod_state.scope(None);
         self.peers.invalidate();
@@ -1699,7 +1635,6 @@ impl Daemon {
         self.selected.held_peers.clear();
         self.selected.held_reporter = None;
         self.selected.peers_seated.clear();
-        self.routing = Routing::new();
         if self.output.wants_output() {
             self.routing.claim_audio();
         }
@@ -1707,17 +1642,11 @@ impl Daemon {
         self.session.clear_intent();
         self.routing_session(None);
         self.roster_air.reset();
-        self.roster_change_queued = None;
         self.presence_air.reset();
-        eprintln!("fleetpodsd: local fleet reset; AirPods pairing preserved");
     }
 
     pub fn restore_fleet(&mut self, fleet: Fleet) {
-        let _ = self.membership.apply(Proposal {
-            id: fleet.id,
-            key: fleet.key,
-            members: fleet.members,
-        });
+        let _ = self.membership.apply(fleet);
     }
 
     pub fn note_lid(&mut self, open: bool, now: MonoMs) {
@@ -1762,9 +1691,6 @@ impl Daemon {
             if let Some(owner) = owner {
                 if Some(owner) == selected {
                     if self.membership.accessory_keys_ready(owner) {
-                        if !self.pairing_elsewhere(now.mono) {
-                            eprintln!("fleetpodsd: known AirPods entered pairing mode; holding reconnects");
-                        }
                         self.accessory.pairing_at = Some(now.mono);
                         self.enforce_connection_admission(now.mono);
                     }
@@ -1795,11 +1721,6 @@ impl Daemon {
         if !irk_match && selected != Some(address) {
             return;
         }
-        let prev_worn = self.accessory.head_worn();
-        let prev_places = (
-            self.accessory.left_placement.known().copied(),
-            self.accessory.right_placement.known().copied(),
-        );
         let apply_levels = !self.ready();
         let Some((buds, encrypted)) = apply_proximity_frame(
             &mut self.accessory,
@@ -1812,31 +1733,11 @@ impl Daemon {
         ) else {
             return;
         };
-        if sight.head_worn.is_some() {
+        if sight.head_worn.is_some() || buds {
             self.note_ears(now.mono);
-            if prev_worn != self.accessory.head_worn() {
-                eprintln!(
-                    "fleetpodsd: advertised head wear address={owner} worn={:?}",
-                    sight.head_worn
-                );
-            }
         }
-        if buds {
-            self.note_ears(now.mono);
-            if encrypted {
-                self.enforce_connection_admission(now.mono);
-            }
-            let current = (
-                self.accessory.left_placement.as_fresh().copied(),
-                self.accessory.right_placement.as_fresh().copied(),
-            );
-            if current != prev_places {
-                eprintln!(
-                    "fleetpodsd: advertised placement without control stage={:?} left={:?} right={:?} frame(primary_left={} this_in_case={} both_in_case={} left_in_ear={} right_in_ear={})",
-                    self.connection.stage(), current.0, current.1, sight.primary_left,
-                    sight.this_in_case, sight.both_in_case, sight.left_in_ear, sight.right_in_ear
-                );
-            }
+        if buds && encrypted {
+            self.enforce_connection_admission(now.mono);
         }
         if let Some(state) = sight.lid {
             self.note_lid(state == LidState::Open, now.mono);
@@ -1852,7 +1753,6 @@ impl Daemon {
         {
             return;
         }
-        eprintln!("fleetpodsd: tracked accessory {candidate} worn; making it the selected pair");
         self.activate_accessory(candidate, now);
     }
 
@@ -1873,20 +1773,9 @@ impl Daemon {
         use crate::audio::play::EarAction;
         match action {
             EarAction::Hold => {}
-            EarAction::Pause => {
-                let players = self.audio.ear_paused().to_vec();
-                eprintln!(
-                    "fleetpodsd: {} removed; pausing {players:?}",
-                    self.accessory.model.display_name()
-                );
-                self.effects.pause_players.extend(players);
-            }
+            EarAction::Pause => self.effects.pause_players.extend(self.audio.ear_paused().to_vec()),
             EarAction::Resume => {
                 let players = self.audio.take_ear_paused();
-                eprintln!(
-                    "fleetpodsd: {} worn again; resuming {players:?}",
-                    self.accessory.model.display_name()
-                );
                 self.queue_resume(players);
             }
         }
@@ -1912,9 +1801,6 @@ impl Daemon {
         }
         self.mic_decoder = mic::format_for_sku(&self.accessory.sku)
             .and_then(|fmt| crate::audio::eld::Decoder::open(&fmt));
-        if self.mic_decoder.is_none() {
-            eprintln!("fleetpodsd: microphone decoder did not open");
-        }
         self.mic_started = true;
         self.mic_path.delivering.store(self.mic_decoder.is_some(), Ordering::Relaxed);
         self.mic_path.discard.store(true, Ordering::Relaxed);
@@ -2015,7 +1901,7 @@ impl Daemon {
             return;
         };
         self.activity_preference.note_local(fleet.id.bytes(), accessory, local, now.unix);
-        if self.connection.interrupt_reason() == Some(InterruptReason::Disconnect) {
+        if self.disconnected() {
             self.connection.prepare();
         }
     }
@@ -2041,14 +1927,9 @@ impl Daemon {
             return;
         };
         let local = self.local_address;
-        let members = &fleet.members;
-        if self.activity_preference.hear(bytes, &keys, accessory, now.unix, |a| {
-            Some(a) == local || members.iter().any(|m| m.address == a)
-        }) {
-            if let Some(record) = self.preferred_connector() {
-                eprintln!("fleetpodsd: remembered active fleet device {}", record.owner);
-            }
-        }
+        self.activity_preference.hear(bytes, &keys, accessory, now.unix, |a| {
+            Some(a) == local || fleet.members.iter().any(|m| m.address == a)
+        });
     }
 
     pub(crate) fn offer_activity(&mut self, now: Clock) {
@@ -2071,25 +1952,19 @@ impl Daemon {
             && self.ready()
             && self.local_address.is_some()
             && self.roster_audio(now).0 == self.local_address;
-        let (Some((_, accessory)), Some(local), Some(keys)) =
-            (scope, self.local_address, self.fleet_keys())
+        let (true, Some((_, accessory)), Some(local), Some(keys)) =
+            (eligible, scope, self.local_address, self.fleet_keys())
         else {
             self.pod_state.stop_publishing();
             self.outbound.clear_pod_state();
             return;
         };
-        if !eligible {
-            self.pod_state.stop_publishing();
-            self.outbound.clear_pod_state();
-            return;
-        }
         let session = self.routing_session(self.membership.fleet().map(|f| f.id));
-        if session == [0; 16] {
-            return;
-        }
-        let id = PodStateId { reporter: local, accessory, session };
-        if let Some(frame) = self.pod_state.offer(id, &self.accessory, now, &keys) {
-            self.outbound.offer_pod_state(frame);
+        if session != [0; 16] {
+            let id = PodStateId { reporter: local, accessory, session };
+            if let Some(frame) = self.pod_state.offer(id, &self.accessory, now, &keys) {
+                self.outbound.offer_pod_state(frame);
+            }
         }
     }
 
@@ -2144,15 +2019,13 @@ impl Daemon {
 
     pub(crate) fn claim_idle_on_activity(&mut self, now: Clock) -> bool {
         let Some(at) = self.activity_at else { return false };
-        if now.mono.saturating_since(at) > 5_000 || !self.automatic_playback_allowed() {
-            if now.mono.saturating_since(at) > 5_000 {
-                self.activity_at = None;
-            }
+        if now.mono.saturating_since(at) > 5_000 {
+            self.activity_at = None;
             return false;
         }
-        if !self.ready()
-            || self.routing.phase().busy()
-            || self.connection.apple_reconnect()
+        if !self.automatic_playback_allowed()
+            || !self.ready()
+            || self.routing_busy()
             || self.accessory.playback_blocked()
             || self.audio.local_playing()
         {
@@ -2167,18 +2040,18 @@ impl Daemon {
         let peer = address.or_else(|| {
             let local = self.local_address?;
             let r = self.peers.fresh(now, self.config.accessory?)?;
-            let peer = r.reporter_address;
-            (peer != local
-                && self.membership.contains(peer)
+            let p = r.reporter_address;
+            (p != local
+                && self.membership.contains(p)
                 && !r.flag.is_pending()
-                && r.audio_source == Some(peer)
+                && r.audio_source == Some(p)
                 && r.flag.is_audio_idle()
                 && self.pod_peers.len() == 2
                 && self.pod_peers.contains(&local)
-                && self.pod_peers.contains(&peer)
+                && self.pod_peers.contains(&p)
                 && r.peers.contains(&local)
-                && r.peers.contains(&peer))
-            .then_some(peer)
+                && r.peers.contains(&p))
+            .then_some(p)
         });
         let Some(peer) = peer else { return false };
         let Some((false, reported_at)) = self.remote_playback(peer, now) else { return false };
@@ -2189,9 +2062,8 @@ impl Daemon {
         {
             return false;
         }
-        self.activity_at = None;
-        self.idle_claimed = Some((peer, now.mono));
-        self.emit_ownership_claim(session::ClaimReason::IdleActivity);
+        (self.activity_at, self.idle_claimed) = (None, Some((peer, now.mono)));
+        self.emit_ownership_claim();
         true
     }
 
@@ -2236,9 +2108,6 @@ impl Daemon {
         let Some(local) = self.local_address else { return };
         for peer in self.reconnect_peers() {
             if let Some(pkt) = setup::reconnect_request(peer, local) {
-                eprintln!(
-                    "fleetpodsd: asking seated fleet peer {peer} to disconnect for Apple reconnect"
-                );
                 self.queue_setting(pkt);
             }
         }
@@ -2265,23 +2134,22 @@ impl Daemon {
             FleetCommand::Invite { address, name } => self.invite_os(address, &name, now),
             FleetCommand::Join { address, name, leave: false } => self.join_os(address, &name, now),
             FleetCommand::Submit { id, code } => {
-                let accepted = self.enrollment.submit_code(id, code);
-                if accepted {
+                let ok = self.enrollment.submit_code(id, code);
+                if ok {
                     self.answer_submit();
                 }
-                accepted
+                ok
             }
             FleetCommand::Cancel { id } => {
                 let peer = self.enrollment.peer().map(|(a, _)| a);
-                let accepted = self.enrollment.cancel(id);
-                if accepted {
-                    self.pake = None;
-                    self.offer = None;
+                let ok = self.enrollment.cancel(id);
+                if ok {
+                    (self.pake, self.offer) = (None, None);
                     if let Some(peer) = peer {
                         self.send(peer, Letter::Cancel { id });
                     }
                 }
-                accepted
+                ok
             }
             FleetCommand::Bad => false,
         };
@@ -2302,8 +2170,7 @@ impl Daemon {
         if !self.enrollment.receive_invite(local, peer, name, id, now.mono) {
             return false;
         }
-        self.pake = None;
-        self.offer = None;
+        (self.pake, self.offer) = (None, None);
         self.send(peer, Letter::JoinRequest { id, name: self.local_name.clone() });
         true
     }
@@ -2327,8 +2194,7 @@ impl Daemon {
         if let Some((old_id, old_peer)) = prev {
             self.send(old_peer, Letter::Cancel { id: old_id });
         }
-        self.pake = None;
-        self.offer = None;
+        (self.pake, self.offer) = (None, None);
         self.send(peer, Letter::Hello { id, name: self.local_name.clone() });
         true
     }
@@ -2339,16 +2205,11 @@ impl Daemon {
             self.selected.inserted_at = None;
             return;
         }
-        if !self.ready()
-            || self.routing.phase().busy()
-            || self.connection.apple_reconnect()
-            || self.accessory.playback_blocked()
-        {
+        if !self.ready() || self.routing_busy() || self.accessory.playback_blocked() {
             return;
         }
         let Some(graph) = self.last_graph.as_ref() else { return };
-        let (manual, returning) =
-            (self.session.manual_output, self.session.manual_output || self.session.moved_off_ear);
+        let returning = self.session.manual_output || self.session.moved_off_ear;
         if !returning && !crate::audio::route::playing_on_speakers(graph, self.output.source_sink())
         {
             return;
@@ -2364,30 +2225,14 @@ impl Daemon {
         if !free || self.outside_device_playing(now) {
             return;
         }
-        self.selected.inserted_at = None;
-        self.session.moved_off_ear = false;
-        if manual {
-            eprintln!("fleetpodsd: pods put back on; they replace the manually chosen output");
-            self.session.manual_output = false;
-        } else if returning {
-            eprintln!("fleetpodsd: pods put back on; the output returns to them");
-        } else {
-            eprintln!(
-                "fleetpodsd: pods put in while the speakers play; moving playback to the AirPods"
-            );
-        }
+        (self.selected.inserted_at, self.session.moved_off_ear, self.session.manual_output) =
+            (None, false, false);
         self.remember_activity(now);
         self.claim_playback(now);
     }
 
     pub(crate) fn playback(&mut self, event: &crate::types::PlaybackEvent, now: Clock) -> Response {
         let reply = self.audio.player_event(event, now.unix);
-        if matches!(event.kind, crate::types::PlayKind::Play | crate::types::PlayKind::Pause) {
-            eprintln!(
-                "fleetpodsd: media event source=observer application={:?} kind={:?} playing={} result={reply:?} mono_ms={}",
-                event.application, event.kind, event.playing, now.mono.0
-            );
-        }
         if let PlayReply::Accepted { claim: true } = reply {
             self.remember_activity(now);
             self.claim_playback(now);
@@ -2464,10 +2309,8 @@ impl Daemon {
         self.interrupt(InterruptReason::Disconnect, now);
         self.reset_selected_accessory();
         self.select_accessory(None);
-        self.effects.follow_link = false;
-        self.effects.drop_link = false;
+        (self.effects.follow_link, self.effects.drop_link) = (false, false);
         self.accessory = self.nearby_pods.selected_report(now.mono).unwrap_or_default();
-        eprintln!("fleetpodsd: Bluetooth pairing removed; waiting for manual pairing");
     }
 
     fn send_priority(&mut self, peer: Option<Address>, now: Clock) -> Response {
@@ -2702,11 +2545,9 @@ mod tests {
     fn clock() -> Clock {
         Clock::new(1_000, 1_700_000_000_000)
     }
-
     fn addr(n: u8) -> Address {
         Address::new([n, 2, 3, 4, 5, 6]).unwrap()
     }
-
     fn fleet(id: u8, key: u8) -> Fleet {
         Fleet {
             id: FleetId::new([id; 16]),
@@ -2717,7 +2558,6 @@ mod tests {
             ],
         }
     }
-
     fn advertised(effects: &[Effect]) -> &[u8] {
         effects
             .iter()
@@ -2827,8 +2667,7 @@ mod tests {
             }
         }
         let (pake, offer) = Pake::start(true, b"123456", b"ctx");
-        daemon.offer = Some(offer);
-        daemon.pake = Some(pake);
+        (daemon.offer, daemon.pake) = (Some(offer), Some(pake));
         daemon.step(Input::Tick, Clock::new(now.mono.0 + 600_000, now.unix.0 + 600_000));
         assert!(daemon.pake.is_none() && daemon.offer.is_none());
     }

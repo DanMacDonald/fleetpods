@@ -1,9 +1,29 @@
 use serde_json::{json, Value};
 
 use super::crypto::Pake;
-use super::letter::Letter;
 use super::members::{GroupKey, Member, Proposal};
 use crate::types::{Address, FleetId, InvitationId};
+
+#[derive(Debug)]
+pub struct Outbound {
+    pub to: Address,
+    pub body: Letter,
+}
+
+#[derive(Debug)]
+pub enum Letter {
+    JoinRequest { id: InvitationId, name: String },
+    Hello { id: InvitationId, name: String },
+    Ack { id: InvitationId },
+    Offer { id: InvitationId, attempt: u8, public: Vec<u8> },
+    Response { id: InvitationId, attempt: u8, public: Vec<u8>, confirm: [u8; 32] },
+    Grant { id: InvitationId, confirm: [u8; 32], proposal: Proposal },
+    Saved { id: InvitationId, members: Vec<Member> },
+    Commit { id: InvitationId },
+    Done { id: InvitationId },
+    Cancel { id: InvitationId },
+    Rejected { id: InvitationId, attempt: u8 },
+}
 
 pub fn encode(
     from: Address,

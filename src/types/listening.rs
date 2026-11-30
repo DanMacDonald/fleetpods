@@ -33,8 +33,9 @@ impl NoiseMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EarBehavior {
+    #[default]
     PauseOne = 0,
     PauseBoth = 1,
     Disabled = 2,
