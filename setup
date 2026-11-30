@@ -51,8 +51,13 @@ done
 install -Dm644 "$root/packaging/fleetpods.service" "$config/systemd/user/fleetpods.service"
 
 plugin_dir="$config/omarchy/plugins/io.github.danmacdonald.fleetpods"
+plugin_changed=false
 mkdir -p "$plugin_dir"
 if [[ $(realpath "$root") != $(realpath "$plugin_dir") ]]; then
+  if [[ -d $plugin_dir/plugin ]]; then
+    diff -rq "$root/plugin" "$plugin_dir/plugin" >/dev/null 2>&1 || plugin_changed=true
+  fi
+  rm -rf "$plugin_dir/plugin"
   cp -a "$root/plugin" "$plugin_dir/"
   install -m644 "$root/manifest.json" "$root/preview.png" "$root/LICENSE" \
     "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$plugin_dir/"
@@ -88,5 +93,8 @@ if ! $ready; then
 fi
 omarchy-shell shell rescanPlugins >/dev/null
 omarchy plugin enable io.github.danmacdonald.fleetpods
+if $plugin_changed && command -v omarchy-restart-shell >/dev/null; then
+  omarchy-restart-shell
+fi
 
 echo "FleetPods is installed and running. Open its icon in the Omarchy bar to get started."
