@@ -40,15 +40,19 @@ impl Daemon {
                     && self.enrollment.id() == Some(id)
                     && self.enrollment.peer().map(|(peer, _)| peer) == Some(from)
                     && self.enrollment.phase() == crate::fleet::enroll::Phase::WaitingOffer;
-                if requested
-                    || self.enrollment.receive_invite(
+                let fresh = !requested
+                    && self.enrollment.receive_invite(
                         self.local_address.unwrap_or(from),
                         from,
                         &name,
                         id,
                         now.mono,
-                    )
-                {
+                    );
+                if fresh {
+                    self.pake = None;
+                    self.offer = None;
+                }
+                if requested || fresh {
                     self.send(from, Letter::Ack { id });
                 }
             }

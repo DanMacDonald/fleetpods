@@ -55,6 +55,12 @@ impl Handle {
     }
 }
 
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 struct Known {
     service: String,
     playing: bool,

@@ -27,6 +27,7 @@ pub enum Input {
     },
     /// The accessory's A2DP transport started (`active`) or stopped streaming.
     Transport {
+        accessory: Address,
         active: bool,
     },
     /// The accessory's A2DP transport changed its absolute volume (0..=127).
@@ -318,7 +319,10 @@ impl Daemon {
                 self.output_health.observe(outputs);
                 None
             }
-            Input::Transport { active } => {
+            Input::Transport { accessory, active } => {
+                if self.config.accessory != Some(accessory) {
+                    return None;
+                }
                 if self.transport_active != active {
                     eprintln!("fleetpodsd: AirPods audio transport active={active}");
                 }
@@ -326,6 +330,9 @@ impl Daemon {
                 None
             }
             Input::Volume { accessory, level } => {
+                if self.config.accessory != Some(accessory) {
+                    return None;
+                }
                 // PipeWire mirrors the output's slider to the transport, so a
                 // level the output already shows was set on this laptop.
                 // Before the output exists this is the transport's opening
@@ -797,6 +804,10 @@ impl Daemon {
                 self.outbound.push(outbound.to, bytes.clone());
                 effects.push(Effect::Send { to: outbound.to, bytes });
             }
+        }
+        if !self.enrollment.phase().active() {
+            self.pake = None;
+            self.offer = None;
         } else {
             self.outbox.clear();
         }

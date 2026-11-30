@@ -389,15 +389,17 @@ impl Enrollment {
         true
     }
 
-    pub fn on_tick(&mut self, now: MonoMs) {
+    pub fn on_tick(&mut self, now: MonoMs) -> bool {
         let Some(exchange) = self.current.as_mut() else {
-            return;
+            return false;
         };
         if exchange.phase.active() && now.0 >= exchange.expiry.0 {
             exchange.code = None;
             exchange.proposal = None;
             exchange.phase = Phase::Expired;
+            return true;
         }
+        false
     }
 }
 

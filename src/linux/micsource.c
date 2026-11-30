@@ -1,10 +1,18 @@
 #include <pipewire/pipewire.h>
+#include <pthread.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/param/props.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+static pthread_once_t pw_init_once = PTHREAD_ONCE_INIT;
+
+static void init_pipewire(void)
+{
+    pw_init(NULL, NULL);
+}
 
 struct MicHooks {
     void (*fill)(void *, float *, int);
@@ -38,6 +46,11 @@ static void report_streaming(struct MicRun *run, int on)
 
 /* A running source can remain in the playback graph without a recorder.
  * The adapter owns actual client links; the daemon still owns capture. */
+static int is_closing(const struct MicRun *run)
+{
+    return __atomic_load_n(&run->closing, __ATOMIC_ACQUIRE) != 0;
+}
+
 static void on_global(void *data, uint32_t id, uint32_t permissions,
     const char *type, uint32_t version, const struct spa_dict *props)
 {
@@ -47,7 +60,7 @@ static void on_global(void *data, uint32_t id, uint32_t permissions,
     (void)version;
     const char *output;
     uint32_t node_id;
-    if (run->closing || !props || strcmp(type, PW_TYPE_INTERFACE_Link) != 0) return;
+    if (is_closing(run) || !props || strcmp(type, PW_TYPE_INTERFACE_Link) != 0) return;
     output = spa_dict_lookup(props, PW_KEY_LINK_OUTPUT_NODE);
     node_id = pw_stream_get_node_id(run->stream);
     if (!output || node_id == PW_ID_ANY || strtoul(output, NULL, 10) != node_id) return;
@@ -84,7 +97,7 @@ static void report_format(struct MicRun *run, int ok)
 static void on_state(void *data, enum pw_stream_state old, enum pw_stream_state state, const char *error)
 {
     struct MicRun *run = data;
-    if (run->closing) return;
+    if (is_closing(run)) return;
     report_streaming(run, state == PW_STREAM_STATE_STREAMING);
     if (state == PW_STREAM_STATE_ERROR
         || (state == PW_STREAM_STATE_UNCONNECTED
@@ -98,7 +111,7 @@ static void on_state(void *data, enum pw_stream_state old, enum pw_stream_state 
 static void on_control(void *data, uint32_t id, const struct pw_stream_control *control)
 {
     struct MicRun *run = data;
-    if (run->closing) return;
+    if (is_closing(run)) return;
     if (id == SPA_PROP_mute && control && control->n_values && control->values)
         report_muted(run, control->values[0] != 0.0f);
 }
@@ -107,7 +120,7 @@ static void on_format(void *data, uint32_t id, const struct spa_pod *param)
 {
     struct MicRun *run = data;
     struct spa_audio_info_raw format;
-    if (run->closing || id != SPA_PARAM_Format) return;
+    if (is_closing(run) || id != SPA_PARAM_Format) return;
     if (!param) {
         report_format(run, 0);
         return;
@@ -137,7 +150,11 @@ static void on_process(void *data)
     samples = (float *)plane->data;
     capacity = plane->maxsize / sizeof(float);
     count = buffer->requested && buffer->requested < capacity ? (uint32_t)buffer->requested : capacity;
-    if (run->hooks.fill) run->hooks.fill(run->user, samples, (int)count);
+    if (is_closing(run)) {
+        memset(samples, 0, count * sizeof(float));
+    } else if (run->hooks.fill) {
+        run->hooks.fill(run->user, samples, (int)count);
+    }
     plane->chunk->offset = 0;
     plane->chunk->stride = sizeof(float);
     plane->chunk->size = count * sizeof(float);
@@ -172,8 +189,11 @@ static int run_once(const char *name, const char *description, const char *addre
     struct pw_core *core;
     struct pw_properties *props;
     struct pw_stream_events events;
-    struct pw_registry *registry;
-    struct spa_hook registry_listener, stream_listener;
+    struct pw_registry *registry = NULL;
+    struct spa_hook registry_listener = {0}, stream_listener = {0};
+    int stream_hooked = 0;
+    int registry_hooked = 0;
+    int connected = 0;
     const struct pw_registry_events registry_events = {
         .version = PW_VERSION_REGISTRY_EVENTS,
         .global = on_global,
@@ -227,6 +247,7 @@ static int run_once(const char *name, const char *description, const char *addre
         return 0;
     }
     pw_stream_add_listener(run.stream, &stream_listener, &events, &run);
+    stream_hooked = 1;
     memset(&info, 0, sizeof info);
     info.format = SPA_AUDIO_FORMAT_F32;
     info.rate = rate;
@@ -237,28 +258,31 @@ static int run_once(const char *name, const char *description, const char *addre
     if (pw_stream_connect(run.stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
             PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS, params, 1) < 0) {
         fprintf(stderr, "fleetpodsd: microphone source did not connect\n");
-        close_attempt(run.stream, core, context, loop);
-        return 0;
+        goto cleanup;
     }
+    connected = 1;
     registry = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
-    if (!registry) {
-        close_attempt(run.stream, core, context, loop);
-        return 0;
-    }
+    if (!registry) goto cleanup;
     pw_registry_add_listener(registry, &registry_listener, &registry_events, &run);
+    registry_hooked = 1;
     while (!__atomic_load_n(stop, __ATOMIC_ACQUIRE) && !run.broken)
         pw_loop_iterate(loop, 200);
-    run.closing = 1;
-    spa_hook_remove(&registry_listener);
-    pw_proxy_destroy((struct pw_proxy *)registry);
+
+cleanup:
+    __atomic_store_n(&run.closing, 1, __ATOMIC_RELEASE);
+    if (registry_hooked) spa_hook_remove(&registry_listener);
+    if (registry) pw_proxy_destroy((struct pw_proxy *)registry);
+    if (stream_hooked) spa_hook_remove(&stream_listener);
     while (!spa_list_is_empty(&run.clients)) {
         struct MicClient *client = spa_list_first(&run.clients, struct MicClient, link);
         spa_list_remove(&client->link);
         free(client);
     }
     close_attempt(run.stream, core, context, loop);
-    report_streaming(&run, 0);
-    report_format(&run, 0);
+    if (connected) {
+        report_streaming(&run, 0);
+        report_format(&run, 0);
+    }
     return __atomic_load_n(stop, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
 
@@ -266,12 +290,11 @@ void mic_source_run(const char *name, const char *description, const char *addre
     void *user, const struct MicHooks *hooks, int *stop)
 {
     if (!name || !address || !rate || !user || !hooks || !hooks->fill || !stop) return;
-    pw_init(NULL, NULL);
+    pthread_once(&pw_init_once, init_pipewire);
     while (!__atomic_load_n(stop, __ATOMIC_ACQUIRE)) {
         if (run_once(name, description, address, rate, user, hooks, stop)) break;
         if (__atomic_load_n(stop, __ATOMIC_ACQUIRE)) break;
         fprintf(stderr, "fleetpodsd: microphone source retrying\n");
         pause_for_retry(stop);
     }
-    pw_deinit();
 }

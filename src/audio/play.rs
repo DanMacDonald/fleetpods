@@ -210,6 +210,24 @@ impl Audio {
         }
     }
 
+    /// Drop state tied to the outgoing accessory when switching or unpairing,
+    /// while keeping desktop player and audible-stream observations intact.
+    pub fn reset_accessory(&mut self) {
+        self.offers.clear();
+        self.selected = None;
+        self.routed = false;
+        self.duck = Duck { saved: None, active: false };
+        self.ears = Ears {
+            settled: None,
+            pending: None,
+            paused_by_us: false,
+            paused: Vec::new(),
+            resume_at: 2,
+        };
+        self.conversation_suspended = None;
+        self.yielded = false;
+    }
+
     /// Stop treating current playback as a claim. Returns the MPRIS players that are playing.
     pub fn yield_playback(&mut self) -> Vec<String> {
         // Another device has the pods now; putting a bud back must not resume here.

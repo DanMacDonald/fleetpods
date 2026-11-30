@@ -77,7 +77,7 @@ pub(super) struct Session {
     output_recovery: OutputRecovery,
     rebuild_pause_until: Option<MonoMs>,
     resume_players: Vec<String>,
-    resumed_players: Vec<String>,
+    resumed_players: Vec<(String, MonoMs)>,
     release_output_until: Option<MonoMs>,
     /// When actively playing local audio last lost ownership.
     ownership_loss_at: Option<MonoMs>,
@@ -293,12 +293,82 @@ struct Rejoin {
     opened: bool,
 }
 
+const RESUMED_ECHO_TTL_MS: u64 = 5_000;
+
 impl Session {
     fn retire_player_work(&mut self) {
         self.resume_players.clear();
-        self.resumed_players.clear();
         self.rebuild_pause_until = None;
         self.output_recovery.cancel();
+    }
+
+    fn record_resumed(&mut self, players: &[String], now: MonoMs) {
+        for player in players {
+            if let Some((_, at)) = self.resumed_players.iter_mut().find(|(name, _)| name == player)
+            {
+                *at = now;
+            } else {
+                self.resumed_players.push((player.clone(), now));
+            }
+        }
+    }
+
+    fn expire_resumed(&mut self, now: MonoMs) {
+        self.resumed_players.retain(|(_, at)| now.saturating_since(*at) <= RESUMED_ECHO_TTL_MS);
+    }
+
+    fn take_resumed(&mut self, service: &str, now: MonoMs) -> bool {
+        self.expire_resumed(now);
+        self.resumed_players
+            .iter()
+            .position(|(name, _)| name == service)
+            .map(|at| self.resumed_players.remove(at))
+            .is_some()
+    }
+
+    fn clear_claim_timers(&mut self) {
+        self.claim_sent_at = None;
+        self.setup_claim_at = None;
+        self.yield_pending = false;
+    }
+
+    fn clear_stem_resume(&mut self) {
+        self.stem_paused = None;
+        self.stem_resume_at = None;
+    }
+
+    fn clear_yield_guard(&mut self) {
+        self.yield_pause_at = None;
+        self.yield_paused.clear();
+    }
+
+    pub(super) fn clear_intent(&mut self) {
+        self.intent_until = None;
+        self.intent_paused.clear();
+    }
+
+    pub(super) fn reset_accessory(&mut self) {
+        self.rejoin = None;
+        self.rejoined_at = None;
+        self.background_requested = false;
+        self.claim = PlaybackClaim::Idle;
+        self.manual_output = false;
+        self.moved_off_ear = false;
+        self.clear_claim_timers();
+        self.clear_yield_guard();
+        self.clear_intent();
+        self.link_ready_at = None;
+        self.resume_output_on_grant = false;
+        self.rearm_after_loss = false;
+        self.retire_player_work();
+        self.resumed_players.clear();
+        self.release_output_until = None;
+        self.ownership_loss_at = None;
+        self.stem_loss_at = None;
+        self.stem_peer = None;
+        self.stem_claims_sent = 0;
+        self.clear_stem_resume();
+        self.unworn_play = None;
     }
 }
 
@@ -320,6 +390,7 @@ impl Daemon {
             if matches!(self.routing.phase(), Phase::Connecting | Phase::WaitingCompletion) {
                 eprintln!("fleetpodsd: admitted AirPods request ended: the connection failed");
                 self.routing.restart();
+                self.pending_admission = None;
             }
         }
         self.advance_rejoin(now);
@@ -354,7 +425,10 @@ impl Daemon {
             report.expire(now.mono, false);
         }
         self.discovery.expire(now.unix);
-        self.enrollment.on_tick(now.mono);
+        if self.enrollment.on_tick(now.mono) {
+            self.pake = None;
+            self.offer = None;
+        }
         self.advance_deferred_claim(now);
         if let Some(pending) = &self.pending_admission {
             let failure = if pending.release.is_none() && self.connection.stage() != Stage::Ready {
@@ -370,6 +444,15 @@ impl Daemon {
         }
         self.tick_connection(now);
         self.audio.touch_players(now.unix);
+        self.session.expire_resumed(now.mono);
+        if self.session.yield_paused.is_empty()
+            && self
+                .session
+                .yield_pause_at
+                .is_some_and(|at| now.mono.saturating_since(at) > REBOUND_WINDOW_MS)
+        {
+            self.session.yield_pause_at = None;
+        }
         if self.priority_until.is_some_and(|at| now.mono.0 >= at.0) {
             self.priority_until = None;
         }
@@ -767,6 +850,7 @@ impl Daemon {
         };
         if cancel_routing {
             self.routing.restart();
+            self.pending_admission = None;
         }
     }
 
@@ -1071,7 +1155,11 @@ impl Daemon {
         self.session.claim = PlaybackClaim::Active;
         self.session.intent_until = None;
         self.session.intent_paused.clear();
+        self.session.clear_claim_timers();
+        self.session.clear_stem_resume();
+        self.session.clear_yield_guard();
         self.session.retire_player_work();
+        self.session.resumed_players.clear();
         self.lifecycle.reset_audio();
         self.routing.claim_audio();
         self.output.claim();
@@ -1133,7 +1221,7 @@ impl Daemon {
         let players = std::mem::take(&mut self.session.intent_paused);
         if !players.is_empty() {
             eprintln!("fleetpodsd: fleet intent expired without a claim; resuming local players");
-            self.session.resumed_players.clone_from(&players);
+            self.session.record_resumed(&players, now.mono);
             effects.push(Effect::ResumePlayers(players));
         }
     }
@@ -1154,6 +1242,15 @@ impl Daemon {
         self.session.resume_output_on_grant = false;
         self.routing.release_audio();
         let pause = matches!(how, Release::Handoff);
+        if !matches!(how, Release::AwaitAvailability) {
+            self.session.claim = PlaybackClaim::Idle;
+            self.session.clear_claim_timers();
+            self.session.clear_stem_resume();
+            self.session.resumed_players.clear();
+            if !pause {
+                self.session.clear_yield_guard();
+            }
+        }
         match how {
             Release::Handoff => {
                 // The router queues quieting ahead of Pause and control writes.
@@ -1171,9 +1268,11 @@ impl Daemon {
         } else {
             self.audio.yield_playback()
         };
-        if pause && !players.is_empty() {
+        if pause {
             self.session.yield_paused.clone_from(&players);
-            self.effects.pause_players = players;
+            if !players.is_empty() {
+                self.effects.pause_players = players;
+            }
         }
     }
 
@@ -1292,8 +1391,8 @@ impl Daemon {
         // Playback placement requirements override connection readiness.
         // Claiming here would mute speakers for an accessory the user removed.
         if self.accessory.playback_blocked() {
-            self.session.claim = PlaybackClaim::Deferred(now.mono);
             self.return_to_speakers(now);
+            self.session.claim = PlaybackClaim::Deferred(now.mono);
 
             return;
         }
@@ -1354,6 +1453,12 @@ impl Daemon {
         self.session.stem_loss_at = None;
         self.session.stem_peer = None;
         self.session.stem_claims_sent = 0;
+        self.session.clear_claim_timers();
+        self.session.clear_stem_resume();
+        self.session.clear_yield_guard();
+        self.session.link_ready_at = None;
+        self.session.resumed_players.clear();
+        self.priority_until = None;
         self.end_capture();
         self.microphone.set_control_ready(false);
         self.accessory.drop_control_reports();
@@ -1367,6 +1472,8 @@ impl Daemon {
 
     pub fn interrupt(&mut self, reason: &'static str, now: Clock) {
         self.session.background_requested = false;
+        self.session.intent_until = None;
+        self.session.intent_paused.clear();
         self.connection.interrupt(reason);
         self.drop_reports();
         if reason == "disconnect" {
@@ -1374,6 +1481,7 @@ impl Daemon {
         }
         if matches!(reason, "suspend" | "bluez" | "adapter" | "disconnect") {
             self.routing.restart();
+            self.pending_admission = None;
             if self.peers.has_air() {
                 self.roster_dirty = true;
             }
@@ -1587,8 +1695,8 @@ impl Daemon {
         self.note_ownership(local, now.mono);
         if local {
             self.session.ownership_loss_at = None;
-            self.session.setup_claim_at = None;
-            self.session.yield_pending = false;
+            self.session.clear_claim_timers();
+            self.session.clear_yield_guard();
         }
         if !local {
             // The pods end this laptop's A2DP stream, which can leave its
@@ -1747,7 +1855,7 @@ impl Daemon {
             });
         if changed_between_present_outputs {
             // The router's own restore after a failed route is not a choice.
-            let own = self.output.own_default(&graph.default_sink);
+            let own = self.output.own_default(&graph.default_sink, now.mono);
             if self.session.manual_output && selected_pods {
                 eprintln!("fleetpodsd: AirPods selected as output; resuming playback claims");
                 self.claim_seat_user(now);
@@ -1868,6 +1976,7 @@ impl Daemon {
 
     fn output_recovery_failed(&mut self, failure: &'static str, now: Clock) {
         self.session.retire_player_work();
+        self.session.resumed_players.clear();
         self.session.resume_output_on_grant = false;
         if failure == "audio takeover timed out"
             && self.audio.local_playing()
@@ -1895,6 +2004,7 @@ impl Daemon {
         self.last_graph = None;
         self.output.forget_server();
         self.session.retire_player_work();
+        self.session.resumed_players.clear();
         self.output_health.forget_server();
         self.audio.set_routed(false);
         self.audio.clear_audible_streams(true);
@@ -1930,14 +2040,7 @@ impl Daemon {
         let was_playing = self.audio.player_playing(&service);
         let after_yield = self.audio.yielded();
         // Our own Play continues the claim already in progress.
-        let resumed = playing == Some(true)
-            && self
-                .session
-                .resumed_players
-                .iter()
-                .position(|s| s == &service)
-                .map(|at| self.session.resumed_players.remove(at))
-                .is_some();
+        let resumed = playing == Some(true) && self.session.take_resumed(&service, now.mono);
         if self.audio.update_player(&service, playing) && !resumed {
             if self.replay_after_yield(&service, now) {
                 self.effects.announce_dirty = true;
@@ -2034,7 +2137,7 @@ impl Daemon {
             return;
         }
         eprintln!("fleetpodsd: peer stem blip confirmed; resuming paused player {player:?}");
-        self.session.resumed_players = vec![player.clone()];
+        self.session.record_resumed(std::slice::from_ref(&player), now.mono);
         effects.push(Effect::ResumePlayers(vec![player]));
     }
     /// Classify a player reporting Playing after this laptop yielded.
@@ -2068,7 +2171,7 @@ impl Daemon {
             return true;
         }
         if now.mono.saturating_since(at) > REBOUND_WINDOW_MS {
-            self.session.yield_pause_at = None;
+            self.session.clear_yield_guard();
             return false;
         }
         // An ownership-only report names no peer address, so the resolved
@@ -2093,7 +2196,7 @@ impl Daemon {
         // from before the yield is just the session that got paused.
         // The yield is over, so the guard lifts with it.
         if input.is_some() {
-            self.session.yield_pause_at = None;
+            self.session.clear_yield_guard();
             self.session.last_input_at = None;
             eprintln!(
                 "fleetpodsd: player {service:?} played after desktop input; treating it as a press"
@@ -2363,14 +2466,14 @@ impl Daemon {
         {
             // A deferred remote report decides before a queued resume can play.
             let players = std::mem::take(&mut self.session.resume_players);
-            self.session.resumed_players.clone_from(&players);
+            self.session.record_resumed(&players, now.mono);
             effects.push(Effect::ResumePlayers(players));
         }
         // After the retirement above: a resume on the speakers does not wait
         // for the pods' output, and must still read as ours when it plays.
         let players = std::mem::take(&mut self.effects.resume_players);
         if !players.is_empty() {
-            self.session.resumed_players.clone_from(&players);
+            self.session.record_resumed(&players, now.mono);
             effects.push(Effect::ResumePlayers(players));
         }
     }
@@ -3898,8 +4001,8 @@ mod tests {
             assert!(!resumed(&paused.effects));
             // The direct route was given live audio and still stayed
             // silent, so the rebuild owns the output from here.
-            daemon.step(Input::Transport { active: true }, at(2_630));
-            daemon.step(Input::Transport { active: false }, at(2_640));
+            daemon.step(Input::Transport { accessory: addr(3), active: true }, at(2_630));
+            daemon.step(Input::Transport { accessory: addr(3), active: false }, at(2_640));
             let reset_done = daemon.step(Input::OutputRestarted { id, ok: true }, at(2_660));
             assert!(!resumed(&reset_done.effects), "profile completion is too early");
             // A pause notification caused by the reset also cannot release the hold.
@@ -3921,7 +4024,7 @@ mod tests {
                 // router starts the output here.
                 let start = daemon.step(Input::Audio(graph.clone()), at(3_700));
                 assert!(!resumed(&start.effects));
-                daemon.step(Input::Transport { active: true }, at(3_960));
+                daemon.step(Input::Transport { accessory: addr(3), active: true }, at(3_960));
 
                 assert!(start.effects.iter().any(
                     |e| matches!(e, Effect::StartOutput { id: started, .. } if *started == id)
@@ -4076,7 +4179,7 @@ mod tests {
             }]),
             at(60),
         );
-        daemon.step(Input::Transport { active: true }, at(70));
+        daemon.step(Input::Transport { accessory: addr(3), active: true }, at(70));
         daemon.step(Input::Tick, at(1_000));
         assert_eq!(daemon.status_value(at(1_000))["connection_lifecycle"]["state"], "streaming");
     }
@@ -4168,7 +4271,8 @@ mod tests {
                     continue;
                 }
                 daemon.step(Input::Audio(playing.clone()), at(base + 30));
-                daemon.step(Input::Transport { active: streamed }, at(base + 40));
+                daemon
+                    .step(Input::Transport { accessory: addr(3), active: streamed }, at(base + 40));
                 daemon.step(Input::Outputs(vec![output(0)]), at(base + 40));
                 let early = daemon.step(Input::Tick, at(base + 280));
                 assert!(
@@ -4197,13 +4301,22 @@ mod tests {
                     TaskState::Confirming { .. }
                 ));
                 if outcome == "transient" {
-                    daemon.step(Input::Transport { active: true }, at(base + 700));
-                    daemon.step(Input::Transport { active: false }, at(base + 900));
+                    daemon.step(
+                        Input::Transport { accessory: addr(3), active: true },
+                        at(base + 700),
+                    );
+                    daemon.step(
+                        Input::Transport { accessory: addr(3), active: false },
+                        at(base + 900),
+                    );
                 }
                 if outcome == "silent" {
                     // Silence must still be silence at the check: the
                     // transport report from the relink does not count.
-                    daemon.step(Input::Transport { active: false }, at(base + 950));
+                    daemon.step(
+                        Input::Transport { accessory: addr(3), active: false },
+                        at(base + 950),
+                    );
                 }
                 // Before the check is due nothing happens.
                 daemon.step(Input::Tick, at(base + 1_000));
@@ -4293,7 +4406,7 @@ mod tests {
             // The other laptop took the pods, which ended this one's A2DP stream.
             daemon.step(Input::Observation(Observation::Ownership(false)), now);
             if state == 0 {
-                daemon.step(Input::Transport { active: true }, now);
+                daemon.step(Input::Transport { accessory: addr(3), active: true }, now);
             }
             // With or without the older grant flag, a running sink is kept.
             daemon.output.claim();
@@ -4395,7 +4508,7 @@ mod tests {
                     .effects
                     .iter()
                     .any(|e| matches!(e, Effect::RestartOutput { .. } | Effect::PausePlayers(_))));
-                daemon.step(Input::Transport { active: true }, at(500));
+                daemon.step(Input::Transport { accessory: addr(3), active: true }, at(500));
                 daemon.step(Input::Outputs(vec![output(0)]), at(500));
                 daemon.step(Input::Tick, at(2_600));
                 assert!(matches!(
@@ -4503,7 +4616,7 @@ mod tests {
         let id = recovery_id(&daemon).unwrap();
         daemon.step(Input::Tick, at(300));
         daemon.step(Input::OutputStarted { id, ok: true }, at(400));
-        daemon.step(Input::Transport { active: true }, at(500));
+        daemon.step(Input::Transport { accessory: addr(3), active: true }, at(500));
         daemon.step(Input::Tick, at(2_600));
         assert!(matches!(daemon.session.output_recovery.task.state(), TaskState::Succeeded { .. }));
         (daemon, graph, at(2_600))
@@ -4612,7 +4725,10 @@ mod tests {
                         daemon.step(Input::Tick, at(3_400));
                         daemon.claim_playback(at(3_410));
                         daemon.audio.update_player("org.mpris.MediaPlayer2.brave", Some(true));
-                        daemon.step(Input::Transport { active: false }, at(3_420));
+                        daemon.step(
+                            Input::Transport { accessory: addr(3), active: false },
+                            at(3_420),
+                        );
                         daemon.step(Input::Observation(Observation::Ownership(true)), at(3_430));
                         daemon.step(Input::Audio(parked), at(3_440));
                         let new = recovery_id(&daemon).unwrap();
@@ -4730,7 +4846,7 @@ mod tests {
         let direct = recovery_id(&daemon).unwrap();
         daemon.step(Input::Tick, at(300));
         daemon.step(Input::OutputStarted { id: direct, ok: true }, at(400));
-        daemon.step(Input::Transport { active: true }, at(800));
+        daemon.step(Input::Transport { accessory: addr(3), active: true }, at(800));
         assert_eq!(daemon.lifecycle.progress().state, crate::pods::lifecycle::State::Routing);
         assert_eq!(daemon.lifecycle.progress().waiting_for, "output_running");
         let mut effects = daemon.step(Input::Tick, at(2_499)).effects;
@@ -5150,5 +5266,38 @@ mod tests {
             .effects
             .iter()
             .any(|e| matches!(e, Effect::ConnectTransport { .. } | Effect::MuteStreams(_))));
+    }
+
+    #[test]
+    fn return_to_speakers_clears_claim_and_speaker_resume_echo_survives_ticks() {
+        use crate::audio::play::PlayerSeen;
+        use crate::step::{Effect, Input};
+        let brave = "org.mpris.MediaPlayer2.brave";
+        let now = clock();
+        let at = |ms| Clock::new(now.mono.0 + ms, now.unix.0 + ms);
+        let mut daemon = Daemon::new("xps");
+        ready_link(&mut daemon, now);
+        daemon.audio.startup_players(&[PlayerSeen { service: brave.into(), playing: true }]);
+        daemon.claim_playback(now);
+        assert!(daemon.roster_intent(now));
+        // Taking both buds out moves playback to speakers and clears the active claim.
+        daemon.return_to_speakers(now);
+        assert!(!daemon.roster_intent(now));
+        // A speaker resume echo survives an intermediate tick while !wants_output().
+        daemon.effects.resume_players.push(brave.into());
+        let step1 = daemon.step(Input::Tick, at(10));
+        assert!(step1
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::ResumePlayers(p) if p == &[brave])));
+        daemon.step(Input::Tick, at(50));
+        daemon.audio.update_player(brave, Some(false));
+        let echo =
+            daemon.step(Input::Player { service: brave.into(), playing: Some(true) }, at(100));
+        assert!(
+            !daemon.output.wants_output(),
+            "our own speaker resume echo must not trigger a fresh claim"
+        );
+        assert!(!echo.effects.iter().any(|e| matches!(e, Effect::ConnectTransport { .. })));
     }
 }

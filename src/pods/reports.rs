@@ -7,6 +7,7 @@ use crate::types::{
 
 /// How long a direct report stays fresh for the resolution policy.
 pub const REPORT_TTL_MS: u64 = 120_000;
+const PAIRING_TTL_MS: u64 = 3_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceReport {
@@ -115,6 +116,9 @@ impl Accessory {
         self.remote_address = Evidence::Unknown;
         if self.control_head_wear() {
             self.head_worn = Evidence::Unknown;
+        }
+        if self.wear_state() == (None, None) {
+            self.ear_reported = false;
         }
     }
 
@@ -329,6 +333,9 @@ impl Accessory {
     /// so while `linked` its readings stand until the next report. The lid is advertised only.
     pub fn expire(&mut self, now: MonoMs, linked: bool) {
         self.lid.latest = std::mem::take(&mut self.lid.latest).expire(now, REPORT_TTL_MS);
+        if self.pairing_at.is_some_and(|at| now.saturating_since(at) >= PAIRING_TTL_MS) {
+            self.pairing_at = None;
+        }
         if !linked || !self.control_head_wear() {
             self.head_worn = std::mem::take(&mut self.head_worn).expire(now, REPORT_TTL_MS);
         }
@@ -342,6 +349,9 @@ impl Accessory {
         self.right = std::mem::take(&mut self.right).expire(now, REPORT_TTL_MS);
         self.left_placement = std::mem::take(&mut self.left_placement).expire(now, REPORT_TTL_MS);
         self.right_placement = std::mem::take(&mut self.right_placement).expire(now, REPORT_TTL_MS);
+        if self.wear_state() == (None, None) {
+            self.ear_reported = false;
+        }
         self.case_battery = std::mem::take(&mut self.case_battery).expire(now, REPORT_TTL_MS);
         self.headset = std::mem::take(&mut self.headset).expire(now, REPORT_TTL_MS);
         self.noise = std::mem::take(&mut self.noise).expire(now, REPORT_TTL_MS);

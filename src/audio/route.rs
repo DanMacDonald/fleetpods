@@ -391,8 +391,8 @@ pub struct Router {
     restores: Vec<StreamSnap>,
     handoff: Option<Handoff>,
     handoff_quiet: Vec<StreamTarget>,
-    /// The default output this router last asked for and has not yet seen.
-    asked_sink: Option<String>,
+    /// The default output this router last asked for and when.
+    asked_sink: Option<(String, MonoMs)>,
     traced: String,
 }
 
@@ -441,11 +441,13 @@ impl Router {
     }
 
     /// The default output changed. True when this router asked for that
-    /// output, as when a timed-out route puts the speakers back: the change
-    /// is then its own, not a choice made in an output picker. One change
-    /// answers one request.
-    pub fn own_default(&mut self, sink: &str) -> bool {
-        self.asked_sink.take().is_some_and(|asked| asked == sink)
+    /// output recently, as when a timed-out route puts the speakers back: the
+    /// change is then its own, not a choice made in an output picker. One
+    /// change answers one request.
+    pub fn own_default(&mut self, sink: &str, now: MonoMs) -> bool {
+        self.asked_sink.take().is_some_and(|(asked, at)| {
+            asked == sink && now.saturating_since(at) <= ASKED_SINK_TTL_MS
+        })
     }
 
     pub fn claim(&mut self) {
@@ -458,6 +460,9 @@ impl Router {
     }
     pub fn release(&mut self) {
         self.state.want = false;
+        self.state.recovery = Recovery::Idle;
+        self.state.direct = false;
+        self.state.takeover_started = None;
     }
     /// Give playback back to the speakers while the pods stay connected, as
     /// when both are docked in an open case. A plain release only restores the
@@ -465,6 +470,9 @@ impl Router {
     pub fn return_to_speakers(&mut self) {
         self.state.want = false;
         self.state.returning = true;
+        self.state.recovery = Recovery::Idle;
+        self.state.direct = false;
+        self.state.takeover_started = None;
     }
     pub fn wants_output(&self) -> bool {
         self.state.want
@@ -655,7 +663,7 @@ impl Router {
             work.push(Work::Start(start));
         }
         if let Some(name) = action.set_default {
-            self.asked_sink = Some(name.clone());
+            self.asked_sink = Some((name.clone(), now));
             work.push(Work::SetDefault(name));
         }
         if let Some(moves) = action.move_streams {
@@ -708,6 +716,7 @@ const HANDOFF_DRAIN_MS: u64 = 500;
 const HANDOFF_MUTE_MS: u64 = 1_000;
 
 const RETRY_MS: u64 = 1_000;
+const ASKED_SINK_TTL_MS: u64 = 5_000;
 /// How long speaker playback stays muted waiting for the pods. A play that
 /// first needs fleet admission and a new link took 6-8 s on 2026-10-19.
 /// Each step toward the pods restarts it: a new claim, a ready control link,
@@ -2055,5 +2064,26 @@ mod tests {
             router.take_work(MonoMs(2_002), false),
             vec![Work::Restore(vec![snap(&replacement.streams[0])])]
         );
+    }
+
+    #[test]
+    fn asked_sink_expires_and_release_clears_recovery_immediately() {
+        let pods = address();
+        let mut router = Router::new();
+        let picture = graph(
+            "pods",
+            vec![sink("pods", Some(pods), Some("a2dp-sink")), sink("speakers", None, None)],
+            vec![stream(1, 10, "pods", "", false)],
+        );
+        router.claim();
+        assert!(router.begin_output(7, false, pods, &picture, MonoMs(0)));
+        assert!(router.recovering());
+        router.release();
+        assert!(!router.recovering(), "release must retire recovery without waiting for a graph");
+        assert!(!router.finish_recovery(7, true));
+
+        router.return_to_speakers();
+        router.on_graph(Some(pods), &picture, false, MonoMs(100));
+        assert!(!router.own_default("speakers", MonoMs(100 + ASKED_SINK_TTL_MS + 1)));
     }
 }

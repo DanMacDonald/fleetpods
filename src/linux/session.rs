@@ -72,9 +72,8 @@ pub struct Session {
     daemon: Daemon,
     radio: Option<Radio>,
     reports: Receiver<Input>,
-    /// Poked for every report, so the process loop handles it at once
-    /// instead of at its next timer.
     reports_wake: Option<Wake>,
+    reports_thread: Option<JoinHandle<()>>,
     audio: Option<pipewire::Handle>,
     players: Option<players::Handle>,
     secrets: Option<Sender<SecretJob>>,
@@ -82,10 +81,9 @@ pub struct Session {
     warned: bool,
     watermark: Option<PathBuf>,
     mic_path: std::sync::Arc<crate::audio::queue::MicPath>,
+    mic_consumer: Option<crate::audio::queue::MicConsumer>,
     mic_source: Option<super::micsource::Running>,
-    /// Last streaming and mute report taken from the hidden source.
     mic_picture: Option<(bool, bool)>,
-    /// When an unavailable keyring was last asked for the fleet again.
     keyring_retry_at: Option<crate::types::MonoMs>,
 }
 
@@ -100,11 +98,24 @@ impl Radio {
         let _ = self.jobs.send(job);
         self.wake.poke();
     }
+
+    fn stop(&mut self) {
+        self.send(Job::Stop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Radio {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 impl Session {
     pub fn start(name: impl Into<String>) -> Self {
-        let (reports_tx, reports_rx, reports_wake) = waking_reports();
+        let (reports_tx, reports_rx, reports_wake, reports_thread) = waking_reports();
         let configured = configured_accessory();
         let radio = spawn_radio(reports_tx.clone(), configured);
         let audio = pipewire::spawn(reports_tx.clone());
@@ -113,12 +124,14 @@ impl Session {
         let mut daemon = Daemon::new(name);
         daemon.load_apple_names();
         let mic_path = std::sync::Arc::clone(&daemon.mic_path);
+        let mic_consumer = daemon.take_mic_consumer();
         remember_fleet(&mut daemon);
         Self {
             daemon,
             radio,
             reports: reports_rx,
             reports_wake,
+            reports_thread,
             audio,
             players,
             secrets,
@@ -126,6 +139,7 @@ impl Session {
             warned: false,
             watermark: None,
             mic_path,
+            mic_consumer,
             mic_source: None,
             mic_picture: None,
             keyring_retry_at: None,
@@ -324,6 +338,7 @@ impl Session {
     }
 
     pub fn shutdown(&mut self) {
+        self.park_microphone();
         if let Some(radio) = &self.radio {
             radio.send(Job::Stop);
         }
@@ -333,15 +348,16 @@ impl Session {
         if let Some(players) = &mut self.players {
             players.stop();
         }
-        if let Some(secrets) = &self.secrets {
+        if let Some(secrets) = self.secrets.take() {
             let _ = secrets.send(SecretJob::Stop);
         }
         if let Some(radio) = &mut self.radio {
-            if let Some(thread) = radio.thread.take() {
-                let _ = thread.join();
-            }
+            radio.stop();
         }
         if let Some(thread) = self.secret_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.reports_thread.take() {
             let _ = thread.join();
         }
     }
@@ -385,12 +401,18 @@ impl Session {
             Effect::FollowLink => self.radio(Job::Follow),
             Effect::ShowMicrophone { address, rate, description } => {
                 self.park_microphone();
-                self.mic_source = super::micsource::Running::start(
-                    std::sync::Arc::clone(&self.mic_path),
-                    *address,
-                    *rate,
-                    description.clone(),
-                );
+                if let Some(consumer) = self.mic_consumer.take() {
+                    match super::micsource::Running::start(
+                        std::sync::Arc::clone(&self.mic_path),
+                        consumer,
+                        *address,
+                        *rate,
+                        description.clone(),
+                    ) {
+                        Ok(running) => self.mic_source = Some(running),
+                        Err(consumer) => self.mic_consumer = Some(consumer),
+                    }
+                }
                 if let Some(audio) = &self.audio {
                     audio.send(vec![pipewire::Op::DefaultSource(
                         crate::audio::mic::SOURCE_NAME.into(),
@@ -478,7 +500,9 @@ impl Session {
     fn park_microphone(&mut self) {
         use std::sync::atomic::Ordering;
         if let Some(running) = self.mic_source.take() {
-            running.stop();
+            if let Some(consumer) = running.stop() {
+                self.mic_consumer = Some(consumer);
+            }
         }
         self.mic_path.streaming.store(false, Ordering::Relaxed);
         self.mic_path.muted.store(false, Ordering::Relaxed);
@@ -629,12 +653,10 @@ struct PendingCall {
     sent: Instant,
 }
 
-/// Worker threads report through the returned sender. A relay forwards each
-/// report and pokes the wake, so a blocked process loop sees it immediately.
-fn waking_reports() -> (Sender<Input>, Receiver<Input>, Option<Wake>) {
+fn waking_reports() -> (Sender<Input>, Receiver<Input>, Option<Wake>, Option<JoinHandle<()>>) {
     let (raw_tx, raw_rx) = mpsc::channel();
     let Ok((wake, relay_wake)) = Wake::pair() else {
-        return (raw_tx, raw_rx, None);
+        return (raw_tx, raw_rx, None, None);
     };
     let (tx, rx) = mpsc::channel();
     let relay = thread::Builder::new().name("fleetpods-reports".into()).spawn(move || {
@@ -646,10 +668,10 @@ fn waking_reports() -> (Sender<Input>, Receiver<Input>, Option<Wake>) {
         }
     });
     match relay {
-        Ok(_) => (raw_tx, rx, Some(wake)),
+        Ok(thread) => (raw_tx, rx, Some(wake), Some(thread)),
         Err(_) => {
             let (raw_tx, raw_rx) = mpsc::channel();
-            (raw_tx, raw_rx, None)
+            (raw_tx, raw_rx, None, None)
         }
     }
 }
@@ -1114,6 +1136,7 @@ impl Air {
 
     fn release_advertisement(&mut self) {
         self.wanted = false;
+        self.update_after_registration = false;
         self.advertisement.reset();
     }
 
@@ -1179,6 +1202,7 @@ impl Air {
 
     fn advertisement_removed(&mut self) {
         self.registered = false;
+        self.update_after_registration = false;
         self.removal = None;
         // Removing a working registration ends that resource lifetime. A
         // failed attempt retains its budget/backoff through cleanup or pairing.
@@ -1356,6 +1380,8 @@ fn handle_job(
                     live.accessory = None;
                     live.name.clear();
                     live.bonded = None;
+                    live.connected = None;
+                    live.reported_profiles = None;
                     live.defer_attach = false;
                 }
                 sync(reports, *configured, live);
@@ -1583,6 +1609,10 @@ fn expire_calls(reports: &Sender<Input>, live: &mut Live) {
         {
             let _ = reports.send(Input::OutputRestarted { id, ok: false });
         }
+        if let CallKind::Disconnect { address, generation } = call.kind {
+            eprintln!("fleetpodsd: Bluetooth release timed out address={address}");
+            let _ = reports.send(Input::LinkReleased { accessory: address, generation, ok: false });
+        }
     }
     live.calls = keep;
 }
@@ -1643,8 +1673,10 @@ fn on_notice(
             }
         }
         Notice::Transport { device, active } => {
-            if device.is_some() && (device == live.accessory || device == configured) {
-                let _ = reports.send(Input::Transport { active });
+            if let Some(accessory) =
+                device.filter(|_| device == live.accessory || device == configured)
+            {
+                let _ = reports.send(Input::Transport { accessory, active });
             }
         }
         Notice::Volume { device, level } => {
@@ -1942,9 +1974,14 @@ fn note_bluez_left(reports: &Sender<Input>, live: &mut Live) {
     live.air.advertisement_removed();
     live.air.advertisement.reset();
     live.air.scan_transport = None;
-    drop_restarted_calls(live);
+    live.air.foreign_pairing.clear();
+    live.air.foreign_pairing_until = None;
+    fail_restarted_calls(reports, live);
     live.defer_attach = true;
     live.devices.clear();
+    live.paths.clear();
+    live.adapters.clear();
+    live.reported_profiles = None;
     report_known_accessories(reports, live);
     let _ = reports.send(Input::BluezLost);
     note_connected(live, reports, false);
@@ -1954,14 +1991,19 @@ fn note_bluez_returned(reports: &Sender<Input>, live: &mut Live) {
     // Registrations and discovery belonged to the old bluetoothd
     // instance. Resync from the new one's inventory; never answer a
     // bluetoothd restart by toggling Adapter1.Powered.
-    drop_restarted_calls(live);
+    fail_restarted_calls(reports, live);
     live.air.advertisement_removed();
     live.air.advertisement.reset();
     live.air.scan_transport = None;
     live.air.scan_result(false, Instant::now());
+    live.air.foreign_pairing.clear();
+    live.air.foreign_pairing_until = None;
     live.bluez_back_pending = true;
     // A direct owner replacement may arrive without a preceding loss notice.
     live.devices.clear();
+    live.paths.clear();
+    live.adapters.clear();
+    live.reported_profiles = None;
     report_known_accessories(reports, live);
     eprintln!("fleetpodsd: bluetoothd returned; resyncing inventory");
 }
@@ -2000,17 +2042,30 @@ fn bluez_returned(
     let _ = reports.send(Input::BluezBack);
 }
 
-fn drop_restarted_calls(live: &mut Live) {
-    live.calls.retain(|call| {
-        !matches!(
-            call.kind,
+fn fail_restarted_calls(reports: &Sender<Input>, live: &mut Live) {
+    for call in std::mem::take(&mut live.calls) {
+        match call.kind {
+            CallKind::Profile { id } => {
+                let _ = reports.send(Input::TransportReply { id, reply: TransportReply::Failed });
+            }
+            CallKind::Handsfree { id } => {
+                let _ = reports.send(Input::HandsfreeReply { id, ok: false });
+            }
+            CallKind::RestartDisconnect { id, .. } | CallKind::RestartConnect { id } => {
+                let _ = reports.send(Input::OutputRestarted { id, ok: false });
+            }
+            CallKind::Disconnect { address, generation } => {
+                let _ =
+                    reports.send(Input::LinkReleased { accessory: address, generation, ok: false });
+            }
             CallKind::StartDiscovery
-                | CallKind::StopDiscovery
-                | CallKind::ScanFilter { .. }
-                | CallKind::Advertise { .. }
-                | CallKind::Unadvertise { .. }
-        )
-    });
+            | CallKind::StopDiscovery
+            | CallKind::ScanFilter { .. }
+            | CallKind::Advertise { .. }
+            | CallKind::Unadvertise { .. }
+            | CallKind::Remove => {}
+        }
+    }
 }
 
 fn device_removed(
@@ -2023,6 +2078,7 @@ fn device_removed(
     {
         live.restoring_bluez = false;
     }
+    live.paths.retain(|_, known| known != path);
     live.devices.retain(|device| device.path != path);
     sync(reports, configured, live);
 }
@@ -2054,7 +2110,7 @@ fn remember_inventory(
     }
     if let Some(device) = bluez::select(&live.devices, configured) {
         let active = inventory.transports.get(&device.address).copied().unwrap_or(false);
-        let _ = reports.send(Input::Transport { active });
+        let _ = reports.send(Input::Transport { accessory: device.address, active });
     }
 }
 
@@ -2809,11 +2865,13 @@ mod fleet_reset_tests {
         let mut daemon = Daemon::new("test-host");
         daemon.restore_fleet(fleet());
         let mic_path = std::sync::Arc::clone(&daemon.mic_path);
+        let mic_consumer = daemon.take_mic_consumer();
         Session {
             daemon,
             radio: None,
             reports,
             reports_wake: None,
+            reports_thread: None,
             audio: None,
             players: None,
             secrets: Some(jobs),
@@ -2821,6 +2879,7 @@ mod fleet_reset_tests {
             warned: false,
             watermark: None,
             mic_path,
+            mic_consumer,
             mic_source: None,
             mic_picture: None,
             keyring_retry_at: Some(MonoMs(1)),
@@ -3656,6 +3715,63 @@ mod advertisement_tests {
         };
         air.advertisement_removal_reply(cleanup, true, now);
         assert!(launch_advertisement(&mut air, now).is_some());
+    }
+
+    #[test]
+    fn bluetoothd_restart_fails_and_drains_in_flight_calls_and_stale_maps() {
+        let (tx, rx) = mpsc::channel();
+        let mut live = Live::default();
+        let now = Instant::now();
+        let acc = Address::new([1, 2, 3, 4, 5, 6]).unwrap();
+        live.paths.insert(acc, "/org/bluez/hci0/dev_01_02_03_04_05_06".into());
+        live.adapters.insert("/org/bluez/hci0".into(), Address::new([6, 5, 4, 3, 2, 1]).unwrap());
+        live.air.foreign_pairing.insert(acc);
+        live.air.foreign_pairing_until = Some(now + Duration::from_secs(10));
+        live.air.update_after_registration = true;
+        let profile_id = RequestId { generation: Generation(1), serial: 1 };
+        let hfp_id = RequestId { generation: Generation(1), serial: 2 };
+        live.calls.push(PendingCall {
+            serial: 1,
+            kind: CallKind::Profile { id: profile_id },
+            sent: now,
+        });
+        live.calls.push(PendingCall {
+            serial: 2,
+            kind: CallKind::Handsfree { id: hfp_id },
+            sent: now,
+        });
+        live.calls.push(PendingCall {
+            serial: 3,
+            kind: CallKind::RestartDisconnect { id: 9, address: acc },
+            sent: now,
+        });
+        live.calls.push(PendingCall {
+            serial: 4,
+            kind: CallKind::Disconnect { address: acc, generation: Generation(2) },
+            sent: now,
+        });
+        note_bluez_left(&tx, &mut live);
+        assert!(live.calls.is_empty());
+        assert!(live.paths.is_empty());
+        assert!(live.adapters.is_empty());
+        assert!(live.air.foreign_pairing.is_empty());
+        assert_eq!(live.air.foreign_pairing_until, None);
+        assert!(!live.air.update_after_registration);
+        let inputs: Vec<_> = rx.try_iter().collect();
+        assert!(inputs.iter().any(|i| matches!(
+            i,
+            Input::TransportReply { id, reply: TransportReply::Failed } if *id == profile_id
+        )));
+        assert!(inputs.iter().any(|i| matches!(
+            i,
+            Input::HandsfreeReply { id, ok: false } if *id == hfp_id
+        )));
+        assert!(inputs.iter().any(|i| matches!(i, Input::OutputRestarted { id: 9, ok: false })));
+        assert!(inputs.iter().any(|i| matches!(
+            i,
+            Input::LinkReleased { accessory, generation, ok: false }
+                if *accessory == acc && *generation == Generation(2)
+        )));
     }
 
     #[test]

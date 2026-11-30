@@ -215,6 +215,8 @@ impl Microphone {
         } else {
             self.phase = Phase::Down;
             self.restarts = 0;
+            self.started_at = None;
+            self.last_packet = None;
         }
     }
 

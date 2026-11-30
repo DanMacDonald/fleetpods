@@ -92,6 +92,12 @@ impl Handle {
     }
 }
 
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 struct StreamIdentity {
     generation: u64,
     object_id: Option<u32>,
@@ -508,14 +514,14 @@ impl StreamMeters {
 
     fn reconcile(&mut self, graph: &Graph, context: *mut libpulse_sys::pa_context) {
         let now = self.now();
-        self.reconcile_at(graph, now, |target| PeakStream::open(context, target.id));
+        self.reconcile_at(graph, now, |target| PeakStream::open(context, target.id).map(Some));
     }
 
     fn reconcile_at(
         &mut self,
         graph: &Graph,
         now: MonoMs,
-        mut open: impl FnMut(StreamTarget) -> Option<PeakStream>,
+        mut open: impl FnMut(StreamTarget) -> Option<Option<PeakStream>>,
     ) {
         let initial_graph = !self.primed;
         self.primed = true;
@@ -542,8 +548,7 @@ impl StreamMeters {
         for (target, (node, temporarily_muted)) in live {
             if let Some(entry) = self.meters.get_mut(&target) {
                 entry.state.temporarily_muted = temporarily_muted;
-            } else {
-                let stream = open(target);
+            } else if let Some(stream) = open(target) {
                 self.meters.insert(
                     target,
                     MeterEntry {
@@ -735,24 +740,13 @@ struct Query {
     _cards: CardQuery,
 }
 
-/// The sink-list operation and the callback state it owns.
-///
-/// `libpulse-binding` builds every `SinkInfo` by transmuting `pa_sink_state_t` into
-/// `SinkState`. That enum only has Invalid, Running, Idle, and Suspended. PipeWire's
-/// pulse module sends `PA_SINK_UNLINKED` (-3) and `PA_SINK_INIT` (-2) while a node is
-/// in error or being created. Rust treats that transmute as a nounwind panic, so
-/// `catch_unwind` around the binding's callback cannot stop the process aborting.
-/// This list reads fields through the C API, decoding the state bytes as a raw
-/// integer so values outside the binding's Rust enum remain safe.
 struct SinkList {
     op: *mut libpulse_sys::pa_operation,
     userdata: *mut SinkWatch,
-    done: Arc<AtomicBool>,
 }
 
 struct SinkWatch {
     picture: Arc<Mutex<Picture>>,
-    done: Arc<AtomicBool>,
 }
 
 impl Drop for SinkList {
@@ -762,9 +756,9 @@ impl Drop for SinkList {
                 libpulse_sys::pa_operation_cancel(self.op);
                 libpulse_sys::pa_operation_unref(self.op);
             }
-        }
-        if !self.done.swap(true, Ordering::AcqRel) && !self.userdata.is_null() {
-            drop(unsafe { Box::from_raw(self.userdata) });
+            if !self.userdata.is_null() {
+                drop(Box::from_raw(self.userdata));
+            }
         }
     }
 }
@@ -922,6 +916,23 @@ pub fn spawn(reports: Sender<Input>) -> Option<Handle> {
     Some(Handle { jobs: jobs_tx, wake, thread: Some(worker) })
 }
 
+/// Field order enforces PulseAudio drop order: operations and monitor streams
+/// are cancelled and disconnected before the contexts they borrow drop.
+struct PipeWireSession {
+    query: Option<Query>,
+    profile_op: Option<ProfileOp>,
+    stream_meters: StreamMeters,
+    pulse: Pulse,
+}
+
+impl PipeWireSession {
+    fn open(mainloop: &Mainloop, dirty: &Arc<AtomicBool>) -> Option<Self> {
+        let mut pulse = open(mainloop)?;
+        arm_subscribe(&mut pulse.context, dirty);
+        Some(Self { query: None, profile_op: None, stream_meters: StreamMeters::default(), pulse })
+    }
+}
+
 fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
     let Some(mut mainloop) = Mainloop::new() else {
         eprintln!("fleetpodsd: PipeWire mainloop could not start");
@@ -929,45 +940,42 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
     };
     let wake_fd = wake.raw() as usize;
     mainloop.set_poll_func((poll_with_wake, wake_fd as *mut c_void));
-    let Some(mut pulse) = open(&mainloop) else {
+    let dirty = Arc::new(AtomicBool::new(true));
+    let Some(mut pw) = PipeWireSession::open(&mainloop, &dirty) else {
         eprintln!("fleetpodsd: PipeWire is not available");
         return;
     };
-    open_pw_cli();
-    let dirty = Arc::new(AtomicBool::new(true));
-    arm_subscribe(&mut pulse.context, &dirty);
+    let mut pw_cli = PwCliWriter::open();
+    let mut output_start = OutputStartWorker::default();
     let mut subscribed = false;
     let mut server_up = true;
     let mut cached: HashMap<u32, StreamIdentity> = HashMap::new();
     let mut soft_mutes = TemporaryMutes::default();
-    let mut stream_meters = StreamMeters::default();
     let mut last: Option<Graph> = None;
     let mut last_outputs: Vec<Output> = Vec::new();
     let mut refreshed = std::time::Instant::now();
     let mut media_trace = MediaTrace::default();
-    let mut query: Option<Query> = None;
-    let mut profile_op: Option<ProfileOp> = None;
 
     loop {
         wake.drain();
         match drain(
             &jobs,
-            &mut pulse.context,
+            &mut pw,
             &cached,
             &reports,
-            &mut profile_op,
             &mut soft_mutes,
-            &mut stream_meters,
+            &mut pw_cli,
+            &mut output_start,
         ) {
             None => break,
             Some(true) => dirty.store(true, Ordering::Relaxed),
             Some(false) => {}
         }
-        match (pulse.context.get_state(), pulse.sinks.state()) {
+        match (pw.pulse.context.get_state(), pw.pulse.sinks.state()) {
             (State::Ready, libpulse_sys::pa_context_state_t::Ready) => {
                 server_up = true;
                 if !subscribed {
-                    let _ = pulse.context.subscribe(
+                    let _ = pw.pulse.context.subscribe(
                         InterestMaskSet::SINK
                             | InterestMaskSet::SINK_INPUT
                             | InterestMaskSet::SERVER
@@ -989,19 +997,19 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
                     let _ = reports.send(Input::AudioLost);
                 }
                 subscribed = false;
-                stream_meters.clear();
                 soft_mutes.release_all();
+                pw_cli.reset();
                 cached.clear();
                 last_outputs.clear();
                 last = None;
                 media_trace = MediaTrace::default();
-                query = None;
-                profile_op = None;
-                if let Some(next) = open(&mainloop) {
-                    pulse = next;
-                    arm_subscribe(&mut pulse.context, &dirty);
+                if let Some(next) = PipeWireSession::open(&mainloop, &dirty) {
+                    pw = next;
                     dirty.store(true, Ordering::Relaxed);
                 } else {
+                    pw.query = None;
+                    pw.profile_op = None;
+                    pw.stream_meters.clear();
                     let mut waiting =
                         [libc::pollfd { fd: wake.raw(), events: libc::POLLIN, revents: 0 }];
                     unsafe { libc::poll(waiting.as_mut_ptr(), 1, 1_000) };
@@ -1010,8 +1018,8 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
             }
             _ => {}
         }
-        if query.as_ref().is_some_and(|query| query.ready()) {
-            if let Some(mut sample) = query.take().and_then(Query::finish) {
+        if pw.query.as_ref().is_some_and(|query| query.ready()) {
+            if let Some(mut sample) = pw.query.take().and_then(Query::finish) {
                 media_trace.observe(&sample);
                 if last_outputs != sample.outputs {
                     for output in &sample.outputs {
@@ -1027,12 +1035,14 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
                 }
                 cached = sample.cache;
                 soft_mutes.observe(&cached);
-                soft_mutes.clean_up(&cached, soft_mutes.now(), set_soft_mute);
+                soft_mutes.clean_up(&cached, soft_mutes.now(), |id, muted| {
+                    pw_cli.set_soft_mute(id, muted)
+                });
                 for stream in &mut sample.graph.streams {
                     stream.temporarily_muted = soft_mutes.confirmed(stream);
                 }
-                if pulse.sinks.state() == libpulse_sys::pa_context_state_t::Ready {
-                    stream_meters.reconcile(&sample.graph, pulse.sinks.raw);
+                if pw.pulse.sinks.state() == libpulse_sys::pa_context_state_t::Ready {
+                    pw.stream_meters.reconcile(&sample.graph, pw.pulse.sinks.raw);
                 }
                 if last.as_ref() != Some(&sample.graph) {
                     last = Some(sample.graph.clone());
@@ -1040,8 +1050,8 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
                 }
             }
         }
-        if pulse.sinks.state() == libpulse_sys::pa_context_state_t::Ready {
-            if let Some(audible) = stream_meters.poll() {
+        if pw.pulse.sinks.state() == libpulse_sys::pa_context_state_t::Ready {
+            if let Some(audible) = pw.stream_meters.poll() {
                 let _ = reports.send(Input::AudibleStreams(audible));
             }
         }
@@ -1049,12 +1059,12 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
             refreshed = std::time::Instant::now();
             dirty.store(true, Ordering::Relaxed);
         }
-        if query.is_none()
-            && pulse.context.get_state() == State::Ready
-            && pulse.sinks.state() == libpulse_sys::pa_context_state_t::Ready
+        if pw.query.is_none()
+            && pw.pulse.context.get_state() == State::Ready
+            && pw.pulse.sinks.state() == libpulse_sys::pa_context_state_t::Ready
             && dirty.swap(false, Ordering::Relaxed)
         {
-            query = Some(Query::start(&pulse.context, pulse.sinks.raw));
+            pw.query = Some(Query::start(&pw.pulse.context, pw.pulse.sinks.raw));
         }
         if matches!(
             mainloop.iterate(true),
@@ -1064,11 +1074,12 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
             break;
         }
     }
-    stream_meters.clear();
+    drop(output_start);
+    drop(pw);
     soft_mutes.release_all();
-    // Normal shutdown gives failed releases a bounded chance to recover. Stop
-    // the fast writer first so no buffered mute can arrive after cleanup.
-    close_pw_cli();
+    // Drop the fast pw-cli writer before bounded release cleanup so no
+    // buffered mute can land after the final unmute commands.
+    drop(pw_cli);
     let until = std::time::Instant::now() + std::time::Duration::from_secs(7);
     while !soft_mutes.held.is_empty() && std::time::Instant::now() < until {
         soft_mutes.clean_up(&cached, soft_mutes.now(), soft_mute_once);
@@ -1108,12 +1119,12 @@ extern "C" fn poll_with_wake(
 
 fn drain(
     jobs: &Receiver<Job>,
-    context: &mut Context,
+    pw: &mut PipeWireSession,
     cached: &HashMap<u32, StreamIdentity>,
     reports: &Sender<Input>,
-    profile_op: &mut Option<ProfileOp>,
     soft_mutes: &mut TemporaryMutes,
-    stream_meters: &mut StreamMeters,
+    pw_cli: &mut PwCliWriter,
+    output_start: &mut OutputStartWorker,
 ) -> Option<bool> {
     let mut needs_refresh = false;
     loop {
@@ -1121,13 +1132,24 @@ fn drain(
             Ok(Job::Stop) | Err(mpsc::TryRecvError::Disconnected) => return None,
             Ok(Job::Ops(ops)) => {
                 needs_refresh |= ops.iter().any(|op| !matches!(op, Op::RecheckAudio));
-                apply(context, cached, reports, profile_op, soft_mutes, stream_meters, &ops);
+                apply(
+                    &mut pw.pulse.context,
+                    cached,
+                    reports,
+                    &mut pw.profile_op,
+                    soft_mutes,
+                    &mut pw.stream_meters,
+                    pw_cli,
+                    output_start,
+                    &ops,
+                );
             }
             Err(mpsc::TryRecvError::Empty) => return Some(needs_refresh),
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply(
     context: &mut Context,
     cached: &HashMap<u32, StreamIdentity>,
@@ -1135,10 +1157,10 @@ fn apply(
     profile_op: &mut Option<ProfileOp>,
     soft_mutes: &mut TemporaryMutes,
     stream_meters: &mut StreamMeters,
+    pw_cli: &mut PwCliWriter,
+    output_start: &mut OutputStartWorker,
     ops: &[Op],
 ) {
-    // Cleanup intent survives a lost Pulse connection and a one-shot release
-    // from a cancelled route. It never writes the user's persistent mute/gain.
     if context.get_state() != State::Ready {
         for op in ops {
             match op {
@@ -1159,12 +1181,13 @@ fn apply(
     let mut intro = context.introspect();
     for op in ops {
         match op {
-            Op::StartOutput { id, name } => start_output_node(*id, name.clone(), reports.clone()),
+            Op::StartOutput { id, name } => output_start.launch(*id, name.clone(), reports.clone()),
             Op::Default(_) => {}
             Op::Mute(stream) => {
                 if stream.generation != 0 && generation_ok(cached, stream) {
                     if let Some(object_id) = cached.get(&stream.id).and_then(|s| s.object_id) {
-                        soft_mutes.hold(*stream, object_id, set_soft_mute);
+                        soft_mutes
+                            .hold(*stream, object_id, |id, muted| pw_cli.set_soft_mute(id, muted));
                     }
                 }
             }
@@ -1174,8 +1197,6 @@ fn apply(
                 }
             }
             Op::Suspend(name) => {
-                // Applied in order: the second call only allows a later
-                // stream to start the output again.
                 let _ = intro.suspend_sink_by_name(name, true, None);
                 let _ = intro.suspend_sink_by_name(name, false, None);
             }
@@ -1203,8 +1224,6 @@ fn apply(
                 ));
             }
             Op::Refresh { card, name, restart } => {
-                // The server applies these in order, so the second call
-                // brings the card back with fresh nodes.
                 let _ = intro.set_card_profile_by_name(card, "off", None);
                 let reports = reports.clone();
                 let card_name = card.clone();
@@ -1222,28 +1241,15 @@ fn apply(
             }
             Op::Restore(snap) => {
                 soft_mutes.release(StreamTarget { id: snap.id, generation: snap.generation });
-                soft_mutes.clean_up(cached, soft_mutes.now(), set_soft_mute);
+                soft_mutes.clean_up(cached, soft_mutes.now(), |id, muted| {
+                    pw_cli.set_soft_mute(id, muted)
+                });
             }
             Op::RecheckAudio => {
                 stream_meters.recheck();
             }
         }
     }
-}
-
-/// A Pulse mute is saved as the application's future mute setting. PipeWire's
-/// softMute only silences this node. Pulse doesn't report it, so the worker
-/// overlays confirmed holds on its graph. Possible mutes remain owned even
-/// when confirmation fails; release retries belong to this same worker.
-///
-/// A takeover mutes a stream that may already be playing on the speakers.
-/// The command first goes to a pw-cli kept open, which applies it within a
-/// few milliseconds; starting pw-cli takes 10-15 ms. That pw-cli reports
-/// nothing back, so a one-off pw-cli then applies it again and confirms it.
-fn set_soft_mute(object_id: u32, muted: bool) -> bool {
-    let line = format!("set-param {object_id} Props {{ softMute: {muted} }}\n");
-    send_pw_cli(&line);
-    soft_mute_once(object_id, muted)
 }
 
 fn soft_mute_once(object_id: u32, muted: bool) -> bool {
@@ -1284,10 +1290,52 @@ fn soft_mute_once(object_id: u32, muted: bool) -> bool {
 
 struct PwCli {
     child: std::process::Child,
-    stdin: std::process::ChildStdin,
+    stdin: Option<std::process::ChildStdin>,
 }
 
-static PW_CLI: Mutex<Option<PwCli>> = Mutex::new(None);
+impl Drop for PwCli {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Default)]
+struct PwCliWriter {
+    open: Option<PwCli>,
+}
+
+impl PwCliWriter {
+    fn open() -> Self {
+        Self { open: spawn_pw_cli() }
+    }
+
+    fn reset(&mut self) {
+        self.open = None;
+        self.open = spawn_pw_cli();
+    }
+
+    fn send(&mut self, line: &str) {
+        use std::io::Write;
+        if let Some(cli) = self.open.as_mut() {
+            if matches!(cli.child.try_wait(), Ok(None)) {
+                if let Some(stdin) = cli.stdin.as_mut() {
+                    if stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush()).is_ok() {
+                        return;
+                    }
+                }
+            }
+        }
+        self.reset();
+    }
+
+    fn set_soft_mute(&mut self, object_id: u32, muted: bool) -> bool {
+        let line = format!("set-param {object_id} Props {{ softMute: {muted} }}\n");
+        self.send(&line);
+        soft_mute_once(object_id, muted)
+    }
+}
 
 fn spawn_pw_cli() -> Option<PwCli> {
     use std::process::{Command, Stdio};
@@ -1298,102 +1346,76 @@ fn spawn_pw_cli() -> Option<PwCli> {
         .spawn()
         .ok()?;
     let stdin = child.stdin.take()?;
-    Some(PwCli { child, stdin })
-}
-
-/// Write one command to the open pw-cli. One that has exited is replaced for
-/// the next command: a pw-cli just started drops commands until it has read
-/// the registry.
-fn send_pw_cli(line: &str) {
-    use std::io::Write;
-    let Ok(mut open) = PW_CLI.lock() else {
-        return;
-    };
-    if let Some(cli) = open.as_mut() {
-        if matches!(cli.child.try_wait(), Ok(None))
-            && cli.stdin.write_all(line.as_bytes()).and_then(|()| cli.stdin.flush()).is_ok()
-        {
-            return;
-        }
-    }
-    if let Some(mut stale) = open.take() {
-        let _ = stale.child.kill();
-        let _ = stale.child.wait();
-    }
-    *open = spawn_pw_cli();
-}
-
-/// Start pw-cli ahead of the first takeover so it is ready by then.
-fn open_pw_cli() {
-    if let Ok(mut open) = PW_CLI.lock() {
-        if open.is_none() {
-            *open = spawn_pw_cli();
-        }
-    }
-}
-
-/// End the open pw-cli. It does not exit at the end of its input.
-fn close_pw_cli() {
-    let Some(PwCli { mut child, stdin }) = PW_CLI.lock().ok().and_then(|mut open| open.take())
-    else {
-        return;
-    };
-    drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
+    Some(PwCli { child, stdin: Some(stdin) })
 }
 
 fn generation_ok(cached: &HashMap<u32, StreamIdentity>, stream: &StreamTarget) -> bool {
     cached.get(&stream.id).is_some_and(|saved| saved.generation == stream.generation)
 }
 
-/// Pulse can resume a sink while its PipeWire node still waits for an error
-/// retry. Send the node command directly, as OmniPods does after relinking.
-/// Keep the bounded subprocess off both event loops; no shell interprets names.
-fn start_output_node(id: u64, name: String, reports: Sender<Input>) {
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-    let failed = reports.clone();
-    let result =
-        std::thread::Builder::new().name("fleetpods-output-start".into()).spawn(move || {
-            let child = Command::new("pw-cli")
-                .args(["send-command", &name, "Start", "{}"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            let Ok(mut child) = child else {
-                eprintln!("fleetpodsd: could not start PipeWire output command for {name}");
-                let _ = reports.send(Input::OutputStarted { id, ok: false });
-                return;
-            };
-            let deadline = Instant::now() + Duration::from_secs(1);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        eprintln!(
-                            "fleetpodsd: PipeWire output Start completed (ok={})",
-                            status.success()
-                        );
-                        let _ = reports.send(Input::OutputStarted { id, ok: status.success() });
-                        return;
-                    }
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        eprintln!("fleetpodsd: PipeWire output Start failed or timed out");
-                        let _ = reports.send(Input::OutputStarted { id, ok: false });
-                        return;
+#[derive(Default)]
+struct OutputStartWorker {
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl OutputStartWorker {
+    fn launch(&mut self, id: u64, name: String, reports: Sender<Input>) {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        self.threads.retain(|thread| !thread.is_finished());
+        let failed = reports.clone();
+        let result =
+            std::thread::Builder::new().name("fleetpods-output-start".into()).spawn(move || {
+                let child = Command::new("pw-cli")
+                    .args(["send-command", &name, "Start", "{}"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                let Ok(mut child) = child else {
+                    eprintln!("fleetpodsd: could not start PipeWire output command for {name}");
+                    let _ = reports.send(Input::OutputStarted { id, ok: false });
+                    return;
+                };
+                let deadline = Instant::now() + Duration::from_secs(1);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            eprintln!(
+                                "fleetpodsd: PipeWire output Start completed (ok={})",
+                                status.success()
+                            );
+                            let _ = reports.send(Input::OutputStarted { id, ok: status.success() });
+                            return;
+                        }
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            eprintln!("fleetpodsd: PipeWire output Start failed or timed out");
+                            let _ = reports.send(Input::OutputStarted { id, ok: false });
+                            return;
+                        }
                     }
                 }
+            });
+        match result {
+            Ok(thread) => self.threads.push(thread),
+            Err(_) => {
+                eprintln!("fleetpodsd: could not launch PipeWire output worker");
+                let _ = failed.send(Input::OutputStarted { id, ok: false });
             }
-        });
-    if result.is_err() {
-        eprintln!("fleetpodsd: could not launch PipeWire output worker");
-        let _ = failed.send(Input::OutputStarted { id, ok: false });
+        }
+    }
+}
+
+impl Drop for OutputStartWorker {
+    fn drop(&mut self) {
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -1464,11 +1486,7 @@ fn arm_subscribe(context: &mut Context, dirty: &Arc<AtomicBool>) {
 
 impl SinkList {
     fn start(raw: *mut libpulse_sys::pa_context, picture: &Arc<Mutex<Picture>>) -> Option<Self> {
-        let done = Arc::new(AtomicBool::new(false));
-        let watch = Box::into_raw(Box::new(SinkWatch {
-            picture: Arc::clone(picture),
-            done: Arc::clone(&done),
-        }));
+        let watch = Box::into_raw(Box::new(SinkWatch { picture: Arc::clone(picture) }));
         let op = unsafe {
             libpulse_sys::pa_context_get_sink_info_list(raw, Some(on_sink), watch.cast::<c_void>())
         };
@@ -1479,7 +1497,7 @@ impl SinkList {
             }
             return None;
         }
-        Some(Self { op, userdata: watch, done })
+        Some(Self { op, userdata: watch })
     }
 }
 
@@ -1494,8 +1512,6 @@ extern "C" fn on_sink(
         if let Ok(mut picture) = watch.picture.lock() {
             picture.sinks_done = true;
         }
-        watch.done.store(true, Ordering::Release);
-        drop(unsafe { Box::from_raw(userdata.cast::<SinkWatch>()) });
         return;
     }
     if let Some(sink) = read_sink(info) {
@@ -1669,6 +1685,8 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let mut mutes = TemporaryMutes::default();
         let mut meters = StreamMeters::default();
+        let mut pw_cli = PwCliWriter::default();
+        let mut output_start = OutputStartWorker::default();
         mutes.hold(mute_target(), 17, |_, _| true);
         apply(
             &mut context,
@@ -1677,6 +1695,8 @@ mod tests {
             &mut None,
             &mut mutes,
             &mut meters,
+            &mut pw_cli,
+            &mut output_start,
             &[Op::Restore(StreamSnap { id: 7, generation: 70, mute: false, volume: 1.0 })],
         );
         let current = mute_inventory();
@@ -1836,11 +1856,15 @@ mod tests {
         let mut meters = StreamMeters::default();
         let target = StreamTarget { id: 33, generation: 33 };
         // Prime with an empty graph so the next stream is not a startup stream.
-        meters.reconcile_at(&graph_with(Vec::new()), MonoMs(0), |_| None);
+        meters.reconcile_at(&graph_with(Vec::new()), MonoMs(0), |_| Some(None));
+        // A transient PeakStream::open failure skips insertion and retries on the next graph.
+        meters
+            .reconcile_at(&graph_with(vec![live_stream(33, 33, "Ladybird")]), MonoMs(50), |_| None);
+        assert!(!meters.meters.contains_key(&target));
         meters.reconcile_at(
             &graph_with(vec![live_stream(33, 33, "Ladybird")]),
             MonoMs(100),
-            |_| None,
+            |_| Some(None),
         );
         for t in (100..=860).step_by(40) {
             meters.meters.get_mut(&target).unwrap().state.observe_peak(0.5, MonoMs(t));
@@ -1853,7 +1877,7 @@ mod tests {
         // FleetPods soft-mutes the stream during a takeover; silence must not drop it.
         let mut soft_muted = live_stream(33, 33, "Ladybird");
         soft_muted.temporarily_muted = true;
-        meters.reconcile_at(&graph_with(vec![soft_muted]), MonoMs(900), |_| None);
+        meters.reconcile_at(&graph_with(vec![soft_muted]), MonoMs(900), |_| Some(None));
         meters.meters.get_mut(&target).unwrap().state.observe_peak(0.0, MonoMs(5_000));
         assert_eq!(meters.poll_at(MonoMs(5_000)), None, "softMute must hold audibility");
         assert!(meters.meters[&target].state.audible);
@@ -1861,7 +1885,7 @@ mod tests {
         // Corking drops the stream from audible immediately, without waiting for silence hold.
         let mut corked = live_stream(33, 33, "Ladybird");
         corked.corked = true;
-        meters.reconcile_at(&graph_with(vec![corked]), MonoMs(5_100), |_| None);
+        meters.reconcile_at(&graph_with(vec![corked]), MonoMs(5_100), |_| Some(None));
         assert_eq!(meters.poll_at(MonoMs(5_100)), Some(Vec::new()));
     }
 
@@ -1870,11 +1894,11 @@ mod tests {
         let mut meters = StreamMeters::default();
         let brave = StreamTarget { id: 10, generation: 10 };
         let ladybird = StreamTarget { id: 20, generation: 20 };
-        meters.reconcile_at(&graph_with(Vec::new()), MonoMs(0), |_| None);
+        meters.reconcile_at(&graph_with(Vec::new()), MonoMs(0), |_| Some(None));
         meters.reconcile_at(
             &graph_with(vec![live_stream(10, 10, "Brave"), live_stream(20, 20, "Ladybird")]),
             MonoMs(100),
-            |_| None,
+            |_| Some(None),
         );
         for t in (100..=860).step_by(40) {
             meters.meters.get_mut(&brave).unwrap().state.observe_peak(0.4, MonoMs(t));

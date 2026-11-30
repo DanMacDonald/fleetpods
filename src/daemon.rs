@@ -121,6 +121,8 @@ pub struct Daemon {
     pub(crate) routing: Routing,
     pub(crate) microphone: Microphone,
     pub(crate) mic_path: std::sync::Arc<crate::audio::queue::MicPath>,
+    mic_producer: crate::audio::queue::MicProducer,
+    mic_consumer: Option<crate::audio::queue::MicConsumer>,
     mic_decoder: Option<crate::audio::eld::Decoder>,
     mic_started: bool,
     mic_source: Option<(Address, u32, String)>,
@@ -310,11 +312,16 @@ pub(crate) struct InvitationSave {
 }
 
 impl Daemon {
+    pub fn take_mic_consumer(&mut self) -> Option<crate::audio::queue::MicConsumer> {
+        self.mic_consumer.take()
+    }
+
     pub fn load_apple_names(&mut self) {
         self.apple_labels = crate::devices::load();
     }
 
     pub fn new(local_name: impl Into<String>) -> Self {
+        let (mic_producer, mic_consumer) = crate::audio::queue::spsc();
         Self {
             session: session::Session::default(),
             local_name: local_name.into(),
@@ -333,6 +340,8 @@ impl Daemon {
             routing: Routing::new(),
             microphone: Microphone::new(),
             mic_path: std::sync::Arc::new(crate::audio::queue::MicPath::new()),
+            mic_producer,
+            mic_consumer: Some(mic_consumer),
             mic_decoder: None,
             mic_started: false,
             mic_source: None,
@@ -440,12 +449,15 @@ impl Daemon {
             self.config.saved_prefs.insert(old, prefs);
             let mut report = std::mem::take(&mut self.accessory);
             report.drop_control_reports();
+            report.bluez_connected = false;
             self.tracked.insert(old, report);
             if self.connection.stage() != Stage::Idle && self.connection.stage() != Stage::Waiting {
                 self.effects.disconnect_accessory = Some(old);
             }
+            self.reset_selected_accessory();
         }
-        if let Some(report) = self.tracked.remove(&address) {
+        if let Some(mut report) = self.tracked.remove(&address) {
+            report.bluez_connected = false;
             self.accessory = report;
         } else if let Some(report) = self.nearby_pods.report_for_pairing(address, now.mono) {
             self.accessory = report;
@@ -464,6 +476,48 @@ impl Daemon {
         // away instead of waiting out the old pair's holds.
         self.hold.clear();
         self.select_accessory(Some(address));
+    }
+
+    fn reset_selected_accessory(&mut self) {
+        self.drop_reports();
+        self.connection.interrupt("switch");
+        self.connection.wait_for_request();
+        self.connection.note_bluez(false);
+        self.session.reset_accessory();
+        self.seat = Seat::new();
+        self.lifecycle = crate::pods::lifecycle::Lifecycle::default();
+        self.output.release();
+        self.output.fail_acquisition();
+        self.routing.restart();
+        self.pending_admission = None;
+        self.route_packet = None;
+        self.route_connection = None;
+        self.route_block = None;
+        self.route_air_tx = None;
+        self.route_air_at = None;
+        self.route_wait_from = None;
+        self.staged_controls.clear();
+        self.effects.control_out.clear();
+        self.priority_until = None;
+        self.transport_active = false;
+        self.pods_volume = None;
+        self.advertised_self_at = [None, None];
+        self.pair_audio_owner = None;
+        self.peers_seated.clear();
+        self.held_peers.clear();
+        self.held_reporter = None;
+        self.pod_list_seen = false;
+        self.pod_order.clear();
+        self.pod_order_seen = false;
+        self.acl_up_at = None;
+        self.case_opened_at = None;
+        self.introduced_peers = (Generation(0), Vec::new());
+        self.peer_media_sent.clear();
+        self.worn = None;
+        self.inserted_at = None;
+        self.hold.clear();
+        self.audio.reset_accessory();
+        self.output_health.forget_server();
     }
 
     pub fn set_local_address(&mut self, address: Option<Address>) {
@@ -2433,6 +2487,7 @@ impl Daemon {
         self.route_seen.clear();
         self.route_reply = None;
         self.pending_admission = None;
+        self.session.clear_intent();
         self.route_packet = None;
         self.route_block = None;
         self.route_connection = None;
@@ -2967,8 +3022,13 @@ impl Daemon {
         self.mic_path.delivering.store(false, std::sync::atomic::Ordering::Relaxed);
         self.mic_decoder = None;
         self.mic_path.discard.store(true, std::sync::atomic::Ordering::Relaxed);
-        if started {
-            self.queue_setting(crate::audio::mic::stop_command());
+        if started
+            && self.connection.socket_up() == Some(true)
+            && self.connection.stage() == Stage::Ready
+        {
+            self.effects
+                .control_out
+                .push((self.connection.generation(), crate::audio::mic::stop_command()));
         }
         if self.audio.resume_conversation() == Some(true) {
             self.queue_setting(crate::pods::setup::conversation(true));
@@ -3014,7 +3074,7 @@ impl Daemon {
                                     continue;
                                 }
                                 crate::audio::mic::amplify(&mut pcm);
-                                if !self.mic_path.queue.push(&pcm) {
+                                if !self.mic_producer.push(&pcm) {
                                     self.mic_path.dropped.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
@@ -3610,15 +3670,10 @@ impl Daemon {
             return;
         }
         self.interrupt("disconnect", now);
-        self.connection.wait_for_request();
-        self.connection.note_bluez(false);
+        self.reset_selected_accessory();
         self.select_accessory(None);
         self.effects.follow_link = false;
         self.effects.drop_link = false;
-        self.effects.control_out.clear();
-        self.hold.displaced = false;
-        self.held_peers.clear();
-        self.held_reporter = None;
         self.accessory = self.nearby_pods.selected_report(now.mono).unwrap_or_default();
         eprintln!("fleetpodsd: Bluetooth pairing removed; waiting for manual pairing");
     }
@@ -4195,13 +4250,14 @@ mod tests {
         use crate::step::Input;
         let mut daemon = Daemon::new("xps");
         let now = clock();
+        daemon.select_accessory(Some(addr(3)));
         let at = |ms| Clock::new(now.mono.0 + ms, now.unix.0 + ms);
         let source =
             |kind| Input::Observation(Observation::Source { local: true, kind, remote: None });
-        daemon.step(Input::Transport { active: true }, now);
+        daemon.step(Input::Transport { accessory: addr(3), active: true }, now);
         daemon.step(source(2), now);
         assert_eq!(daemon.resolved(now).holder, Holder::Local { playing: true });
-        daemon.step(Input::Transport { active: false }, at(6_000));
+        daemon.step(Input::Transport { accessory: addr(3), active: false }, at(6_000));
         assert_eq!(daemon.resolved(at(6_000)).holder, Holder::Local { playing: false });
         // A call keeps its source without the media transport.
         daemon.step(source(1), at(7_000));
@@ -4565,7 +4621,7 @@ mod tests {
         // tracked pair can promote neither on wear nor on play.
         daemon.step(Input::Proximity { address: rpa(), payload: captured_case(0x39) }, now);
         daemon.audio.set_local_playing_for_test(true);
-        daemon.step(Input::Transport { active: true }, now);
+        daemon.step(Input::Transport { accessory: first, active: true }, now);
         daemon.step(Input::Proximity { address: rpa_for(&second_irk), payload: worn_frame() }, now);
         assert_eq!(daemon.config.accessory, Some(first));
         daemon.claim_playback(now);
@@ -5525,7 +5581,10 @@ mod tests {
             assert_eq!(daemon.status_value(now)["microphone"]["phase"], "down");
             let stop = crate::audio::mic::stop_command();
             let on = crate::pods::setup::conversation(true);
-            assert!(daemon.staged_controls.iter().any(|bytes| bytes == &stop));
+            assert!(
+                !daemon.staged_controls.iter().any(|bytes| bytes == &stop),
+                "capture stop belongs to the dead link and must not be staged for the next link"
+            );
             assert!(daemon.staged_controls.iter().any(|bytes| bytes == &on));
             let ignored = daemon.step(Input::Microphone { streaming: true, muted: false }, now);
             assert!(ignored.effects.iter().all(|effect| !matches!(
@@ -8657,7 +8716,7 @@ mod tests {
                 playing: true,
             }]);
             daemon.output.claim();
-            daemon.step(Input::Transport { active: streaming }, now);
+            daemon.step(Input::Transport { accessory: addr(3), active: streaming }, now);
             daemon.step(Input::Outputs(vec![output(0)]), now);
             let lost = daemon.step(Input::Observation(Observation::Ownership(false)), now);
             assert!(!released(&lost.effects), "players still on the output");
@@ -13079,9 +13138,9 @@ mod tests {
             .advance_connection_tasks(now.mono)
             .iter()
             .any(|e| matches!(e, Effect::ConnectTransport { .. })));
-        daemon.step(Input::Transport { active: true }, now);
+        daemon.step(Input::Transport { accessory: addr(3), active: true }, now);
         assert_eq!(daemon.status_value(now)["audio_transport_active"], true);
-        daemon.step(Input::Transport { active: false }, now);
+        daemon.step(Input::Transport { accessory: addr(3), active: false }, now);
         assert_eq!(daemon.status_value(now)["audio_transport_active"], false);
     }
     #[test]
@@ -13090,6 +13149,7 @@ mod tests {
         use crate::step::Input;
         let now = clock();
         let mut daemon = Daemon::new("xps");
+        daemon.select_accessory(Some(addr(3)));
         let volume = |daemon: &Daemon| daemon.status_value(now)["pods_volume"].clone();
         let output = |percent: f64| {
             Input::Outputs(vec![Output {
@@ -13169,5 +13229,50 @@ mod tests {
         // A new play is a new claim with its own window.
         daemon.claim_playback(now);
         assert_eq!(asks(&daemon.step(Input::Tick, now).effects), 1);
+    }
+
+    #[test]
+    fn switching_accessories_resets_per_accessory_state_and_fences_stale_inputs() {
+        use crate::step::Input;
+        let (mut daemon, first, second, _irk) = two_pair_daemon();
+        let now = clock();
+        ready_link(&mut daemon, now);
+        daemon.session.manual_output = true;
+        daemon.staged_controls.push(vec![0xAA]);
+        daemon.step(Input::Transport { accessory: first, active: true }, now);
+        daemon.step(Input::Volume { accessory: first, level: 80 }, now);
+        assert!(daemon.transport_active);
+        assert!(daemon.pods_volume.is_some());
+
+        daemon.activate_accessory(second, now);
+        assert_eq!(daemon.config.accessory, Some(second));
+        assert!(!daemon.session.manual_output);
+        assert!(daemon.staged_controls.is_empty());
+        assert!(!daemon.transport_active);
+        assert!(daemon.pods_volume.is_none());
+
+        // Stale Transport and Volume notices from the outgoing pair are ignored.
+        daemon.step(Input::Transport { accessory: first, active: true }, now);
+        daemon.step(Input::Volume { accessory: first, level: 90 }, now);
+        assert!(!daemon.transport_active);
+        assert!(daemon.pods_volume.is_none());
+    }
+
+    #[test]
+    fn enrollment_expiry_clears_pake_and_offer() {
+        use crate::step::Input;
+        let mut daemon = Daemon::new("xps");
+        let now = clock();
+        daemon.set_local_address(Some(addr(1)));
+        let id = crate::types::InvitationId::new([7; 16]);
+        let code = crate::types::Code::parse("123456").unwrap();
+        assert!(daemon.invite(addr(2), "gram", code, id, now));
+        let (pake, offer) = crate::fleet::crypto::Pake::start(true, b"123456", b"ctx");
+        daemon.offer = Some(offer);
+        daemon.pake = Some(pake);
+        let expired = Clock::new(now.mono.0 + 600_000, now.unix.0 + 600_000);
+        daemon.step(Input::Tick, expired);
+        assert!(daemon.pake.is_none());
+        assert!(daemon.offer.is_none());
     }
 }

@@ -1,14 +1,11 @@
-//! The hidden microphone source. WirePlumber routes the AirPods input here.
-//! This thread copies samples the daemon already decoded. It reports when a
-//! recorder is linked, when the source is muted, and when the format matches.
-
+use std::cell::UnsafeCell;
 use std::ffi::{c_void, CString};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use crate::audio::mic::SOURCE_NAME;
-use crate::audio::queue::MicPath;
+use crate::audio::queue::{MicConsumer, MicPath};
 use crate::types::Address;
 
 #[repr(C)]
@@ -31,70 +28,86 @@ extern "C" {
     );
 }
 
+struct MicContext {
+    path: Arc<MicPath>,
+    // Accessed solely by the serialized PipeWire RT `on_process` (`fill`) callback
+    // while `mic_source_run` is active, and returned after `pw_stream_destroy`.
+    consumer: UnsafeCell<MicConsumer>,
+}
+
 pub struct Running {
     stop: Arc<AtomicI32>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<MicConsumer>>,
 }
 
 impl Running {
     pub fn start(
         path: Arc<MicPath>,
+        consumer: MicConsumer,
         address: Address,
         rate: u32,
         description: String,
-    ) -> Option<Self> {
+    ) -> Result<Self, MicConsumer> {
         let stop = Arc::new(AtomicI32::new(0));
         let flag = Arc::clone(&stop);
-        let thread = std::thread::Builder::new()
-            .name("fleetpods-mic".into())
-            .spawn(move || {
-                let name = CString::new(SOURCE_NAME).ok();
-                let description =
-                    CString::new(description).or_else(|_| CString::new("AirPods")).ok();
-                let address = CString::new(address.display()).ok();
-                let (Some(name), Some(description), Some(address)) = (name, description, address)
-                else {
-                    return;
-                };
+        let name = CString::new(SOURCE_NAME).ok();
+        let description = CString::new(description).or_else(|_| CString::new("AirPods")).ok();
+        let address = CString::new(address.display()).ok();
+        let (Some(name), Some(description), Some(address)) = (name, description, address) else {
+            return Err(consumer);
+        };
+        let mut consumer_slot = Some(consumer);
+        let spawned = std::thread::Builder::new().name("fleetpods-mic".into()).spawn({
+            let consumer = consumer_slot.take().unwrap();
+            move || {
                 let hooks = Hooks {
                     fill: Some(fill),
                     streaming: Some(on_streaming),
                     muted: Some(on_muted),
                     format_ok: Some(on_format),
                 };
-                let user = Arc::into_raw(path) as *mut c_void;
+                let ctx = Box::into_raw(Box::new(MicContext {
+                    path,
+                    consumer: UnsafeCell::new(consumer),
+                }));
                 unsafe {
                     mic_source_run(
                         name.as_ptr(),
                         description.as_ptr(),
                         address.as_ptr(),
                         rate,
-                        user,
+                        ctx.cast::<c_void>(),
                         &hooks,
                         flag.as_ptr(),
                     );
-                    drop(Arc::from_raw(user as *const MicPath));
+                    Box::from_raw(ctx).consumer.into_inner()
                 }
-            })
-            .ok()?;
-        Some(Self { stop, thread: Some(thread) })
-    }
-
-    pub fn stop(mut self) {
-        self.halt();
-    }
-
-    fn halt(&mut self) {
-        self.stop.store(1, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            }
+        });
+        match spawned {
+            Ok(thread) => Ok(Self { stop, thread: Some(thread) }),
+            Err(_) => {
+                // `spawn` only fails before moving into a thread; if spawn itself fails
+                // on a constrained OS, return a fresh detached error without leaking.
+                let (_, fallback) = crate::audio::queue::spsc();
+                Err(consumer_slot.unwrap_or(fallback))
+            }
         }
+    }
+
+    pub fn stop(mut self) -> Option<MicConsumer> {
+        self.halt()
+    }
+
+    fn halt(&mut self) -> Option<MicConsumer> {
+        self.stop.store(1, Ordering::Release);
+        self.thread.take().and_then(|thread| thread.join().ok())
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.halt();
+        let _ = self.halt();
     }
 }
 
@@ -102,26 +115,26 @@ extern "C" fn on_streaming(user: *mut c_void, on: i32) {
     if user.is_null() {
         return;
     }
-    let path = unsafe { &*(user as *const MicPath) };
-    path.streaming.store(on != 0, Ordering::Relaxed);
+    let ctx = unsafe { &*(user as *const MicContext) };
+    ctx.path.streaming.store(on != 0, Ordering::Relaxed);
 }
 
 extern "C" fn on_muted(user: *mut c_void, on: i32) {
     if user.is_null() {
         return;
     }
-    let path = unsafe { &*(user as *const MicPath) };
-    path.muted.store(on != 0, Ordering::Relaxed);
+    let ctx = unsafe { &*(user as *const MicContext) };
+    ctx.path.muted.store(on != 0, Ordering::Relaxed);
 }
 
 extern "C" fn on_format(user: *mut c_void, ok: i32) {
     if user.is_null() {
         return;
     }
-    let path = unsafe { &*(user as *const MicPath) };
-    let was = path.format_ok.swap(ok != 0, Ordering::Relaxed);
+    let ctx = unsafe { &*(user as *const MicContext) };
+    let was = ctx.path.format_ok.swap(ok != 0, Ordering::Relaxed);
     if ok != 0 && !was {
-        path.discard.store(true, Ordering::Relaxed);
+        ctx.path.discard.store(true, Ordering::Relaxed);
     }
 }
 
@@ -129,22 +142,25 @@ extern "C" fn fill(user: *mut c_void, samples: *mut f32, count: i32) {
     if user.is_null() || samples.is_null() || count <= 0 {
         return;
     }
-    let path = unsafe { &*(user as *const MicPath) };
+    let ctx = unsafe { &*(user as *const MicContext) };
+    let consumer = unsafe { &mut *ctx.consumer.get() };
     let out = unsafe { std::slice::from_raw_parts_mut(samples, count as usize) };
-    if path.discard.swap(false, Ordering::Relaxed) {
-        path.queue.discard();
-        let rate = path.rate.load(Ordering::Relaxed);
-        path.queue.prime(if rate == 0 { 64_000 } else { rate });
+    if ctx.path.discard.swap(false, Ordering::Relaxed) {
+        consumer.discard();
+        let rate = ctx.path.rate.load(Ordering::Relaxed);
+        consumer.prime(if rate == 0 { 64_000 } else { rate });
     }
-    let playing = path.delivering.load(Ordering::Relaxed)
-        && path.streaming.load(Ordering::Relaxed)
-        && path.format_ok.load(Ordering::Relaxed)
-        && !path.muted.load(Ordering::Relaxed);
+    let playing = ctx.path.delivering.load(Ordering::Relaxed)
+        && ctx.path.streaming.load(Ordering::Relaxed)
+        && ctx.path.format_ok.load(Ordering::Relaxed)
+        && !ctx.path.muted.load(Ordering::Relaxed);
     if playing {
-        let copied = path.queue.pop(out);
-        path.missing.fetch_add((count as u64).saturating_sub(u64::from(copied)), Ordering::Relaxed);
+        let copied = consumer.pop(out);
+        ctx.path
+            .missing
+            .fetch_add((count as u64).saturating_sub(u64::from(copied)), Ordering::Relaxed);
     } else {
-        path.queue.discard();
+        consumer.discard();
         out.fill(0.0);
     }
 }

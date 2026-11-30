@@ -1,8 +1,5 @@
-//! L2CAP attach for the accessory control service.
-//! Opening the socket is not the handshake and does not mean the link is ready.
-
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use crate::types::Address;
@@ -30,16 +27,24 @@ struct SockAddrL2 {
     bdaddr_type: u8,
 }
 
-/// A page the pods never answer otherwise blocks for the kernel's whole
-/// timeout (~22s observed); a connect still in flight past this deadline
-/// is abandoned so the caller's retry loop can try again sooner.
 pub const CONNECT_DEADLINE: Duration = Duration::from_secs(8);
 
 #[derive(Default)]
+enum LinkState {
+    #[default]
+    Closed,
+    Connecting {
+        fd: OwnedFd,
+        since: Instant,
+    },
+    Open {
+        fd: OwnedFd,
+    },
+}
+
+#[derive(Default)]
 pub struct ControlLink {
-    fd: Option<RawFd>,
-    connecting: bool,
-    connecting_since: Option<Instant>,
+    state: LinkState,
     serial: u64,
 }
 
@@ -54,99 +59,91 @@ impl ControlLink {
     }
 
     #[cfg(test)]
-    pub(super) fn from_test_fd(fd: std::os::fd::OwnedFd) -> Self {
-        use std::os::fd::IntoRawFd;
-        Self { fd: Some(fd.into_raw_fd()), ..Self::default() }
+    pub(super) fn from_test_fd(fd: OwnedFd) -> Self {
+        Self { state: LinkState::Open { fd }, serial: 0 }
     }
 
     #[cfg(test)]
     pub(super) fn connecting_for_test(since: Instant) -> Self {
-        Self { connecting: true, connecting_since: Some(since), ..Self::default() }
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        Self { state: LinkState::Connecting { fd: a.into(), since }, serial: 0 }
     }
 
-    /// True when the in-flight connect has passed [`CONNECT_DEADLINE`].
     pub fn connect_expired(&self, now: Instant) -> bool {
-        self.connecting
-            && self
-                .connecting_since
-                .is_some_and(|since| now.saturating_duration_since(since) >= CONNECT_DEADLINE)
+        matches!(
+            self.state,
+            LinkState::Connecting { since, .. }
+                if now.saturating_duration_since(since) >= CONNECT_DEADLINE
+        )
     }
 
     pub fn is_open(&self) -> bool {
-        self.fd.is_some() && !self.connecting
+        matches!(self.state, LinkState::Open { .. })
     }
 
     pub fn fd(&self) -> Option<RawFd> {
-        self.fd
+        match &self.state {
+            LinkState::Closed => None,
+            LinkState::Connecting { fd, .. } | LinkState::Open { fd } => Some(fd.as_raw_fd()),
+        }
     }
 
     pub fn identity(&self) -> Option<(RawFd, u64)> {
-        self.fd.map(|fd| (fd, self.serial))
+        self.fd().map(|fd| (fd, self.serial))
     }
 
     pub fn connecting(&self) -> bool {
-        self.connecting
+        matches!(self.state, LinkState::Connecting { .. })
     }
 
     pub fn close(&mut self) {
         self.serial = self.serial.wrapping_add(1);
-        if let Some(fd) = self.fd.take() {
-            unsafe { libc::close(fd) };
-        }
-        self.connecting = false;
-        self.connecting_since = None;
+        self.state = LinkState::Closed;
     }
 
-    /// Bind any local address and start a non-blocking connect.
     pub fn attach(&mut self, address: Address) -> io::Result<Attach> {
-        if self.fd.is_some() {
-            return Ok(if self.connecting { Attach::Connecting } else { Attach::Up });
+        match &self.state {
+            LinkState::Connecting { .. } => return Ok(Attach::Connecting),
+            LinkState::Open { .. } => return Ok(Attach::Up),
+            LinkState::Closed => {}
         }
-        let fd = unsafe {
+        let raw = unsafe {
             libc::socket(AF_BLUETOOTH, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, BTPROTO_L2CAP)
         };
-        if fd < 0 {
+        if raw < 0 {
             return Err(io::Error::last_os_error());
         }
-        if let Err(err) =
-            set_nonblocking(fd).and_then(|_| require_encryption(fd)).and_then(|_| bind_any(fd))
-        {
-            unsafe { libc::close(fd) };
-            return Err(err);
-        }
-        match connect_to(fd, address) {
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        set_nonblocking(fd.as_raw_fd())
+            .and_then(|_| require_encryption(fd.as_raw_fd()))
+            .and_then(|_| bind_any(fd.as_raw_fd()))?;
+        match connect_to(fd.as_raw_fd(), address) {
             Ok(()) => {
-                self.fd = Some(fd);
+                self.state = LinkState::Open { fd };
                 Ok(Attach::Up)
             }
             Err(err)
                 if err.raw_os_error() == Some(libc::EINPROGRESS)
                     || err.kind() == io::ErrorKind::WouldBlock =>
             {
-                self.fd = Some(fd);
-                self.connecting = true;
-                self.connecting_since = Some(Instant::now());
+                self.state = LinkState::Connecting { fd, since: Instant::now() };
                 Ok(Attach::Connecting)
             }
-            Err(err) => {
-                unsafe { libc::close(fd) };
-                Err(err)
-            }
+            Err(err) => Err(err),
         }
     }
 
-    /// Complete a connect that returned [`Attach::Connecting`].
     pub fn finish_connect(&mut self) -> io::Result<bool> {
-        let Some(fd) = self.fd else {
-            return Ok(false);
+        let fd = match &self.state {
+            LinkState::Closed => return Ok(false),
+            LinkState::Open { .. } => return Ok(true),
+            LinkState::Connecting { fd, .. } => fd.as_raw_fd(),
         };
-        if !self.connecting {
-            return Ok(true);
-        }
         let err = socket_error(fd)?;
         if err == 0 {
-            self.connecting = false;
-            self.connecting_since = None;
+            if let LinkState::Connecting { fd, .. } = std::mem::take(&mut self.state) {
+                self.state = LinkState::Open { fd };
+            }
             Ok(true)
         } else if err == libc::EINPROGRESS || err == libc::EALREADY {
             Ok(false)
@@ -157,7 +154,7 @@ impl ControlLink {
     }
 
     pub fn send(&self, bytes: &[u8]) -> io::Result<()> {
-        let Some(fd) = self.fd else {
+        let Some(fd) = self.fd() else {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "control socket is closed"));
         };
         let n = unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), libc::MSG_NOSIGNAL) };
@@ -168,9 +165,8 @@ impl ControlLink {
         }
     }
 
-    /// One read is one packet. An empty vec means nothing is waiting.
     pub fn read_packets(&mut self) -> io::Result<Vec<Vec<u8>>> {
-        let Some(fd) = self.fd else {
+        let Some(fd) = self.fd() else {
             return Ok(Vec::new());
         };
         let mut packets = Vec::new();
@@ -194,12 +190,6 @@ impl ControlLink {
             self.close();
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "control socket closed"));
         }
-    }
-}
-
-impl Drop for ControlLink {
-    fn drop(&mut self) {
-        self.close();
     }
 }
 

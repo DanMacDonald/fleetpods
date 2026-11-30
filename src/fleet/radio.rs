@@ -278,6 +278,7 @@ impl Schedule {
         self.roster_remaining = 3;
         self.roster_urgent = true;
         self.roster_changed = true;
+        self.roster_priority = false;
     }
 
     /// A roster announcing intent to claim takes the very next slot,
@@ -941,5 +942,14 @@ mod tests {
         schedule.offer_pod_state(vec![10, 3]);
         schedule.clear_pod_state();
         assert!(!matches!(schedule.due(MonoMs(2100)), Duty::Publish(Item::PodState(_))));
+    }
+
+    #[test]
+    fn roster_change_clears_previous_intent_priority() {
+        let mut schedule = Schedule::new();
+        schedule.offer_roster_intent(vec![1]);
+        schedule.offer_roster_change(vec![2]);
+        schedule.offer_route(vec![9], MonoMs(10_000));
+        assert_eq!(schedule.due(MonoMs(0)), Duty::Publish(Item::Route(vec![9])));
     }
 }
