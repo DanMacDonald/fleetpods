@@ -123,7 +123,11 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
             "percent": (u32::from(raw) * 100 + 63) / 127, "adjusted_ms": adjusted.map_or(0, |at| at.0),
         })),
         "nearby_airpods": d.nearby_pods.status(now.mono),
-        "audio_output_health": d.output_health_status(),
+        "audio_output_health": {
+            "state": d.config.accessory.and_then(|a| d.output_health.output(a)).map(|o| o.state.raw()),
+            "resets": d.session.output_recovery.resets,
+            "last_reset_ok": d.session.output_recovery.last_ok,
+        },
         "pairing_candidates": if d.config.accessory.is_none() {
             d.nearby_pods.pairing_count(now.mono)
         } else {

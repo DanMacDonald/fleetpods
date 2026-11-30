@@ -46,8 +46,8 @@ pub(crate) struct OutputRecovery {
     pub(crate) task: Task,
     requests: Requests,
     repair_requested: bool,
-    resets: u64,
-    last_ok: Option<bool>,
+    pub(crate) resets: u64,
+    pub(crate) last_ok: Option<bool>,
 }
 
 impl Default for OutputRecovery {
@@ -162,7 +162,7 @@ pub(crate) struct Session {
     pub(super) stem_contest: Option<(Address, MonoMs, u8)>,
     pub(super) stem_paused: Option<(String, MonoMs)>,
     pub(super) stem_resume_at: Option<MonoMs>,
-    desk: Option<(bool, MonoMs)>,
+    pub(super) desk: Option<(bool, MonoMs)>,
     unworn_play: Option<(String, MonoMs)>,
 }
 
@@ -171,25 +171,6 @@ impl Session {
         self.resume_players.clear();
         self.rebuild_pause_until = None;
         self.output_recovery.cancel();
-    }
-
-    fn record_resumed(&mut self, players: &[String], now: MonoMs) {
-        for p in players {
-            if let Some((_, at)) = self.resumed_players.iter_mut().find(|(n, _)| n == p) {
-                *at = now;
-            } else {
-                self.resumed_players.push((p.clone(), now));
-            }
-        }
-    }
-
-    fn take_resumed(&mut self, service: &str, now: MonoMs) -> bool {
-        self.resumed_players.retain(|(_, at)| now.saturating_since(*at) <= RESUMED_ECHO_TTL_MS);
-        self.resumed_players
-            .iter()
-            .position(|(n, _)| n == service)
-            .map(|i| self.resumed_players.remove(i))
-            .is_some()
     }
 
     fn clear_yield_guard(&mut self) {
@@ -219,17 +200,24 @@ impl Session {
     }
 }
 
-fn recent_input(observed_at: UnixMs, now: Clock) -> Option<MonoMs> {
+pub(super) fn recent_input(observed_at: UnixMs, now: Clock) -> Option<MonoMs> {
     let age = now.unix.0.checked_sub(observed_at.0)?;
     (age <= INPUT_INTENT_MS && age <= now.mono.0).then(|| MonoMs(now.mono.0 - age))
 }
 
 impl Daemon {
     fn resume_now(&mut self, players: Vec<String>, now: MonoMs, effects: &mut Vec<Effect>) {
-        if !players.is_empty() {
-            self.session.record_resumed(&players, now);
-            effects.push(Effect::ResumePlayers(players));
+        if players.is_empty() {
+            return;
         }
+        for p in &players {
+            if let Some((_, at)) = self.session.resumed_players.iter_mut().find(|(n, _)| n == p) {
+                *at = now;
+            } else {
+                self.session.resumed_players.push((p.clone(), now));
+            }
+        }
+        effects.push(Effect::ResumePlayers(players));
     }
 
     pub(crate) fn advance_session(&mut self, now: Clock, tick: bool) -> Vec<Effect> {
@@ -274,19 +262,16 @@ impl Daemon {
             self.effects.resume_players.extend(self.audio.release_ear_pause());
         }
         self.route_owned_playback(false, now);
-        if self
+        if let Some((player, at)) = self
             .session
             .unworn_play
-            .as_ref()
-            .is_some_and(|(_, at)| now.mono.saturating_since(*at) >= UNWORN_PLAY_GRACE_MS)
+            .take_if(|(_, at)| now.mono.saturating_since(*at) >= UNWORN_PLAY_GRACE_MS)
         {
-            if let Some((player, at)) = self.session.unworn_play.take() {
-                if self.session.desk.is_some_and(|(idle, since)| idle && since <= at)
-                    && self.accessory.wearing() == Some(false)
-                    && self.audio.player_playing(&player)
-                {
-                    self.effects.pause_players.push(player);
-                }
+            if self.session.desk.is_some_and(|(idle, since)| idle && since <= at)
+                && self.accessory.wearing() == Some(false)
+                && self.audio.player_playing(&player)
+            {
+                self.effects.pause_players.push(player);
             }
         }
         let mut effects = self.collect_background_effects(now);
@@ -299,8 +284,7 @@ impl Daemon {
                 self.resume_now(players, now.mono, &mut effects);
             }
         }
-        if self.session.stem_resume_at.is_some_and(|at| now.mono.0 >= at.0) {
-            self.session.stem_resume_at = None;
+        if self.session.stem_resume_at.take_if(|at| now.mono.0 >= at.0).is_some() {
             if let Some((player, _)) = self.session.stem_paused.take() {
                 if self.owns_airpods()
                     && !self.audio.local_playing
@@ -382,17 +366,12 @@ impl Daemon {
         self.session
             .resumed_players
             .retain(|(_, at)| now.mono.saturating_since(*at) <= RESUMED_ECHO_TTL_MS);
-        if self.session.yield_paused.is_empty()
-            && self
-                .session
+        if self.session.yield_paused.is_empty() {
+            self.session
                 .yield_pause_at
-                .is_some_and(|at| now.mono.saturating_since(at) > REBOUND_WINDOW_MS)
-        {
-            self.session.yield_pause_at = None;
+                .take_if(|at| now.mono.saturating_since(*at) > REBOUND_WINDOW_MS);
         }
-        if self.selected.priority_until.is_some_and(|at| now.mono.0 >= at.0) {
-            self.selected.priority_until = None;
-        }
+        self.selected.priority_until.take_if(|at| now.mono.0 >= at.0);
         if self.microphone.capturing()
             && self.microphone.quiet_for(now.mono).is_some_and(|q| q >= mic::STALL_MS)
         {
@@ -535,19 +514,6 @@ impl Daemon {
             self.session.background_requested = true;
             self.begin_background_open(now);
         }
-    }
-
-    pub(super) fn desk_idle(
-        &mut self,
-        idle: bool,
-        observed_at: UnixMs,
-        now: Clock,
-    ) -> &'static str {
-        let Some(at) = recent_input(observed_at, now) else { return "ignored" };
-        if self.session.desk.is_none_or(|(_, seen)| at >= seen) {
-            self.session.desk = Some((idle, at));
-        }
-        "ok"
     }
 
     pub(super) fn activity(&mut self, observed_at: Option<UnixMs>, now: Clock) -> &'static str {
@@ -867,12 +833,10 @@ impl Daemon {
     pub(super) fn claim_seat(&mut self, now: Clock, user: bool) {
         if user {
             self.session.manual_output = false;
-            self.seat.claim_user(now);
-        } else if !self.session.manual_output {
-            self.seat.claim(now);
-        } else {
+        } else if self.session.manual_output {
             return;
         }
+        self.seat.claim(now, user);
         self.session.claim = PlaybackClaim::Active;
         self.session.clear_intent();
         self.session.clear_playback_guards(false);
@@ -1077,10 +1041,11 @@ impl Daemon {
     }
 
     fn claim_rejoin(&mut self, now: Clock) {
-        if !matches!(self.session.rejoin, Some(Rejoin::Opened(_, _))) {
+        let Some(Rejoin::Opened(_, players)) =
+            self.session.rejoin.take_if(|r| matches!(r, Rejoin::Opened(_, _)))
+        else {
             return;
-        }
-        let Some(Rejoin::Opened(_, players)) = self.session.rejoin.take() else { return };
+        };
         if !self.outside_device_playing(now) {
             self.claim_seat(now, false);
             self.queue_resume(players);
@@ -1356,7 +1321,17 @@ impl Daemon {
         {
             self.queue_resume(vec![service.clone()]);
         }
-        let resumed = playing == Some(true) && self.session.take_resumed(&service, now.mono);
+        self.session
+            .resumed_players
+            .retain(|(_, at)| now.mono.saturating_since(*at) <= RESUMED_ECHO_TTL_MS);
+        let resumed = playing == Some(true)
+            && self
+                .session
+                .resumed_players
+                .iter()
+                .position(|(n, _)| n == &service)
+                .map(|i| self.session.resumed_players.remove(i))
+                .is_some();
         if self.audio.update_player(&service, playing) && !resumed {
             if self.replay_after_yield(&service, now) {
                 return;
@@ -1456,14 +1431,6 @@ impl Daemon {
         "accepted: rebuilding AirPods audio output"
     }
 
-    pub(crate) fn output_health_status(&self) -> serde_json::Value {
-        serde_json::json!({
-            "state": self.config.accessory.and_then(|a| self.output_health.output(a)).map(|o| o.state.raw()),
-            "resets": self.session.output_recovery.resets,
-            "last_reset_ok": self.session.output_recovery.last_ok,
-        })
-    }
-
     fn finish_session(&mut self, now: Clock, effects: &mut Vec<Effect>) {
         let accessory = self.config.accessory;
         let players = std::mem::take(&mut self.effects.pause_players);
@@ -1517,15 +1484,12 @@ impl Daemon {
             self.session.output_recovery.task.state(),
             TaskState::Idle | TaskState::Succeeded { .. }
         );
-        let watchdog = self
-            .output_health
-            .check(
-                accessory,
-                self.last_graph.as_ref(),
-                self.can_repair_output() && self.audio.local_playing && watchdog_ok,
-                now.mono,
-            )
-            .is_some();
+        let watchdog = self.output_health.check(
+            accessory,
+            self.last_graph.as_ref(),
+            self.can_repair_output() && self.audio.local_playing && watchdog_ok,
+            now.mono,
+        );
         let repair = self.session.output_recovery.repair_requested || watchdog;
         let requested =
             self.session.resume_output_on_grant || self.session.rearm_after_loss || repair;

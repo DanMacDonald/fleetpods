@@ -311,10 +311,6 @@ pub struct Setup {
 }
 
 impl Setup {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn stage(&self) -> super::link::Stage {
         use super::link::Stage;
         match self.phase {
@@ -411,14 +407,15 @@ impl Setup {
         match p[4] {
             0x04 if p[5] == 0 => self.apply_battery(p, events),
             0x06 if p[5] == 0 && p.len() == 8 => self.apply_ears(p[6], p[7], events),
-            0x09 if p[5] == 0 && p.len() == 11 && p[6] == 0x06 && matches!(p[7], 0 | 1) => {
-                events.push(Observation::Ownership(p[7] == 1));
-            }
-            0x09 if p[5] == 0 && p.len() == 11 && p[6] == 0x0d => {
-                if let Some(mode) = NoiseMode::from_wire(i64::from(p[7]) - 1) {
-                    events.push(Observation::Noise(mode));
+            0x09 if p[5] == 0 && p.len() == 11 => match (p[6], p[7]) {
+                (0x06, v @ (0 | 1)) => events.push(Observation::Ownership(v == 1)),
+                (0x0d, v) => {
+                    if let Some(mode) = NoiseMode::from_wire(i64::from(v) - 1) {
+                        events.push(Observation::Noise(mode));
+                    }
                 }
-            }
+                _ => {}
+            },
             0x0e if p[5] == 0 && p.len() == 13 && p[12] <= 2 => {
                 if let Some(address) = Address::new([p[11], p[10], p[9], p[8], p[7], p[6]]) {
                     let mine = local == Some(address);
@@ -586,18 +583,10 @@ fn connected_roster(p: &[u8]) -> Option<(Vec<Address>, Option<Address>)> {
 }
 
 fn c_string(p: &[u8], pos: &mut usize) -> Option<String> {
-    if *pos > p.len() {
-        return None;
-    }
-    let start = *pos;
-    while *pos < p.len() && p[*pos] != 0 {
-        *pos += 1;
-    }
-    let text = String::from_utf8(p[start..*pos].to_vec()).ok()?;
-    if *pos < p.len() {
-        *pos += 1;
-    }
-    Some(text)
+    let rest = p.get(*pos..)?;
+    let len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    *pos += len + usize::from(len < rest.len());
+    String::from_utf8(rest[..len].to_vec()).ok()
 }
 
 #[cfg(test)]
@@ -607,9 +596,9 @@ mod tests {
     #[test]
     fn aap_parsers_reject_truncated_and_malformed_frames() {
         let mut battery = [4, 0, 4, 0, 4, 0, 3, 2, 1, 80, 5, 1, 4, 1, 79, 5, 1, 8, 1, 52, 2, 1];
-        assert!(!Setup::new().observe(&battery, None, Some(MonoMs(0))).1.is_empty());
+        assert!(!Setup::default().observe(&battery, None, Some(MonoMs(0))).1.is_empty());
         battery[8] = 0;
-        assert!(Setup::new().observe(&battery, None, Some(MonoMs(0))).1.is_empty());
+        assert!(Setup::default().observe(&battery, None, Some(MonoMs(0))).1.is_empty());
 
         let first = Address::parse("02:00:00:00:00:01").unwrap();
         let second = Address::parse("02:00:00:00:00:02").unwrap();
@@ -619,22 +608,22 @@ mod tests {
         roster.extend(second.bytes());
         roster.extend([2, 1]);
         assert!(matches!(
-            Setup::new().observe(&roster, None, Some(MonoMs(0))).1[..],
+            Setup::default().observe(&roster, None, Some(MonoMs(0))).1[..],
             [Observation::PodPeers { owner: Some(o), .. }] if o == first
         ));
         roster.pop();
-        assert!(Setup::new().observe(&roster, None, Some(MonoMs(0))).1.is_empty());
+        assert!(Setup::default().observe(&roster, None, Some(MonoMs(0))).1.is_empty());
 
         let mut keys = vec![4, 0, 4, 0, 0x31, 0, 2, 1, 0, 0x10, 0];
         keys.extend_from_slice(&[0x11; 16]);
         keys.extend_from_slice(&[4, 0, 0x10, 0]);
         keys.extend_from_slice(&[0x22; 16]);
         assert!(matches!(
-            Setup::new().observe(&keys, None, Some(MonoMs(0))).1[..],
+            Setup::default().observe(&keys, None, Some(MonoMs(0))).1[..],
             [Observation::Keys { irk, encryption }] if irk == [0x11; 16] && encryption == [0x22; 16]
         ));
         keys.pop();
-        assert!(Setup::new().observe(&keys, None, Some(MonoMs(0))).1.is_empty());
+        assert!(Setup::default().observe(&keys, None, Some(MonoMs(0))).1.is_empty());
         assert!(priority(first, Some(first)).is_none());
         assert!(reconnect_request(first, first).is_none());
     }

@@ -85,11 +85,11 @@ enum Removal {
     Both,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EarAction {
     Hold,
-    Pause,
-    Resume,
+    Pause(Vec<String>),
+    Resume(Vec<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -385,18 +385,16 @@ impl Audio {
             if playing.is_empty() {
                 return EarAction::Hold;
             }
-            self.ears.paused_by_us = true;
-            self.ears.paused = playing;
-            self.ears.resume_at = before;
-            self.local_playing = false;
-            EarAction::Pause
+            (self.ears.paused_by_us, self.ears.paused, self.ears.resume_at, self.local_playing) =
+                (true, playing.clone(), before, false);
+            EarAction::Pause(playing)
         } else if self.ears.paused_by_us && now_worn >= self.ears.resume_at {
             self.ears.paused_by_us = false;
+            let players = std::mem::take(&mut self.ears.paused);
             if self.routed && !self.yielded {
                 self.local_playing = true;
-                EarAction::Resume
+                EarAction::Resume(players)
             } else {
-                self.ears.paused.clear();
                 self.recompute_local();
                 EarAction::Hold
             }
@@ -405,18 +403,11 @@ impl Audio {
         }
     }
 
-    pub fn ear_paused(&self) -> &[String] {
-        &self.ears.paused
-    }
-    pub fn take_ear_paused(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.ears.paused)
-    }
     pub fn release_ear_pause(&mut self) -> Vec<String> {
         self.ears.paused_by_us = false;
         std::mem::take(&mut self.ears.paused)
     }
     fn forget_ear_pause(&mut self) {
-        self.ears.paused_by_us = false;
-        self.ears.paused.clear();
+        let _ = self.release_ear_pause();
     }
 }

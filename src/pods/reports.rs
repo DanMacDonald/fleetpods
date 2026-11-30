@@ -236,21 +236,20 @@ impl Accessory {
             }
     }
 
-    pub fn stowed(&self) -> bool {
-        let docked = |p: &Evidence<Placement>| {
-            p.known().is_some_and(|p| p.in_case == Some(true) && p.in_ear != Some(true))
+    fn docked_both(&self, fresh: bool) -> bool {
+        let ok = |p: &Evidence<Placement>| {
+            (if fresh { p.as_fresh() } else { p.known() })
+                .is_some_and(|p| p.in_case == Some(true) && p.in_ear != Some(true))
         };
-        !self.model.is_headset()
-            && self.lid.last_known == Some(LidState::Closed)
-            && docked(&self.left_placement)
-            && docked(&self.right_placement)
+        !self.model.is_headset() && ok(&self.left_placement) && ok(&self.right_placement)
+    }
+
+    pub fn stowed(&self) -> bool {
+        self.lid.last_known == Some(LidState::Closed) && self.docked_both(false)
     }
 
     pub fn both_docked(&self) -> bool {
-        let docked = |p: &Evidence<Placement>| {
-            p.as_fresh().is_some_and(|p| p.in_case == Some(true) && p.in_ear != Some(true))
-        };
-        !self.model.is_headset() && docked(&self.left_placement) && docked(&self.right_placement)
+        self.docked_both(true)
     }
 
     pub fn expire(&mut self, now: MonoMs, linked: bool) {
@@ -258,9 +257,7 @@ impl Accessory {
             ($($f:expr),+) => { $($f.expire_in_place(now, REPORT_TTL_MS);)+ };
         }
         exp!(self.lid.latest);
-        if self.pairing_at.is_some_and(|at| now.saturating_since(at) >= PAIRING_TTL_MS) {
-            self.pairing_at = None;
-        }
+        self.pairing_at.take_if(|at| now.saturating_since(*at) >= PAIRING_TTL_MS);
         if !linked || !self.control_head_wear() {
             exp!(self.head_worn);
         }

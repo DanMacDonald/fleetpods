@@ -290,8 +290,11 @@ impl Daemon {
             }
             Input::AudioLost => self.audio_server_lost(),
             Input::ProfileResult { id, ok } => {
-                if self.lifecycle.note_codec(id, ok, now.mono) && !ok {
-                    self.seat.note_failure_if_empty("profile was not selected", now);
+                if self.lifecycle.note_codec(id, ok, now.mono)
+                    && !ok
+                    && self.seat.failure.is_empty()
+                {
+                    self.seat.note_failure("profile was not selected", now);
                 }
             }
             Input::TransportReply { id, reply } => {
@@ -330,16 +333,37 @@ impl Daemon {
                 self.deliver(source, letter, now);
             }
         } else if bytes.first() == Some(&crate::fleet::pod_state::VERSION) {
-            self.hear_pod_state(bytes, now);
+            if let (Some(keys), Some(fleet), Some(accessory)) = (
+                (!self.keyring_locked).then(|| self.fleet_keys()).flatten(),
+                self.membership.fleet(),
+                self.config.accessory,
+            ) {
+                let local = self.local_address;
+                self.pod_state.hear(bytes, &keys, accessory, now, |r| {
+                    Some(r) != local && fleet.members.iter().any(|m| m.address == r)
+                });
+            }
         } else if bytes.first() == Some(&crate::fleet::activity::VERSION) {
-            self.hear_activity(bytes, now);
+            if let (Some(keys), Some(fleet), Some(accessory)) =
+                (self.fleet_keys(), self.membership.fleet(), self.config.accessory)
+            {
+                let local = self.local_address;
+                self.activity_preference.hear(bytes, &keys, accessory, now.unix, |a| {
+                    Some(a) == local || fleet.members.iter().any(|m| m.address == a)
+                });
+            }
         } else if let Some(sight) = crate::fleet::presence::observe(
             bytes,
             self.local_address,
             now.unix,
             self.fleet_keys().as_ref(),
         ) {
-            self.hear_presence(sight);
+            if sight.authenticated
+                || sight.enrolled == Some(false)
+                || !self.membership.contains(sight.address)
+            {
+                self.discovery.observe_presence(sight);
+            }
         } else if let Some(snapshot) =
             self.fleet_keys().and_then(|k| crate::fleet::roster::read(bytes, &k))
         {

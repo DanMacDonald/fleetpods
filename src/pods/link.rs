@@ -145,17 +145,30 @@ impl InterruptReason {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum Live {
+    #[default]
     Idle,
     Waiting,
-    Setup { failure: Option<FailReason> },
+    Setup {
+        failure: Option<FailReason>,
+    },
     Ready,
     Releasing,
-    Interrupted { reason: InterruptReason },
+    Interrupted {
+        reason: InterruptReason,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LinkTask(Task);
+impl Default for LinkTask {
+    fn default() -> Self {
+        Self(opening_task(RETRY_LIMIT))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Connection {
     pub generation: Generation,
     open_at: MonoMs,
@@ -163,7 +176,7 @@ pub struct Connection {
     pub socket: Option<bool>,
     live: Live,
     setup: Setup,
-    task: Task,
+    task: LinkTask,
     requests: Requests,
     pub profile_pending: bool,
     reconnect: Reconnect,
@@ -173,30 +186,9 @@ pub struct Connection {
     reopen_at: Option<MonoMs>,
 }
 
-impl Default for Connection {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Connection {
     pub fn new() -> Self {
-        Self {
-            generation: Generation(0),
-            open_at: MonoMs(0),
-            bluez: None,
-            socket: None,
-            live: Live::Idle,
-            setup: Setup::default(),
-            task: opening_task(RETRY_LIMIT),
-            requests: Requests::default(),
-            profile_pending: false,
-            reconnect: Reconnect::Idle,
-            peer_reconnect_error: "",
-            resumable: false,
-            resume_at: None,
-            reopen_at: None,
-        }
+        Self::default()
     }
 
     pub fn apple_reconnect(&self) -> bool {
@@ -216,7 +208,7 @@ impl Connection {
         match self.live {
             Live::Idle => Stage::Idle,
             Live::Waiting => Stage::Waiting,
-            Live::Setup { .. } => match self.task.state() {
+            Live::Setup { .. } => match self.task.0.state() {
                 TaskState::Running { .. } => self.setup.stage(),
                 TaskState::Backoff { .. } | TaskState::Deferred { .. } => Stage::Retrying,
                 TaskState::Exhausted => Stage::Failed,
@@ -251,7 +243,7 @@ impl Connection {
     }
 
     pub fn retry(&self) -> (u8, u8) {
-        let (attempts, Limit::Attempts(limit)) = self.task.budget() else {
+        let (attempts, Limit::Attempts(limit)) = self.task.0.budget() else {
             unreachable!("link attempts always have a count budget");
         };
         let s = self.stage();
@@ -265,7 +257,7 @@ impl Connection {
 
     pub fn deadline(&self) -> Option<MonoMs> {
         if let Live::Setup { .. } = self.live {
-            match self.task.state() {
+            match self.task.0.state() {
                 TaskState::Running { .. } => self.setup.deadline(),
                 TaskState::Backoff { until } | TaskState::Deferred { until } => Some(until),
                 _ => None,
@@ -278,14 +270,14 @@ impl Connection {
     pub fn prepare(&mut self) {
         let s = self.stage();
         if !s.is_opening() && !matches!(s, Stage::Retrying | Stage::Ready | Stage::Waiting) {
-            self.task.reset();
+            self.task.0.reset();
             self.live = Live::Waiting;
         }
     }
 
     pub fn may_open(&self, now: MonoMs) -> bool {
         matches!(self.live, Live::Setup { .. })
-            && matches!(self.task.state(), TaskState::Running { .. })
+            && matches!(self.task.0.state(), TaskState::Running { .. })
             && now >= self.open_at
     }
 
@@ -311,14 +303,14 @@ impl Connection {
         if self.apple_reconnect() || s.is_opening() || matches!(s, Stage::Retrying | Stage::Ready) {
             return Claim::AlreadyUnderway;
         }
-        self.task = opening_task(limit);
+        self.task.0 = opening_task(limit);
         self.reopen_at = None;
         self.launch(Generation(self.generation.0 + 1), now, not_before);
         Claim::Started(self.generation)
     }
 
     fn launch(&mut self, generation: Generation, now: MonoMs, not_before: MonoMs) {
-        if self.task.launch(&mut self.requests, generation, now).is_none() {
+        if self.task.0.launch(&mut self.requests, generation, now).is_none() {
             return;
         }
         self.generation = generation;
@@ -337,7 +329,7 @@ impl Connection {
         self.socket = Some(false);
         self.reconnect = Reconnect::Idle;
         (self.resumable, self.resume_at, self.reopen_at) = (false, None, None);
-        self.task.reset();
+        self.task.0.reset();
         self.live = Live::Waiting;
         cancel
     }
@@ -355,10 +347,10 @@ impl Connection {
             return None;
         }
         if !matches!(self.live, Live::Setup { .. }) {
-            self.task = opening_task(RETRY_LIMIT);
+            self.task.0 = opening_task(RETRY_LIMIT);
             self.launch(generation, now, now);
         }
-        if !matches!(self.task.state(), TaskState::Running { .. })
+        if !matches!(self.task.0.state(), TaskState::Running { .. })
             || self.setup.stage() != Stage::Connecting
         {
             return None;
@@ -377,7 +369,7 @@ impl Connection {
             return (None, Vec::new());
         }
         let setup_time = (matches!(self.live, Live::Setup { .. })
-            && matches!(self.task.state(), TaskState::Running { .. }))
+            && matches!(self.task.0.state(), TaskState::Running { .. }))
         .then_some(now);
         self.setup.observe(packet, local, setup_time)
     }
@@ -386,11 +378,11 @@ impl Connection {
         if generation != self.generation
             || self.socket != Some(true)
             || !matches!(self.live, Live::Setup { .. })
-            || !matches!(self.task.state(), TaskState::Running { .. })
+            || !matches!(self.task.0.state(), TaskState::Running { .. })
         {
             return false;
         }
-        self.task.observed_success();
+        self.task.0.observed_success();
         self.live = Live::Ready;
         if self.apple_reconnect() {
             self.reconnect = Reconnect::Complete;
@@ -409,7 +401,7 @@ impl Connection {
         }
         if self.apple_reconnect_releasing() {
             if matches!(self.live, Live::Ready | Live::Setup { .. }) {
-                self.task.reset();
+                self.task.0.reset();
                 self.live = Live::Releasing;
             }
             return false;
@@ -433,7 +425,7 @@ impl Connection {
         {
             return;
         }
-        let TaskState::Running { id, .. } = self.task.state() else { return };
+        let TaskState::Running { id, .. } = self.task.0.state() else { return };
         let Live::Setup { failure } = &mut self.live else { return };
         *failure = Some(reason);
         let action = if reason == FailReason::Busy {
@@ -443,8 +435,8 @@ impl Connection {
         } else {
             Failure::Retry
         };
-        self.task.fail(id, action, now);
-        if self.task.state() == TaskState::Exhausted {
+        self.task.0.fail(id, action, now);
+        if self.task.0.state() == TaskState::Exhausted {
             self.reopen_at = Some(now.saturating_add(BACKOFF_MS[4]));
         }
     }
@@ -457,14 +449,15 @@ impl Connection {
     }
 
     pub fn on_tick(&mut self, now: MonoMs, intent_valid: bool) {
-        if self.resume_at.is_some_and(|at| now >= at) {
-            self.resume_at = None;
-            if intent_valid && self.resumable && matches!(self.live, Live::Interrupted { .. }) {
-                self.resumable = false;
-                self.task = opening_task(RETRY_LIMIT);
-                self.launch(Generation(self.generation.0 + 1), now, now);
-                return;
-            }
+        if self.resume_at.take_if(|at| now >= *at).is_some()
+            && intent_valid
+            && self.resumable
+            && matches!(self.live, Live::Interrupted { .. })
+        {
+            self.resumable = false;
+            self.task.0 = opening_task(RETRY_LIMIT);
+            self.launch(Generation(self.generation.0 + 1), now, now);
+            return;
         }
         if self.stage() == Stage::Failed
             && intent_valid
@@ -502,7 +495,7 @@ impl Connection {
         self.socket = Some(false);
         self.reconnect = Reconnect::Idle;
         self.resumable = active && reason.is_resumable();
-        self.task.reset();
+        self.task.0.reset();
         self.live = Live::Interrupted { reason };
     }
 
@@ -570,7 +563,7 @@ impl Connection {
         };
         match action {
             Advance::Rejoin => {
-                self.task = opening_task(RETRY_LIMIT);
+                self.task.0 = opening_task(RETRY_LIMIT);
                 self.launch(Generation(self.generation.0 + 1), now, now);
             }
             Advance::Fail(reason) => {

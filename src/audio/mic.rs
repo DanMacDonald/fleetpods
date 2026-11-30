@@ -130,16 +130,11 @@ impl Microphone {
     }
 
     pub fn set_control_ready(&mut self, ready: bool) {
-        if ready {
-            if self.phase == Phase::Down {
-                self.phase = Phase::Idle;
-                self.restarts = 0;
-            }
-        } else {
-            self.phase = Phase::Down;
-            self.restarts = 0;
-            self.started_at = None;
-            self.last_packet = None;
+        if !ready {
+            (self.phase, self.restarts, self.started_at, self.last_packet) =
+                (Phase::Down, 0, None, None);
+        } else if self.phase == Phase::Down {
+            (self.phase, self.restarts) = (Phase::Idle, 0);
         }
     }
 
@@ -149,10 +144,8 @@ impl Microphone {
         }
         if !live {
             let stop = self.phase == Phase::Capturing;
-            self.phase = Phase::Idle;
-            self.restarts = 0;
-            self.started_at = None;
-            self.last_packet = None;
+            (self.phase, self.restarts, self.started_at, self.last_packet) =
+                (Phase::Idle, 0, None, None);
             return if stop { Motion::Stop } else { Motion::None };
         }
         if self.phase != Phase::Idle {
@@ -294,6 +287,7 @@ impl MicConsumer {
     }
 }
 
+#[derive(Default)]
 pub struct MicPath {
     pub delivering: AtomicBool,
     pub streaming: AtomicBool,
@@ -304,22 +298,6 @@ pub struct MicPath {
     pub dropped: AtomicU64,
     pub decode_errors: AtomicU64,
     pub rate: AtomicU32,
-}
-
-impl Default for MicPath {
-    fn default() -> Self {
-        Self {
-            delivering: AtomicBool::new(false),
-            streaming: AtomicBool::new(false),
-            muted: AtomicBool::new(false),
-            format_ok: AtomicBool::new(false),
-            discard: AtomicBool::new(true),
-            missing: AtomicU64::new(0),
-            dropped: AtomicU64::new(0),
-            decode_errors: AtomicU64::new(0),
-            rate: AtomicU32::new(0),
-        }
-    }
 }
 
 extern "C" {

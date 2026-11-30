@@ -98,36 +98,38 @@ impl Health {
         graph: Option<&Graph>,
         eligible: bool,
         now: MonoMs,
-    ) -> Option<Output> {
-        let bad = address.and_then(|a| self.output(a)).filter(|o| {
-            eligible
-                && o.state.is_unhealthy()
-                && !o.muted
-                && o.volume_percent > 0.0
-                && graph.is_some_and(|g| {
-                    g.streams.iter().any(|s| {
-                        s.sink == o.name
-                            && !s.corked
-                            && !s.mute
-                            && !s.temporarily_muted
-                            && s.volume > 0.0
+    ) -> bool {
+        let Some(index) = address
+            .and_then(|a| self.output(a))
+            .filter(|o| {
+                eligible
+                    && o.state.is_unhealthy()
+                    && !o.muted
+                    && o.volume_percent > 0.0
+                    && graph.is_some_and(|g| {
+                        g.streams.iter().any(|s| {
+                            s.sink == o.name
+                                && !s.corked
+                                && !s.mute
+                                && !s.temporarily_muted
+                                && s.volume > 0.0
+                        })
                     })
-                })
-        });
-        let Some(output) = bad.cloned() else {
+            })
+            .map(|o| o.index)
+        else {
             self.suspect = None;
-            return None;
+            return false;
         };
         let since = match self.suspect {
-            Some((i, since)) if i == output.index => since,
+            Some((i, since)) if i == index => since,
             _ => {
-                self.suspect = Some((output.index, now));
+                self.suspect = Some((index, now));
                 now
             }
         };
-        (now.saturating_since(since) >= 3_000
-            && !self.last_reset.is_some_and(|last| now.saturating_since(last) < 30_000))
-        .then_some(output)
+        now.saturating_since(since) >= 3_000
+            && !self.last_reset.is_some_and(|last| now.saturating_since(last) < 30_000)
     }
     pub fn started(&mut self, now: MonoMs) {
         (self.last_reset, self.suspect) = (Some(now), None);
@@ -353,10 +355,8 @@ impl Router {
     }
 
     pub fn release(&mut self) {
-        self.state.want = false;
-        self.state.recovery = Recovery::Idle;
-        self.state.direct = false;
-        self.state.takeover_started = None;
+        (self.state.want, self.state.recovery, self.state.direct, self.state.takeover_started) =
+            (false, Recovery::Idle, false, None);
     }
 
     pub fn return_to_speakers(&mut self) {
@@ -395,12 +395,10 @@ impl Router {
     pub fn forget_server(&mut self) {
         let (want, returning, asked_return) =
             (self.state.want, self.state.returning, self.state.asked_return);
-        self.state = RouteState { want, returning, asked_return, ..RouteState::default() };
-        self.pending.clear();
-        self.restores.clear();
-        self.handoff = None;
-        self.handoff_quiet.clear();
-        self.asked_sink = None;
+        *self = Self {
+            state: RouteState { want, returning, asked_return, ..RouteState::default() },
+            ..Self::default()
+        };
     }
 
     pub fn begin_recovery(
@@ -942,17 +940,12 @@ pub fn playing_on_speakers(graph: &Graph, from: Option<&str>) -> bool {
 }
 
 fn speaker_sink(graph: &Graph, accessory: Option<&Sink>) -> Option<String> {
-    let mut found = None;
-    for s in &graph.sinks {
-        if accessory.is_some_and(|p| p.name == s.name) || !follows_seat(&s.name, None) {
-            continue;
-        }
-        if !s.name.starts_with("alsa_output") {
-            return Some(s.name.clone());
-        }
-        found.get_or_insert(&s.name);
-    }
-    found.cloned()
+    graph
+        .sinks
+        .iter()
+        .filter(|s| !accessory.is_some_and(|p| p.name == s.name) && follows_seat(&s.name, None))
+        .min_by_key(|s| s.name.starts_with("alsa_output"))
+        .map(|s| s.name.clone())
 }
 
 fn fixed(s: &LiveStream) -> bool {
@@ -960,18 +953,13 @@ fn fixed(s: &LiveStream) -> bool {
 }
 
 fn sink_for(graph: &Graph, address: Address) -> Option<&Sink> {
-    let mut found = None;
-    for s in graph.sinks.iter().filter(|s| s.address == Some(address)) {
-        if s.profile.as_deref().is_some_and(|p| p.contains("a2dp")) {
-            return Some(s);
+    graph.sinks.iter().filter(|s| s.address == Some(address)).min_by_key(|s| {
+        match s.profile.as_deref() {
+            Some(p) if p.contains("a2dp") => 0,
+            Some(p) if p.contains("headset") || p.contains("sco") => 2,
+            _ => 1,
         }
-        if found.is_none()
-            && s.profile.as_deref().is_none_or(|p| !p.contains("headset") && !p.contains("sco"))
-        {
-            found = Some(s);
-        }
-    }
-    found.or_else(|| graph.sinks.iter().find(|s| s.address == Some(address)))
+    })
 }
 
 fn managed_ignoring_soft_mute(s: &LiveStream) -> bool {

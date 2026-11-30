@@ -116,36 +116,34 @@ pub struct Progress<'a> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AudioTask(Task);
+impl Default for AudioTask {
+    fn default() -> Self {
+        Self(Task::new(AUDIO_POLICY))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CodecTask(Task);
+impl Default for CodecTask {
+    fn default() -> Self {
+        Self(Task::new(CODEC_POLICY))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Lifecycle {
     scope: Option<(Address, Generation)>,
     requests: Requests,
     link_requested: Option<Generation>,
     state: State,
     waiting_for: &'static str,
-    audio: Task,
+    audio: AudioTask,
     audio_early: bool,
     handsfree: Handsfree,
-    codec: Task,
+    codec: CodecTask,
     codec_target: Option<(String, String)>,
     profiles: Option<Profiles>,
-}
-
-impl Default for Lifecycle {
-    fn default() -> Self {
-        Self {
-            scope: None,
-            requests: Requests::default(),
-            link_requested: None,
-            state: State::Availability,
-            waiting_for: "",
-            audio: Task::new(AUDIO_POLICY),
-            audio_early: false,
-            handsfree: Handsfree::Idle,
-            codec: Task::new(CODEC_POLICY),
-            codec_target: None,
-            profiles: None,
-        }
-    }
 }
 
 impl Lifecycle {
@@ -153,29 +151,26 @@ impl Lifecycle {
         Progress {
             state: self.state,
             waiting_for: self.waiting_for,
-            audio: &self.audio,
+            audio: &self.audio.0,
             handsfree: &self.handsfree,
-            codec: &self.codec,
+            codec: &self.codec.0,
         }
     }
     pub fn link_requested(&self, generation: Generation) -> bool {
         self.link_requested == Some(generation)
     }
     pub fn reset_audio(&mut self) {
-        self.audio = Task::new(AUDIO_POLICY);
-        self.audio_early = false;
-        self.handsfree = Handsfree::Idle;
+        (self.audio, self.audio_early, self.handsfree) = Default::default();
         self.audio_lost();
     }
     pub fn audio_lost(&mut self) {
-        self.codec = Task::new(CODEC_POLICY);
-        self.codec_target = None;
+        (self.codec, self.codec_target) = Default::default();
     }
     pub fn note_profiles(&mut self, profiles: Profiles) {
         self.profiles = Some(profiles);
     }
     pub fn note_audio(&mut self, id: RequestId, reply: TransportReply, now: MonoMs) -> bool {
-        self.audio.reply(id, reply == TransportReply::Connected, now)
+        self.audio.0.reply(id, reply == TransportReply::Connected, now)
     }
     pub fn note_handsfree(&mut self, id: RequestId, ok: bool) {
         if matches!(self.handsfree, Handsfree::Connecting { id: cur } if cur == id) {
@@ -183,7 +178,7 @@ impl Lifecycle {
         }
     }
     pub fn note_codec(&mut self, id: RequestId, ok: bool, now: MonoMs) -> bool {
-        self.codec.reply(id, ok, now)
+        self.codec.0.reply(id, ok, now)
     }
 
     pub fn advance(&mut self, f: &Facts<'_>, now: MonoMs) -> Vec<Action> {
@@ -263,22 +258,24 @@ impl Lifecycle {
             return actions;
         }
         let retry_failed =
-            matches!(self.audio.state(), TaskState::Backoff { .. }) && !f.transport_active;
-        if (!output || self.audio.state() == TaskState::Idle || retry_failed)
+            matches!(self.audio.0.state(), TaskState::Backoff { .. }) && !f.transport_active;
+        if (!output || self.audio.0.state() == TaskState::Idle || retry_failed)
             && (!audio_present
-                || (!f.transport_active && matches!(self.audio.state(), TaskState::Backoff { .. })))
+                || (!f.transport_active
+                    && matches!(self.audio.0.state(), TaskState::Backoff { .. })))
         {
-            if self.audio.state() == TaskState::Exhausted && self.audio_early && ready {
-                self.audio.reset();
+            if self.audio.0.state() == TaskState::Exhausted && self.audio_early && ready {
+                self.audio.0.reset();
             }
-            if let Some(id) = self.audio.launch(&mut self.requests, f.generation, now) {
+            if let Some(id) = self.audio.0.launch(&mut self.requests, f.generation, now) {
                 self.audio_early = !ready;
                 self.handsfree = Handsfree::Idle;
                 actions.push(Action::ConnectAudio(id));
             }
         }
         self.select_codec(f, card, now, &mut actions);
-        if !output && !audio_present && !matches!(self.audio.state(), TaskState::Succeeded { .. }) {
+        if !output && !audio_present && !matches!(self.audio.0.state(), TaskState::Succeeded { .. })
+        {
             self.waiting_for = "audio_profile";
             return actions;
         }
@@ -286,13 +283,14 @@ impl Lifecycle {
         self.state = State::CompletingProfiles;
         if matches!(self.handsfree, Handsfree::Idle) {
             if let TaskState::Running { id, .. } | TaskState::Succeeded { id: Some(id) } =
-                self.audio.state()
+                self.audio.0.state()
             {
                 self.handsfree = Handsfree::Waiting { audio: id };
             }
         }
         if let Handsfree::Waiting { audio } = self.handsfree {
-            if matches!(self.audio.state(), TaskState::Succeeded { id: Some(id) } if id == audio) {
+            if matches!(self.audio.0.state(), TaskState::Succeeded { id: Some(id) } if id == audio)
+            {
                 if let Some(p) = self.profiles.filter(|p| {
                     Some(p.accessory) == f.accessory
                         && p.connected
@@ -334,7 +332,7 @@ impl Lifecycle {
         now: MonoMs,
         actions: &mut Vec<Action>,
     ) {
-        self.codec.tick(now);
+        self.codec.0.tick(now);
         let Some(profile) = f.selected_codec else {
             self.audio_lost();
             return;
@@ -349,19 +347,19 @@ impl Lifecycle {
         let target = (card.name.clone(), profile.to_string());
         if self.codec_target.as_ref() != Some(&target) {
             self.codec_target = Some(target);
-            self.codec.reset();
+            self.codec.0.reset();
         }
         if card.active.as_deref() == Some(profile) {
-            self.codec.observed_success();
+            self.codec.0.observed_success();
             return;
         }
         if !card.profiles.iter().any(|p| p == profile) {
             return;
         }
-        if matches!(self.codec.state(), TaskState::Succeeded { .. }) {
-            self.codec.reset();
+        if matches!(self.codec.0.state(), TaskState::Succeeded { .. }) {
+            self.codec.0.reset();
         }
-        if let Some(id) = self.codec.launch(&mut self.requests, f.generation, now) {
+        if let Some(id) = self.codec.0.launch(&mut self.requests, f.generation, now) {
             actions.push(Action::SelectCodec {
                 id,
                 card: card.name.clone(),
