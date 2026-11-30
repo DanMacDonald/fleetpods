@@ -126,7 +126,7 @@ impl Model for SessionOwnershipModel {
         if state.steps >= 5 {
             return;
         }
-        if !state.hold.formal_is_displaced() {
+        if !state.hold.is_displaced() {
             actions.push(OwnershipAction::MarkDisplaced { outside_playing: true });
             actions.push(OwnershipAction::MarkDisplaced { outside_playing: false });
         } else {
@@ -166,33 +166,33 @@ impl Model for SessionOwnershipModel {
             OwnershipAction::MarkDisplaced { outside_playing } => {
                 let until =
                     outside_playing.then(|| next.now.saturating_add(OUTSIDE_PLAYING_HOLD_MS));
-                next.hold.formal_mark_displaced(until);
-                next.hold.formal_hold_slot(next.now.saturating_add(5_000));
+                next.hold.mark_displaced(until);
+                next.hold.hold_slot(next.now.saturating_add(5_000));
                 next.displaced_until = until;
             }
             OwnershipAction::ClearDisplacement => {
-                next.hold.formal_clear_displacement();
+                next.hold.clear_displacement();
                 next.displaced_until = None;
             }
             OwnershipAction::ClearSlotLoss => {
-                next.hold.formal_clear_slot_loss();
+                next.hold.clear_slot_loss();
                 next.displaced_until = None;
-                if next.hold.formal_is_displaced() || next.hold.formal_slot_until().is_some() {
+                if next.hold.is_displaced() || next.hold.slot_until().is_some() {
                     next.slot_loss_not_cleared = true;
                 }
             }
             OwnershipAction::WaitForOwner => {
-                next.hold.formal_wait_for_owner();
+                next.hold.wait_for_owner();
                 next.owner_waiting = true;
                 next.owner_grace_started_at = None;
             }
             OwnershipAction::OwnerLanded => {
-                next.hold.formal_owner_landed();
+                next.hold.owner_landed();
                 next.owner_waiting = false;
                 next.owner_grace_started_at = None;
             }
             OwnershipAction::TryPassiveReopen => {
-                let was_displaced = next.hold.formal_is_displaced();
+                let was_displaced = next.hold.is_displaced();
                 let grace_active = if next.owner_waiting {
                     let start = *next.owner_grace_started_at.get_or_insert(next.now);
                     next.now.0 < start.saturating_add(REOPEN_HOLD_MS).0
@@ -201,11 +201,11 @@ impl Model for SessionOwnershipModel {
                 };
                 let blocked = match self.bug {
                     Bug::DisplacementAllowsPassiveReopen => {
-                        let _ = next.hold.formal_passive_blocked(next.now);
+                        let _ = next.hold.passive_blocked(next.now);
                         false
                     }
                     Bug::OwnerFirstNoGrace => was_displaced,
-                    _ => next.hold.formal_passive_blocked(next.now),
+                    _ => next.hold.passive_blocked(next.now),
                 };
                 if !blocked {
                     if was_displaced {
@@ -226,7 +226,7 @@ impl Model for SessionOwnershipModel {
                 let blocked = if self.bug == Bug::InputClaimStealsFromPlayingAppleDevice {
                     false
                 } else {
-                    next.hold.formal_outside_playing_blocks_input(next.now)
+                    next.hold.outside_playing_blocks_input(next.now)
                 };
                 if !blocked && outside_playing_active {
                     next.input_stole_from_outside_player = true;
