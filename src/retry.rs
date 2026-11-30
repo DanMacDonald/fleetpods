@@ -1,22 +1,22 @@
 use crate::types::{Generation, MonoMs};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RequestId {
     pub generation: Generation,
     pub serial: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Requests(u64);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Limit {
     Attempts(u32),
     UntilCancelled,
     FailureWindow(u64),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Delay {
     Fixed(u64),
     Staged(&'static [u64]),
@@ -41,7 +41,7 @@ pub enum Failure {
     Stop,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Policy {
     pub delay: Delay,
     pub limit: Limit,
@@ -49,7 +49,7 @@ pub struct Policy {
     pub confirmation_timeout_ms: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum State {
     Idle,
     Running { id: RequestId, until: Option<MonoMs> },
@@ -60,6 +60,7 @@ pub enum State {
     Exhausted,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Task {
     policy: Policy,
     state: State,

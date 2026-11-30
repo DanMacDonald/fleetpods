@@ -14,7 +14,7 @@ const PENDING: u8 = 1;
 const IDLE: u8 = 2;
 const INTENT: u8 = 3;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RosterFlag {
     #[default]
     Plain,

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = [".", "xtask"]
+members = [".", "xtask", "formal"]
 
 [package]
 name = "fleetpods"
@@ -22,6 +22,8 @@ path = "src/bin/fleetpods.rs"
 [features]
 # Acceptance scenarios. Off by default so `cargo test` stays the unit suite.
 accept = []
+# Expose deterministic internal state machines for `formal/` model checking.
+formal = []
 
 [dependencies]
 dbus = "0.9"

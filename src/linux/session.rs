@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -903,11 +903,13 @@ const ADVERTISEMENT_POLICY: Policy = Policy {
     request_timeout_ms: None,
     confirmation_timeout_ms: None,
 };
-enum AdvertisementAction {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AdvertisementAction {
     Register(RequestId),
     Unregister(RequestId),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Air {
     current: Vec<u8>,
     registered: bool,
@@ -920,7 +922,7 @@ struct Air {
     scan_retry_at: Option<Instant>,
     pairing_until: Option<Instant>,
     pairing_prepare_at: Option<Instant>,
-    foreign_pairing: HashSet<Address>,
+    foreign_pairing: BTreeSet<Address>,
     foreign_pairing_until: Option<Instant>,
     advertisement: Task,
     removal: Option<Task>,
@@ -943,13 +945,150 @@ impl Default for Air {
             scan_retry_at: None,
             pairing_until: None,
             pairing_prepare_at: None,
-            foreign_pairing: HashSet::new(),
+            foreign_pairing: BTreeSet::new(),
             foreign_pairing_until: None,
             advertisement: Task::new(ADVERTISEMENT_POLICY),
             removal: None,
             requests: Requests::default(),
             clock_origin: Instant::now(),
             scan_transport: None,
+        }
+    }
+}
+
+#[cfg(feature = "formal")]
+pub mod formal_air {
+    use super::*;
+
+    pub use super::AdvertisementAction as Action;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum InFlight {
+        Register(RequestId),
+        Unregister(RequestId),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub struct AdvMachine {
+        air: Air,
+    }
+
+    impl AdvMachine {
+        pub fn new() -> Self {
+            Self { air: Air::default() }
+        }
+
+        fn at(&self, now: MonoMs) -> Instant {
+            self.air.clock_origin + Duration::from_millis(now.0)
+        }
+
+        fn calls(in_flight: Option<InFlight>, origin: Instant) -> Vec<PendingCall> {
+            match in_flight {
+                Some(InFlight::Register(id)) => {
+                    vec![PendingCall { serial: 1, kind: CallKind::Advertise { id }, sent: origin }]
+                }
+                Some(InFlight::Unregister(id)) => vec![PendingCall {
+                    serial: 1,
+                    kind: CallKind::Unadvertise { id },
+                    sent: origin,
+                }],
+                None => Vec::new(),
+            }
+        }
+
+        pub fn request(&mut self, bytes: Vec<u8>) {
+            self.air.request_advertisement(bytes);
+        }
+
+        pub fn release(&mut self) {
+            self.air.release_advertisement();
+        }
+
+        pub fn can_update(&self, in_flight: Option<InFlight>) -> bool {
+            let calls = Self::calls(in_flight, self.air.clock_origin);
+            self.air.can_update_advertisement(&calls)
+        }
+
+        pub fn note_update_sent(&mut self, now: MonoMs) {
+            let at = self.at(now);
+            self.air.note_update_sent(at);
+        }
+
+        pub fn defer_update(&mut self) {
+            self.air.update_after_registration = true;
+        }
+
+        pub fn take_deferred_update(&mut self) -> bool {
+            std::mem::take(&mut self.air.update_after_registration)
+        }
+
+        pub fn advance(&mut self, now: MonoMs, in_flight: Option<InFlight>) -> Option<Action> {
+            let at = self.at(now);
+            let calls = Self::calls(in_flight, self.air.clock_origin);
+            self.air.advance_advertisement(at, &calls)
+        }
+
+        pub fn register_reply(&mut self, id: RequestId, accepted: bool, now: MonoMs) {
+            let at = self.at(now);
+            self.air.advertisement_reply(id, accepted, at);
+        }
+
+        pub fn register_timeout(&mut self, id: RequestId, now: MonoMs) {
+            let at = self.at(now);
+            self.air.advertisement_reply(id, false, at);
+            self.air.retire_advertisement();
+        }
+
+        pub fn unregister_reply(&mut self, id: RequestId, removed: bool, now: MonoMs) {
+            let at = self.at(now);
+            self.air.advertisement_removal_reply(id, removed, at);
+        }
+
+        pub fn release_callback(&mut self) {
+            self.air.advertisement_removed();
+        }
+
+        pub fn bluez_restarted(&mut self) {
+            self.air.advertisement_removed();
+            self.air.advertisement.reset();
+        }
+
+        pub fn set_pairing(&mut self, until: Option<MonoMs>) {
+            self.air.pairing_until = until.map(|t| self.at(t));
+        }
+
+        pub fn registered(&self) -> bool {
+            self.air.registered
+        }
+
+        pub fn wanted(&self) -> bool {
+            self.air.wanted
+        }
+
+        pub fn removal_pending(&self) -> bool {
+            self.air.removal.is_some()
+        }
+
+        pub fn update_settle_pending(&self, now: MonoMs) -> bool {
+            self.air.updates_settle_at(self.at(now)).is_some()
+        }
+
+        pub fn budget(&self) -> u32 {
+            self.air.advertisement.budget().0
+        }
+
+        pub fn state(&self) -> TaskState {
+            self.air.advertisement.state()
+        }
+
+        pub fn payload(&self) -> &[u8] {
+            &self.air.current
+        }
+    }
+
+    impl Default for AdvMachine {
+        fn default() -> Self {
+            Self::new()
         }
     }
 }

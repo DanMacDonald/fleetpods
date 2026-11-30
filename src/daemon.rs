@@ -85,6 +85,12 @@ pub(crate) struct PendingEffects {
 mod reopen;
 mod session;
 
+#[cfg(feature = "formal")]
+pub mod formal_reopen {
+    pub use super::reopen::{ReopenHold, OUTSIDE_PLAYING_HOLD_MS};
+    pub const REOPEN_HOLD_MS: u64 = super::REOPEN_HOLD_MS;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AvrcpVolume(u8);
 

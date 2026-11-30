@@ -78,12 +78,32 @@ pub fn snap_percent(value: i32, step: i32) -> i32 {
     snapped.clamp(0, 100)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct StreamSnap {
     pub id: u32,
     pub generation: u64,
     pub mute: bool,
     pub volume: f64,
+}
+
+impl PartialEq for StreamSnap {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.generation == other.generation
+            && self.mute == other.mute
+            && self.volume.to_bits() == other.volume.to_bits()
+    }
+}
+
+impl Eq for StreamSnap {}
+
+impl std::hash::Hash for StreamSnap {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+        self.generation.hash(state);
+        self.mute.hash(state);
+        self.volume.to_bits().hash(state);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

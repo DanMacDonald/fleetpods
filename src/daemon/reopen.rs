@@ -1,9 +1,9 @@
 use super::REOPEN_HOLD_MS;
 use crate::types::MonoMs;
 
-pub(super) const OUTSIDE_PLAYING_HOLD_MS: u64 = 10 * 60_000;
+pub const OUTSIDE_PLAYING_HOLD_MS: u64 = 10 * 60_000;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) enum Displacement {
     #[default]
     None,
@@ -12,7 +12,7 @@ pub(super) enum Displacement {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) enum OwnerHold {
     #[default]
     Idle,
@@ -22,11 +22,48 @@ pub(super) enum OwnerHold {
     },
 }
 
-#[derive(Debug, Default)]
-pub(super) struct ReopenHold {
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ReopenHold {
     displacement: Displacement,
     pub(super) slot_until: Option<MonoMs>,
     owner: OwnerHold,
+}
+
+#[cfg(feature = "formal")]
+impl ReopenHold {
+    pub fn formal_clear(&mut self) {
+        self.clear();
+    }
+    pub fn formal_is_displaced(&self) -> bool {
+        self.is_displaced()
+    }
+    pub fn formal_mark_displaced(&mut self, outside_playing_until: Option<MonoMs>) {
+        self.mark_displaced(outside_playing_until);
+    }
+    pub fn formal_clear_displacement(&mut self) {
+        self.clear_displacement();
+    }
+    pub fn formal_clear_slot_loss(&mut self) {
+        self.clear_slot_loss();
+    }
+    pub fn formal_hold_slot(&mut self, until: MonoMs) {
+        self.hold_slot(until);
+    }
+    pub fn formal_wait_for_owner(&mut self) {
+        self.wait_for_owner();
+    }
+    pub fn formal_owner_landed(&mut self) {
+        self.owner_landed();
+    }
+    pub fn formal_outside_playing_blocks_input(&self, now: MonoMs) -> bool {
+        self.outside_playing_blocks_input(now)
+    }
+    pub fn formal_passive_blocked(&mut self, now: MonoMs) -> bool {
+        self.passive_blocked(now)
+    }
+    pub fn formal_slot_until(&self) -> Option<MonoMs> {
+        self.slot_until
+    }
 }
 
 impl ReopenHold {

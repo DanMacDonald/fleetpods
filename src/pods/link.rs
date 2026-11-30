@@ -59,7 +59,7 @@ impl Stage {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FailReason {
     InProgress,
     Busy,
@@ -84,7 +84,7 @@ pub enum Claim {
     AlreadyUnderway,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InterruptReason {
     Disconnect,
     Suspend,
@@ -119,6 +119,7 @@ impl InterruptReason {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Live {
     Idle,
     Waiting,
@@ -128,6 +129,7 @@ enum Live {
     Interrupted { reason: InterruptReason },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Connection {
     generation: Generation,
     open_at: MonoMs,

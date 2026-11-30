@@ -47,7 +47,7 @@ pub struct StreamTarget {
     pub generation: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct RouteState {
     want: bool,
     from: Option<String>,
@@ -65,7 +65,7 @@ struct RouteState {
     asked_return: Option<MonoMs>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 enum Recovery {
     #[default]
     Idle,
@@ -118,7 +118,7 @@ impl Recovery {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Restart {
     pub id: u64,
     pub name: String,
@@ -305,7 +305,7 @@ impl Default for RouteState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Move {
     pub sink: String,
     pub streams: Vec<StreamTarget>,
@@ -324,7 +324,7 @@ struct RouteAction {
     pub failure: Option<&'static str>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Work {
     Quiet(Vec<StreamTarget>),
     Restart(Restart),
@@ -334,13 +334,13 @@ pub enum Work {
     Restore(Vec<StreamSnap>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outcome {
     pub routed: bool,
     pub failure: Option<&'static str>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Router {
     state: RouteState,
     pending: Vec<Work>,
@@ -351,7 +351,7 @@ pub struct Router {
     traced: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Handoff {
     streams: Vec<StreamSnap>,
     muted_at: MonoMs,

@@ -20,7 +20,7 @@ const CODEC_POLICY: Policy = Policy {
     confirmation_timeout_ms: Some(5_000),
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum State {
     #[default]
     Availability,
@@ -51,6 +51,7 @@ impl State {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct AudioProfile {
     task: Task,
     early: bool,
@@ -60,7 +61,7 @@ impl Default for AudioProfile {
         Self { task: Task::new(AUDIO_POLICY), early: false }
     }
 }
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Handsfree {
     #[default]
     Idle,
@@ -75,11 +76,12 @@ pub enum Handsfree {
     },
     Unsupported,
 }
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CodecTarget {
     card: String,
     profile: String,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Codec {
     target: Option<CodecTarget>,
     task: Task,
@@ -90,7 +92,7 @@ impl Default for Codec {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Profiles {
     pub accessory: Address,
     pub connected: bool,
@@ -134,7 +136,7 @@ pub struct Progress<'a> {
     pub handsfree: &'a Handsfree,
     pub codec: &'a Task,
 }
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Lifecycle {
     scope: Option<(Address, Generation)>,
     requests: Requests,

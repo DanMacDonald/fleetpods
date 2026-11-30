@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CStr;
 use std::os::raw::{c_ulong, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -70,19 +70,22 @@ impl Drop for Handle {
     }
 }
 
-struct StreamIdentity {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct StreamIdentity {
     generation: u64,
     object_id: Option<u32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct TemporaryMute {
     object_id: u32,
     confirmed: bool,
     release: Option<Task>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct TemporaryMutes {
-    held: HashMap<u64, TemporaryMute>,
+    held: BTreeMap<u64, TemporaryMute>,
     requests: Requests,
     origin: std::time::Instant,
 }
@@ -90,9 +93,81 @@ struct TemporaryMutes {
 impl Default for TemporaryMutes {
     fn default() -> Self {
         Self {
-            held: HashMap::new(),
+            held: BTreeMap::new(),
             requests: Requests::default(),
             origin: std::time::Instant::now(),
+        }
+    }
+}
+
+#[cfg(feature = "formal")]
+pub mod formal_mutes {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub struct MutesMachine {
+        inner: TemporaryMutes,
+    }
+
+    impl MutesMachine {
+        pub fn new() -> Self {
+            Self { inner: TemporaryMutes::default() }
+        }
+
+        pub fn hold(
+            &mut self,
+            stream: StreamTarget,
+            object_id: u32,
+            set: impl FnMut(u32, bool) -> bool,
+        ) {
+            self.inner.hold(stream, object_id, set);
+        }
+
+        pub fn release(&mut self, stream: StreamTarget) {
+            self.inner.release(stream);
+        }
+
+        pub fn release_all(&mut self) {
+            self.inner.release_all();
+        }
+
+        pub fn observe(&mut self, live: &[(u32, u64, Option<u32>)]) {
+            let map: HashMap<u32, StreamIdentity> = live
+                .iter()
+                .map(|&(id, generation, object_id)| (id, StreamIdentity { generation, object_id }))
+                .collect();
+            self.inner.observe(&map);
+        }
+
+        pub fn clean_up(
+            &mut self,
+            live: &[(u32, u64, Option<u32>)],
+            now: MonoMs,
+            set: impl FnMut(u32, bool) -> bool,
+        ) {
+            let map: HashMap<u32, StreamIdentity> = live
+                .iter()
+                .map(|&(id, generation, object_id)| (id, StreamIdentity { generation, object_id }))
+                .collect();
+            self.inner.clean_up(&map, now, set);
+        }
+
+        pub fn is_confirmed(&self, generation: u64) -> bool {
+            self.inner.held.get(&generation).is_some_and(|held| held.confirmed)
+        }
+
+        pub fn held_count(&self) -> usize {
+            self.inner.held.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.inner.held.is_empty()
+        }
+    }
+
+    impl Default for MutesMachine {
+        fn default() -> Self {
+            Self::new()
         }
     }
 }

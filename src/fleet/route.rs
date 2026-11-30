@@ -8,7 +8,7 @@ const PEER_BUSY_POLICY: Policy = Policy {
     confirmation_timeout_ms: None,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Phase {
     Idle,
     WaitingAdmission,
@@ -46,7 +46,7 @@ impl Phase {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Intent {
     None,
     Claim,
@@ -77,7 +77,7 @@ pub enum Admit {
     Stale,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Outcome {
     pub at: UnixMs,
     pub result: &'static str,
@@ -85,6 +85,7 @@ pub struct Outcome {
     pub retain: Option<Address>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Routing {
     phase: Phase,
     tx: u64,

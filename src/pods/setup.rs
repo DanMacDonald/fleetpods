@@ -164,7 +164,7 @@ const EARS: &[u8] = &[0x04, 0x00, 0x04, 0x00, 0x06, 0x00];
 const OWNERSHIP: &[u8] = &[0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x06];
 const SOURCE: &[u8] = &[0x04, 0x00, 0x04, 0x00, 0x0e, 0x00];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Phase {
     Connecting,
     Handshake,
@@ -173,21 +173,21 @@ enum Phase {
     Live,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Bud {
     Left,
     Right,
     Headset,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Place {
     InEar,
     Out,
     InCase,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Half {
     bud: Bud,
     level: u8,
@@ -195,6 +195,7 @@ struct Half {
     place: Option<Place>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Setup {
     phase: Phase,
     deadline: Option<MonoMs>,

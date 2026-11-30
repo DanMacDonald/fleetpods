@@ -27,6 +27,7 @@ pub struct Facts {
     pub attempting: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum State {
     Idle,
     Complete,
@@ -36,6 +37,7 @@ enum State {
     Waiting { rejoin_at: MonoMs, until: MonoMs, sent: bool },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Reconnect {
     state: State,
 }

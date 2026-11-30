@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use super::roster_air::RosterFlag;
 use crate::types::{Address, Clock, HostId, MonoMs, SessionId, UnixMs};
@@ -23,7 +23,7 @@ pub fn complete_solo_list(
     listed.to_vec()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReportOrigin {
     InProcess,
     Air([u8; 16]),
@@ -38,7 +38,7 @@ impl ReportOrigin {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RosterReport {
     pub reporter: HostId,
     pub reporter_address: Address,
@@ -61,17 +61,18 @@ pub enum Ingest {
     Mismatched,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct AirMark {
     session: [u8; 16],
     seq: u64,
     sent: UnixMs,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Peers {
     reports: Vec<RosterReport>,
     high_water: BTreeMap<(HostId, SessionId), u64>,
-    air_seen: HashMap<Address, AirMark>,
+    air_seen: BTreeMap<Address, AirMark>,
     ttl_ms: u64,
 }
 
@@ -80,7 +81,7 @@ impl Peers {
         Self {
             reports: Vec::new(),
             high_water: BTreeMap::new(),
-            air_seen: HashMap::new(),
+            air_seen: BTreeMap::new(),
             ttl_ms: DEFAULT_TTL_MS,
         }
     }
