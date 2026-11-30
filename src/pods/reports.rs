@@ -309,26 +309,6 @@ pub struct PairPrefs {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub accessory: Option<Address>,
-    pub ear: EarBehavior,
-    pub noise: Option<NoiseMode>,
-    pub adaptive: Option<u8>,
-    pub conversation: Option<bool>,
-    pub one_bud: Option<bool>,
+    pub prefs: PairPrefs,
     pub saved_prefs: std::collections::BTreeMap<Address, PairPrefs>,
-}
-
-impl Config {
-    pub fn live_prefs(&self) -> PairPrefs {
-        PairPrefs {
-            ear: self.ear,
-            noise: self.noise,
-            adaptive: self.adaptive,
-            conversation: self.conversation,
-            one_bud: self.one_bud,
-        }
-    }
-    pub fn apply_prefs(&mut self, p: PairPrefs) {
-        (self.ear, self.noise, self.adaptive, self.conversation, self.one_bud) =
-            (p.ear, p.noise, p.adaptive, p.conversation, p.one_bud);
-    }
 }

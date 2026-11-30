@@ -2,7 +2,7 @@ use fleetpods::audio::seat::{Holder, Inputs, Seat};
 use fleetpods::daemon::formal_reopen::{ReopenHold, OUTSIDE_PLAYING_HOLD_MS, REOPEN_HOLD_MS};
 use fleetpods::fleet::roster::{Ingest, Peers, RosterFlag, RosterReport};
 use fleetpods::pods::reports::{Accessory, SourceKind};
-use fleetpods::types::{Clock, Evidence, HostId, MonoMs, SessionId, UnixMs};
+use fleetpods::types::{Clock, Evidence, MonoMs, UnixMs};
 use stateright::{Model, Property};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,10 +154,8 @@ impl Model for SessionOwnershipModel {
                 let mut air_session = [0u8; 16];
                 air_session[0] = session;
                 let report = RosterReport {
-                    reporter: HostId::new([0x22; 16]),
                     reporter_address: peer_addr(),
                     accessory: super::accessory(),
-                    session: SessionId(u64::from(session)),
                     seq,
                     at: next.now,
                     sent,
@@ -165,7 +163,6 @@ impl Model for SessionOwnershipModel {
                     audio_source: Some(peer_addr()),
                     flag: RosterFlag::Intent,
                     air_session,
-                    last_use: sent,
                 };
                 let ingest = if self.bug == Bug::ReplayIntentDoubleStepBack {
                     Ingest::Stored

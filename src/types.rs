@@ -188,9 +188,6 @@ impl<T> Evidence<T> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Generation(pub u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SessionId(pub u64);
-
 macro_rules! id16 {
     ($name:ident) => {
         #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -217,7 +214,6 @@ macro_rules! id16 {
     };
 }
 
-id16!(HostId);
 id16!(FleetId);
 id16!(InvitationId);
 

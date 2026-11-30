@@ -7,9 +7,10 @@ use dbus::Path;
 use serde_json::{json, Value};
 
 use crate::fleet::cppmsg::{b64, unb64};
+pub use crate::fleet::cppmsg::{decode_fleet as decode, encode_fleet as encode};
 use crate::fleet::crypto::{KEYRING_APP, KEYRING_SCHEMA};
-use crate::fleet::members::{AccessoryKeys, Fleet, GroupKey, Member};
-use crate::types::{Address, FleetId};
+use crate::fleet::members::{AccessoryKeys, Fleet};
+use crate::types::Address;
 
 const ITEM: &str = "fleet-v1";
 const SERVICE: &str = "org.freedesktop.secrets";
@@ -22,38 +23,6 @@ pub enum Load {
     Missing,
     Open(Fleet),
     Locked,
-}
-
-pub fn encode(fleet: &Fleet) -> Vec<u8> {
-    let members: Vec<_> = fleet
-        .members
-        .iter()
-        .map(|m| json!({"address": m.address.display(), "label": m.label}))
-        .collect();
-    serde_json::to_vec(
-        &json!({"id": fleet.id.hex(), "key": b64(fleet.key.as_bytes()), "members": members}),
-    )
-    .unwrap_or_default()
-}
-
-pub fn decode(bytes: &[u8]) -> Option<Fleet> {
-    let v: Value = serde_json::from_slice(bytes).ok()?;
-    let id = FleetId::parse_hex(v.get("id")?.as_str()?)?;
-    let key: [u8; 32] = unb64(v.get("key")?.as_str()?)?.try_into().ok()?;
-    let arr = v.get("members")?.as_array()?;
-    if arr.len() > 32 {
-        return None;
-    }
-    let members = arr
-        .iter()
-        .map(|m| {
-            Some(Member {
-                address: Address::parse(m.get("address")?.as_str()?)?,
-                label: m.get("label")?.as_str()?.to_string(),
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(Fleet { id, key: GroupKey::new(key), members })
 }
 
 pub fn encode_keys(keys: &BTreeMap<Address, AccessoryKeys>) -> Vec<u8> {
@@ -231,6 +200,8 @@ fn properties(name: &str) -> HashMap<String, Variant<Box<dyn RefArg>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::members::{GroupKey, Member};
+    use crate::types::FleetId;
 
     #[test]
     fn fleet_deletion_attributes_cannot_match_accessory_keys() {

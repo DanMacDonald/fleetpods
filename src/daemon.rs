@@ -26,7 +26,7 @@ use crate::fleet::route::{
 };
 use crate::linux::keyring::{KeyringCleared, KeyringStoredFleet};
 use crate::linux::os;
-use crate::panel::ipc::{Command, FleetCommand, Response};
+use crate::panel::ipc::{reply_line, Command, FleetCommand};
 use crate::panel::status;
 use crate::pods::air;
 use crate::pods::lifecycle::Lifecycle;
@@ -35,8 +35,8 @@ use crate::pods::nearby::Nearby;
 use crate::pods::reports::{Accessory, Config, PairPrefs, Placement, Pod, SourceKind};
 use crate::pods::setup;
 use crate::types::{
-    Address, Battery, Clock, Code, Evidence, FleetId, Generation, HostId, InvitationId, LidState,
-    Model, MonoMs, NoiseMode, SessionId, UnixMs,
+    Address, Battery, Clock, Code, Evidence, FleetId, Generation, InvitationId, LidState, Model,
+    MonoMs, NoiseMode, UnixMs,
 };
 
 mod session;
@@ -296,9 +296,11 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn new(local_name: impl Into<String>) -> Self {
-        let mut air_session = [0u8; 16];
-        let _ = os::random_bytes(&mut air_session);
-        Self { local_name: local_name.into(), air_session, ..Self::default() }
+        Self {
+            local_name: local_name.into(),
+            air_session: os::random_array().unwrap_or([0; 16]),
+            ..Self::default()
+        }
     }
 
     pub fn take_mic_consumer(&mut self) -> Option<MicConsumer> {
@@ -343,7 +345,7 @@ impl Daemon {
         }
         let switched = self.config.accessory.is_some();
         if let Some(old) = self.config.accessory {
-            self.config.saved_prefs.insert(old, self.config.live_prefs());
+            self.config.saved_prefs.insert(old, self.config.prefs.clone());
             let mut report = std::mem::take(&mut self.accessory);
             report.drop_control_reports();
             report.bluez_connected = false;
@@ -360,8 +362,8 @@ impl Daemon {
             self.accessory = report;
         }
         match self.config.saved_prefs.remove(&address) {
-            Some(prefs) => self.config.apply_prefs(prefs),
-            None if switched => self.config.apply_prefs(PairPrefs::default()),
+            Some(prefs) => self.config.prefs = prefs,
+            None if switched => self.config.prefs = PairPrefs::default(),
             None => {}
         }
         self.accessory.pairing_at = None;
@@ -393,11 +395,9 @@ impl Daemon {
     }
 
     pub(crate) fn note_radio_source(&mut self) {
-        let Some(source) = self.local_address else { return };
-        self.outbound.note_source(source, || {
-            let mut id = [0u8; 8];
-            os::random_bytes(&mut id).ok().map(|_| id)
-        });
+        if let Some(source) = self.local_address {
+            self.outbound.note_source(source, os::random_array);
+        }
     }
 
     pub fn set_identity(&mut self, name: impl Into<String>, sku: &str) {
@@ -425,89 +425,89 @@ impl Daemon {
         format!("{}\n", self.status_value(now))
     }
 
-    pub fn handle(&mut self, command: Command, now: Clock) -> Response {
+    pub fn handle(&mut self, command: Command, now: Clock) -> Option<String> {
         let model = self.accessory.model;
         let allows = |ok: bool| model == Model::Unknown || ok;
         match command {
-            Command::Status => Response::line(self.status_line(now)),
-            Command::FleetReset => Response::line("error: fleet reset requires the keyring worker"),
-            Command::Activity => self.activity(None, now),
-            Command::ActivityAt(at) => self.activity(Some(at), now),
-            Command::DeskIdle { idle, at } => self.desk_idle(idle, at, now),
-            Command::Connect => self.connect(now),
-            Command::AudioReset => self.reset_audio_output(),
-            Command::ReconnectPeer => self.reconnect_peer(now),
-            Command::HandoffRelease => self.release(now),
-            Command::HandoffClaim => self.claim_handoff(now),
+            Command::Status => reply_line(self.status_line(now)),
+            Command::FleetReset => reply_line("error: fleet reset requires the keyring worker"),
+            Command::Activity => reply_line(self.activity(None, now)),
+            Command::ActivityAt(at) => reply_line(self.activity(Some(at), now)),
+            Command::DeskIdle { idle, at } => reply_line(self.desk_idle(idle, at, now)),
+            Command::Connect => reply_line(self.connect(now)),
+            Command::AudioReset => reply_line(self.reset_audio_output()),
+            Command::ReconnectPeer => reply_line(self.reconnect_peer(now)),
+            Command::HandoffRelease => reply_line(self.release(now)),
+            Command::HandoffClaim => reply_line(self.claim_handoff(now)),
             Command::Noise(mode) => {
                 self.request_noise(mode);
-                Response::none()
+                None
             }
             Command::Adaptive(v) if allows(model.supports_adaptive()) => {
-                self.config.adaptive = Some(v);
+                self.config.prefs.adaptive = Some(v);
                 self.queue_setting(setup::adaptive_level(v));
-                Response::none()
+                None
             }
             Command::Conversation(v) if allows(model.supports_conversation_awareness()) => {
-                self.config.conversation = Some(v);
+                self.config.prefs.conversation = Some(v);
                 self.queue_setting(setup::conversation(v));
-                Response::none()
+                None
             }
             Command::OneBud(v) if allows(model.supports_one_bud_anc()) => {
-                self.config.one_bud = Some(v);
+                self.config.prefs.one_bud = Some(v);
                 self.queue_setting(setup::one_bud(v));
-                Response::none()
+                None
             }
             Command::Ear(b) => {
-                self.config.ear = b;
-                Response::none()
+                self.config.prefs.ear = b;
+                None
             }
-            Command::Fleet(Ok(cmd)) => self.fleet(cmd, now),
-            Command::Fleet(Err(())) => Response::line("error: invalid fleet JSON"),
-            Command::Playback(Ok(event)) => self.playback(&event, now),
-            Command::Playback(Err(())) => Response::line("invalid_json"),
-            Command::Reopen => Response::line("error: this daemon runs headless and has no window"),
+            Command::Fleet(Ok(cmd)) => reply_line(self.fleet(cmd, now)),
+            Command::Fleet(Err(())) => reply_line("error: invalid fleet JSON"),
+            Command::Playback(Ok(event)) => reply_line(self.playback(&event, now)),
+            Command::Playback(Err(())) => reply_line("invalid_json"),
+            Command::Reopen => reply_line("error: this daemon runs headless and has no window"),
             Command::ScanPause | Command::ScanResume => {
-                Response::line("error: discovery control is not available")
+                reply_line("error: discovery control is not available")
             }
             Command::Disconnect => {
                 self.session.rejoin = None;
                 self.effects.drop_link = true;
                 self.interrupt(InterruptReason::Disconnect, now);
-                Response::line("ok")
+                reply_line("ok")
             }
-            Command::Forget => match self.config.accessory {
+            Command::Forget => reply_line(match self.config.accessory {
                 Some(a) => {
                     self.effects.remove_device = Some(a);
                     self.unpaired(a, now);
-                    Response::line("ok")
+                    "ok"
                 }
-                None => Response::line("error: no accessory"),
-            },
-            Command::Select(a) if self.config.accessory == Some(a) => Response::line("ok"),
+                None => "error: no accessory",
+            }),
+            Command::Select(a) if self.config.accessory == Some(a) => reply_line("ok"),
             Command::Select(a)
                 if self.tracked.contains_key(&a)
                     || self.membership.accessory_keys.contains_key(&a) =>
             {
                 self.activate_accessory(a, now);
-                Response::line("ok")
+                reply_line("ok")
             }
-            Command::Select(_) => Response::line("error: unknown accessory"),
+            Command::Select(_) => reply_line("error: unknown accessory"),
             Command::NoiseCycle => {
                 self.cycle_noise();
-                Response::none()
+                None
             }
-            Command::Solo => self.send_priority(None, now),
-            Command::Priority(peer) => match Address::parse(peer.trim()) {
+            Command::Solo => reply_line(self.send_priority(None, now)),
+            Command::Priority(peer) => reply_line(match Address::parse(peer.trim()) {
                 Some(addr) => self.send_priority(Some(addr), now),
-                None => Response::line("invalid_address"),
-            },
-            Command::Incoming(Ok(request)) => self.incoming_route(&request, now),
-            Command::Incoming(Err(())) => incoming_reply(false, "invalid_json", 0),
+                None => "invalid_address",
+            }),
+            Command::Incoming(Ok(request)) => reply_line(self.incoming_route(&request, now)),
+            Command::Incoming(Err(())) => reply_line(incoming_reply(false, "invalid_json", 0)),
             Command::Adaptive(_)
             | Command::Conversation(_)
             | Command::OneBud(_)
-            | Command::Unknown => Response::none(),
+            | Command::Unknown => None,
         }
     }
 
@@ -663,7 +663,7 @@ impl Daemon {
             })
         };
         if let Some(name) = name.filter(|n| !n.is_empty()) {
-            self.discovery.observe(host_id(Some(from)), from, name, now.unix, false, None);
+            self.discovery.observe(from, name, now.unix, false, None);
         }
     }
 
@@ -674,8 +674,7 @@ impl Daemon {
         {
             return;
         }
-        let host = host_id(Some(sight.address));
-        self.discovery.observe_presence(sight, host);
+        self.discovery.observe_presence(sight);
     }
 
     pub(crate) fn offer_presence(&mut self, now: Clock) {
@@ -714,11 +713,7 @@ impl Daemon {
     fn routing_session(&mut self, fleet: Option<FleetId>) -> [u8; 16] {
         if self.session_fleet != fleet {
             self.session_fleet = fleet;
-            let mut bytes = [0u8; 16];
-            if os::random_bytes(&mut bytes).is_err() {
-                bytes = [0; 16];
-            }
-            self.air_session = bytes;
+            self.air_session = os::random_array().unwrap_or([0; 16]);
         }
         self.air_session
     }
@@ -736,8 +731,8 @@ impl Daemon {
             audio_source: air.audio_source,
             flag: air.flag,
         };
-        let assessment = self.roster_air.assess(&mark, now.mono, presence::REFRESH_MS);
-        if !assessment.changed && (!assessment.aged || self.outbound.has_roster()) {
+        let (changed, aged) = self.roster_air.assess(&mark, now.mono, presence::REFRESH_MS);
+        if !changed && (!aged || self.outbound.has_roster()) {
             return;
         }
         air.sequence = self.roster_air.next_seq();
@@ -745,7 +740,7 @@ impl Daemon {
             self.outbound.clear_roster();
             return;
         };
-        let kind = if assessment.changed && self.roster_air.mark.is_some() {
+        let kind = if changed && self.roster_air.mark.is_some() {
             if air.flag.is_intent() {
                 RosterKind::Intent
             } else {
@@ -813,10 +808,8 @@ impl Daemon {
         let remembered = s.peers.clone();
         let outcome = self.peers.ingest_air(
             RosterReport {
-                reporter: host_id(Some(s.reporter)),
                 reporter_address: s.reporter,
                 accessory: s.accessory,
-                session: SessionId(0),
                 seq: s.sequence,
                 at: now.mono,
                 sent: s.sent,
@@ -824,7 +817,6 @@ impl Daemon {
                 audio_source: s.audio_source,
                 flag: s.flag,
                 air_session: s.session,
-                last_use: s.last_use,
             },
             self.config.accessory,
         );
@@ -1689,14 +1681,19 @@ impl Daemon {
 
     pub fn note_ears(&mut self, now: MonoMs) {
         let (left, right) = self.accessory.wear_state();
-        let action =
-            self.audio.ears(left, right, self.config.ear, self.accessory.model.is_headset(), now);
+        let action = self.audio.ears(
+            left,
+            right,
+            self.config.prefs.ear,
+            self.accessory.model.is_headset(),
+            now,
+        );
         self.apply_ear_action(action);
         self.note_wearing(now);
     }
 
     pub(crate) fn tick_ears(&mut self, now: MonoMs) {
-        let action = self.audio.ears_tick(self.config.ear, now);
+        let action = self.audio.ears_tick(self.config.prefs.ear, now);
         self.apply_ear_action(action);
     }
 
@@ -2051,16 +2048,16 @@ impl Daemon {
         Some((card.name.clone(), profile.to_string()))
     }
 
-    fn fleet(&mut self, command: FleetCommand, now: Clock) -> Response {
+    fn fleet(&mut self, command: FleetCommand, now: Clock) -> &'static str {
         if self.routing.phase.busy() && matches!(command, FleetCommand::Invite { .. }) {
-            return Response::line("error: fleet request could not be completed");
+            return "error: fleet request could not be completed";
         }
         let ok = match command {
             FleetCommand::LeaveInvitation { .. } | FleetCommand::Join { leave: true, .. } => {
-                return Response::line("error: leaving a fleet requires the keyring worker")
+                return "error: leaving a fleet requires the keyring worker"
             }
             FleetCommand::Remove { .. } => {
-                return Response::line("error: removing a fleet member requires the keyring worker")
+                return "error: removing a fleet member requires the keyring worker"
             }
             FleetCommand::Invite { address, name } => self.invite_os(address, &name, now),
             FleetCommand::Join { address, name, leave: false } => self.join_os(address, &name, now),
@@ -2084,7 +2081,11 @@ impl Daemon {
             }
             FleetCommand::Bad => false,
         };
-        Response::line(if ok { "ok" } else { "error: fleet request could not be completed" })
+        if ok {
+            "ok"
+        } else {
+            "error: fleet request could not be completed"
+        }
     }
 
     pub(crate) fn join_os(&mut self, peer: Address, name: &str, now: Clock) -> bool {
@@ -2094,7 +2095,7 @@ impl Daemon {
                 && !self.enrollment.phase().active())
             .then_some(self.local_address)
             .flatten(),
-            random_invitation_id(),
+            os::random_array().map(InvitationId::new),
         ) else {
             return false;
         };
@@ -2109,7 +2110,7 @@ impl Daemon {
     fn invite_os(&mut self, peer: Address, name: &str, now: Clock) -> bool {
         let (Some(code), Some(id)) = (
             (!self.keyring_locked).then(|| Code::from_os().ok()).flatten(),
-            random_invitation_id(),
+            os::random_array().map(InvitationId::new),
         ) else {
             return false;
         };
@@ -2158,19 +2159,23 @@ impl Daemon {
         self.claim_playback(now);
     }
 
-    pub(crate) fn playback(&mut self, event: &crate::types::PlaybackEvent, now: Clock) -> Response {
+    pub(crate) fn playback(
+        &mut self,
+        event: &crate::types::PlaybackEvent,
+        now: Clock,
+    ) -> &'static str {
         let reply = self.audio.player_event(event, now.unix);
         if let PlayReply::Accepted { claim: true } = reply {
             self.remember_activity(now);
             self.claim_playback(now);
         }
-        Response::line(match reply {
+        match reply {
             PlayReply::Ok => "ok",
             PlayReply::Accepted { .. } => "accepted",
             PlayReply::InvalidOrStale => "invalid_or_stale",
             PlayReply::InvalidEvent => "invalid_event",
             PlayReply::Duplicate => "duplicate",
-        })
+        }
     }
 
     fn cycle_noise(&mut self) {
@@ -2179,7 +2184,7 @@ impl Daemon {
             .noise
             .as_fresh()
             .copied()
-            .or(self.config.noise)
+            .or(self.config.prefs.noise)
             .unwrap_or(NoiseMode::Off);
         let order = [NoiseMode::Off, NoiseMode::Anc, NoiseMode::Transparency, NoiseMode::Adaptive];
         let start = order.iter().position(|m| *m == current).unwrap_or(0);
@@ -2194,7 +2199,7 @@ impl Daemon {
 
     fn request_noise(&mut self, mode: NoiseMode) {
         if self.accessory.model == Model::Unknown || self.accessory.model.allows(mode) {
-            self.config.noise = Some(mode);
+            self.config.prefs.noise = Some(mode);
             self.queue_setting(setup::noise_mode(mode));
         }
     }
@@ -2231,26 +2236,24 @@ impl Daemon {
         self.accessory = self.nearby_pods.selected_report(now.mono).unwrap_or_default();
     }
 
-    fn send_priority(&mut self, peer: Option<Address>, now: Clock) -> Response {
-        let Some(local) = self.local_address else {
-            return Response::line("control_unavailable");
-        };
+    fn send_priority(&mut self, peer: Option<Address>, now: Clock) -> &'static str {
+        let Some(local) = self.local_address else { return "control_unavailable" };
         if peer == Some(local) {
-            return Response::line("invalid_priority_pair");
+            return "invalid_priority_pair";
         }
         if let Some(reason) = self.priority_blocked() {
-            return Response::line(reason);
+            return reason;
         }
         let pkt = match peer {
             Some(peer) => setup::priority(peer, Some(local)),
             None => setup::priority(local, None),
         };
-        let Some(pkt) = pkt else { return Response::line("invalid_priority_pair") };
+        let Some(pkt) = pkt else { return "invalid_priority_pair" };
         self.queue_priority(pkt, now);
-        Response::line("written_waiting_for_ack")
+        "written_waiting_for_ack"
     }
 
-    fn incoming_route(&mut self, req: &Value, now: Clock) -> Response {
+    fn incoming_route(&mut self, req: &Value, now: Clock) -> String {
         let Some(peer) = req
             .get("peer")
             .and_then(Value::as_str)
@@ -2335,13 +2338,8 @@ fn same_set(a: &[Address], b: &[Address]) -> bool {
     a.len() == b.len() && a.iter().all(|p| b.contains(p))
 }
 
-fn random_invitation_id() -> Option<InvitationId> {
-    let mut bytes = [0u8; 16];
-    os::random_bytes(&mut bytes).ok().map(|_| InvitationId::new(bytes))
-}
-
-fn incoming_reply(ok: bool, reason: &str, id: u64) -> Response {
-    Response::line(format!("{{\"ok\":{ok},\"reason\":\"{reason}\",\"request_id\":{id}}}"))
+fn incoming_reply(ok: bool, reason: &str, id: u64) -> String {
+    format!("{{\"ok\":{ok},\"reason\":\"{reason}\",\"request_id\":{id}}}")
 }
 
 fn placement(
@@ -2444,14 +2442,6 @@ fn apply_proximity_frame(
         }
     }
     Some((buds, encrypted))
-}
-
-pub(crate) fn host_id(address: Option<Address>) -> HostId {
-    let mut bytes = [0u8; 16];
-    if let Some(address) = address {
-        bytes[..6].copy_from_slice(&address.bytes());
-    }
-    HostId::new(bytes)
 }
 
 #[cfg(test)]

@@ -127,26 +127,24 @@ fn players_discovers_tracks_and_controls_mock_mpris_over_real_dbus() {
     let (tx, rx) = mpsc::channel();
     let mut handle = players::spawn_on_address(bus.address.clone(), tx).expect("spawn players");
 
-    let wait_msg = |mut pred: Box<dyn FnMut(Input) -> bool>| {
+    let wait_msg = |pred: fn(Input) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             assert!(!rem.is_zero(), "timed out waiting for D-Bus event");
-            if let Ok(input) = rx.recv_timeout(rem) {
-                if pred(input) {
-                    return;
-                }
+            if rx.recv_timeout(rem).is_ok_and(pred) {
+                return;
             }
         }
     };
 
-    wait_msg(Box::new(
-        |i| matches!(i, Input::Players(l) if l.iter().any(|p| p.service == svc && p.playing)),
-    ));
+    wait_msg(
+        |i| matches!(i, Input::Players(l) if l.iter().any(|p| p.service == "org.mpris.MediaPlayer2.fleetpodstest" && p.playing)),
+    );
     cmd_tx.send("Paused").unwrap();
-    wait_msg(Box::new(
-        |i| matches!(i, Input::Player { service, playing: Some(false) } if service == svc),
-    ));
+    wait_msg(
+        |i| matches!(i, Input::Player { service, playing: Some(false) } if service == "org.mpris.MediaPlayer2.fleetpodstest"),
+    );
 
     handle.send(("Pause", vec![svc.into()]));
     handle.send(("Play", vec![svc.into()]));

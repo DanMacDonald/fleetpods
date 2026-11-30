@@ -57,22 +57,12 @@ pub enum Incoming {
     Ready(Command),
 }
 
-pub struct Response {
-    pub body: Option<String>,
-}
-
-impl Response {
-    pub fn none() -> Self {
-        Self { body: None }
+pub fn reply_line(text: impl Into<String>) -> Option<String> {
+    let mut text = text.into();
+    if !text.ends_with('\n') {
+        text.push('\n');
     }
-
-    pub fn line(text: impl Into<String>) -> Self {
-        let mut text = text.into();
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        Self { body: Some(text) }
-    }
+    Some(text)
 }
 
 struct Verb {

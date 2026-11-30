@@ -1,7 +1,7 @@
 use zeroize::Zeroize;
 
 use super::crypto::{address_at, open_fleet, seal_frame, u64_be_at, PRESENCE_DOMAIN};
-use crate::types::{valid_name, Address, HostId, UnixMs};
+use crate::types::{valid_name, Address, UnixMs};
 
 pub const VERSION: u8 = 2;
 pub const SETUP: u8 = 5;
@@ -140,7 +140,6 @@ fn clear_body(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Nearby {
-    pub host: HostId,
     pub address: Address,
     pub name: String,
     pub sent: UnixMs,
@@ -156,12 +155,8 @@ pub struct Discovery {
 }
 
 impl Discovery {
-    pub fn new() -> Self {
-        Self::default()
-    }
     pub fn observe(
         &mut self,
-        host: HostId,
         address: Address,
         name: impl Into<String>,
         sent: UnixMs,
@@ -169,14 +164,14 @@ impl Discovery {
         session: Option<[u8; 16]>,
     ) -> bool {
         let name = name.into();
-        if let Some(e) = self.hosts.iter_mut().find(|item| item.host == host) {
+        if let Some(e) = self.hosts.iter_mut().find(|item| item.address == address) {
             if (e.authenticated && !authenticated)
                 || (e.authenticated == authenticated && sent <= e.sent)
             {
                 return false;
             }
-            (e.address, e.name, e.fresh, e.sent, e.authenticated, e.session) =
-                (address, name, e.fresh.max(sent), sent, authenticated, session);
+            (e.name, e.fresh, e.sent, e.authenticated, e.session) =
+                (name, e.fresh.max(sent), sent, authenticated, session);
             return true;
         }
         if self.hosts.len() >= MAX_HOSTS {
@@ -193,7 +188,6 @@ impl Discovery {
             self.hosts.remove(i);
         }
         self.hosts.push(Nearby {
-            host,
             address,
             name,
             sent,
@@ -204,16 +198,9 @@ impl Discovery {
         });
         true
     }
-    pub fn observe_presence(&mut self, sight: Sight, host: HostId) {
-        if self.observe(
-            host,
-            sight.address,
-            sight.name,
-            sight.sent,
-            sight.authenticated,
-            sight.session,
-        ) {
-            if let Some(peer) = self.hosts.iter_mut().find(|p| p.host == host) {
+    pub fn observe_presence(&mut self, sight: Sight) {
+        if self.observe(sight.address, sight.name, sight.sent, sight.authenticated, sight.session) {
+            if let Some(peer) = self.hosts.iter_mut().find(|p| p.address == sight.address) {
                 peer.enrolled = sight.enrolled;
             }
         }
@@ -301,13 +288,13 @@ mod tests {
 
     #[test]
     fn discovery_session_refresh_downgrade_and_cap_guards() {
-        let mut d = Discovery::new();
-        let (host, session) = (HostId::new([1; 16]), [4; 16]);
+        let mut d = Discovery::default();
+        let session = [4; 16];
         assert!(!d.refresh_session(addr(1), session, UnixMs(20_000)));
-        d.observe(host, addr(1), "public", UnixMs(1_000), false, None);
+        d.observe(addr(1), "public", UnixMs(1_000), false, None);
         assert!(!d.refresh_session(addr(1), session, UnixMs(20_000)));
-        d.observe(host, addr(1), "gram", UnixMs(2_000), true, Some(session));
-        assert!(!d.observe(host, addr(1), "public", UnixMs(9_000), false, None));
+        d.observe(addr(1), "gram", UnixMs(2_000), true, Some(session));
+        assert!(!d.observe(addr(1), "public", UnixMs(9_000), false, None));
         assert!(!d.refresh_session(addr(1), [5; 16], UnixMs(20_000)));
         assert!(d.refresh_session(addr(1), session, UnixMs(20_000)));
         d.expire(UnixMs(32_001));
@@ -315,28 +302,14 @@ mod tests {
         d.expire(UnixMs(50_001));
         assert!(d.hosts().is_empty());
 
-        let (mut mixed, mut sealed) = (Discovery::new(), Discovery::new());
+        let (mut mixed, mut sealed) = (Discovery::default(), Discovery::default());
         for b in 1..=MAX_HOSTS as u8 {
-            assert!(mixed.observe(
-                HostId::new([b; 16]),
-                addr(b),
-                "p",
-                UnixMs(u64::from(b)),
-                b != 1,
-                None
-            ));
-            assert!(sealed.observe(
-                HostId::new([b; 16]),
-                addr(b),
-                "p",
-                UnixMs(u64::from(b)),
-                true,
-                None
-            ));
+            assert!(mixed.observe(addr(b), "p", UnixMs(u64::from(b)), b != 1, None));
+            assert!(sealed.observe(addr(b), "p", UnixMs(u64::from(b)), true, None));
         }
-        assert!(mixed.observe(HostId::new([90; 16]), addr(90), "n", UnixMs(1_000), false, None));
+        assert!(mixed.observe(addr(90), "n", UnixMs(1_000), false, None));
         assert_eq!(mixed.hosts().len(), MAX_HOSTS);
         assert!(mixed.hosts().iter().all(|h| h.address != addr(1)));
-        assert!(!sealed.observe(HostId::new([90; 16]), addr(90), "n", UnixMs(10_000), false, None));
+        assert!(!sealed.observe(addr(90), "n", UnixMs(10_000), false, None));
     }
 }

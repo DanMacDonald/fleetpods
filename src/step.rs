@@ -113,7 +113,7 @@ impl Daemon {
     pub fn step(&mut self, input: Input, now: Clock) -> StepOutcome {
         let tick = matches!(input, Input::Tick);
         let reply = match input {
-            Input::Command(command) => self.handle(command, now).body,
+            Input::Command(command) => self.handle(command, now),
             other => {
                 self.apply(other, now);
                 None

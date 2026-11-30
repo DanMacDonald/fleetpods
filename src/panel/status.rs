@@ -72,7 +72,7 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         "noise_mode": acc.noise.known().map_or(-1, |m| m.wire()),
         "conversational_awareness": acc.conversation.known() == Some(&true),
         "one_bud_anc_mode": acc.one_bud.known() == Some(&true),
-        "ear_detection_behavior": acc.ear.known().copied().unwrap_or(d.config.ear).wire(),
+        "ear_detection_behavior": acc.ear.known().copied().unwrap_or(d.config.prefs.ear).wire(),
     }));
     status.extend(as_map(json!({
         "pairing_mode": d.config.accessory.is_none()
@@ -95,7 +95,7 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         "source_updated_ms": unix_at(now, acc.source.at()),
         "peer_list_updated_ms": peer_list_at,
         "ownership_intent": d.routing.intent.wire(),
-        "handoff_result": d.routing.handoff_result,
+        "handoff_result": "none",
         "remote_peer_count": peer_count,
         "connected_peers": connected_peers(d, connected, pod_list, roster),
         "want_omarchy_seat": d.routing.want_seat,

@@ -46,13 +46,17 @@ impl Sandbox {
         self.state.join(STATUS_DIR).join(name)
     }
 
-    pub fn daemon_cmd(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_fleetpodsd"));
-        c.env("XDG_RUNTIME_DIR", &self.runtime)
+    fn env(&self, cmd: &mut Command) {
+        cmd.env("XDG_RUNTIME_DIR", &self.runtime)
             .env("XDG_STATE_HOME", &self.state)
             .env("XDG_CONFIG_HOME", &self.config)
-            .env("HOME", &self.root)
-            .env("DBUS_SESSION_BUS_ADDRESS", "")
+            .env("HOME", &self.root);
+    }
+
+    pub fn daemon_cmd(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_fleetpodsd"));
+        self.env(&mut c);
+        c.env("DBUS_SESSION_BUS_ADDRESS", "")
             .env("DBUS_SYSTEM_BUS_ADDRESS", "")
             .env("PULSE_SERVER", "/nonexistent")
             .env("PIPEWIRE_REMOTE", "nonexistent");
@@ -72,14 +76,9 @@ impl Sandbox {
     }
 
     pub fn run_cli(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_fleetpods"))
-            .args(args)
-            .env("XDG_RUNTIME_DIR", &self.runtime)
-            .env("XDG_STATE_HOME", &self.state)
-            .env("XDG_CONFIG_HOME", &self.config)
-            .env("HOME", &self.root)
-            .output()
-            .expect("run fleetpods CLI")
+        let mut c = Command::new(env!("CARGO_BIN_EXE_fleetpods"));
+        self.env(&mut c);
+        c.args(args).output().expect("run fleetpods CLI")
     }
 }
 

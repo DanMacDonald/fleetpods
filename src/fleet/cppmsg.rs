@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 
 use super::crypto::Pake;
-use super::members::{GroupKey, Member, Proposal};
+use super::members::{Fleet, GroupKey, Member, Proposal, MEMBER_LIMIT};
 use crate::types::{Address, FleetId, InvitationId};
 
 #[derive(Debug)]
@@ -47,7 +47,7 @@ pub fn encode(
             json!({"attempt": attempt, "confirm": b64(confirm), "id": id.hex(), "public": b64(public), "type": "response"})
         }
         Letter::Grant { id, confirm, proposal } => {
-            let sealed = pake?.seal(&fleet_bytes(proposal)?)?;
+            let sealed = pake?.seal(&encode_fleet(proposal))?;
             json!({"confirm": b64(confirm), "id": id.hex(), "sealed": b64(&sealed), "type": "grant"})
         }
         Letter::Saved { id, members } => {
@@ -98,7 +98,7 @@ pub fn decode(payload: &[u8], pake: Option<&Pake>) -> Option<Letter> {
         "grant" => Some(Letter::Grant {
             id,
             confirm: fixed(&field_b64("confirm")?)?,
-            proposal: proposal(&pake?.open(&field_b64("sealed")?)?)?,
+            proposal: decode_fleet(&pake?.open(&field_b64("sealed")?)?)?,
         }),
         "saved" => {
             if pake?.open(&field_b64("sealed")?)? != b"stored" {
@@ -126,25 +126,32 @@ fn attempt(v: &Value) -> u8 {
     v.get("attempt").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()).unwrap_or(0)
 }
 
-fn fleet_bytes(p: &Proposal) -> Option<Vec<u8>> {
-    serde_json::to_vec(&json!({"id": p.id.hex(), "key": b64(p.key.as_bytes()), "members": member_json(&p.members)})).ok()
+pub fn encode_fleet(f: &Fleet) -> Vec<u8> {
+    serde_json::to_vec(
+        &json!({"id": f.id.hex(), "key": b64(f.key.as_bytes()), "members": member_json(&f.members)}),
+    )
+    .unwrap_or_default()
 }
 
 fn member_json(members: &[Member]) -> Vec<Value> {
     members.iter().map(|m| json!({"address": m.address.display(), "label": m.label})).collect()
 }
 
-fn proposal(bytes: &[u8]) -> Option<Proposal> {
+pub fn decode_fleet(bytes: &[u8]) -> Option<Fleet> {
     let v: Value = serde_json::from_slice(bytes).ok()?;
-    Some(Proposal {
+    let members = parse_members(v.get("members")?)?;
+    (members.len() <= MEMBER_LIMIT).then_some(Fleet {
         id: FleetId::parse_hex(v.get("id")?.as_str()?)?,
         key: GroupKey::new(fixed(&unb64(v.get("key")?.as_str()?)?)?),
-        members: members_of(&serde_json::to_vec(v.get("members")?).ok()?)?,
+        members,
     })
 }
 
 fn members_of(bytes: &[u8]) -> Option<Vec<Member>> {
-    let v: Value = serde_json::from_slice(bytes).ok()?;
+    parse_members(&serde_json::from_slice::<Value>(bytes).ok()?)
+}
+
+fn parse_members(v: &Value) -> Option<Vec<Member>> {
     v.as_array()?
         .iter()
         .map(|i| {

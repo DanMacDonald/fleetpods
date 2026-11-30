@@ -37,6 +37,11 @@ pub fn xdg_dir(var: &str, home_sub: &str) -> Option<PathBuf> {
     })
 }
 
+pub fn random_array<const N: usize>() -> Option<[u8; N]> {
+    let mut buf = [0u8; N];
+    random_bytes(&mut buf).ok().map(|()| buf)
+}
+
 pub fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
     let mut filled = 0;
     while filled < buf.len() {

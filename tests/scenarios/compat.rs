@@ -65,7 +65,7 @@ fn a30_roster_and_route_run_both_directions() {
         };
         req.step(Input::Advertisement(roster_air::advertise(&roster, &keys).unwrap()), at);
         assert_eq!(req.status_value(at)["fleet"]["roster"]["peers"].as_array().unwrap().len(), 2);
-        assert_eq!(req.handle(Command::Activity, at).body.as_deref(), Some("accepted\n"));
+        assert_eq!(req.handle(Command::Activity, at).as_deref(), Some("accepted\n"));
         let r_clock = Clock::new(at.mono.0 + 500, at.unix.0 + 500);
         let request =
             route_air::read(advertised_route(&req.step(Input::Tick, r_clock).effects), &keys)

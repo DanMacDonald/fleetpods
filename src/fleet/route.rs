@@ -3,7 +3,7 @@ use super::crypto::{
     ROUTE_DOMAIN,
 };
 use super::presence::{FleetKeys, SKEW_MS};
-use crate::types::{Address, MonoMs, SessionId, UnixMs};
+use crate::types::{Address, MonoMs, UnixMs};
 
 pub const VERSION: u8 = 5;
 pub const PACKET_LEN: usize = 111;
@@ -237,10 +237,7 @@ pub struct Routing {
     pub admission: &'static str,
     pub intent: Intent,
     pub want_seat: bool,
-    pub handoff_result: &'static str,
     pub outcome: Option<Outcome>,
-    pub session: SessionId,
-    pub claim_queued: bool,
     helper: bool,
 }
 
@@ -256,31 +253,22 @@ impl Default for Routing {
             admission: "none",
             intent: Intent::None,
             want_seat: false,
-            handoff_result: "none",
             outcome: None,
-            session: SessionId(1),
-            claim_queued: false,
             helper: false,
         }
     }
 }
 
 impl Routing {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     fn begin(&mut self, peer: Address, tx: u64, phase: Phase, helper: bool) {
         (self.tx, self.peer, self.retain, self.phase, self.error, self.admission, self.helper) =
             (tx, Some(peer), None, phase, "", "none", helper);
     }
     pub fn restart(&mut self) {
-        self.session = SessionId(self.session.0 + 1);
         self.tx = self.tx.wrapping_add(1);
         if self.phase.busy() {
             (self.phase, self.error) = (Phase::Failed, "interrupted");
         }
-        self.claim_queued = false;
     }
     pub fn clear_failure(&mut self) {
         if self.phase == Phase::Failed {
@@ -365,10 +353,10 @@ impl Routing {
         true
     }
     pub fn claim_audio(&mut self) {
-        (self.want_seat, self.intent, self.handoff_result) = (true, Intent::Claim, "none");
+        (self.want_seat, self.intent) = (true, Intent::Claim);
     }
     pub fn release_audio(&mut self) {
-        (self.want_seat, self.intent, self.handoff_result) = (false, Intent::Release, "none");
+        (self.want_seat, self.intent) = (false, Intent::Release);
     }
     pub fn note_alongside(&mut self, peer: Address, at: UnixMs) {
         self.outcome = Some(Outcome { at, result: "joined_alongside", peer, retain: Some(peer) });
@@ -378,7 +366,7 @@ impl Routing {
         if self.phase != Phase::WaitingCompletion {
             return false;
         }
-        (self.claim_queued, self.want_seat) = (true, true);
+        self.want_seat = true;
         true
     }
 }

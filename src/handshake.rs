@@ -234,12 +234,9 @@ impl Daemon {
             }
             return Some(Proposal { id: fleet.id, key: fleet.key.clone(), members });
         }
-        let (mut id, mut key) = ([0u8; 16], [0u8; 32]);
-        os::random_bytes(&mut id).ok()?;
-        os::random_bytes(&mut key).ok()?;
         Some(Proposal {
-            id: FleetId::new(id),
-            key: crate::fleet::members::GroupKey::new(key),
+            id: FleetId::new(os::random_array()?),
+            key: crate::fleet::members::GroupKey::new(os::random_array()?),
             members: pair.into(),
         })
     }

@@ -4,9 +4,8 @@ use super::crypto::{
     address_at, fresh_within, open_fleet, optional_address, seal_frame, u64_be_at, ROSTER_DOMAIN,
 };
 use super::presence::{FleetKeys, SKEW_MS};
-use crate::types::{Address, Clock, HostId, MonoMs, SessionId, UnixMs};
+use crate::types::{Address, Clock, MonoMs, UnixMs};
 
-pub const DEFAULT_TTL_MS: u64 = 30_000;
 pub const VERSION: u8 = 7;
 pub const FLAGGED: u8 = 8;
 pub const LEGACY: u8 = 6;
@@ -170,10 +169,8 @@ pub fn complete_solo_list(
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RosterReport {
-    pub reporter: HostId,
     pub reporter_address: Address,
     pub accessory: Address,
-    pub session: SessionId,
     pub seq: u64,
     pub at: MonoMs,
     pub sent: UnixMs,
@@ -181,7 +178,6 @@ pub struct RosterReport {
     pub audio_source: Option<Address>,
     pub flag: RosterFlag,
     pub air_session: [u8; 16],
-    pub last_use: UnixMs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,9 +201,6 @@ pub struct Peers {
 }
 
 impl Peers {
-    pub fn new() -> Self {
-        Self::default()
-    }
     pub fn fresh(&self, now: Clock, accessory: Address) -> Option<&RosterReport> {
         self.reports.iter().rev().find(|r| r.accessory == accessory && fresh(r.sent, now.unix))
     }
@@ -331,10 +324,8 @@ mod tests {
     }
     fn report(seq: u64, sent: u64, accessory: Address) -> RosterReport {
         RosterReport {
-            reporter: HostId::new([2; 16]),
             reporter_address: Address::parse("22:22:22:22:22:22").unwrap(),
             accessory,
-            session: SessionId(7),
             seq,
             at: MonoMs(0),
             sent: UnixMs(sent),
@@ -342,7 +333,6 @@ mod tests {
             audio_source: None,
             flag: RosterFlag::AudioIdle,
             air_session: [1; 16],
-            last_use: UnixMs(0),
         }
     }
 
@@ -388,7 +378,7 @@ mod tests {
             Address::parse("AA:AA:AA:AA:AA:AA").unwrap(),
             Address::parse("BB:BB:BB:BB:BB:BB").unwrap(),
         );
-        let mut peers = Peers::new();
+        let mut peers = Peers::default();
         assert_eq!(peers.ingest_air(report(1, 5_000, pods), Some(pods)), Ingest::Stored);
         assert_eq!(peers.ingest_air(report(1, 5_000, pods), Some(pods)), Ingest::Replay);
         assert_eq!(peers.ingest_air(report(2, 6_000, foreign), Some(pods)), Ingest::Mismatched);

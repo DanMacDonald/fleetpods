@@ -113,7 +113,7 @@ impl Model for FleetHandoffModel {
                 }
             }
             Act::HelperAdmitsRequester(stale_cache) => {
-                let mut helper = Routing::new();
+                let mut helper = Routing::default();
                 assert!(helper.accept_request(local, 1));
                 let seated = if stale_cache { vec![peer, local] } else { vec![peer] };
                 let retain = seated.into_iter().find(|&p| {

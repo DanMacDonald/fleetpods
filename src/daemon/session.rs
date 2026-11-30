@@ -451,12 +451,17 @@ impl Daemon {
         }
     }
 
-    pub(super) fn desk_idle(&mut self, idle: bool, observed_at: UnixMs, now: Clock) -> Response {
-        let Some(at) = recent_input(observed_at, now) else { return Response::line("ignored") };
+    pub(super) fn desk_idle(
+        &mut self,
+        idle: bool,
+        observed_at: UnixMs,
+        now: Clock,
+    ) -> &'static str {
+        let Some(at) = recent_input(observed_at, now) else { return "ignored" };
         if self.session.desk.is_none_or(|(_, seen)| at >= seen) {
             self.session.desk = Some((idle, at));
         }
-        Response::line("ok")
+        "ok"
     }
 
     fn pause_unworn_play(&mut self, now: Clock) {
@@ -477,21 +482,19 @@ impl Daemon {
         }
     }
 
-    pub(super) fn activity(&mut self, observed_at: Option<UnixMs>, now: Clock) -> Response {
+    pub(super) fn activity(&mut self, observed_at: Option<UnixMs>, now: Clock) -> &'static str {
         let reported = observed_at.is_some();
         let observed_at = observed_at.unwrap_or(now.unix);
-        let Some(input) = recent_input(observed_at, now) else {
-            return Response::line("ignored");
-        };
+        let Some(input) = recent_input(observed_at, now) else { return "ignored" };
         if reported && self.session.last_input_at.is_some_and(|prev| input <= prev) {
-            return Response::line("ignored");
+            return "ignored";
         }
         self.session.last_input_at = Some(input);
         if self.session.desk.is_none_or(|(_, seen)| input >= seen) {
             self.session.desk = Some((false, input));
         }
         if reported && self.session.yield_pause_at.is_some_and(|yielded| input <= yielded) {
-            return Response::line("ignored");
+            return "ignored";
         }
         self.remember_activity(Clock { mono: input, unix: observed_at });
         let s = self.connection.stage();
@@ -502,30 +505,26 @@ impl Daemon {
             || s.is_opening()
             || s == Stage::Retrying
         {
-            return Response::line("ignored");
+            return "ignored";
         }
         if self.ready() {
             self.activity_at = Some(input);
-            return Response::line(if self.claim_idle_on_activity(now) {
-                "accepted"
-            } else {
-                "ignored"
-            });
+            return if self.claim_idle_on_activity(now) { "accepted" } else { "ignored" };
         }
         if self.outside_device_playing(now)
             || self.hold.outside_playing_blocks_input(now.mono)
             || self.hold.slot_held(now.mono)
         {
-            return Response::line("ignored");
+            return "ignored";
         }
         let target = self.activity_target(now);
         if matches!(target, ActivityTarget::One(_)) {
             self.hold.owner_landed();
         } else if self.hold.owner_blocked(now.mono) {
-            return Response::line("ignored");
+            return "ignored";
         }
         match target {
-            ActivityTarget::Several => Response::line("ignored"),
+            ActivityTarget::Several => "ignored",
             ActivityTarget::One(peer) => {
                 self.connection.prepare();
                 if matches!(
@@ -533,15 +532,15 @@ impl Daemon {
                     crate::fleet::route::Start::Sent { .. } | crate::fleet::route::Start::Duplicate
                 ) {
                     self.session.background_requested = true;
-                    Response::line("accepted")
+                    "accepted"
                 } else {
-                    Response::line("ignored")
+                    "ignored"
                 }
             }
             ActivityTarget::None => {
                 self.connection.prepare();
                 self.open_background_connection(now);
-                Response::line("accepted")
+                "accepted"
             }
         }
     }
@@ -711,21 +710,17 @@ impl Daemon {
         self.hold.hold_slot(now.mono.saturating_add(SLOT_HOLD_MS));
     }
 
-    pub(super) fn claim_handoff(&mut self, now: Clock) -> Response {
+    pub(super) fn claim_handoff(&mut self, now: Clock) -> &'static str {
         self.remember_activity(now);
         if self.routing.phase.busy() && self.routing.phase != Phase::WaitingCompletion {
-            return Response::line("fleet_routing_busy");
+            return "fleet_routing_busy";
         }
         let packet = if self.connection.socket == Some(true) {
             if self.selected.priority_until.is_some() {
-                return Response::line("request_pending");
+                return "request_pending";
             }
-            let Some(local) = self.local_address else {
-                return Response::line("control_unavailable");
-            };
-            let Some(pkt) = setup::priority(local, None) else {
-                return Response::line("invalid_priority_pair");
-            };
+            let Some(local) = self.local_address else { return "control_unavailable" };
+            let Some(pkt) = setup::priority(local, None) else { return "invalid_priority_pair" };
             Some(pkt)
         } else {
             None
@@ -733,38 +728,38 @@ impl Daemon {
         self.claim_seat_user(now);
         if let Some(pkt) = packet {
             self.queue_priority(pkt, now);
-            return Response::line("written_waiting_for_ack");
+            return "written_waiting_for_ack";
         }
         self.open_connection(now.mono);
-        Response::line("queued")
+        "queued"
     }
 
-    pub(super) fn connect(&mut self, now: Clock) -> Response {
+    pub(super) fn connect(&mut self, now: Clock) -> &'static str {
         self.remember_activity(now);
         if self.pairing_elsewhere(now.mono) {
             self.cancel_connection_attempt(ConnectionHold::Pairing);
-            return Response::line("error: AirPods are in pairing mode; finish pairing first");
+            return "error: AirPods are in pairing mode; finish pairing first";
         }
         if self.connection.apple_reconnect() {
-            return Response::line("error: reconnect already in progress");
+            return "error: reconnect already in progress";
         }
         if self.routing.phase.busy() {
             if self.routing.phase == Phase::WaitingCompletion
                 && self.routing.queue_claim_until_route_lands()
             {
                 self.session.manual_output = false;
-                return Response::line("accepted");
+                return "accepted";
             }
-            return Response::line("error: fleet routing in progress");
+            return "error: fleet routing in progress";
         }
         if self.config.accessory.is_none() {
-            return Response::line("error: no paired AirPods address");
+            return "error: no paired AirPods address";
         }
         self.hold.clear_displacement();
         self.session.manual_output = false;
         self.routing.claim_audio();
         self.open_connection(now.mono);
-        Response::line("accepted")
+        "accepted"
     }
 
     pub(crate) fn link_failed(&mut self, generation: Generation, busy: bool, now: Clock) {
@@ -914,30 +909,30 @@ impl Daemon {
         }
     }
 
-    pub(super) fn release(&mut self, now: Clock) -> Response {
+    pub(super) fn release(&mut self, now: Clock) -> &'static str {
         (self.activity_at, self.idle_claimed) = (None, None);
         if self.routing.phase.busy() {
-            return Response::line("fleet_routing_busy");
+            return "fleet_routing_busy";
         }
         self.step_back(now);
-        Response::line("ok")
+        "ok"
     }
 
-    pub(super) fn reconnect_peer(&mut self, now: Clock) -> Response {
+    pub(super) fn reconnect_peer(&mut self, now: Clock) -> &'static str {
         if self.bluetooth_bonded == Some(false) {
-            return Response::line("error: Bluetooth pairing was not saved. Pair the AirPods again before reconnecting.");
+            return "error: Bluetooth pairing was not saved. Pair the AirPods again before reconnecting.";
         }
         if self.routing.phase.busy() {
-            return Response::line("error: fleet routing in progress");
+            return "error: fleet routing in progress";
         }
         match self.connection.begin_apple_reconnect(now.mono) {
             Ok(()) => {
                 self.session.background_requested = false;
                 self.session.claim = PlaybackClaim::Idle;
                 self.release_playback(Release::Handoff, now);
-                Response::line("accepted")
+                "accepted"
             }
-            Err(message) => Response::line(message.trim_end()),
+            Err(message) => message.trim_end(),
         }
     }
 
@@ -1551,16 +1546,16 @@ impl Daemon {
             && !self.session.output_recovery.repair_requested
     }
 
-    pub(super) fn reset_audio_output(&mut self) -> Response {
+    pub(super) fn reset_audio_output(&mut self) -> &'static str {
         if !self.can_repair_output() {
-            return Response::line("error: this machine must own the ready AirPods output, with no handoff or reset in progress");
+            return "error: this machine must own the ready AirPods output, with no handoff or reset in progress";
         }
         if self.config.accessory.and_then(|a| self.output_health.output(a)).is_none() {
-            return Response::line("error: no AirPods audio output");
+            return "error: no AirPods audio output";
         }
         self.session.output_recovery.cancel();
         self.session.output_recovery.repair_requested = true;
-        Response::line("accepted: rebuilding AirPods audio output")
+        "accepted: rebuilding AirPods audio output"
     }
 
     pub(crate) fn output_health_status(&self) -> serde_json::Value {

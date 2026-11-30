@@ -15,6 +15,7 @@ use libpulse_binding::context::{Context, FlagSet as ContextFlagSet, State};
 use libpulse_binding::mainloop::standard::{IterateResult, Mainloop};
 use libpulse_binding::operation::Operation;
 use libpulse_binding::volume::{Volume, VolumeLinear};
+use libpulse_sys as pa;
 
 use crate::audio::play::{AudibleStream, StreamSnap};
 use crate::audio::route::{Card, Graph, LiveStream, Output, Sink, SinkState, StreamTarget};
@@ -287,31 +288,31 @@ impl PeakSink {
 }
 
 struct PeakStream {
-    raw: *mut libpulse_sys::pa_stream,
+    raw: *mut pa::pa_stream,
     sink: *mut PeakSink,
 }
 
 impl PeakStream {
-    fn open(context: *mut libpulse_sys::pa_context, sink_input_id: u32) -> Option<Self> {
+    fn open(context: *mut pa::pa_context, sink_input_id: u32) -> Option<Self> {
         if context.is_null() {
             return None;
         }
-        let spec = libpulse_sys::pa_sample_spec {
-            format: libpulse_sys::PA_SAMPLE_FLOAT32NE,
+        let spec = pa::pa_sample_spec {
+            format: pa::PA_SAMPLE_FLOAT32NE,
             rate: PEAK_SAMPLE_RATE_HZ,
             channels: 1,
         };
         unsafe {
-            let props = libpulse_sys::pa_proplist_new();
+            let props = pa::pa_proplist_new();
             if !props.is_null() {
-                libpulse_sys::pa_proplist_sets(
+                pa::pa_proplist_sets(
                     props,
                     c"application.id".as_ptr(),
                     c"org.fleetpods.daemon".as_ptr(),
                 );
-                libpulse_sys::pa_proplist_sets(props, c"node.passive".as_ptr(), c"true".as_ptr());
+                pa::pa_proplist_sets(props, c"node.passive".as_ptr(), c"true".as_ptr());
             }
-            let raw = libpulse_sys::pa_stream_new_with_proplist(
+            let raw = pa::pa_stream_new_with_proplist(
                 context,
                 c"FleetPods Peak Monitor".as_ptr(),
                 &spec,
@@ -319,34 +320,34 @@ impl PeakStream {
                 props,
             );
             if !props.is_null() {
-                libpulse_sys::pa_proplist_free(props);
+                pa::pa_proplist_free(props);
             }
             if raw.is_null() {
                 return None;
             }
-            if libpulse_sys::pa_stream_set_monitor_stream(raw, sink_input_id) < 0 {
-                libpulse_sys::pa_stream_unref(raw);
+            if pa::pa_stream_set_monitor_stream(raw, sink_input_id) < 0 {
+                pa::pa_stream_unref(raw);
                 return None;
             }
             let sink = Box::into_raw(Box::new(PeakSink {
                 max_peak: AtomicU32::new(0),
                 saw_sample: AtomicBool::new(false),
             }));
-            libpulse_sys::pa_stream_set_read_callback(raw, Some(on_peak_read), sink.cast());
-            let attr = libpulse_sys::pa_buffer_attr {
+            pa::pa_stream_set_read_callback(raw, Some(on_peak_read), sink.cast());
+            let attr = pa::pa_buffer_attr {
                 maxlength: u32::MAX,
                 tlength: u32::MAX,
                 prebuf: u32::MAX,
                 minreq: u32::MAX,
                 fragsize: std::mem::size_of::<f32>() as u32,
             };
-            let flags = libpulse_sys::PA_STREAM_PEAK_DETECT
-                | libpulse_sys::PA_STREAM_DONT_MOVE
-                | libpulse_sys::PA_STREAM_DONT_INHIBIT_AUTO_SUSPEND
-                | libpulse_sys::PA_STREAM_ADJUST_LATENCY;
-            if libpulse_sys::pa_stream_connect_record(raw, std::ptr::null(), &attr, flags) < 0 {
-                libpulse_sys::pa_stream_set_read_callback(raw, None, std::ptr::null_mut());
-                libpulse_sys::pa_stream_unref(raw);
+            let flags = pa::PA_STREAM_PEAK_DETECT
+                | pa::PA_STREAM_DONT_MOVE
+                | pa::PA_STREAM_DONT_INHIBIT_AUTO_SUSPEND
+                | pa::PA_STREAM_ADJUST_LATENCY;
+            if pa::pa_stream_connect_record(raw, std::ptr::null(), &attr, flags) < 0 {
+                pa::pa_stream_set_read_callback(raw, None, std::ptr::null_mut());
+                pa::pa_stream_unref(raw);
                 drop(Box::from_raw(sink));
                 return None;
             }
@@ -358,20 +359,20 @@ impl PeakStream {
 impl Drop for PeakStream {
     fn drop(&mut self) {
         unsafe {
-            libpulse_sys::pa_stream_set_read_callback(self.raw, None, std::ptr::null_mut());
-            libpulse_sys::pa_stream_disconnect(self.raw);
-            libpulse_sys::pa_stream_unref(self.raw);
+            pa::pa_stream_set_read_callback(self.raw, None, std::ptr::null_mut());
+            pa::pa_stream_disconnect(self.raw);
+            pa::pa_stream_unref(self.raw);
             drop(Box::from_raw(self.sink));
         }
     }
 }
 
-extern "C" fn on_peak_read(stream: *mut libpulse_sys::pa_stream, _: usize, userdata: *mut c_void) {
+extern "C" fn on_peak_read(stream: *mut pa::pa_stream, _: usize, userdata: *mut c_void) {
     if stream.is_null() || userdata.is_null() {
         return;
     }
     let (mut data, mut len) = (std::ptr::null(), 0usize);
-    if unsafe { libpulse_sys::pa_stream_peek(stream, &mut data, &mut len) } < 0 {
+    if unsafe { pa::pa_stream_peek(stream, &mut data, &mut len) } < 0 {
         return;
     }
     if !data.is_null() && len >= 4 {
@@ -386,7 +387,7 @@ extern "C" fn on_peak_read(stream: *mut libpulse_sys::pa_stream, _: usize, userd
         unsafe { &*userdata.cast::<PeakSink>() }.record(max_abs);
     }
     if len > 0 {
-        unsafe { libpulse_sys::pa_stream_drop(stream) };
+        unsafe { pa::pa_stream_drop(stream) };
     }
 }
 
@@ -402,14 +403,9 @@ fn monitorable_stream(s: &LiveStream) -> bool {
         )
 }
 
-struct MeterEntry {
-    state: MeterState,
-    stream: Option<PeakStream>,
-}
-
 struct StreamMeters {
     primed: bool,
-    meters: HashMap<StreamTarget, MeterEntry>,
+    meters: HashMap<StreamTarget, (MeterState, PeakStream)>,
     published: Vec<AudibleStream>,
     origin: Instant,
 }
@@ -436,7 +432,7 @@ impl StreamMeters {
         self.primed = false;
     }
 
-    fn reconcile(&mut self, graph: &Graph, context: *mut libpulse_sys::pa_context) {
+    fn reconcile(&mut self, graph: &Graph, context: *mut pa::pa_context) {
         let now = self.now();
         let startup_until = (!std::mem::replace(&mut self.primed, true))
             .then(|| now.saturating_add(STARTUP_PROBE_MS));
@@ -448,19 +444,19 @@ impl StreamMeters {
             .collect();
         self.meters.retain(|target, _| live.contains_key(target));
         for (target, muted) in live {
-            if let Some(entry) = self.meters.get_mut(&target) {
-                entry.state.temporarily_muted = muted;
+            if let Some((state, _)) = self.meters.get_mut(&target) {
+                state.temporarily_muted = muted;
             } else if let Some(stream) = PeakStream::open(context, target.id) {
                 self.meters.insert(
                     target,
-                    MeterEntry {
-                        state: MeterState {
+                    (
+                        MeterState {
                             startup_until,
                             temporarily_muted: muted,
                             ..MeterState::default()
                         },
-                        stream: Some(stream),
-                    },
+                        stream,
+                    ),
                 );
             }
         }
@@ -468,10 +464,10 @@ impl StreamMeters {
 
     fn recheck(&mut self) {
         let now = self.now();
-        for entry in self.meters.values_mut() {
-            if entry.state.audible {
-                entry.state.clear_burst();
-                entry.state.recheck_until = Some(now.saturating_add(AUDIO_RECHECK_WINDOW_MS));
+        for (state, _) in self.meters.values_mut() {
+            if state.audible {
+                state.clear_burst();
+                state.recheck_until = Some(now.saturating_add(AUDIO_RECHECK_WINDOW_MS));
             }
         }
         self.published.clear();
@@ -479,18 +475,18 @@ impl StreamMeters {
 
     fn poll(&mut self) -> Option<Vec<AudibleStream>> {
         let now = self.now();
-        for entry in self.meters.values_mut() {
-            if let Some(peak) = entry.stream.as_ref().and_then(|s| unsafe { (&*s.sink).take() }) {
-                entry.state.observe_peak(peak, now);
+        for (state, stream) in self.meters.values_mut() {
+            if let Some(peak) = unsafe { (&*stream.sink).take() } {
+                state.observe_peak(peak, now);
             } else {
-                entry.state.tick(now);
+                state.tick(now);
             }
         }
         let mut cur: Vec<_> = self
             .meters
             .iter()
-            .filter(|(_, e)| e.state.audible)
-            .map(|(t, e)| AudibleStream { target: *t, initial: e.state.initial })
+            .filter(|(_, (s, _))| s.audible)
+            .map(|(t, (s, _))| AudibleStream { target: *t, initial: s.initial })
             .collect();
         cur.sort_by_key(|s| s.target);
         if cur == self.published {
@@ -507,18 +503,7 @@ struct Sample {
     cache: HashMap<u32, StreamIdentity>,
 }
 
-struct RawStream {
-    id: u32,
-    object_id: Option<u32>,
-    generation: u64,
-    sink_index: u32,
-    role: String,
-    node: String,
-    mute: bool,
-    volume: f64,
-    corked: bool,
-    pinned: bool,
-}
+type RawStream = (LiveStream, u32, Option<u32>);
 
 enum Fetch<T> {
     Pending(T),
@@ -569,7 +554,7 @@ struct Query {
 }
 
 struct SinkList {
-    op: *mut libpulse_sys::pa_operation,
+    op: *mut pa::pa_operation,
     userdata: *mut Arc<Mutex<Picture>>,
 }
 
@@ -577,8 +562,8 @@ impl Drop for SinkList {
     fn drop(&mut self) {
         unsafe {
             if !self.op.is_null() {
-                libpulse_sys::pa_operation_cancel(self.op);
-                libpulse_sys::pa_operation_unref(self.op);
+                pa::pa_operation_cancel(self.op);
+                pa::pa_operation_unref(self.op);
             }
             if !self.userdata.is_null() {
                 drop(Box::from_raw(self.userdata));
@@ -588,7 +573,7 @@ impl Drop for SinkList {
 }
 
 impl Query {
-    fn start(context: &Context, raw: *mut libpulse_sys::pa_context) -> Self {
+    fn start(context: &Context, raw: *mut pa::pa_context) -> Self {
         let picture = Arc::new(Mutex::new(Picture {
             default_sink: Fetch::Pending(String::new()),
             sinks: Fetch::Pending(Vec::new()),
@@ -669,31 +654,23 @@ impl Query {
         let mut cache = HashMap::new();
         let streams = raw_streams
             .iter()
-            .filter_map(|s| {
+            .filter_map(|(s, sink_index, object_id)| {
                 cache.insert(
                     s.id,
-                    StreamIdentity { generation: s.generation, object_id: s.object_id },
+                    StreamIdentity { generation: s.generation, object_id: *object_id },
                 );
-                Some(LiveStream {
-                    id: s.id,
-                    generation: s.generation,
-                    sink: names.get(&s.sink_index)?.clone(),
-                    role: s.role.clone(),
-                    node: s.node.clone(),
-                    mute: s.mute,
-                    temporarily_muted: false,
-                    volume: s.volume,
-                    corked: s.corked,
-                    pinned: s.pinned,
-                })
+                Some(LiveStream { sink: names.get(sink_index)?.clone(), ..s.clone() })
             })
             .collect();
         let sinks = raw_sinks
             .iter()
             .map(|s| Sink { name: s.name.clone(), address: s.address, profile: s.profile.clone() })
             .collect();
-        let outputs = raw_sinks.clone();
-        Some(Sample { graph: Graph { default_sink, sinks, streams, cards }, outputs, cache })
+        Some(Sample {
+            graph: Graph { default_sink, sinks, streams, cards },
+            outputs: raw_sinks.clone(),
+            cache,
+        })
     }
 }
 
@@ -769,7 +746,7 @@ fn run(jobs: Receiver<Option<Vec<Op>>>, reports: Sender<Input>, wake: Wake) {
             Some(false) => {}
         }
         match (pw.context.get_state(), pw.sinks.state()) {
-            (State::Ready, libpulse_sys::pa_context_state_t::Ready) => {
+            (State::Ready, pa::pa_context_state_t::Ready) => {
                 server_up = true;
                 if !subscribed {
                     let _ = pw.context.subscribe(
@@ -784,11 +761,7 @@ fn run(jobs: Receiver<Option<Vec<Op>>>, reports: Sender<Input>, wake: Wake) {
                 }
             }
             (State::Failed | State::Terminated, _)
-            | (
-                _,
-                libpulse_sys::pa_context_state_t::Failed
-                | libpulse_sys::pa_context_state_t::Terminated,
-            ) => {
+            | (_, pa::pa_context_state_t::Failed | pa::pa_context_state_t::Terminated) => {
                 if std::mem::take(&mut server_up) {
                     let _ = reports.send(Input::AudioLost);
                 }
@@ -827,7 +800,7 @@ fn run(jobs: Receiver<Option<Vec<Op>>>, reports: Sender<Input>, wake: Wake) {
                     s.temporarily_muted =
                         st.soft_mutes.held.get(&s.generation).is_some_and(|h| h.confirmed);
                 }
-                if pw.sinks.state() == libpulse_sys::pa_context_state_t::Ready {
+                if pw.sinks.state() == pa::pa_context_state_t::Ready {
                     pw.stream_meters.reconcile(&sample.graph, pw.sinks.raw);
                 }
                 if last.as_ref() != Some(&sample.graph) {
@@ -836,7 +809,7 @@ fn run(jobs: Receiver<Option<Vec<Op>>>, reports: Sender<Input>, wake: Wake) {
                 }
             }
         }
-        if pw.sinks.state() == libpulse_sys::pa_context_state_t::Ready {
+        if pw.sinks.state() == pa::pa_context_state_t::Ready {
             if let Some(audible) = pw.stream_meters.poll() {
                 let _ = reports.send(Input::AudibleStreams(audible));
             }
@@ -847,7 +820,7 @@ fn run(jobs: Receiver<Option<Vec<Op>>>, reports: Sender<Input>, wake: Wake) {
         }
         if pw.query.is_none()
             && pw.context.get_state() == State::Ready
-            && pw.sinks.state() == libpulse_sys::pa_context_state_t::Ready
+            && pw.sinks.state() == pa::pa_context_state_t::Ready
             && dirty.swap(false, Ordering::Relaxed)
         {
             pw.query = Some(Query::start(&pw.context, pw.sinks.raw));
@@ -1100,48 +1073,45 @@ impl PwCli {
 }
 
 struct SinkContext {
-    raw: *mut libpulse_sys::pa_context,
+    raw: *mut pa::pa_context,
 }
 
 impl SinkContext {
     fn new(mainloop: &Mainloop) -> Option<Self> {
-        let raw = unsafe {
-            libpulse_sys::pa_context_new(mainloop.get_api().as_ref(), c"FleetPods sinks".as_ptr())
-        };
+        let raw =
+            unsafe { pa::pa_context_new(mainloop.get_api().as_ref(), c"FleetPods sinks".as_ptr()) };
         (!raw.is_null()).then_some(Self { raw })
     }
 
     fn connect(&mut self) -> bool {
         unsafe {
-            libpulse_sys::pa_context_connect(
+            pa::pa_context_connect(
                 self.raw,
                 std::ptr::null(),
-                libpulse_sys::PA_CONTEXT_NOFLAGS,
+                pa::PA_CONTEXT_NOFLAGS,
                 std::ptr::null(),
             ) >= 0
         }
     }
 
-    fn state(&self) -> libpulse_sys::pa_context_state_t {
-        unsafe { libpulse_sys::pa_context_get_state(self.raw) }
+    fn state(&self) -> pa::pa_context_state_t {
+        unsafe { pa::pa_context_get_state(self.raw) }
     }
 }
 
 impl Drop for SinkContext {
     fn drop(&mut self) {
         unsafe {
-            libpulse_sys::pa_context_disconnect(self.raw);
-            libpulse_sys::pa_context_unref(self.raw);
+            pa::pa_context_disconnect(self.raw);
+            pa::pa_context_unref(self.raw);
         }
     }
 }
 
 impl SinkList {
-    fn start(raw: *mut libpulse_sys::pa_context, picture: &Arc<Mutex<Picture>>) -> Option<Self> {
+    fn start(raw: *mut pa::pa_context, picture: &Arc<Mutex<Picture>>) -> Option<Self> {
         let watch = Box::into_raw(Box::new(Arc::clone(picture)));
-        let op = unsafe {
-            libpulse_sys::pa_context_get_sink_info_list(raw, Some(on_sink), watch.cast())
-        };
+        let op = unsafe { pa::pa_context_get_sink_info_list(raw, Some(on_sink), watch.cast()) };
         if op.is_null() {
             drop(unsafe { Box::from_raw(watch) });
             if let Ok(mut p) = picture.lock() {
@@ -1154,8 +1124,8 @@ impl SinkList {
 }
 
 extern "C" fn on_sink(
-    _: *mut libpulse_sys::pa_context,
-    info: *const libpulse_sys::pa_sink_info,
+    _: *mut pa::pa_context,
+    info: *const pa::pa_sink_info,
     eol: i32,
     userdata: *mut c_void,
 ) {
@@ -1175,16 +1145,16 @@ extern "C" fn on_sink(
     }
 }
 
-fn read_sink(info: *const libpulse_sys::pa_sink_info) -> Option<Output> {
+fn read_sink(info: *const pa::pa_sink_info) -> Option<Output> {
     if info.is_null() {
         return None;
     }
     const {
-        assert!(std::mem::size_of::<libpulse_sys::pa_sink_state_t>() == std::mem::size_of::<i32>());
+        assert!(std::mem::size_of::<pa::pa_sink_state_t>() == std::mem::size_of::<i32>());
     }
     let state = SinkState::from_raw(unsafe {
         info.cast::<u8>()
-            .add(std::mem::offset_of!(libpulse_sys::pa_sink_info, state))
+            .add(std::mem::offset_of!(pa::pa_sink_info, state))
             .cast::<i32>()
             .read_unaligned()
     });
@@ -1214,24 +1184,23 @@ fn read_sink(info: *const libpulse_sys::pa_sink_info) -> Option<Output> {
     })
 }
 
-fn prop(list: *mut libpulse_sys::pa_proplist, key: &CStr) -> Option<String> {
+fn prop(list: *mut pa::pa_proplist, key: &CStr) -> Option<String> {
     if list.is_null() {
         return None;
     }
-    let v = unsafe { libpulse_sys::pa_proplist_gets(list, key.as_ptr()) };
+    let v = unsafe { pa::pa_proplist_gets(list, key.as_ptr()) };
     (!v.is_null()).then(|| unsafe { CStr::from_ptr(v) }.to_str().ok().map(str::to_string)).flatten()
 }
 
 fn raw_stream(info: &SinkInputInfo) -> RawStream {
-    RawStream {
+    let stream = LiveStream {
         id: info.index,
-        object_id: info.proplist.get_str("object.id").and_then(|t| t.parse().ok()),
         generation: info
             .proplist
             .get_str("object.serial")
             .and_then(|t| t.parse().ok())
             .unwrap_or(0),
-        sink_index: info.sink,
+        sink: String::new(),
         role: info.proplist.get_str("media.role").unwrap_or_default(),
         node: info
             .proplist
@@ -1239,12 +1208,14 @@ fn raw_stream(info: &SinkInputInfo) -> RawStream {
             .or_else(|| info.proplist.get_str("node.name"))
             .unwrap_or_default(),
         mute: info.mute,
+        temporarily_muted: false,
         volume: VolumeLinear::from(info.volume.avg()).0,
         corked: info.corked,
         pinned: ["node.dont-reconnect", "node.dont-move"]
             .iter()
             .any(|k| info.proplist.get_str(k).is_some_and(|v| v == "true")),
-    }
+    };
+    (stream, info.sink, info.proplist.get_str("object.id").and_then(|t| t.parse().ok()))
 }
 
 #[cfg(test)]

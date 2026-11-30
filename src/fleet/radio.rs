@@ -51,13 +51,6 @@ pub struct RosterMark {
     pub flag: RosterFlag,
 }
 
-#[derive(Clone, Copy)]
-pub struct Assessment {
-    pub changed: bool,
-    pub peers_changed: bool,
-    pub aged: bool,
-}
-
 #[derive(Default)]
 pub struct RosterAir {
     pub mark: Option<RosterMark>,
@@ -66,12 +59,11 @@ pub struct RosterAir {
 }
 
 impl RosterAir {
-    pub fn assess(&self, mark: &RosterMark, now: MonoMs, refresh_ms: u64) -> Assessment {
-        Assessment {
-            changed: self.mark.as_ref() != Some(mark),
-            peers_changed: self.mark.as_ref().is_none_or(|p| p.peers != mark.peers),
-            aged: self.aired.is_none_or(|at| now.saturating_since(at) >= refresh_ms),
-        }
+    pub fn assess(&self, mark: &RosterMark, now: MonoMs, refresh_ms: u64) -> (bool, bool) {
+        (
+            self.mark.as_ref() != Some(mark),
+            self.aired.is_none_or(|at| now.saturating_since(at) >= refresh_ms),
+        )
     }
     pub fn next_seq(&mut self) -> u64 {
         self.seq = self.seq.saturating_add(1);
