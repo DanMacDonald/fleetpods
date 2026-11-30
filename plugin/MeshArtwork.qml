@@ -18,8 +18,8 @@ Item {
   DotPods {
     id: mesh; objectName: root.showsCase ? "caseMesh" : "budsMesh"
     width: root.showsCase ? Math.floor(root.width / 0.64 / effectiveDotPitch) * effectiveDotPitch : root.podsFrameSize(root.width); height: width
-    x: root.showsCase ? (root.width - width) / 2 : Math.floor((root.width - width) * pixelRatio / 2) / pixelRatio
-    y: root.showsCase ? Math.round(((root.height + root.width * 416 / 564) / 2 - height * 0.71) * 2) / 2 : (root.height - height) / 2
+    x: Math.floor((root.width - width) * pixelRatio / 2) / pixelRatio
+    y: root.showsCase ? Math.round(((root.height + root.width * 416 / 564) / 2 - height * 0.71) * pixelRatio) / pixelRatio : Math.floor((root.height - height) * pixelRatio / 2) / pixelRatio
     caseState: root.caseState; leftLift: root.leftLift; rightLift: root.rightLift; leftTurn: root.leftTurn; rightTurn: root.rightTurn; budsArrival: root.arrival
     animatePodLifts: false; foregroundColor: root.foregroundColor; highlighted: root.highlighted; brightLidEdge: root.brightLidEdge
     backgroundColor: root.backgroundColor; shadowColor: Qt.tint(root.backgroundColor, Qt.rgba(root.foregroundColor.r, root.foregroundColor.g, root.foregroundColor.b, 0.08))

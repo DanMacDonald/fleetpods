@@ -56,6 +56,9 @@ TestCase {
       primaryAccessoryAddress: "AA:BB:CC:DD:EE:01", nearbyAccessory: other
     })
     wait(100)
+    var mesh = findChild(item, "budsMesh"), pos = mesh.mapToItem(item, 0, 0)
+    fuzzyCompare(pos.x * mesh.pixelRatio, Math.round(pos.x * mesh.pixelRatio), 0.001)
+    fuzzyCompare(pos.y * mesh.pixelRatio, Math.round(pos.y * mesh.pixelRatio), 0.001)
     compare([findChild(item, "appleSeat").occupantLabel, findChild(item, "omarchySeat").occupantLabel], ["iPhone", "omarchy-xps"])
     verify(findChild(item, "seatGlowApple").visible && !findChild(item, "seatGlowOmarchy").visible)
     var dev = findChild(item, "deviceApple0")

@@ -85,7 +85,7 @@ Item {
   }
 
   readonly property int budsSize: buds.usesPixelArt ? 128 : 56
-  readonly property real artworkY: root.linkY + root.captionGap + 8
+  readonly property real artworkY: Math.round(root.linkY + root.captionGap + 8)
   readonly property real revealedConnectorEndY: buds.y + buds.revealedConnectorTop(root.budsSize, root.artworkY - buds.y)
   readonly property int moveMs: 450
   readonly property bool showEnrollment: availableOmarchy.some(function (d) { return d.discovered === true })
@@ -139,7 +139,7 @@ Item {
     caseState: root.presentedPrimaryPose ? root.presentedPrimaryPose.caseState : root.caseState
     animatePlacement: root.animatePlacement && root.accessoryPhase === "idle"
     pairingMode: root.presentedPrimaryPose ? root.presentedPrimaryPose.pairing : root.pairingMode
-    y: root.artworkY + (usesMeshCase ? -4.5 : 0); anchors.horizontalCenter: parent.horizontalCenter
+    y: root.artworkY + (usesMeshCase ? -4 : 0); anchors.horizontalCenter: parent.horizontalCenter
     layer.enabled: root.accessoryPhase !== "idle"; layer.smooth: true; layer.mipmap: true
     opacity: root.accessoryPhase === "receding" ? 1 - root.accessoryProgress : 0.65 + 0.35 * root.promotionProgress
     scale: root.accessoryPhase === "receding" ? 1 - 0.85 * root.accessoryProgress : root.promotionProgress + (1 - root.promotionProgress) * root.promotionSourceSize / width
@@ -164,7 +164,7 @@ Item {
     }
     Component.onCompleted: { present(root.nearbyAccessory, false); initialized = true }
     width: Math.min(96, Math.max(0, buds.x - 24)); height: width
-    x: -width + entrance * ((buds.x - width) / 2 + width); y: root.artworkY + (root.budsSize - height) / 2
+    x: Math.round(-width + entrance * ((buds.x - width) / 2 + width)); y: Math.round(root.artworkY + (root.budsSize - height) / 2)
     opacity: (root.accessoryPhase === "receding" ? displayedAccessory !== null : !!root.nearbyAccessory) ? 0.65 : 0
     visible: displayedAccessory !== null && opacity > 0 && width > 0
     Behavior on opacity { NumberAnimation { duration: Motion.duration(Style, 180); easing.type: Easing.OutCubic } }
