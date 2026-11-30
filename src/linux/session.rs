@@ -541,23 +541,21 @@ struct PendingCall {
 }
 
 fn waking_reports() -> (Sender<Input>, Receiver<Input>, Option<Wake>, Option<JoinHandle<()>>) {
-    let (raw_tx, raw_rx) = mpsc::channel();
-    let Ok((wake, relay_wake)) = Wake::pair() else { return (raw_tx, raw_rx, None, None) };
-    let (tx, rx) = mpsc::channel();
-    match thread::Builder::new().name("fleetpods-reports".into()).spawn(move || {
-        while let Ok(input) = raw_rx.recv() {
-            if tx.send(input).is_err() {
-                break;
+    if let Ok((wake, relay_wake)) = Wake::pair() {
+        let ((raw_tx, raw_rx), (tx, rx)) = (mpsc::channel(), mpsc::channel());
+        if let Ok(t) = thread::Builder::new().name("fleetpods-reports".into()).spawn(move || {
+            while let Ok(input) = raw_rx.recv() {
+                if tx.send(input).is_err() {
+                    break;
+                }
+                relay_wake.poke();
             }
-            relay_wake.poke();
-        }
-    }) {
-        Ok(t) => (raw_tx, rx, Some(wake), Some(t)),
-        Err(_) => {
-            let (raw_tx, raw_rx) = mpsc::channel();
-            (raw_tx, raw_rx, None, None)
+        }) {
+            return (raw_tx, rx, Some(wake), Some(t));
         }
     }
+    let (tx, rx) = mpsc::channel();
+    (tx, rx, None, None)
 }
 
 fn spawn_secrets(reports: Sender<Input>) -> (Option<Sender<SecretJob>>, Option<JoinHandle<()>>) {
@@ -743,6 +741,40 @@ struct Live {
     known_reported: HashMap<Address, (String, bool)>,
 }
 
+impl Live {
+    fn has_call(&self, f: impl Fn(&CallKind) -> bool) -> bool {
+        self.calls.iter().any(|c| f(&c.kind))
+    }
+
+    fn push_call(&mut self, serial: u32, kind: CallKind) {
+        self.calls.push(PendingCall { serial, kind, sent: Instant::now() });
+    }
+
+    fn has_adv_call(&self) -> bool {
+        self.has_call(|k| matches!(k, CallKind::Advertise { .. } | CallKind::Unadvertise { .. }))
+    }
+
+    fn has_scan_call(&self) -> bool {
+        self.has_call(|k| {
+            matches!(
+                k,
+                CallKind::StartDiscovery | CallKind::StopDiscovery | CallKind::ScanFilter { .. }
+            )
+        })
+    }
+
+    fn profile_busy(&self, include_handsfree: bool) -> bool {
+        self.has_call(|k| {
+            matches!(
+                k,
+                CallKind::Profile { .. }
+                    | CallKind::RestartDisconnect { .. }
+                    | CallKind::RestartConnect { .. }
+            ) || (include_handsfree && matches!(k, CallKind::Handsfree { .. }))
+        })
+    }
+}
+
 fn report_profiles(reports: &Sender<Input>, live: &mut Live) {
     let Some(address) = live.accessory else {
         live.reported_profiles = None;
@@ -754,23 +786,12 @@ fn report_profiles(reports: &Sender<Input>, live: &mut Live) {
         connected: live.connected == Some(true) && live.held == Some(address),
         services_resolved: dev.is_some_and(|d| d.connected && d.services_resolved),
         handsfree: dev.is_some_and(|d| d.handsfree),
-        busy: profile_busy(live, true),
+        busy: live.profile_busy(true),
     };
     if live.reported_profiles != Some(profiles) {
         live.reported_profiles = Some(profiles);
         let _ = reports.send(Input::BluetoothProfiles(profiles));
     }
-}
-
-fn profile_busy(live: &Live, include_handsfree: bool) -> bool {
-    live.calls.iter().any(|c| {
-        matches!(
-            c.kind,
-            CallKind::Profile { .. }
-                | CallKind::RestartDisconnect { .. }
-                | CallKind::RestartConnect { .. }
-        ) || (include_handsfree && matches!(c.kind, CallKind::Handsfree { .. }))
-    })
 }
 
 fn connect_profile(
@@ -783,7 +804,7 @@ fn connect_profile(
 ) {
     let failure = if id.generation != live.generation || live.held != Some(address) {
         Some(TransportReply::Failed)
-    } else if profile_busy(live, handsfree) {
+    } else if live.profile_busy(handsfree) {
         Some(TransportReply::Busy)
     } else {
         let (uuid, kind) = if handsfree {
@@ -1010,21 +1031,6 @@ impl Air {
     }
 }
 
-fn has_adv_call(calls: &[PendingCall]) -> bool {
-    calls
-        .iter()
-        .any(|c| matches!(c.kind, CallKind::Advertise { .. } | CallKind::Unadvertise { .. }))
-}
-
-fn has_scan_call(calls: &[PendingCall]) -> bool {
-    calls.iter().any(|c| {
-        matches!(
-            c.kind,
-            CallKind::StartDiscovery | CallKind::StopDiscovery | CallKind::ScanFilter { .. }
-        )
-    })
-}
-
 fn poll_timeout(live: &Live, now: Instant) -> i32 {
     let mut timeout: Option<i32> = None;
     let mut cap = |ms: i32| timeout = Some(timeout.map_or(ms, |cur| cur.min(ms)));
@@ -1038,7 +1044,7 @@ fn poll_timeout(live: &Live, now: Instant) -> i32 {
             1_000
         });
     }
-    if live.adapter_path.is_some() && !has_adv_call(&live.calls) {
+    if live.adapter_path.is_some() && !live.has_adv_call() {
         if let Some(at) = live.air.advertisement_wake(now) {
             cap(at.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32);
         }
@@ -1132,11 +1138,7 @@ fn handle_job(
                 (live.paths.get(&address).cloned(), live.adapter_path.clone())
             {
                 if let Ok(serial) = bus.remove_device(&adapter, &dev) {
-                    live.calls.push(PendingCall {
-                        serial,
-                        kind: CallKind::Remove,
-                        sent: Instant::now(),
-                    });
+                    live.push_call(serial, CallKind::Remove);
                 }
             }
         }
@@ -1185,8 +1187,22 @@ fn begin_open(bus: &Bus, reports: &Sender<Input>, configured: Option<Address>, l
     }
     if live.link.is_open() {
         announce_socket(live, reports);
-    } else if !live.link.connecting() && attach_control(live, device.address, reports).is_err() {
-        let _ = reports.send(Input::LinkFailed { generation: live.generation, busy: false });
+    } else if !live.link.connecting() {
+        if live.held != Some(device.address) {
+            live.link.close();
+            (live.held, live.socket_for) = (None, None);
+        }
+        match live.link.attach(device.address) {
+            Ok(Attach::Up) => {
+                live.held = Some(device.address);
+                announce_socket(live, reports);
+            }
+            Ok(Attach::Connecting) => live.held = Some(device.address),
+            Err(_) => {
+                let _ =
+                    reports.send(Input::LinkFailed { generation: live.generation, busy: false });
+            }
+        }
     }
     if let Ok(up) = bus.connected(&device.path) {
         if let Some(d) = live.devices.iter_mut().find(|d| d.address == device.address) {
@@ -1207,8 +1223,7 @@ fn device_call(
     kind: CallKind,
 ) -> Result<(), String> {
     let path = live.paths.get(&address).cloned().ok_or_else(|| format!("no device {address}"))?;
-    let serial = bus.call(&path, method, arg)?;
-    live.calls.push(PendingCall { serial, kind, sent: Instant::now() });
+    live.push_call(bus.call(&path, method, arg)?, kind);
     Ok(())
 }
 
@@ -1218,8 +1233,7 @@ fn submit_call(
     msg: dbus::Message,
     kind: CallKind,
 ) -> Result<(), String> {
-    let serial = bus.submit(msg)?;
-    live.calls.push(PendingCall { serial, kind, sent: Instant::now() });
+    live.push_call(bus.submit(msg)?, kind);
     Ok(())
 }
 
@@ -1361,23 +1375,12 @@ fn on_notice(
             );
             let Some(dev) = live.devices.iter_mut().find(|d| d.path == patch.path) else { return };
             if let Some(c) = patch.connected {
-                dev.connected = c;
-                if !c {
-                    dev.services_resolved = false;
-                }
+                (dev.connected, dev.services_resolved) = (c, c && dev.services_resolved);
             }
-            if let Some(r) = patch.services_resolved {
-                dev.services_resolved = r;
-            }
-            if let Some(p) = patch.paired {
-                dev.paired = p;
-            }
-            if let Some(b) = patch.bonded {
-                dev.bonded = b;
-            }
-            if let Some(r) = patch.rssi {
-                dev.rssi = Some(r);
-            }
+            dev.services_resolved = patch.services_resolved.unwrap_or(dev.services_resolved);
+            dev.paired = patch.paired.unwrap_or(dev.paired);
+            dev.bonded = patch.bonded.unwrap_or(dev.bonded);
+            dev.rssi = patch.rssi.or(dev.rssi);
             if let Some(n) = patch.name {
                 dev.name = n;
             }
@@ -1413,18 +1416,13 @@ fn on_reply(bus: &Bus, reports: &Sender<Input>, live: &mut Live, serial: u32, re
     let Some(idx) = live.calls.iter().position(|c| c.serial == serial) else { return };
     let call = live.calls.remove(idx);
     let now = Instant::now();
-    let failed = match &result {
-        CallResult::Done => false,
-        CallResult::Failed { name, .. }
-            if name.ends_with("InProgress")
-                || name.ends_with("AlreadyConnected")
-                || (matches!(call.kind, CallKind::Disconnect { .. })
-                    && name.ends_with("NotConnected")) =>
-        {
-            false
-        }
-        CallResult::Failed { .. } => true,
+    let ok_or = |suffix: &str| {
+        matches!(&result, CallResult::Done)
+            || matches!(&result, CallResult::Failed { name, .. } if name.ends_with(suffix))
     };
+    let failed = !(ok_or("InProgress")
+        || ok_or("AlreadyConnected")
+        || (matches!(call.kind, CallKind::Disconnect { .. }) && ok_or("NotConnected")));
     let should_stop_scan = |air: &Air| (!air.want_scan && !air.wanted) || air.pairing_paused(now);
     match call.kind {
         CallKind::ScanFilter { transport } => {
@@ -1434,18 +1432,16 @@ fn on_reply(bus: &Bus, reports: &Sender<Input>, live: &mut Live, serial: u32, re
             }
         }
         CallKind::StartDiscovery => {
-            let accepted = matches!(&result, CallResult::Done)
-                || matches!(&result, CallResult::Failed { name, .. } if name.ends_with("InProgress"));
+            let accepted = ok_or("InProgress");
             live.air.scan_result(accepted, now);
             if accepted && should_stop_scan(&live.air) {
                 stop_discovery(bus, live);
             }
         }
         CallKind::StopDiscovery => {
-            let stopped = matches!(&result, CallResult::Done)
+            let stopped = ok_or("NotReady")
                 || matches!(&result, CallResult::Failed { name, message }
-                    if name.ends_with("NotReady")
-                        || (name.ends_with("Failed") && message == "No discovery started"));
+                    if name.ends_with("Failed") && message == "No discovery started");
             if stopped {
                 live.air.scan_result(false, now);
                 live.air.scan_transport = None;
@@ -1464,22 +1460,20 @@ fn on_reply(bus: &Bus, reports: &Sender<Input>, live: &mut Live, serial: u32, re
             let _ = reports.send(Input::OutputRestarted { id, ok: !failed });
         }
         CallKind::Advertise { id } => {
-            let accepted = matches!(&result, CallResult::Done)
-                || matches!(&result, CallResult::Failed { name, .. } if name.ends_with("AlreadyExists"));
-            live.air.advertisement_reply(id, accepted, now);
+            live.air.advertisement_reply(id, ok_or("AlreadyExists"), now);
             if std::mem::take(&mut live.air.update_after_registration) {
                 update_advertisement(bus, live);
             }
         }
         CallKind::Unadvertise { id } => {
-            let removed = matches!(&result, CallResult::Done)
-                || matches!(&result, CallResult::Failed { name, .. } if name.ends_with("DoesNotExist"));
-            live.air.advertisement_removal_reply(id, removed, now);
+            live.air.advertisement_removal_reply(id, ok_or("DoesNotExist"), now);
         }
         CallKind::Disconnect { address, generation } => {
-            let ok = matches!(&result, CallResult::Done)
-                || matches!(&result, CallResult::Failed { name, .. } if name.ends_with("NotConnected"));
-            let _ = reports.send(Input::LinkReleased { accessory: address, generation, ok });
+            let _ = reports.send(Input::LinkReleased {
+                accessory: address,
+                generation,
+                ok: ok_or("NotConnected"),
+            });
         }
         CallKind::Profile { id } => {
             let reply = match &result {
@@ -1706,8 +1700,7 @@ fn service_advertisement(bus: &Bus, live: &mut Live) {
     if live.adapter_path.is_none() {
         return;
     }
-    let Some(action) = live.air.advance_advertisement(Instant::now(), has_adv_call(&live.calls))
-    else {
+    let Some(action) = live.air.advance_advertisement(Instant::now(), live.has_adv_call()) else {
         return;
     };
     let Ok(obj) = dbus::Path::new(ADVERTISEMENT) else { return };
@@ -1725,7 +1718,7 @@ fn service_advertisement(bus: &Bus, live: &mut Live) {
             }
         }
         AdvertisementAction::Unregister(id)
-            if !live.calls.iter().any(|c| matches!(c.kind, CallKind::Unadvertise { .. })) =>
+            if !live.has_call(|k| matches!(k, CallKind::Unadvertise { .. })) =>
         {
             if let Some(msg) =
                 adapter_msg(live, "org.bluez.LEAdvertisingManager1", "UnregisterAdvertisement")
@@ -1766,29 +1759,6 @@ fn note_connected(live: &mut Live, reports: &Sender<Input>, up: bool) {
     }
 }
 
-fn attach_control(
-    live: &mut Live,
-    address: Address,
-    reports: &Sender<Input>,
-) -> Result<(), String> {
-    if !(live.held == Some(address) && (live.link.is_open() || live.link.connecting())) {
-        live.link.close();
-        (live.held, live.socket_for) = (None, None);
-    }
-    match live.link.attach(address) {
-        Ok(Attach::Up) => {
-            live.held = Some(address);
-            announce_socket(live, reports);
-            Ok(())
-        }
-        Ok(Attach::Connecting) => {
-            live.held = Some(address);
-            Ok(())
-        }
-        Err(err) => Err(err.to_string()),
-    }
-}
-
 fn announce_socket(live: &mut Live, reports: &Sender<Input>) {
     if live.socket_for != Some(live.generation) {
         let _ = reports.send(Input::ControlSocket { up: true, generation: live.generation });
@@ -1822,11 +1792,7 @@ fn adapter_msg(live: &Live, iface: &str, method: &str) -> Option<dbus::Message> 
 }
 
 fn stop_discovery(bus: &Bus, live: &mut Live) {
-    if !live
-        .calls
-        .iter()
-        .any(|c| matches!(c.kind, CallKind::StopDiscovery | CallKind::ScanFilter { .. }))
-    {
+    if !live.has_call(|k| matches!(k, CallKind::StopDiscovery | CallKind::ScanFilter { .. })) {
         if let Some(msg) = adapter_msg(live, "org.bluez.Adapter1", "StopDiscovery") {
             let _ = submit_call(bus, live, msg, CallKind::StopDiscovery);
         }
@@ -1850,7 +1816,7 @@ fn verify_scan(bus: &Bus, live: &mut Live) {
     let due = live.air.want_scan
         && live.air.scanned
         && live.air.scan_checked_at.is_none_or(|at| now.duration_since(at) >= SCAN_CHECK);
-    if !due || live.air.pairing_paused(now) || has_scan_call(&live.calls) {
+    if !due || live.air.pairing_paused(now) || live.has_scan_call() {
         return;
     }
     let Some(path) = live.adapter_path.as_deref() else { return };
@@ -1868,7 +1834,7 @@ fn ensure_scan(bus: &Bus, live: &mut Live) {
         }
         return;
     }
-    if has_scan_call(&live.calls) || live.adapter_path.is_none() {
+    if live.has_scan_call() || live.adapter_path.is_none() {
         return;
     }
     let transport = if live.accessory.is_some() { "le" } else { "auto" };
@@ -1887,7 +1853,7 @@ fn ensure_scan(bus: &Bus, live: &mut Live) {
 }
 
 fn update_advertisement(bus: &Bus, live: &mut Live) -> bool {
-    if !live.air.registered || has_adv_call(&live.calls) {
+    if !live.air.registered || live.has_adv_call() {
         return false;
     }
     let services = HashMap::from([(
@@ -1919,9 +1885,9 @@ fn serve_advertisement(bus: &Bus, live: &mut Live, msg: &dbus::Message) -> bool 
     if member == "Release" {
         live.air.advertisement_removed();
     }
-    let err = |name: &str, text: &str| {
+    let err = |code: &str, text: &str| {
         msg.error(
-            &dbus::strings::ErrorName::new(name).unwrap(),
+            &dbus::strings::ErrorName::new(format!("org.freedesktop.DBus.Error.{code}")).unwrap(),
             &std::ffi::CString::new(text).unwrap(),
         )
     };
@@ -1934,31 +1900,31 @@ fn serve_advertisement(bus: &Bus, live: &mut Live, msg: &dbus::Message) -> bool 
     };
     let reply = match (iface.as_str(), member.as_str()) {
         ("org.freedesktop.DBus.ObjectManager", "GetManagedObjects") => {
-            let ifaces = HashMap::from([(adv_iface.to_string(), props())]);
-            let objs = HashMap::from([(dbus::Path::new(ADVERTISEMENT).unwrap(), ifaces)]);
+            let objs = HashMap::from([(
+                dbus::Path::new(ADVERTISEMENT).unwrap(),
+                HashMap::from([(adv_iface.to_string(), props())]),
+            )]);
             msg.method_return().append1(objs)
         }
         ("org.freedesktop.DBus.Properties", "GetAll") => match msg.read1::<String>() {
-            Ok(name) => msg.method_return().append1(if name == adv_iface {
-                props()
-            } else {
-                HashMap::new()
-            }),
-            Err(_) => err("org.freedesktop.DBus.Error.InvalidArgs", "Expected interface name"),
+            Ok(n) => {
+                msg.method_return().append1(if n == adv_iface { props() } else { HashMap::new() })
+            }
+            Err(_) => err("InvalidArgs", "Expected interface name"),
         },
         ("org.freedesktop.DBus.Properties", "Get") => match msg.read2::<String, String>() {
-            Ok((name, prop)) if name == adv_iface => match adv_prop(&prop, &live.air.current) {
-                Some(v) => msg.method_return().append1(v),
-                None => err("org.freedesktop.DBus.Error.UnknownProperty", "Unknown property"),
-            },
-            Ok(_) => err("org.freedesktop.DBus.Error.UnknownProperty", "Unknown property"),
-            Err(_) => err("org.freedesktop.DBus.Error.InvalidArgs", "Expected interface/property"),
+            Ok((n, p)) if n == adv_iface => adv_prop(&p, &live.air.current).map_or_else(
+                || err("UnknownProperty", "Unknown property"),
+                |v| msg.method_return().append1(v),
+            ),
+            Ok(_) => err("UnknownProperty", "Unknown property"),
+            Err(_) => err("InvalidArgs", "Expected interface/property"),
         },
         ("org.freedesktop.DBus.Introspectable", "Introspect") => {
             msg.method_return().append1(ADVERTISEMENT_XML)
         }
         ("org.bluez.LEAdvertisement1", "Release") => msg.method_return(),
-        _ => err("org.freedesktop.DBus.Error.UnknownMethod", "Unknown method"),
+        _ => err("UnknownMethod", "Unknown method"),
     };
     let _ = bus.submit(reply);
     true

@@ -105,11 +105,8 @@ impl ReopenHold {
         self.owner = OwnerHold::Idle;
     }
     pub fn slot_held(&mut self, now: MonoMs) -> bool {
-        if self.slot_until.is_some_and(|u| now.0 < u.0) {
-            return true;
-        }
-        self.slot_until = None;
-        false
+        self.slot_until.take_if(|u| now.0 >= u.0);
+        self.slot_until.is_some()
     }
     pub fn owner_blocked(&mut self, now: MonoMs) -> bool {
         let until = match self.owner {
@@ -282,7 +279,7 @@ pub struct Daemon {
     pub(crate) pod_peers: Vec<Address>,
     pub(crate) pod_peers_known: bool,
     pub(crate) pod_peers_at: Option<UnixMs>,
-    roster_probe: Option<(Generation, MonoMs)>,
+    pub(crate) roster_probe: Option<(Generation, MonoMs)>,
     roster_probe_after: Option<MonoMs>,
     pub(crate) apple_labels: HashMap<Address, String>,
     pub(crate) apple_labels_dirty: bool,
@@ -333,7 +330,7 @@ impl Daemon {
             self.bluetooth_bonded = None;
             self.activity_preference.select_accessory(address);
             self.pod_state.scope(None);
-            self.outbound.offer_pod_state(None);
+            self.outbound.pod_state = None;
             self.effects.select_accessory = Some(address);
         }
         self.config.accessory = address;
@@ -564,7 +561,7 @@ impl Daemon {
 
     pub(crate) fn offer_presence(&mut self, now: Clock) {
         let Some(address) = self.local_address else {
-            self.outbound.clear_presence();
+            self.outbound.presence = None;
             return;
         };
         let mark = self.presence_plan(address, now.mono);
@@ -582,10 +579,7 @@ impl Daemon {
                 (!self.keyring_locked).then_some(self.membership.fleet().is_some()),
             ),
         };
-        match frame {
-            Some(frame) => self.outbound.offer(frame, mark.handoff),
-            None => self.outbound.clear_presence(),
-        }
+        self.outbound.presence = frame.map(|f| (f, mark.handoff));
     }
 
     pub(crate) fn presence_plan(&mut self, address: Address, now: MonoMs) -> PresenceMark {
@@ -735,12 +729,6 @@ impl Daemon {
             }
         }
         self.roster_dirty |= outcome != Ingest::Replay;
-    }
-
-    pub(crate) fn note_control_response(&mut self, generation: Generation) {
-        if self.roster_probe.is_some_and(|(expected, _)| generation == expected) {
-            self.roster_probe = None;
-        }
     }
 
     pub fn import_roster_watermark(&mut self, bytes: &[u8]) {
@@ -1654,7 +1642,7 @@ impl Daemon {
         let (Some(record), Some(local), Some(keys)) =
             (self.preferred_connector(), self.local_address, self.fleet_keys())
         else {
-            self.outbound.clear_activity();
+            self.outbound.activity = None;
             return;
         };
         if let Some(offer) = self.activity_preference.offer(record, local, now, &keys) {
@@ -1674,14 +1662,14 @@ impl Daemon {
             (eligible, scope, self.local_address, self.fleet_keys())
         else {
             self.pod_state.stop_publishing();
-            self.outbound.offer_pod_state(None);
+            self.outbound.pod_state = None;
             return;
         };
         let session = self.routing_session(self.membership.fleet().map(|f| f.id));
         if session != [0; 16] {
             let id = PodStateId { reporter: local, accessory, session };
             if let Some(frame) = self.pod_state.offer(id, &self.accessory, now, &keys) {
-                self.outbound.offer_pod_state(Some(frame));
+                self.outbound.pod_state = Some(frame);
             }
         }
     }
@@ -2189,17 +2177,24 @@ mod tests {
             .expect("an advertisement")
     }
 
+    fn make_daemon(name: &str, address: u8, f: Option<(u8, u8)>, pods: Option<Address>) -> Daemon {
+        let mut d = Daemon::new(name);
+        d.set_local_address(Some(addr(address)));
+        if let Some(p) = pods {
+            d.select_accessory(Some(p));
+        }
+        if let Some((id, key)) = f {
+            d.restore_fleet(fleet(id, key));
+        }
+        d
+    }
+
     #[test]
     fn enrolled_presence_is_sealed_only_and_reseals_on_new_fleet() {
         let now = clock();
-        let mut sender = Daemon::new("xps");
-        sender.set_local_address(Some(addr(1)));
-        sender.restore_fleet(fleet(3, 0x11));
-        let mut unenrolled = Daemon::new("gram");
-        unenrolled.set_local_address(Some(addr(2)));
-        let mut member = Daemon::new("gram");
-        member.set_local_address(Some(addr(2)));
-        member.restore_fleet(fleet(3, 0x11));
+        let mut sender = make_daemon("xps", 1, Some((3, 0x11)), None);
+        let mut unenrolled = make_daemon("gram", 2, None, None);
+        let mut member = make_daemon("gram", 2, Some((3, 0x11)), None);
 
         let out = sender.step(Input::Tick, now);
         let frame = advertised(&out.effects);
@@ -2225,10 +2220,7 @@ mod tests {
         let pods = Address::parse("A0:00:00:00:00:03").unwrap();
         let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
         let session = [9u8; 16];
-        let mut daemon = Daemon::new("gram");
-        daemon.set_local_address(Some(addr(1)));
-        daemon.select_accessory(Some(pods));
-        daemon.restore_fleet(fleet(3, 0x11));
+        let mut daemon = make_daemon("gram", 1, Some((3, 0x11)), Some(pods));
         let seen =
             presence::advertise_sealed(addr(2), "xps", now.unix, &keys, Some(session)).unwrap();
         daemon.step(Input::Advertisement(seen.clone()), now);
@@ -2259,11 +2251,8 @@ mod tests {
             .iter()
             .all(|e| !matches!(e, Effect::StoreWatermark(_))));
 
-        let mut restarted = Daemon::new("other");
+        let mut restarted = make_daemon("other", 1, Some((3, 0x11)), Some(pods));
         restarted.import_roster_watermark(&saved);
-        restarted.set_local_address(Some(addr(1)));
-        restarted.select_accessory(Some(pods));
-        restarted.restore_fleet(fleet(3, 0x11));
         restarted.step(Input::Advertisement(seen), now);
         let rejected = restarted.step(Input::Advertisement(packet), now);
         assert!(rejected.effects.iter().all(|e| !matches!(e, Effect::StoreWatermark(_))));

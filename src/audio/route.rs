@@ -526,11 +526,13 @@ impl Router {
         self.state.quieted.clear();
         self.state.restore_sent.clear();
         if let (Some(accessory), Some(graph)) = (accessory, graph) {
-            for saved in audible_on_accessory(graph, accessory) {
-                let target = StreamTarget { id: saved.id, generation: saved.generation };
-                self.push_handoff(saved, now);
-                if !self.handoff_quiet.contains(&target) {
-                    self.handoff_quiet.push(target);
+            if let Some(sink) = sink_for(graph, accessory) {
+                for s in graph.streams.iter().filter(|s| s.sink == sink.name && managed(s)) {
+                    self.push_handoff(snap(s), now);
+                    let t = target(s);
+                    if !self.handoff_quiet.contains(&t) {
+                        self.handoff_quiet.push(t);
+                    }
                 }
             }
         }
@@ -815,18 +817,25 @@ impl Router {
                 .sinks
                 .iter()
                 .find(|s| !on_accessory && s.name == graph.default_sink)
-                .map(|s| s.name.clone())
                 .or_else(|| {
-                    self.state
-                        .from
-                        .as_ref()
-                        .filter(|n| {
-                            graph.sinks.iter().any(|s| &s.name == *n)
-                                && !accessory_sink.is_some_and(|s| &s.name == *n)
-                        })
-                        .cloned()
+                    self.state.from.as_ref().and_then(|n| {
+                        graph
+                            .sinks
+                            .iter()
+                            .find(|s| &s.name == n && !accessory_sink.is_some_and(|p| &p.name == n))
+                    })
                 })
-                .or_else(|| speaker_sink(graph, accessory_sink))
+                .or_else(|| {
+                    graph
+                        .sinks
+                        .iter()
+                        .filter(|s| {
+                            !accessory_sink.is_some_and(|p| p.name == s.name)
+                                && follows_seat(&s.name, None)
+                        })
+                        .min_by_key(|s| s.name.starts_with("alsa_output"))
+                })
+                .map(|s| s.name.clone())
         } else {
             self.state.from.clone()
         };
@@ -939,15 +948,6 @@ pub fn playing_on_speakers(graph: &Graph, from: Option<&str>) -> bool {
     graph.streams.iter().any(|s| managed(s) && !fixed(s) && follows_seat(&s.sink, from))
 }
 
-fn speaker_sink(graph: &Graph, accessory: Option<&Sink>) -> Option<String> {
-    graph
-        .sinks
-        .iter()
-        .filter(|s| !accessory.is_some_and(|p| p.name == s.name) && follows_seat(&s.name, None))
-        .min_by_key(|s| s.name.starts_with("alsa_output"))
-        .map(|s| s.name.clone())
-}
-
 fn fixed(s: &LiveStream) -> bool {
     s.pinned || s.node.contains("omarchy_speaker_tuning")
 }
@@ -970,11 +970,6 @@ fn managed_ignoring_soft_mute(s: &LiveStream) -> bool {
 
 pub fn managed(s: &LiveStream) -> bool {
     !s.temporarily_muted && managed_ignoring_soft_mute(s)
-}
-
-pub fn audible_on_accessory(graph: &Graph, accessory: Address) -> Vec<StreamSnap> {
-    let Some(sink) = sink_for(graph, accessory) else { return Vec::new() };
-    graph.streams.iter().filter(|s| s.sink == sink.name && managed(s)).map(snap).collect()
 }
 
 fn snap(s: &LiveStream) -> StreamSnap {

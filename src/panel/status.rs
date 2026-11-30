@@ -5,8 +5,8 @@ use crate::audio::seat::Holder;
 use crate::daemon::Daemon;
 use crate::fleet::members::Store;
 use crate::pods::link::Stage;
-use crate::pods::reports::{Accessory, Placement, Pod};
-use crate::types::{Address, Battery, Clock, Evidence, LidState, MonoMs};
+use crate::pods::reports::{Accessory, Placement};
+use crate::types::{Address, Battery, Clock, LidState, MonoMs};
 
 pub fn project(d: &Daemon, now: Clock) -> Value {
     let resolved = d.resolved(now);
@@ -219,11 +219,10 @@ fn connected_peers(
     roster: Option<&crate::fleet::roster::RosterReport>,
 ) -> Vec<Value> {
     let direct = pod_list.is_some();
-    let fresh = connected.then(|| roster.map(|r| r.peers.as_slice())).flatten().unwrap_or(&[]);
     let source: &[Address] = if let Some(ref listed) = pod_list {
         listed
-    } else if !fresh.is_empty() {
-        fresh
+    } else if let Some(r) = roster.filter(|r| connected && !r.peers.is_empty()) {
+        &r.peers
     } else if connected
         && d.selected
             .held_reporter
@@ -233,15 +232,11 @@ fn connected_peers(
     } else {
         &[]
     };
-    let mut peers: Vec<String> = source.iter().copied().map(Address::display).collect();
+    let mut peers: Vec<Address> = source.to_vec();
     if connected && !d.pod_peers_known {
-        for &address in &d.selected.peers_seated {
-            if peers.len() >= 2 {
-                break;
-            }
-            let text = address.display();
-            if d.membership.contains(address) && !peers.contains(&text) {
-                peers.push(text);
+        for &a in &d.selected.peers_seated {
+            if peers.len() < 2 && d.membership.contains(a) && !peers.contains(&a) {
+                peers.push(a);
             }
         }
     }
@@ -253,12 +248,11 @@ fn connected_peers(
     {
         if let (Some(helper), Some(retained)) = (d.routing.peer, d.routing.retain) {
             if helper != retained {
-                let helper = helper.display();
-                peers.retain(|p| p != &helper);
+                peers.retain(|p| *p != helper);
             }
         }
     }
-    peers.into_iter().map(Value::String).collect()
+    peers.into_iter().map(|a| Value::String(a.display())).collect()
 }
 
 fn insert_batteries(status: &mut Map<String, Value>, accessory: &Accessory) {
@@ -266,9 +260,24 @@ fn insert_batteries(status: &mut Map<String, Value>, accessory: &Accessory) {
         ("left", &accessory.left, &accessory.left_placement),
         ("right", &accessory.right, &accessory.right_placement),
     ] {
-        if let Some(v) = pod_value(pod, place) {
-            status.insert(k.into(), v);
+        let battery = pod.known();
+        let p = place
+            .as_fresh()
+            .copied()
+            .or_else(|| pod.as_fresh().map(|p| Placement { in_ear: p.in_ear, in_case: p.in_case }));
+        if battery.is_none() && p.is_none() {
+            continue;
         }
+        let mut obj = battery
+            .map(|p| battery_map(&p.battery))
+            .unwrap_or_else(|| Map::from_iter([("available".into(), json!(true))]));
+        if let Some(v) = p.and_then(|p| p.in_ear) {
+            obj.insert("in_ear".into(), json!(v));
+        }
+        if let Some(v) = p.and_then(|p| p.in_case) {
+            obj.insert("in_case".into(), json!(v));
+        }
+        status.insert(k.into(), Value::Object(obj));
     }
     if let Some(b) = accessory.case_battery.known() {
         status.insert("case".into(), Value::Object(battery_map(b)));
@@ -280,27 +289,6 @@ fn insert_batteries(status: &mut Map<String, Value>, accessory: &Accessory) {
     if let Some(headset) = headset {
         status.insert("headset".into(), headset);
     }
-}
-
-fn pod_value(pod: &Evidence<Pod>, placement: &Evidence<Placement>) -> Option<Value> {
-    let battery = pod.known();
-    let placement = placement
-        .as_fresh()
-        .copied()
-        .or_else(|| pod.as_fresh().map(|p| Placement { in_ear: p.in_ear, in_case: p.in_case }));
-    if battery.is_none() && placement.is_none() {
-        return None;
-    }
-    let mut obj = battery
-        .map(|p| battery_map(&p.battery))
-        .unwrap_or_else(|| Map::from_iter([("available".into(), json!(true))]));
-    if let Some(v) = placement.and_then(|p| p.in_ear) {
-        obj.insert("in_ear".into(), json!(v));
-    }
-    if let Some(v) = placement.and_then(|p| p.in_case) {
-        obj.insert("in_case".into(), json!(v));
-    }
-    Some(Value::Object(obj))
 }
 
 fn battery_map(b: &Battery) -> Map<String, Value> {
@@ -358,10 +346,8 @@ fn fleet_value(
 }
 
 fn devices(d: &Daemon) -> Vec<Value> {
-    let mut rows: Vec<Value> = Vec::new();
-    let seen = |rows: &[Value], text: &str| {
-        rows.iter().any(|r| r.get("address").and_then(Value::as_str) == Some(text))
-    };
+    let mut rows: Vec<(Address, Value)> = Vec::new();
+    let seen = |rows: &[(Address, Value)], a: Address| rows.iter().any(|(x, _)| *x == a);
     if let Store::Open(fleet) = &d.membership.store {
         for member in &fleet.members {
             let presence = d.discovery.hosts().iter().find(|h| h.address == member.address);
@@ -374,34 +360,36 @@ fn devices(d: &Daemon) -> Vec<Value> {
             if unjoined {
                 row["fleet_enrolled"] = json!(false);
             }
-            rows.push(row);
+            rows.push((member.address, row));
         }
     }
     for nearby in d.discovery.hosts() {
-        let address = nearby.address.display();
-        if !seen(&rows, &address) {
-            rows.push(json!({
-                "address": address, "label": nearby.name, "fleet_enrolled": nearby.enrolled,
-                "kind": "omarchy", "discovered": true,
-            }));
+        if !seen(&rows, nearby.address) {
+            rows.push((
+                nearby.address,
+                json!({
+                    "address": nearby.address.display(), "label": nearby.name,
+                    "fleet_enrolled": nearby.enrolled, "kind": "omarchy", "discovered": true,
+                }),
+            ));
         }
     }
-    for (address, label) in &d.apple_labels {
-        let text = address.display();
-        if Some(*address) != d.local_address
-            && Some(*address) != d.config.accessory
-            && !seen(&rows, &text)
+    for (&address, label) in &d.apple_labels {
+        if Some(address) != d.local_address
+            && Some(address) != d.config.accessory
+            && !seen(&rows, address)
         {
-            rows.push(json!({
-                "address": text, "label": label, "kind": "apple",
-                "discovered": false, "nearby": false,
-            }));
+            rows.push((
+                address,
+                json!({
+                    "address": address.display(), "label": label, "kind": "apple",
+                    "discovered": false, "nearby": false,
+                }),
+            ));
         }
     }
-    rows.sort_by(|l, r| {
-        l["address"].as_str().unwrap_or("").cmp(r["address"].as_str().unwrap_or(""))
-    });
-    rows
+    rows.sort_by_key(|(a, _)| *a);
+    rows.into_iter().map(|(_, v)| v).collect()
 }
 
 fn unix_at(clock: Clock, at: Option<MonoMs>) -> u64 {

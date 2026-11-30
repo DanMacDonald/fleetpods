@@ -228,10 +228,40 @@ impl Daemon {
                 self.control_socket_changed(up, generation, now)
             }
             Input::Accessory { generation, packet } if generation == self.connection.generation => {
-                self.feed_accessory(&packet, generation, now);
+                if self.hear_microphone(&packet, now.mono) {
+                    self.roster_probe.take_if(|(g, _)| *g == generation);
+                    return;
+                }
+                let (follow, observations) =
+                    self.connection.observe(&packet, generation, self.local_address, now.mono);
+                if let Some(follow) = follow {
+                    self.effects.control_out.push((generation, follow.bytes().to_vec()));
+                    if follow == setup::FollowUp::Notifications {
+                        self.effects.control_out.push((generation, setup::request_keys().to_vec()));
+                    }
+                }
+                for obs in observations {
+                    self.apply_observation(obs, generation, now);
+                }
             }
             Input::Accessory { .. } => {}
-            Input::KeyringStored => self.commit_keyring(),
+            Input::KeyringStored => {
+                let Some(pending) = self.commit.take() else { return };
+                let id = pending.id();
+                if let Err(reject) = self.persist_enrollment(id) {
+                    self.reject_enrollment(id, reject);
+                    return;
+                }
+                use crate::fleet::{cppmsg::Letter, enroll::Pending};
+                match pending {
+                    Pending::Grant { to, id, confirm, proposal } => {
+                        self.send(to, Letter::Grant { id, confirm, proposal });
+                    }
+                    Pending::Saved { to, id, proposal } => {
+                        self.send(to, Letter::Saved { id, members: proposal.members });
+                    }
+                }
+            }
             Input::KeyringUnlocked { fleet, keys } => self.keyring_unlocked(fleet, keys),
             Input::KeyringFailed => {
                 if let Some(p) = self.commit.take() {
@@ -288,7 +318,16 @@ impl Daemon {
                     self.interrupt(InterruptReason::Adapter, now);
                 }
             }
-            Input::AudioLost => self.audio_server_lost(),
+            Input::AudioLost => {
+                self.lifecycle.audio_lost();
+                self.last_graph = None;
+                self.output.forget_server();
+                self.session.retire_player_work();
+                self.session.resumed_players.clear();
+                self.output_health.forget_server();
+                self.audio.routed = false;
+                self.audio.clear_audible_streams(true);
+            }
             Input::ProfileResult { id, ok } => {
                 if self.lifecycle.note_codec(id, ok, now.mono)
                     && !ok
@@ -375,26 +414,8 @@ impl Daemon {
         }
     }
 
-    fn feed_accessory(&mut self, packet: &[u8], generation: Generation, now: Clock) {
-        if self.hear_microphone(packet, now.mono) {
-            self.note_control_response(generation);
-            return;
-        }
-        let (follow, observations) =
-            self.connection.observe(packet, generation, self.local_address, now.mono);
-        if let Some(follow) = follow {
-            self.effects.control_out.push((generation, follow.bytes().to_vec()));
-            if follow == setup::FollowUp::Notifications {
-                self.effects.control_out.push((generation, setup::request_keys().to_vec()));
-            }
-        }
-        for obs in observations {
-            self.apply_observation(obs, generation, now);
-        }
-    }
-
     fn apply_observation(&mut self, obs: Observation, generation: Generation, now: Clock) {
-        self.note_control_response(generation);
+        self.roster_probe.take_if(|(g, _)| *g == generation);
         match obs {
             Observation::Bud { bud, level, charging, place } => {
                 let Some(battery) = Battery::new(level, charging) else { return };
@@ -519,7 +540,7 @@ impl Daemon {
                 && self.connection.may_open(now.mono)
                 && self.connection.bluez != Some(true)
                 && self.connection.socket != Some(true);
-            self.outbound.defer_routine(connecting);
+            self.outbound.defer_routine = connecting;
             self.offer_presence(now);
             self.offer_roster(now);
             self.offer_activity(now);
@@ -578,23 +599,5 @@ impl Daemon {
                 .map(|(name, bytes)| Effect::WriteSecret { name, bytes }),
         );
         effects
-    }
-
-    fn commit_keyring(&mut self) {
-        let Some(pending) = self.commit.take() else { return };
-        let id = pending.id();
-        if let Err(reject) = self.persist_enrollment(id) {
-            self.reject_enrollment(id, reject);
-            return;
-        }
-        use crate::fleet::{cppmsg::Letter, enroll::Pending};
-        match pending {
-            Pending::Grant { to, id, confirm, proposal } => {
-                self.send(to, Letter::Grant { id, confirm, proposal });
-            }
-            Pending::Saved { to, id, proposal } => {
-                self.send(to, Letter::Saved { id, members: proposal.members });
-            }
-        }
     }
 }

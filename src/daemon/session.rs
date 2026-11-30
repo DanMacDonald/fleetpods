@@ -156,7 +156,7 @@ pub(crate) struct Session {
     pub(crate) output_recovery: OutputRecovery,
     pub(crate) rebuild_pause_until: Option<MonoMs>,
     resume_players: Vec<String>,
-    resumed_players: Vec<(String, MonoMs)>,
+    pub(crate) resumed_players: Vec<(String, MonoMs)>,
     release_output_until: Option<MonoMs>,
     ownership_loss_at: Option<MonoMs>,
     pub(super) stem_contest: Option<(Address, MonoMs, u8)>,
@@ -167,7 +167,7 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    fn retire_player_work(&mut self) {
+    pub(crate) fn retire_player_work(&mut self) {
         self.resume_players.clear();
         self.rebuild_pause_until = None;
         self.output_recovery.cancel();
@@ -1298,17 +1298,6 @@ impl Daemon {
         } else {
             self.session.claim = PlaybackClaim::Idle;
         }
-    }
-
-    pub(crate) fn audio_server_lost(&mut self) {
-        self.lifecycle.audio_lost();
-        self.last_graph = None;
-        self.output.forget_server();
-        self.session.retire_player_work();
-        self.session.resumed_players.clear();
-        self.output_health.forget_server();
-        self.audio.routed = false;
-        self.audio.clear_audible_streams(true);
     }
 
     pub(crate) fn player_changed(&mut self, service: String, playing: Option<bool>, now: Clock) {

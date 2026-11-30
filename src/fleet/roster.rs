@@ -15,12 +15,13 @@ const WITH_FLAG: usize = 101;
 const LEGACY_LEN: usize = 92;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum RosterFlag {
     #[default]
-    Plain,
-    Pending,
-    AudioIdle,
-    Intent,
+    Plain = 0,
+    Pending = 1,
+    AudioIdle = 2,
+    Intent = 3,
 }
 
 impl RosterFlag {
@@ -63,20 +64,11 @@ pub fn advertise(s: &Snapshot, keys: &FleetKeys) -> Option<Vec<u8>> {
     }
     body.extend(s.audio_source.map_or([0; 6], |a| a.bytes()));
     body.extend(s.last_use.0.to_be_bytes());
-    let version = match s.flag {
-        RosterFlag::Plain => VERSION,
-        RosterFlag::Pending => {
-            body.push(1);
-            FLAGGED
-        }
-        RosterFlag::AudioIdle => {
-            body.push(2);
-            FLAGGED
-        }
-        RosterFlag::Intent => {
-            body.push(3);
-            FLAGGED
-        }
+    let version = if s.flag == RosterFlag::Plain {
+        VERSION
+    } else {
+        body.push(s.flag as u8);
+        FLAGGED
     };
     seal_frame(version, ROSTER_DOMAIN, &keys.id, &keys.key, &body)
 }
@@ -243,37 +235,26 @@ impl Peers {
         }
         let reporter = report.reporter_address;
         self.reports.push(report);
-        let mut drop = self
-            .reports
-            .iter()
-            .filter(|r| r.reporter_address == reporter)
-            .count()
-            .saturating_sub(4);
-        if drop > 0 {
-            self.reports.retain(|r| {
-                if drop > 0 && r.reporter_address == reporter {
-                    drop -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
+        while self.reports.iter().filter(|r| r.reporter_address == reporter).count() > 4 {
+            if let Some(i) = self.reports.iter().position(|r| r.reporter_address == reporter) {
+                self.reports.remove(i);
+            }
         }
         Ingest::Stored
     }
 
     pub fn export_air(&self) -> Vec<u8> {
-        let mut lines = vec!["v1".to_string()];
+        let mut out = String::from("v1\n");
         for (a, m) in &self.air_seen {
-            lines.push(format!(
-                "{} {} {} {}",
+            out.push_str(&format!(
+                "{} {} {} {}\n",
                 a.display(),
                 crate::types::hex16(&m.session),
                 m.seq,
                 m.sent.0
             ));
         }
-        format!("{}\n", lines.join("\n")).into_bytes()
+        out.into_bytes()
     }
 
     pub fn import_air(&mut self, bytes: &[u8]) {

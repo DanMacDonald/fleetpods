@@ -164,10 +164,9 @@ impl Discovery {
         session: Option<[u8; 16]>,
     ) -> bool {
         let name = name.into();
+        let beats = |old: &Nearby| (authenticated, sent) > (old.authenticated, old.sent);
         if let Some(e) = self.hosts.iter_mut().find(|item| item.address == address) {
-            if (e.authenticated && !authenticated)
-                || (e.authenticated == authenticated && sent <= e.sent)
-            {
+            if !beats(e) {
                 return false;
             }
             (e.name, e.fresh, e.sent, e.authenticated, e.session) =
@@ -180,9 +179,7 @@ impl Discovery {
             else {
                 return false;
             };
-            if (v.authenticated && !authenticated)
-                || (v.authenticated == authenticated && sent <= v.sent)
-            {
+            if !beats(v) {
                 return false;
             }
             self.hosts.remove(i);

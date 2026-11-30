@@ -13,20 +13,11 @@ impl Address {
         self.0
     }
     pub fn parse(text: &str) -> Option<Self> {
-        let sep = if text.contains(':') {
-            ':'
-        } else if text.contains('-') {
-            '-'
-        } else {
-            return None;
-        };
+        let sep = [':', '-'].into_iter().find(|&c| text.contains(c))?;
         let mut bytes = [0u8; 6];
         let mut parts = text.split(sep);
         for slot in &mut bytes {
-            let part = parts.next()?;
-            if part.len() != 2 {
-                return None;
-            }
+            let part = parts.next().filter(|p| p.len() == 2)?;
             *slot = u8::from_str_radix(part, 16).ok()?;
         }
         parts.next().is_none().then(|| Self::new(bytes)).flatten()
@@ -214,30 +205,18 @@ id16!(FleetId);
 id16!(InvitationId);
 
 pub fn parse_hex16(text: &str) -> Option<[u8; 16]> {
-    if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if text.len() != 32 || !text.is_ascii() {
         return None;
     }
     let mut out = [0u8; 16];
     for (slot, pair) in out.iter_mut().zip(text.as_bytes().chunks(2)) {
-        let d = |b| match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        };
-        *slot = (d(pair[0])? << 4) | d(pair[1])?;
+        *slot = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
     Some(out)
 }
 
 pub fn hex16(bytes: &[u8; 16]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(32);
-    for b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,7 +387,7 @@ impl Model {
     pub fn supports_noise_control(self) -> bool {
         !matches!(self, Self::AirPods1 | Self::AirPods2 | Self::AirPods3 | Self::AirPods4)
     }
-    fn h2_listening(self) -> bool {
+    pub fn supports_adaptive(self) -> bool {
         matches!(
             self,
             Self::AirPods4Anc
@@ -418,21 +397,11 @@ impl Model {
                 | Self::AirPodsMax2
         )
     }
-    pub fn supports_adaptive(self) -> bool {
-        self.h2_listening()
-    }
     pub fn supports_conversation_awareness(self) -> bool {
-        self.h2_listening()
+        self.supports_adaptive()
     }
     pub fn supports_one_bud_anc(self) -> bool {
-        matches!(
-            self,
-            Self::AirPods4Anc
-                | Self::AirPodsPro
-                | Self::AirPodsPro2Lightning
-                | Self::AirPodsPro2Usbc
-                | Self::AirPodsPro3
-        )
+        self.is_pro_series() || self == Self::AirPods4Anc
     }
     pub fn allows(self, mode: NoiseMode) -> bool {
         self.supports_noise_control()

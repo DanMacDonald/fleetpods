@@ -202,31 +202,19 @@ pub struct Schedule {
     repeat: Option<RepeatSlot>,
     letter_slot: u8,
     on_air: Option<MonoMs>,
-    presence: Option<(Vec<u8>, bool)>,
-    activity: Option<super::activity::Offer>,
-    pod_state: Option<Vec<u8>>,
+    pub(crate) presence: Option<(Vec<u8>, bool)>,
+    pub(crate) activity: Option<super::activity::Offer>,
+    pub(crate) pod_state: Option<Vec<u8>>,
     roster: Option<RosterSlot>,
-    defer_routine: bool,
+    pub(crate) defer_routine: bool,
     roster_next: bool,
     route: Option<RouteSlot>,
 }
 
 impl Schedule {
-    pub fn offer(&mut self, frame: Vec<u8>, urgent: bool) {
-        self.presence = Some((frame, urgent));
-    }
     pub fn offer_activity(&mut self, mut offer: super::activity::Offer) {
         offer.changed |= self.activity.as_ref().is_some_and(|p| p.changed);
         self.activity = Some(offer);
-    }
-    pub fn offer_pod_state(&mut self, frame: Option<Vec<u8>>) {
-        self.pod_state = frame;
-    }
-    pub fn clear_activity(&mut self) {
-        self.activity = None;
-    }
-    pub fn clear_presence(&mut self) {
-        self.presence = None;
     }
     pub fn offer_roster(&mut self, frame: Vec<u8>, kind: RosterKind) {
         let urgent = kind != RosterKind::Routine;
@@ -239,10 +227,6 @@ impl Schedule {
     pub fn has_roster(&self) -> bool {
         self.roster.is_some()
     }
-    pub fn defer_routine(&mut self, defer: bool) {
-        self.defer_routine = defer;
-    }
-
     pub fn offer_route(&mut self, frame: Vec<u8>, until: MonoMs) {
         if let Some(existing) = self.route.as_mut().filter(|e| e.frame == frame) {
             existing.until = until;
@@ -250,7 +234,6 @@ impl Schedule {
             self.route = Some(RouteSlot { frame, urgent: true, until, slot: 2 });
         }
     }
-
     pub fn clear_route(&mut self) {
         self.route = None;
     }
@@ -283,12 +266,8 @@ impl Schedule {
     }
 
     pub fn due(&mut self, now: MonoMs) -> Duty {
-        if self.route.as_ref().is_some_and(|r| now.0 > r.until.0) {
-            self.route = None;
-        }
-        if self.repeat.as_ref().is_some_and(|r| now.0 > r.until.0) {
-            self.repeat = None;
-        }
+        self.route.take_if(|r| now.0 > r.until.0);
+        self.repeat.take_if(|r| now.0 > r.until.0);
         if let Some(bytes) = self.take_part(now) {
             return Duty::Publish(Item::Letter(bytes));
         }
@@ -298,8 +277,7 @@ impl Schedule {
         if let Some(item) = self.take_idle(now) {
             return Duty::Publish(item);
         }
-        if self.on_air.is_some_and(|at| now.saturating_since(at) >= AIR_MS) {
-            self.on_air = None;
+        if self.on_air.take_if(|at| now.saturating_since(*at) >= AIR_MS).is_some() {
             return Duty::Release;
         }
         Duty::Hold

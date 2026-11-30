@@ -60,17 +60,7 @@ impl Phase {
     }
 
     pub fn active(self) -> bool {
-        matches!(
-            self,
-            Self::Connecting
-                | Self::Inviting
-                | Self::WaitingOffer
-                | Self::Incoming
-                | Self::Exchanging
-                | Self::WaitingAck
-                | Self::WaitingCommit
-                | Self::WaitingDone
-        )
+        !matches!(self, Self::Idle | Self::Success | Self::Error | Self::Expired | Self::Cancelled)
     }
 }
 
@@ -107,14 +97,11 @@ impl Enrollment {
     }
 
     fn early(&self) -> bool {
-        matches!(
-            self.phase(),
-            Phase::Connecting
-                | Phase::Inviting
-                | Phase::WaitingOffer
-                | Phase::Incoming
-                | Phase::Exchanging
-        )
+        self.phase().active()
+            && !matches!(
+                self.phase(),
+                Phase::WaitingAck | Phase::WaitingCommit | Phase::WaitingDone
+            )
     }
 
     fn current_mut(&mut self, id: InvitationId) -> Option<&mut Exchange> {

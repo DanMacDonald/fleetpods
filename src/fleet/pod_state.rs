@@ -49,15 +49,12 @@ impl State {
     }
 
     fn same_values(&self, other: &Self) -> bool {
-        fn value<T: Copy>(r: Option<Reading<T>>) -> Option<T> {
-            r.map(|r| r.value)
-        }
-        value(self.left) == value(other.left)
-            && value(self.right) == value(other.right)
-            && value(self.left_place) == value(other.left_place)
-            && value(self.right_place) == value(other.right_place)
-            && value(self.case) == value(other.case)
-            && value(self.lid) == value(other.lid)
+        self.left.map(|r| r.value) == other.left.map(|r| r.value)
+            && self.right.map(|r| r.value) == other.right.map(|r| r.value)
+            && self.left_place.map(|r| r.value) == other.left_place.map(|r| r.value)
+            && self.right_place.map(|r| r.value) == other.right_place.map(|r| r.value)
+            && self.case.map(|r| r.value) == other.case.map(|r| r.value)
+            && self.lid.map(|r| r.value) == other.lid.map(|r| r.value)
     }
 
     fn apply(&self, direct: &mut Accessory, linked: bool, now: Clock) -> Vec<&'static str> {
@@ -69,14 +66,14 @@ impl State {
             (false, self.left, self.left_place, "left"),
             (true, self.right, self.right_place, "right"),
         ] {
-            let (pod_at, place_at) = if right {
-                (direct.right.at(), direct.right_placement.at())
+            let (slot, place_at) = if right {
+                (&mut direct.right, direct.right_placement.at())
             } else {
-                (direct.left.at(), direct.left_placement.at())
+                (&mut direct.left, direct.left_placement.at())
             };
+            let pod_at = slot.at();
             let battery = battery.filter(|r| later(r.observed, pod_at));
             let placement = placement.filter(|r| later(r.observed, place_at));
-            let slot = if right { &mut direct.right } else { &mut direct.left };
             let held = slot.known().copied().filter(|_| linked);
             if let Some(r) = battery {
                 *slot = Evidence::fresh(

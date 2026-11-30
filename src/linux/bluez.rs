@@ -16,17 +16,19 @@ pub const CONTROL_PSM: u16 = 0x1001;
 type Props = HashMap<String, Variant<Box<dyn RefArg>>>;
 type Objects = HashMap<dbus::Path<'static>, HashMap<String, Props>>;
 
-pub(crate) fn open_bus(bus: dbus::channel::BusType) -> Result<Connection, String> {
-    let mut ch = dbus::channel::Channel::get_private(bus).map_err(|e| e.to_string())?;
+fn finish_bus(mut ch: dbus::channel::Channel) -> Connection {
     ch.set_watch_enabled(true);
-    Ok(Connection::from(ch))
+    Connection::from(ch)
+}
+
+pub(crate) fn open_bus(bus: dbus::channel::BusType) -> Result<Connection, String> {
+    Ok(finish_bus(dbus::channel::Channel::get_private(bus).map_err(|e| e.to_string())?))
 }
 
 pub(crate) fn open_bus_address(address: &str) -> Result<Connection, String> {
     let mut ch = dbus::channel::Channel::open_private(address).map_err(|e| e.to_string())?;
     ch.register().map_err(|e| e.to_string())?;
-    ch.set_watch_enabled(true);
-    Ok(Connection::from(ch))
+    Ok(finish_bus(ch))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,20 +132,25 @@ impl Bus {
         Ok(Inventory { adapters, devices, transports })
     }
 
+    fn get_bool(&self, path: &str, iface: &str, prop: &str) -> Result<bool, String> {
+        self.proxy(path).get(iface, prop).map_err(|e| e.to_string())
+    }
+
     pub fn connected(&self, path: &str) -> Result<bool, String> {
-        self.proxy(path).get("org.bluez.Device1", "Connected").map_err(|e| e.to_string())
+        self.get_bool(path, "org.bluez.Device1", "Connected")
     }
 
     pub fn enable_pairing(&self, adapter: &str) -> Result<(), String> {
-        let proxy = self.proxy(adapter);
-        if !proxy.get::<bool>("org.bluez.Adapter1", "Pairable").map_err(|e| e.to_string())? {
-            proxy.set("org.bluez.Adapter1", "Pairable", true).map_err(|e| e.to_string())?;
+        if !self.get_bool(adapter, "org.bluez.Adapter1", "Pairable")? {
+            self.proxy(adapter)
+                .set("org.bluez.Adapter1", "Pairable", true)
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
 
     pub fn discovering(&self, adapter: &str) -> Result<bool, String> {
-        self.proxy(adapter).get("org.bluez.Adapter1", "Discovering").map_err(|e| e.to_string())
+        self.get_bool(adapter, "org.bluez.Adapter1", "Discovering")
     }
 
     pub fn name_owner(&self, name: &str) -> Option<String> {
@@ -341,7 +348,7 @@ pub fn device_from(
         adapter_path,
         address,
         name,
-        rssi: props.get("RSSI").and_then(|v| i16::try_from(v.0.as_i64()?).ok()),
+        rssi: prop_rssi(props),
         paired: flag(props, "Paired").unwrap_or(false),
         bonded: flag(props, "Bonded").unwrap_or(false),
         connected: flag(props, "Connected").unwrap_or(false),
@@ -382,10 +389,14 @@ fn properties(msg: &Message) -> Option<Notice> {
             paired: flag(&changed, "Paired"),
             bonded: flag(&changed, "Bonded"),
             name: prop_text(&changed, "Name"),
-            rssi: changed.get("RSSI").and_then(|v| i16::try_from(v.0.as_i64()?).ok()),
+            rssi: prop_rssi(&changed),
             uuids: changed.get("UUIDs").map(|_| prop_strings(&changed, "UUIDs")),
-            fleet: fleet_service_data(changed.get("ServiceData").map(|v| v.0.as_ref())),
-            apple: apple_payload(&changed),
+            fleet: dict_bytes(&changed, "ServiceData", |k| {
+                k.as_str().is_some_and(|s| {
+                    s.eq_ignore_ascii_case(crate::fleet::crypto::FLEET_SERVICE_UUID)
+                })
+            }),
+            apple: dict_bytes(&changed, "ManufacturerData", |k| k.as_u64() == Some(0x004C)),
         })),
         _ => None,
     }
@@ -397,41 +408,31 @@ pub fn address_of_path(path: &str) -> Option<Address> {
         .and_then(|hex| Address::parse(&hex.replace('_', ":")))
 }
 
-fn apple_payload(props: &Props) -> Option<Vec<u8>> {
-    let mut items = props.get("ManufacturerData")?.0.as_iter()?;
-    while let (Some(id), Some(data)) = (items.next(), items.next()) {
-        if id.as_u64() == Some(0x004C) {
-            return Some(byte_list(data));
+fn dict_bytes(
+    props: &Props,
+    key: &str,
+    matches_key: impl Fn(&dyn RefArg) -> bool,
+) -> Option<Vec<u8>> {
+    let mut items = props.get(key)?.0.as_iter()?;
+    while let (Some(k), Some(data)) = (items.next(), items.next()) {
+        if matches_key(k) {
+            let mut out = Vec::new();
+            collect_bytes(data, &mut out);
+            return Some(out);
         }
     }
     None
 }
 
-fn byte_list(value: &dyn RefArg) -> Vec<u8> {
-    fn collect(v: &dyn RefArg, out: &mut Vec<u8>) {
-        match v.as_iter() {
-            Some(items) => items.for_each(|i| collect(i, out)),
-            None => {
-                if let Some(b) = v.as_u64().filter(|n| *n <= u64::from(u8::MAX)) {
-                    out.push(b as u8);
-                }
+fn collect_bytes(v: &dyn RefArg, out: &mut Vec<u8>) {
+    match v.as_iter() {
+        Some(items) => items.for_each(|i| collect_bytes(i, out)),
+        None => {
+            if let Some(b) = v.as_u64().filter(|n| *n <= u64::from(u8::MAX)) {
+                out.push(b as u8);
             }
         }
     }
-    let mut out = Vec::new();
-    collect(value, &mut out);
-    out
-}
-
-fn fleet_service_data(value: Option<&dyn RefArg>) -> Option<Vec<u8>> {
-    let mut items = value?.as_iter()?;
-    let uuid = crate::fleet::crypto::FLEET_SERVICE_UUID;
-    while let (Some(key), Some(data)) = (items.next(), items.next()) {
-        if key.as_str().is_some_and(|k| k.eq_ignore_ascii_case(uuid)) {
-            return Some(byte_list(data));
-        }
-    }
-    None
 }
 
 fn added(msg: &Message) -> Option<Notice> {
@@ -447,9 +448,16 @@ fn added(msg: &Message) -> Option<Notice> {
     let props = ifaces.get("org.bluez.Device1")?;
     Some(Notice::Upsert {
         device: device_from(&path, props, &HashMap::new())?,
-        fleet: fleet_service_data(props.get("ServiceData").map(|v| v.0.as_ref())),
-        apple: apple_payload(props),
+        fleet: dict_bytes(props, "ServiceData", |k| {
+            k.as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(crate::fleet::crypto::FLEET_SERVICE_UUID))
+        }),
+        apple: dict_bytes(props, "ManufacturerData", |k| k.as_u64() == Some(0x004C)),
     })
+}
+
+fn prop_rssi(props: &Props) -> Option<i16> {
+    props.get("RSSI").and_then(|v| i16::try_from(v.0.as_i64()?).ok())
 }
 
 fn transport_notice(path: &str, props: &Props) -> Option<Notice> {
@@ -502,18 +510,17 @@ mod tests {
     #[test]
     fn only_the_owning_service_may_send_its_signals() {
         let (bluez, login1) = (Some(":1.7"), Some(":1.3"));
-        assert!(sender_allowed(Some(":1.7"), "org.freedesktop.DBus.Properties", bluez, login1));
-        assert!(sender_allowed(Some(":1.3"), "org.freedesktop.login1.Manager", bluez, login1));
-        assert!(sender_allowed(
-            Some("org.freedesktop.DBus"),
-            "org.freedesktop.DBus",
-            bluez,
-            login1
-        ));
-        assert!(!sender_allowed(Some(":1.99"), "org.freedesktop.login1.Manager", bluez, login1));
-        assert!(!sender_allowed(Some(":1.99"), "org.freedesktop.DBus.Properties", bluez, login1));
-        assert!(!sender_allowed(Some(":1.7"), "org.freedesktop.login1.Manager", bluez, login1));
-        assert!(!sender_allowed(None, "org.freedesktop.DBus.Properties", bluez, login1));
-        assert!(!sender_allowed(Some(":1.7"), "org.freedesktop.DBus.Properties", None, login1));
+        for (sender, iface, bo, expect) in [
+            (Some(":1.7"), "org.freedesktop.DBus.Properties", bluez, true),
+            (Some(":1.3"), "org.freedesktop.login1.Manager", bluez, true),
+            (Some("org.freedesktop.DBus"), "org.freedesktop.DBus", bluez, true),
+            (Some(":1.99"), "org.freedesktop.login1.Manager", bluez, false),
+            (Some(":1.99"), "org.freedesktop.DBus.Properties", bluez, false),
+            (Some(":1.7"), "org.freedesktop.login1.Manager", bluez, false),
+            (None, "org.freedesktop.DBus.Properties", bluez, false),
+            (Some(":1.7"), "org.freedesktop.DBus.Properties", None, false),
+        ] {
+            assert_eq!(sender_allowed(sender, iface, bo, login1), expect);
+        }
     }
 }
