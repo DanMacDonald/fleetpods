@@ -85,14 +85,28 @@ pub struct Inventory {
     pub transports: HashMap<Address, bool>,
 }
 
+pub(crate) fn name_owner(bus: &Connection, name: &str, timeout_ms: u64) -> Option<String> {
+    bus.with_proxy(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        Duration::from_millis(timeout_ms),
+    )
+    .method_call::<(String,), _, _, _>("org.freedesktop.DBus", "GetNameOwner", (name,))
+    .ok()
+    .map(|(o,)| o)
+}
+
 impl Bus {
     pub fn system() -> Result<Self, String> {
         open_bus(dbus::channel::BusType::System).map(|connection| Self { connection })
     }
 
+    fn proxy<'a>(&'a self, path: &'a str) -> dbus::blocking::Proxy<'a, &'a Connection> {
+        self.connection.with_proxy("org.bluez", path, Duration::from_secs(2))
+    }
+
     pub fn inventory(&self) -> Result<Inventory, String> {
-        let proxy = self.connection.with_proxy("org.bluez", "/", Duration::from_secs(2));
-        let objects = proxy.get_managed_objects().map_err(|e| e.to_string())?;
+        let objects = self.proxy("/").get_managed_objects().map_err(|e| e.to_string())?;
         let adapters = adapters_from(&objects);
         let devices = objects
             .iter()
@@ -102,14 +116,11 @@ impl Bus {
     }
 
     pub fn connected(&self, path: &str) -> Result<bool, String> {
-        self.connection
-            .with_proxy("org.bluez", path, Duration::from_secs(2))
-            .get("org.bluez.Device1", "Connected")
-            .map_err(|e| e.to_string())
+        self.proxy(path).get("org.bluez.Device1", "Connected").map_err(|e| e.to_string())
     }
 
     pub fn enable_pairing(&self, adapter: &str) -> Result<(), String> {
-        let proxy = self.connection.with_proxy("org.bluez", adapter, Duration::from_secs(2));
+        let proxy = self.proxy(adapter);
         if !proxy.get::<bool>("org.bluez.Adapter1", "Pairable").map_err(|e| e.to_string())? {
             proxy.set("org.bluez.Adapter1", "Pairable", true).map_err(|e| e.to_string())?;
         }
@@ -117,22 +128,11 @@ impl Bus {
     }
 
     pub fn discovering(&self, adapter: &str) -> Result<bool, String> {
-        self.connection
-            .with_proxy("org.bluez", adapter, Duration::from_secs(2))
-            .get("org.bluez.Adapter1", "Discovering")
-            .map_err(|e| e.to_string())
+        self.proxy(adapter).get("org.bluez.Adapter1", "Discovering").map_err(|e| e.to_string())
     }
 
     pub fn name_owner(&self, name: &str) -> Option<String> {
-        let proxy = self.connection.with_proxy(
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            Duration::from_secs(2),
-        );
-        proxy
-            .method_call::<(String,), _, _, _>("org.freedesktop.DBus", "GetNameOwner", (name,))
-            .ok()
-            .map(|(o,)| o)
+        name_owner(&self.connection, name, 2_000)
     }
 
     pub fn fd(&self) -> std::os::fd::RawFd {

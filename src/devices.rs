@@ -104,15 +104,9 @@ fn save(path: &Path, labels: &HashMap<Address, String>) -> std::io::Result<()> {
     fs::rename(tmp, path)
 }
 
-fn config_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| {
-        std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".config"))
-    })
-}
-
 fn fleet_path() -> Option<PathBuf> {
-    Some(config_home()?.join("fleetpods/devices.json"))
+    Some(crate::linux::os::xdg_dir("XDG_CONFIG_HOME", ".config")?.join("fleetpods/devices.json"))
 }
 fn legacy_path() -> Option<PathBuf> {
-    Some(config_home()?.join("omnipods/devices.json"))
+    Some(crate::linux::os::xdg_dir("XDG_CONFIG_HOME", ".config")?.join("omnipods/devices.json"))
 }

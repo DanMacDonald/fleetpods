@@ -111,22 +111,15 @@ impl Boot {
 }
 
 fn session_paths() -> Result<SessionPaths, String> {
-    let runtime = env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty());
-    let Some(runtime) = runtime else {
-        return Err(paths::PathError::RuntimeMissing.to_string());
-    };
-    let runtime = PathBuf::from(runtime);
+    let runtime = PathBuf::from(
+        env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| paths::PathError::RuntimeMissing.to_string())?,
+    );
     let meta = fs::metadata(&runtime).map_err(|_| paths::PathError::RuntimeMissing.to_string())?;
-    let state = state_home().ok_or_else(|| paths::PathError::StateMissing.to_string())?;
+    let state = os::xdg_dir("XDG_STATE_HOME", ".local/state")
+        .ok_or_else(|| paths::PathError::StateMissing.to_string())?;
     paths::resolve(&runtime, &meta, &state).map_err(|err| err.to_string())
-}
-
-fn state_home() -> Option<PathBuf> {
-    if let Some(state) = env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(state));
-    }
-    let home = env::var_os("HOME").filter(|value| !value.is_empty())?;
-    Some(PathBuf::from(home).join(".local/state"))
 }
 
 fn bind_socket(path: &Path) -> io::Result<UnixListener> {

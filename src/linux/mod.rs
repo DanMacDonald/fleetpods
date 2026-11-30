@@ -7,4 +7,3 @@ pub mod paths;
 pub mod pipewire;
 pub mod players;
 pub mod session;
-pub mod wake;

@@ -23,9 +23,9 @@ use crate::Daemon;
 use super::bluez::{self, Bus, CallResult, Device, Notice};
 use super::control::{Attach, ControlLink};
 use super::keyring::{self, KeyringCleared, KeyringStoredFleet, Load};
+use super::os::{self, Wake, Worker};
 use super::pipewire::{self, Op};
 use super::players;
-use super::wake::Wake;
 
 const ADVERTISEMENT: &str = "/org/fleetpods/advertisement";
 const ADV_MIN_MS: u32 = 100;
@@ -62,7 +62,6 @@ enum Job {
     StopListen,
     Follow,
     Select { address: Option<Address> },
-    Stop,
 }
 
 enum SecretJob {
@@ -76,7 +75,7 @@ enum SecretJob {
 
 pub struct Session {
     daemon: Daemon,
-    radio: Option<Radio>,
+    radio: Option<Worker<Job>>,
     reports: Receiver<Input>,
     reports_wake: Option<Wake>,
     reports_thread: Option<JoinHandle<()>>,
@@ -93,41 +92,19 @@ pub struct Session {
     keyring_retry_at: Option<MonoMs>,
 }
 
-struct Radio {
-    jobs: Sender<Job>,
-    wake: Wake,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Radio {
-    fn send(&self, job: Job) {
-        let _ = self.jobs.send(job);
-        self.wake.poke();
-    }
-    fn stop(&mut self) {
-        self.send(Job::Stop);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-impl Drop for Radio {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 impl Session {
     pub fn start(name: impl Into<String>) -> Self {
         let (reports_tx, reports_rx, reports_wake, reports_thread) = waking_reports();
         let configured = configured_accessory();
-        let radio = spawn_radio(reports_tx.clone(), configured);
+        let r_tx = reports_tx.clone();
+        let radio = Worker::spawn("fleetpods-bluez", move |jobs, wake| {
+            worker(jobs, r_tx, configured, wake)
+        });
         let audio = pipewire::spawn(reports_tx.clone());
         let players = players::spawn(reports_tx.clone());
         let (secrets, secret_thread) = spawn_secrets(reports_tx);
         let mut daemon = Daemon::new(name);
-        daemon.load_apple_names();
+        daemon.apple_labels = crate::devices::load();
         let mic_path = Arc::clone(&daemon.mic_path);
         let mic_consumer = daemon.take_mic_consumer();
         match keyring::load() {
@@ -137,12 +114,12 @@ impl Session {
                 if let Err(err) = other {
                     eprintln!("fleetpodsd: keyring unavailable; retrying: {err}");
                 }
-                daemon.set_keyring_locked(true);
-                daemon.mark_secrets_unavailable();
+                daemon.keyring_locked = true;
+                daemon.membership.store = crate::fleet::members::Store::Unavailable;
             }
         }
         if let Some(keys) = load_accessory_keys() {
-            daemon.set_accessory_key_map(keys);
+            daemon.membership.accessory_keys.extend(keys);
         }
         Self {
             daemon,
@@ -275,9 +252,9 @@ impl Session {
             match input {
                 Input::KeyringStored | Input::KeyringFailed => {}
                 Input::KeyringUnlocked { keys: Some(keys), .. }
-                    if self.daemon.membership().accessory_keys.is_empty() =>
+                    if self.daemon.membership.accessory_keys.is_empty() =>
                 {
-                    self.daemon.set_accessory_key_map(keys);
+                    self.daemon.membership.accessory_keys.extend(keys);
                 }
                 Input::KeyringUnlocked { .. } => {}
                 other => {
@@ -300,7 +277,7 @@ impl Session {
         }
         self.step_and_perform(Input::Tick, now);
         self.observe_microphone(now);
-        if !self.daemon.keyring_locked() {
+        if !self.daemon.keyring_locked {
             self.keyring_retry_at = None;
         } else if self.keyring_retry_at.is_none_or(|at| now.mono.saturating_since(at) >= 5_000) {
             self.keyring_retry_at = Some(now.mono);
@@ -326,7 +303,7 @@ impl Session {
     pub fn shutdown(&mut self) {
         self.park_microphone();
         if let Some(r) = &self.radio {
-            r.send(Job::Stop);
+            r.signal_stop();
         }
         if let Some(a) = &mut self.audio {
             a.stop();
@@ -421,15 +398,15 @@ impl Session {
                 }]),
                 _ => self.radio(Job::RestartOutput { id: *id, address: *accessory }),
             },
-            Effect::PausePlayers(names) => {
+            Effect::PausePlayers(names) if !names.is_empty() => {
                 if let Some(p) = &self.players {
-                    p.pause(names.clone());
+                    p.send(("Pause", names.clone()));
                 }
             }
             Effect::SuspendOutput { name } => self.send_audio(Op::Suspend(name.clone())),
-            Effect::ResumePlayers(names) => {
+            Effect::ResumePlayers(names) if !names.is_empty() => {
                 if let Some(p) = &self.players {
-                    p.play(names.clone());
+                    p.send(("Play", names.clone()));
                 }
             }
             Effect::Disconnect { accessory } => self.radio(Job::Disconnect { address: *accessory }),
@@ -580,16 +557,6 @@ fn waking_reports() -> (Sender<Input>, Receiver<Input>, Option<Wake>, Option<Joi
     }
 }
 
-fn spawn_radio(reports: Sender<Input>, configured: Option<Address>) -> Option<Radio> {
-    let (jobs_tx, jobs_rx) = mpsc::channel();
-    let (wake, thread_wake) = Wake::pair().ok()?;
-    let thread = thread::Builder::new()
-        .name("fleetpods-bluez".into())
-        .spawn(move || worker(jobs_rx, reports, configured, thread_wake))
-        .ok()?;
-    Some(Radio { jobs: jobs_tx, wake, thread: Some(thread) })
-}
-
 fn spawn_secrets(reports: Sender<Input>) -> (Option<Sender<SecretJob>>, Option<JoinHandle<()>>) {
     let (tx, rx) = mpsc::channel();
     let thread = thread::Builder::new()
@@ -636,7 +603,7 @@ fn spawn_secrets(reports: Sender<Input>) -> (Option<Sender<SecretJob>>, Option<J
 }
 
 fn worker(
-    jobs: Receiver<Job>,
+    jobs: Receiver<Option<Job>>,
     reports: Sender<Input>,
     mut configured: Option<Address>,
     wake: Wake,
@@ -645,7 +612,7 @@ fn worker(
         Ok(bus) => bus,
         Err(err) => {
             eprintln!("fleetpodsd: bluetooth is unavailable: {err}");
-            while !matches!(jobs.recv(), Ok(Job::Stop) | Err(_)) {}
+            while matches!(jobs.recv(), Ok(Some(_))) {}
             return;
         }
     };
@@ -667,10 +634,14 @@ fn worker(
             let _ = reports.send(Input::LinkFailed { generation: live.generation, busy: false });
         }
         let mut stop = false;
-        while let Ok(job) = jobs.try_recv() {
-            if !handle_job(&bus, &reports, &mut configured, &mut live, job) {
-                stop = true;
-                break;
+        while let Ok(item) = jobs.try_recv() {
+            match item {
+                Some(job) => handle_job(&bus, &reports, &mut configured, &mut live, job),
+                None => {
+                    release_air(&bus, &mut live);
+                    stop = true;
+                    break;
+                }
             }
         }
         if stop {
@@ -1147,12 +1118,8 @@ fn handle_job(
     configured: &mut Option<Address>,
     live: &mut Live,
     job: Job,
-) -> bool {
+) {
     match job {
-        Job::Stop => {
-            release_air(bus, live);
-            return false;
-        }
         Job::Open { generation } => {
             if live.generation != generation {
                 close_control(live, reports);
@@ -1249,7 +1216,6 @@ fn handle_job(
             }
         }
     }
-    true
 }
 
 fn begin_open(bus: &Bus, reports: &Sender<Input>, configured: Option<Address>, live: &mut Live) {
@@ -2113,15 +2079,7 @@ fn adv_props(payload: &[u8]) -> HashMap<String, Variant<Box<dyn RefArg>>> {
 }
 
 fn accessory_file() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".config"))
-        })?;
-    Some(base.join("fleetpods/accessory"))
+    Some(os::xdg_dir("XDG_CONFIG_HOME", ".config")?.join("fleetpods/accessory"))
 }
 
 fn configured_accessory() -> Option<Address> {
@@ -2190,7 +2148,7 @@ mod fleet_reset_tests {
         };
         let acc = Address::parse("02:00:00:00:00:09").unwrap();
         let keys = AccessoryKeys { irk: [3; 16], encryption: [4; 16] };
-        s.daemon.set_accessory_keys(acc, keys.clone());
+        s.daemon.membership.accessory_keys.insert(acc, keys.clone());
         let t = thread::spawn(move || {
             let Ok(SecretJob::ResetFleet(r)) = worker.recv() else { panic!() };
             r.send(Err("locked".into())).unwrap();

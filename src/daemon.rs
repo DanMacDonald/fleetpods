@@ -276,7 +276,7 @@ pub struct Daemon {
     pub(crate) radio_silenced: bool,
     air_session: [u8; 16],
     session_fleet: Option<FleetId>,
-    roster_air: RosterAir,
+    pub(crate) roster_air: RosterAir,
     pub(crate) roster_dirty: bool,
     local_use: Option<UnixMs>,
     pub(crate) pod_peers: Vec<Address>,
@@ -304,10 +304,7 @@ impl Daemon {
     pub fn take_mic_consumer(&mut self) -> Option<MicConsumer> {
         self.mic_ring.consumer.take()
     }
-    pub fn load_apple_names(&mut self) {
-        self.apple_labels = crate::devices::load();
-    }
-    fn fleet_keys(&self) -> Option<FleetKeys> {
+    pub(crate) fn fleet_keys(&self) -> Option<FleetKeys> {
         self.membership.fleet().map(|f| FleetKeys { id: f.id.bytes(), key: *f.key.as_bytes() })
     }
     pub(crate) fn ready(&self) -> bool {
@@ -446,29 +443,23 @@ impl Daemon {
                 self.request_noise(mode);
                 Response::none()
             }
-            Command::Adaptive(level) => {
-                if allows(model.supports_adaptive()) {
-                    self.config.adaptive = Some(level);
-                    self.queue_setting(setup::adaptive_level(level));
-                }
+            Command::Adaptive(v) if allows(model.supports_adaptive()) => {
+                self.config.adaptive = Some(v);
+                self.queue_setting(setup::adaptive_level(v));
                 Response::none()
             }
-            Command::Conversation(enabled) => {
-                if allows(model.supports_conversation_awareness()) {
-                    self.config.conversation = Some(enabled);
-                    self.queue_setting(setup::conversation(enabled));
-                }
+            Command::Conversation(v) if allows(model.supports_conversation_awareness()) => {
+                self.config.conversation = Some(v);
+                self.queue_setting(setup::conversation(v));
                 Response::none()
             }
-            Command::OneBud(enabled) => {
-                if allows(model.supports_one_bud_anc()) {
-                    self.config.one_bud = Some(enabled);
-                    self.queue_setting(setup::one_bud(enabled));
-                }
+            Command::OneBud(v) if allows(model.supports_one_bud_anc()) => {
+                self.config.one_bud = Some(v);
+                self.queue_setting(setup::one_bud(v));
                 Response::none()
             }
-            Command::Ear(behavior) => {
-                self.config.ear = behavior;
+            Command::Ear(b) => {
+                self.config.ear = b;
                 Response::none()
             }
             Command::Fleet(Ok(cmd)) => self.fleet(cmd, now),
@@ -480,22 +471,28 @@ impl Daemon {
                 Response::line("error: discovery control is not available")
             }
             Command::Disconnect => {
-                self.disconnect_session(now);
+                self.session.rejoin = None;
+                self.effects.drop_link = true;
+                self.interrupt(InterruptReason::Disconnect, now);
                 Response::line("ok")
             }
-            Command::Forget => self.forget(now),
-            Command::Select(address) => {
-                if self.config.accessory == Some(address) {
+            Command::Forget => match self.config.accessory {
+                Some(a) => {
+                    self.effects.remove_device = Some(a);
+                    self.unpaired(a, now);
                     Response::line("ok")
-                } else if self.tracked.contains_key(&address)
-                    || self.membership.accessory_keys.contains_key(&address)
-                {
-                    self.activate_accessory(address, now);
-                    Response::line("ok")
-                } else {
-                    Response::line("error: unknown accessory")
                 }
+                None => Response::line("error: no accessory"),
+            },
+            Command::Select(a) if self.config.accessory == Some(a) => Response::line("ok"),
+            Command::Select(a)
+                if self.tracked.contains_key(&a)
+                    || self.membership.accessory_keys.contains_key(&a) =>
+            {
+                self.activate_accessory(a, now);
+                Response::line("ok")
             }
+            Command::Select(_) => Response::line("error: unknown accessory"),
             Command::NoiseCycle => {
                 self.cycle_noise();
                 Response::none()
@@ -507,7 +504,10 @@ impl Daemon {
             },
             Command::Incoming(Ok(request)) => self.incoming_route(&request, now),
             Command::Incoming(Err(())) => incoming_reply(false, "invalid_json", 0),
-            Command::Unknown => Response::none(),
+            Command::Adaptive(_)
+            | Command::Conversation(_)
+            | Command::OneBud(_)
+            | Command::Unknown => Response::none(),
         }
     }
 
@@ -640,10 +640,6 @@ impl Daemon {
     pub(crate) fn pairing_elsewhere(&self, now: MonoMs) -> bool {
         self.config.accessory.is_some_and(|a| self.membership.accessory_keys.contains_key(&a))
             && self.accessory.pairing_at.is_some_and(|at| now.saturating_since(at) < 3_000)
-    }
-
-    pub(crate) fn read_presence(&self, bytes: &[u8], now: UnixMs) -> Option<Sight> {
-        presence::observe(bytes, self.local_address, now, self.fleet_keys().as_ref())
     }
 
     pub(crate) fn note_letter_peer(
@@ -806,14 +802,6 @@ impl Daemon {
         ))
     }
 
-    pub(crate) fn note_roster_aired(&mut self, now: MonoMs) {
-        self.roster_air.aired = Some(now);
-    }
-
-    pub(crate) fn read_roster(&self, bytes: &[u8]) -> Option<RosterSnapshot> {
-        roster_air::read(bytes, &self.fleet_keys()?)
-    }
-
     pub(crate) fn hear_roster(&mut self, s: RosterSnapshot, now: Clock) {
         if Some(s.reporter) == self.local_address
             || !roster_air::fresh(s.sent, now.unix)
@@ -956,7 +944,10 @@ impl Daemon {
     }
 
     fn offer_route_frame(&mut self, frame: Vec<u8>, now: Clock) {
-        let Some(msg) = self.read_route(&frame).filter(|m| route_air::fresh(m.sent, now.unix))
+        let Some(msg) = self
+            .fleet_keys()
+            .and_then(|k| route_air::read(&frame, &k))
+            .filter(|m| route_air::fresh(m.sent, now.unix))
         else {
             return;
         };
@@ -1192,10 +1183,6 @@ impl Daemon {
             },
             fleet,
         )
-    }
-
-    pub(crate) fn read_route(&self, bytes: &[u8]) -> Option<RouteMessage> {
-        route_air::read(bytes, &self.fleet_keys()?)
     }
 
     pub(crate) fn hear_route(&mut self, msg: RouteMessage, now: Clock) {
@@ -1441,19 +1428,6 @@ impl Daemon {
             self.enrollment.begin_invite(local, peer, name, code, id, now.mono)
         })
     }
-    pub fn deliver_invite(&mut self, id: InvitationId) -> bool {
-        self.enrollment.mark_delivered(id)
-    }
-    pub fn receive_invite(
-        &mut self,
-        peer: Address,
-        name: &str,
-        id: InvitationId,
-        now: Clock,
-    ) -> bool {
-        self.local_address
-            .is_some_and(|local| self.enrollment.receive_invite(local, peer, name, id, now.mono))
-    }
     pub fn persist_enrollment(&mut self, id: InvitationId) -> Result<(), Reject> {
         let proposal = self
             .enrollment
@@ -1464,23 +1438,8 @@ impl Daemon {
         self.membership.apply(proposal)?;
         self.enrollment.note_persisted(id).then_some(()).ok_or(Reject::Empty)
     }
-    pub fn set_accessory_keys(&mut self, address: Address, keys: AccessoryKeys) {
-        self.membership.accessory_keys.insert(address, keys);
-    }
-    pub fn set_accessory_key_map(&mut self, keys: BTreeMap<Address, AccessoryKeys>) {
-        self.membership.accessory_keys.extend(keys);
-    }
-    pub fn mark_secrets_unavailable(&mut self) {
-        self.membership.store = crate::fleet::members::Store::Unavailable;
-    }
     pub fn take_letters(&mut self) -> Vec<Outbound> {
         std::mem::take(&mut self.outbox)
-    }
-    pub fn set_keyring_locked(&mut self, locked: bool) {
-        self.keyring_locked = locked;
-    }
-    pub fn keyring_locked(&self) -> bool {
-        self.keyring_locked
     }
     pub fn saved_fleet(&self) -> Option<Fleet> {
         self.membership.fleet().cloned()
@@ -1508,7 +1467,7 @@ impl Daemon {
         }
         match keys {
             Some(keys) if self.membership.accessory_keys.is_empty() => {
-                self.set_accessory_key_map(keys)
+                self.membership.accessory_keys.extend(keys);
             }
             Some(_) => {}
             None => self.queue_accessory_keys(),
@@ -2240,15 +2199,6 @@ impl Daemon {
         }
     }
 
-    fn forget(&mut self, now: Clock) -> Response {
-        let Some(address) = self.config.accessory else {
-            return Response::line("error: no accessory");
-        };
-        self.effects.remove_device = Some(address);
-        self.unpaired(address, now);
-        Response::line("ok")
-    }
-
     pub(crate) fn note_known_accessory(
         &mut self,
         address: Address,
@@ -2620,7 +2570,7 @@ mod tests {
         let mut daemon = Daemon::new("gram");
         daemon.set_local_address(Some(addr(1)));
         let id = InvitationId::new([7; 16]);
-        assert!(daemon.receive_invite(addr(2), "xps", id, now));
+        assert!(daemon.enrollment.receive_invite(addr(1), addr(2), "xps", id, now.mono));
         daemon.take_letters();
         for (idx, body) in [
             format!("{{\"type\":\"grant\",\"invitation_id\":\"{}\",\"confirm\":\"{}\",\"proposal\":{{\"id\":\"{}\",\"key\":\"{}\",\"members\":[{{\"address\":\"{}\",\"label\":\"xps\"}}]}}}}", id.hex(), "11".repeat(32), "22".repeat(16), "33".repeat(32), addr(2).display()),

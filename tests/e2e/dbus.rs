@@ -148,8 +148,8 @@ fn players_discovers_tracks_and_controls_mock_mpris_over_real_dbus() {
         |i| matches!(i, Input::Player { service, playing: Some(false) } if service == svc),
     ));
 
-    handle.pause(vec![svc.into()]);
-    handle.play(vec![svc.into()]);
+    handle.send(("Pause", vec![svc.into()]));
+    handle.send(("Play", vec![svc.into()]));
     super::wait_until(Duration::from_secs(2), || {
         calls.lock().unwrap().as_slice() == ["Pause", "Play"]
     });

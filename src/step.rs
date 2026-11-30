@@ -216,7 +216,7 @@ impl Daemon {
                 }
             }
             Input::Advertisement(bytes) => self.apply_advertisement(&bytes, now),
-            Input::KeyringLocked(locked) => self.set_keyring_locked(locked),
+            Input::KeyringLocked(locked) => self.keyring_locked = locked,
             Input::Microphone { streaming, muted } => self.set_microphone(streaming, muted, now),
             Input::Suspend => {
                 self.suspending = true;
@@ -269,11 +269,20 @@ impl Daemon {
             self.hear_pod_state(bytes, now);
         } else if bytes.first() == Some(&crate::fleet::activity::VERSION) {
             self.hear_activity(bytes, now);
-        } else if let Some(sight) = self.read_presence(bytes, now.unix) {
+        } else if let Some(sight) = crate::fleet::presence::observe(
+            bytes,
+            self.local_address,
+            now.unix,
+            self.fleet_keys().as_ref(),
+        ) {
             self.hear_presence(sight);
-        } else if let Some(snapshot) = self.read_roster(bytes) {
+        } else if let Some(snapshot) =
+            self.fleet_keys().and_then(|k| crate::fleet::roster::read(bytes, &k))
+        {
             self.hear_roster(snapshot, now);
-        } else if let Some(message) = self.read_route(bytes) {
+        } else if let Some(message) =
+            self.fleet_keys().and_then(|k| crate::fleet::route::read(bytes, &k))
+        {
             self.hear_route(message, now);
         }
     }
@@ -340,7 +349,7 @@ impl Daemon {
                     .accessory
                     .filter(|a| self.membership.accessory_keys.get(a) != Some(&keys))
                 {
-                    self.set_accessory_keys(a, keys);
+                    self.membership.accessory_keys.insert(a, keys);
                     self.queue_accessory_keys();
                 }
             }
@@ -423,7 +432,7 @@ impl Daemon {
                     effects.push(Effect::Advertise(b));
                 }
                 Duty::Publish(Item::Roster(b)) => {
-                    self.note_roster_aired(now.mono);
+                    self.roster_air.aired = Some(now.mono);
                     effects.push(Effect::Advertise(b));
                 }
                 Duty::Publish(

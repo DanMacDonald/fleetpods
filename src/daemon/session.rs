@@ -44,14 +44,9 @@ enum Release {
     AwaitAvailability,
 }
 
-enum RejoinPhase {
-    Waiting(MonoMs),
-    Opened(MonoMs),
-}
-
-struct Rejoin {
-    phase: RejoinPhase,
-    players: Vec<String>,
+pub(super) enum Rejoin {
+    Waiting(MonoMs, Vec<String>),
+    Opened(MonoMs, Vec<String>),
 }
 
 struct OutputRecovery {
@@ -148,7 +143,7 @@ impl OutputRecovery {
 
 #[derive(Default)]
 pub(super) struct Session {
-    rejoin: Option<Rejoin>,
+    pub(super) rejoin: Option<Rejoin>,
     rejoined_at: Option<MonoMs>,
     background_requested: bool,
     claim: PlaybackClaim,
@@ -186,11 +181,11 @@ impl Session {
     }
 
     fn record_resumed(&mut self, players: &[String], now: MonoMs) {
-        for player in players {
-            if let Some((_, at)) = self.resumed_players.iter_mut().find(|(n, _)| n == player) {
+        for p in players {
+            if let Some((_, at)) = self.resumed_players.iter_mut().find(|(n, _)| n == p) {
                 *at = now;
             } else {
-                self.resumed_players.push((player.clone(), now));
+                self.resumed_players.push((p.clone(), now));
             }
         }
     }
@@ -199,17 +194,11 @@ impl Session {
         self.resumed_players.retain(|(_, at)| now.saturating_since(*at) <= RESUMED_ECHO_TTL_MS);
         self.resumed_players
             .iter()
-            .position(|(name, _)| name == service)
-            .map(|at| self.resumed_players.remove(at))
+            .position(|(n, _)| n == service)
+            .map(|i| self.resumed_players.remove(i))
             .is_some()
     }
 
-    fn clear_claim_timers(&mut self) {
-        (self.claim_sent_at, self.setup_claim_at, self.yield_pending) = (None, None, false);
-    }
-    fn clear_stem_resume(&mut self) {
-        (self.stem_paused, self.stem_resume_at) = (None, None);
-    }
     fn clear_yield_guard(&mut self) {
         self.yield_pause_at = None;
         self.yield_paused.clear();
@@ -219,8 +208,13 @@ impl Session {
         self.intent_paused.clear();
     }
     fn clear_playback_guards(&mut self, keep_yield_guard: bool) {
-        self.clear_claim_timers();
-        self.clear_stem_resume();
+        (
+            self.claim_sent_at,
+            self.setup_claim_at,
+            self.yield_pending,
+            self.stem_paused,
+            self.stem_resume_at,
+        ) = Default::default();
         self.resumed_players.clear();
         if !keep_yield_guard {
             self.clear_yield_guard();
@@ -386,13 +380,13 @@ impl Daemon {
 
     fn advance_rejoin(&mut self, now: Clock) {
         let Some(rejoin) = &self.session.rejoin else { return };
-        match rejoin.phase {
-            RejoinPhase::Waiting(at) | RejoinPhase::Opened(at) if now.mono.0 < at.0 => return,
-            RejoinPhase::Opened(_) => {
+        match rejoin {
+            Rejoin::Waiting(at, _) | Rejoin::Opened(at, _) if now.mono.0 < at.0 => return,
+            Rejoin::Opened(_, _) => {
                 self.session.rejoin = None;
                 return;
             }
-            RejoinPhase::Waiting(_) => {}
+            Rejoin::Waiting(_, _) => {}
         }
         if self.output.wants_output()
             || self.routing_busy()
@@ -405,8 +399,9 @@ impl Daemon {
             self.session.rejoin = None;
             return;
         }
-        if let Some(rejoin) = &mut self.session.rejoin {
-            rejoin.phase = RejoinPhase::Opened(now.mono.saturating_add(REJOIN_WINDOW_MS));
+        if let Some(Rejoin::Waiting(_, players)) = self.session.rejoin.take() {
+            self.session.rejoin =
+                Some(Rejoin::Opened(now.mono.saturating_add(REJOIN_WINDOW_MS), players));
         }
         if self.ready() {
             self.claim_rejoin(now);
@@ -804,10 +799,8 @@ impl Daemon {
             if evicted {
                 let players = self.effects.pause_players.clone();
                 self.session.rejoined_at = Some(now.mono);
-                self.session.rejoin = Some(Rejoin {
-                    phase: RejoinPhase::Waiting(now.mono.saturating_add(REJOIN_DELAY_MS)),
-                    players,
-                });
+                self.session.rejoin =
+                    Some(Rejoin::Waiting(now.mono.saturating_add(REJOIN_DELAY_MS), players));
             }
         }
     }
@@ -919,12 +912,6 @@ impl Daemon {
                 self.session.resume_players.push(p);
             }
         }
-    }
-
-    pub(super) fn disconnect_session(&mut self, now: Clock) {
-        self.session.rejoin = None;
-        self.effects.drop_link = true;
-        self.interrupt(InterruptReason::Disconnect, now);
     }
 
     pub(super) fn release(&mut self, now: Clock) -> Response {
@@ -1063,11 +1050,10 @@ impl Daemon {
     }
 
     fn claim_rejoin(&mut self, now: Clock) {
-        if !self.session.rejoin.as_ref().is_some_and(|r| matches!(r.phase, RejoinPhase::Opened(_)))
-        {
+        if !matches!(self.session.rejoin, Some(Rejoin::Opened(_, _))) {
             return;
         }
-        let Some(Rejoin { players, .. }) = self.session.rejoin.take() else { return };
+        let Some(Rejoin::Opened(_, players)) = self.session.rejoin.take() else { return };
         if !self.outside_device_playing(now) {
             self.claim_seat(now);
             self.queue_resume(players);
@@ -1189,12 +1175,16 @@ impl Daemon {
         }
         self.note_ownership(local, now.mono);
         if local {
-            self.session.ownership_loss_at = None;
-            self.session.clear_claim_timers();
+            (
+                self.session.ownership_loss_at,
+                self.session.claim_sent_at,
+                self.session.setup_claim_at,
+                self.session.yield_pending,
+            ) = (None, None, None, false);
             self.session.clear_yield_guard();
         } else {
             self.session.rearm_after_loss = true;
-            self.session.clear_stem_resume();
+            (self.session.stem_paused, self.session.stem_resume_at) = (None, None);
             self.yield_to_remote_report(now);
         }
     }
@@ -1454,7 +1444,7 @@ impl Daemon {
         if playing == Some(true)
             && self.session.stem_paused.as_ref().is_some_and(|(name, _)| name == &service)
         {
-            self.session.clear_stem_resume();
+            (self.session.stem_paused, self.session.stem_resume_at) = (None, None);
         }
     }
 

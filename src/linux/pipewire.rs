@@ -18,7 +18,7 @@ use libpulse_binding::volume::{Volume, VolumeLinear};
 
 use crate::audio::play::{AudibleStream, StreamSnap};
 use crate::audio::route::{Card, Graph, LiveStream, Output, Sink, SinkState, StreamTarget};
-use crate::linux::wake::Wake;
+use crate::linux::os::{Wake, Worker};
 use crate::pods::lifecycle::RequestId;
 use crate::retry::{Delay, Limit, Policy, Requests, Task};
 use crate::step::Input;
@@ -46,39 +46,7 @@ pub enum Op {
     RecheckAudio,
 }
 
-enum Job {
-    Ops(Vec<Op>),
-    Stop,
-}
-
-pub struct Handle {
-    jobs: Sender<Job>,
-    wake: Wake,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Handle {
-    pub fn send(&self, ops: Vec<Op>) {
-        if !ops.is_empty() {
-            let _ = self.jobs.send(Job::Ops(ops));
-            self.wake.poke();
-        }
-    }
-
-    pub fn stop(&mut self) {
-        let _ = self.jobs.send(Job::Stop);
-        self.wake.poke();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
+pub type Handle = Worker<Vec<Op>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct StreamIdentity {
@@ -552,16 +520,6 @@ struct RawStream {
     pinned: bool,
 }
 
-struct RawSink {
-    index: u32,
-    name: String,
-    address: Option<Address>,
-    profile: Option<String>,
-    state: SinkState,
-    muted: bool,
-    volume_percent: f64,
-}
-
 enum Fetch<T> {
     Pending(T),
     Done(T),
@@ -593,7 +551,7 @@ impl<T> Fetch<T> {
 
 struct Picture {
     default_sink: Fetch<String>,
-    sinks: Fetch<Vec<RawSink>>,
+    sinks: Fetch<Vec<Output>>,
     streams: Fetch<Vec<RawStream>>,
     cards: Fetch<Vec<Card>>,
 }
@@ -734,30 +692,13 @@ impl Query {
             .iter()
             .map(|s| Sink { name: s.name.clone(), address: s.address, profile: s.profile.clone() })
             .collect();
-        let outputs = raw_sinks
-            .iter()
-            .map(|s| Output {
-                name: s.name.clone(),
-                index: s.index,
-                address: s.address,
-                profile: s.profile.clone(),
-                state: s.state,
-                muted: s.muted,
-                volume_percent: s.volume_percent,
-            })
-            .collect();
+        let outputs = raw_sinks.clone();
         Some(Sample { graph: Graph { default_sink, sinks, streams, cards }, outputs, cache })
     }
 }
 
 pub fn spawn(reports: Sender<Input>) -> Option<Handle> {
-    let (jobs_tx, jobs_rx) = mpsc::channel();
-    let (wake, thread_wake) = Wake::pair().ok()?;
-    let worker = std::thread::Builder::new()
-        .name("fleetpods-audio".into())
-        .spawn(move || run(jobs_rx, reports, thread_wake))
-        .ok()?;
-    Some(Handle { jobs: jobs_tx, wake, thread: Some(worker) })
+    Worker::spawn("fleetpods-audio", move |jobs, wake| run(jobs, reports, wake))
 }
 
 // Field order enforces PulseAudio drop order: operations and monitor streams
@@ -766,7 +707,8 @@ struct PipeWireSession {
     query: Option<Query>,
     profile_op: Option<ProfileOp>,
     stream_meters: StreamMeters,
-    pulse: Pulse,
+    context: Context,
+    sinks: SinkContext,
 }
 
 impl PipeWireSession {
@@ -785,7 +727,8 @@ impl PipeWireSession {
             query: None,
             profile_op: None,
             stream_meters: StreamMeters::default(),
-            pulse: Pulse { context, sinks },
+            context,
+            sinks,
         })
     }
 }
@@ -793,11 +736,11 @@ impl PipeWireSession {
 struct WorkerState {
     cached: HashMap<u32, StreamIdentity>,
     soft_mutes: TemporaryMutes,
-    pw_cli: PwCliWriter,
-    output_start: OutputStartWorker,
+    pw_cli: PwCli,
+    output_starts: Vec<JoinHandle<()>>,
 }
 
-fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
+fn run(jobs: Receiver<Option<Vec<Op>>>, reports: Sender<Input>, wake: Wake) {
     let Some(mut mainloop) = Mainloop::new() else {
         eprintln!("fleetpodsd: PipeWire mainloop could not start");
         return;
@@ -811,8 +754,8 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
     let mut st = WorkerState {
         cached: HashMap::new(),
         soft_mutes: TemporaryMutes::default(),
-        pw_cli: PwCliWriter::open(),
-        output_start: OutputStartWorker::default(),
+        pw_cli: PwCli::open(),
+        output_starts: Vec::new(),
     };
     let (mut subscribed, mut server_up) = (false, true);
     let (mut last, mut last_outputs) = (None::<Graph>, Vec::<Output>::new());
@@ -825,11 +768,11 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
             Some(true) => dirty.store(true, Ordering::Relaxed),
             Some(false) => {}
         }
-        match (pw.pulse.context.get_state(), pw.pulse.sinks.state()) {
+        match (pw.context.get_state(), pw.sinks.state()) {
             (State::Ready, libpulse_sys::pa_context_state_t::Ready) => {
                 server_up = true;
                 if !subscribed {
-                    let _ = pw.pulse.context.subscribe(
+                    let _ = pw.context.subscribe(
                         InterestMaskSet::SINK
                             | InterestMaskSet::SINK_INPUT
                             | InterestMaskSet::SERVER
@@ -859,8 +802,7 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
                     pw = next;
                     dirty.store(true, Ordering::Relaxed);
                 } else {
-                    pw.query = None;
-                    pw.profile_op = None;
+                    (pw.query, pw.profile_op) = (None, None);
                     pw.stream_meters.clear();
                     let mut pfd =
                         [libc::pollfd { fd: wake.raw(), events: libc::POLLIN, revents: 0 }];
@@ -885,8 +827,8 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
                     s.temporarily_muted =
                         st.soft_mutes.held.get(&s.generation).is_some_and(|h| h.confirmed);
                 }
-                if pw.pulse.sinks.state() == libpulse_sys::pa_context_state_t::Ready {
-                    pw.stream_meters.reconcile(&sample.graph, pw.pulse.sinks.raw);
+                if pw.sinks.state() == libpulse_sys::pa_context_state_t::Ready {
+                    pw.stream_meters.reconcile(&sample.graph, pw.sinks.raw);
                 }
                 if last.as_ref() != Some(&sample.graph) {
                     last = Some(sample.graph.clone());
@@ -894,7 +836,7 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
                 }
             }
         }
-        if pw.pulse.sinks.state() == libpulse_sys::pa_context_state_t::Ready {
+        if pw.sinks.state() == libpulse_sys::pa_context_state_t::Ready {
             if let Some(audible) = pw.stream_meters.poll() {
                 let _ = reports.send(Input::AudibleStreams(audible));
             }
@@ -904,17 +846,19 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
             dirty.store(true, Ordering::Relaxed);
         }
         if pw.query.is_none()
-            && pw.pulse.context.get_state() == State::Ready
-            && pw.pulse.sinks.state() == libpulse_sys::pa_context_state_t::Ready
+            && pw.context.get_state() == State::Ready
+            && pw.sinks.state() == libpulse_sys::pa_context_state_t::Ready
             && dirty.swap(false, Ordering::Relaxed)
         {
-            pw.query = Some(Query::start(&pw.pulse.context, pw.pulse.sinks.raw));
+            pw.query = Some(Query::start(&pw.context, pw.sinks.raw));
         }
         if matches!(mainloop.iterate(true), IterateResult::Quit(_) | IterateResult::Err(_)) {
             break;
         }
     }
-    drop(st.output_start);
+    for t in st.output_starts.drain(..) {
+        let _ = t.join();
+    }
     drop(pw);
     st.soft_mutes.release_all();
     drop(st.pw_cli);
@@ -954,7 +898,7 @@ extern "C" fn poll_with_wake(
 }
 
 fn drain(
-    jobs: &Receiver<Job>,
+    jobs: &Receiver<Option<Vec<Op>>>,
     pw: &mut PipeWireSession,
     st: &mut WorkerState,
     reports: &Sender<Input>,
@@ -962,8 +906,8 @@ fn drain(
     let mut needs_refresh = false;
     loop {
         match jobs.try_recv() {
-            Ok(Job::Stop) | Err(mpsc::TryRecvError::Disconnected) => return None,
-            Ok(Job::Ops(ops)) => {
+            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => return None,
+            Ok(Some(ops)) => {
                 needs_refresh |= ops.iter().any(|op| !matches!(op, Op::RecheckAudio));
                 apply(pw, st, reports, &ops);
             }
@@ -973,7 +917,7 @@ fn drain(
 }
 
 fn apply(pw: &mut PipeWireSession, st: &mut WorkerState, reports: &Sender<Input>, ops: &[Op]) {
-    let ctx = &mut pw.pulse.context;
+    let ctx = &mut pw.context;
     if ctx.get_state() != State::Ready {
         for op in ops {
             match op {
@@ -995,7 +939,20 @@ fn apply(pw: &mut PipeWireSession, st: &mut WorkerState, reports: &Sender<Input>
     for op in ops {
         match op {
             Op::StartOutput { id, name } => {
-                st.output_start.launch(*id, name.clone(), reports.clone())
+                st.output_starts.retain(|t| !t.is_finished());
+                let (id, name, tx, failed) = (*id, name.clone(), reports.clone(), reports.clone());
+                match std::thread::Builder::new().name("fleetpods-output-start".into()).spawn(
+                    move || {
+                        let ok = run_pw_cli(&["send-command", &name, "Start", "{}"], 1_000, 10)
+                            .unwrap_or(false);
+                        let _ = tx.send(Input::OutputStarted { id, ok });
+                    },
+                ) {
+                    Ok(t) => st.output_starts.push(t),
+                    Err(_) => {
+                        let _ = failed.send(Input::OutputStarted { id, ok: false });
+                    }
+                }
             }
             Op::Default(_) => {}
             Op::Mute(s) => {
@@ -1091,24 +1048,16 @@ fn soft_mute_once(object_id: u32, muted: bool) -> bool {
     run_pw_cli(&["set-param", &object_id.to_string(), "Props", value], 500, 5).unwrap_or(false)
 }
 
-struct PwCli {
-    child: Child,
-    stdin: Option<ChildStdin>,
-}
+struct PwCli(Option<(Child, ChildStdin)>);
 
 impl Drop for PwCli {
     fn drop(&mut self) {
-        self.stdin.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.close();
     }
 }
 
-#[derive(Default)]
-struct PwCliWriter(Option<PwCli>);
-
-impl PwCliWriter {
-    fn spawn() -> Option<PwCli> {
+impl PwCli {
+    fn spawn() -> Option<(Child, ChildStdin)> {
         let mut child = Command::new("pw-cli")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -1116,66 +1065,38 @@ impl PwCliWriter {
             .spawn()
             .ok()?;
         let stdin = child.stdin.take()?;
-        Some(PwCli { child, stdin: Some(stdin) })
+        Some((child, stdin))
     }
 
     fn open() -> Self {
         Self(Self::spawn())
     }
 
+    fn close(&mut self) {
+        if let Some((mut child, stdin)) = self.0.take() {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
     fn reset(&mut self) {
-        self.0 = None;
+        self.close();
         self.0 = Self::spawn();
     }
 
     fn set_soft_mute(&mut self, object_id: u32, muted: bool) -> bool {
         use std::io::Write;
         let line = format!("set-param {object_id} Props {{ softMute: {muted} }}\n");
-        let sent = self.0.as_mut().is_some_and(|cli| {
-            matches!(cli.child.try_wait(), Ok(None))
-                && cli
-                    .stdin
-                    .as_mut()
-                    .is_some_and(|s| s.write_all(line.as_bytes()).and_then(|()| s.flush()).is_ok())
+        let sent = self.0.as_mut().is_some_and(|(child, stdin)| {
+            matches!(child.try_wait(), Ok(None))
+                && stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush()).is_ok()
         });
         if !sent {
             self.reset();
         }
         soft_mute_once(object_id, muted)
     }
-}
-
-#[derive(Default)]
-struct OutputStartWorker(Vec<JoinHandle<()>>);
-
-impl OutputStartWorker {
-    fn launch(&mut self, id: u64, name: String, reports: Sender<Input>) {
-        self.0.retain(|t| !t.is_finished());
-        let failed = reports.clone();
-        match std::thread::Builder::new().name("fleetpods-output-start".into()).spawn(move || {
-            let ok =
-                run_pw_cli(&["send-command", &name, "Start", "{}"], 1_000, 10).unwrap_or(false);
-            let _ = reports.send(Input::OutputStarted { id, ok });
-        }) {
-            Ok(t) => self.0.push(t),
-            Err(_) => {
-                let _ = failed.send(Input::OutputStarted { id, ok: false });
-            }
-        }
-    }
-}
-
-impl Drop for OutputStartWorker {
-    fn drop(&mut self) {
-        for t in self.0.drain(..) {
-            let _ = t.join();
-        }
-    }
-}
-
-struct Pulse {
-    context: Context,
-    sinks: SinkContext,
 }
 
 struct SinkContext {
@@ -1254,7 +1175,7 @@ extern "C" fn on_sink(
     }
 }
 
-fn read_sink(info: *const libpulse_sys::pa_sink_info) -> Option<RawSink> {
+fn read_sink(info: *const libpulse_sys::pa_sink_info) -> Option<Output> {
     if info.is_null() {
         return None;
     }
@@ -1282,7 +1203,7 @@ fn read_sink(info: *const libpulse_sys::pa_sink_info) -> Option<RawSink> {
         .iter()
         .map(|v| f64::from(*v) * 100.0 / f64::from(Volume::NORMAL.0))
         .fold(0.0, f64::max);
-    Some(RawSink {
+    Some(Output {
         index: unsafe { (*info).index },
         name,
         address,

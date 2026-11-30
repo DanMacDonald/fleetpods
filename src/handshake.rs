@@ -300,8 +300,8 @@ mod tests {
         let id = InvitationId::new([5; 16]);
         let code = Code::parse("123456").unwrap();
         assert!(inviter.invite(address(2), "gram", code.clone(), id, now));
-        assert!(joiner.receive_invite(address(1), "xps", id, now));
-        assert!(inviter.deliver_invite(id));
+        assert!(joiner.enrollment.receive_invite(address(2), address(1), "xps", id, now.mono));
+        assert!(inviter.enrollment.mark_delivered(id));
         inviter.send_offer();
         transfer(&mut inviter, &mut joiner, now);
         assert!(joiner.enrollment.submit_code(id, code));
@@ -327,7 +327,7 @@ mod tests {
         let id = InvitationId::new([5; 16]);
         let code = Code::parse("123456").unwrap();
         assert!(inviter.invite(address(2), "gram", code, id, now));
-        assert!(inviter.deliver_invite(id));
+        assert!(inviter.enrollment.mark_delivered(id));
         inviter.send_offer();
         inviter.take_letters();
         // A forged response naming a different attempt must not consume
@@ -372,7 +372,7 @@ mod tests {
         let mut joiner = Daemon::new("gram");
         joiner.set_local_address(Some(address(2)));
         let id = InvitationId::new([5; 16]);
-        assert!(joiner.receive_invite(address(1), "xps", id, now));
+        assert!(joiner.enrollment.receive_invite(address(2), address(1), "xps", id, now.mono));
         // A bystander who sniffed the invitation id offers its own SPAKE
         // public. The enrollment is with the inviter, not with whoever
         // transmits, so this must not create an offer to answer.

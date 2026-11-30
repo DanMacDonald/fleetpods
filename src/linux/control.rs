@@ -66,10 +66,6 @@ fn l2_addr(psm: u16, bdaddr: [u8; 6]) -> SockAddrL2 {
 }
 
 impl ControlLink {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn from_open_fd(fd: OwnedFd) -> Self {
         Self { state: LinkState::Open { fd }, serial: 0 }
     }

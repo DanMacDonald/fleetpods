@@ -605,7 +605,7 @@ impl World {
             next.daemon.restore_activity_preference(a);
         }
         if self.locked.contains(name) {
-            next.daemon.set_keyring_locked(true);
+            next.daemon.step(Input::KeyringLocked(true), Clock::new(self.mono, self.unix));
         }
         (next.restorations, next.watermark, next.activity) =
             (prev.restorations, prev.watermark, prev.activity);
