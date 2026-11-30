@@ -16,105 +16,68 @@ Panel {
 
   property string pluginVersion: ""
   FileView {
-    path: Qt.resolvedUrl("../manifest.json")
-    printErrors: false
-    onLoaded: {
-      try { root.pluginVersion = String(JSON.parse(text()).version || "") }
-      catch (error) { root.pluginVersion = "" }
-    }
+    path: Qt.resolvedUrl("../manifest.json"); printErrors: false
+    onLoaded: { try { root.pluginVersion = String(JSON.parse(text()).version || "") } catch (e) { root.pluginVersion = "" } }
   }
 
-  // Each seat's drawn device order, so a shell restart redraws a pair on the
-  // sides it had. Nothing is written until the saved file has been read.
   property var seatOrders: ({})
   property bool seatOrdersRead: false
   FileView {
     id: seatOrderFile
-    path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state")
-      + "/fleetpods/panel-seats.json"
-    blockLoading: true
-    printErrors: false
-    onLoaded: {
-      try { root.seatOrders = JSON.parse(text()) || {} }
-      catch (error) { root.seatOrders = {} }
-      root.seatOrdersRead = true
-    }
+    path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/fleetpods/panel-seats.json"
+    blockLoading: true; printErrors: false
+    onLoaded: { try { root.seatOrders = JSON.parse(text()) || {} } catch (e) { root.seatOrders = {} }; root.seatOrdersRead = true }
     onLoadFailed: root.seatOrdersRead = true
   }
-  // Seats report their order while their own bindings are evaluating, so
-  // the saved order changes on the next turn rather than mid-evaluation.
-  // An order drawn before the file was read is a guess and is dropped, even
-  // though its write would only run once the file has loaded.
-  function saveSeatOrder(seatName, slot, keys) {
-    if (seatOrdersRead) Qt.callLater(writeSeatOrder, seatName, slot, keys)
-  }
+  function saveSeatOrder(seatName, slot, keys) { if (seatOrdersRead) Qt.callLater(writeSeatOrder, seatName, slot, keys) }
   function writeSeatOrder(seatName, slot, keys) {
-    const current = seatOrders && seatOrders[seatName] && seatOrders[seatName][slot]
-    if (current && JSON.stringify(current) === JSON.stringify(keys)) return
+    const cur = seatOrders && seatOrders[seatName] && seatOrders[seatName][slot]
+    if (cur && JSON.stringify(cur) === JSON.stringify(keys)) return
     const next = JSON.parse(JSON.stringify(seatOrders || {}))
-    const entry = next[seatName] || {}
-    entry[slot] = keys
-    next[seatName] = entry
-    seatOrders = next
-    seatOrderFile.setText(JSON.stringify(next))
+    next[seatName] = Object.assign({}, next[seatName] || {}, { [slot]: keys })
+    seatOrders = next; seatOrderFile.setText(JSON.stringify(next))
   }
 
   property string shownFleetId: ""
   property string dismissedFleetId: "-"
   property bool fleetAutoOpened: false
   property var fleetChoicePeer: null
-  readonly property bool fleetVisible: fleetChoicePeer !== null || (pods.view.fleet.phase !== "idle" && !!pods.view.fleet.phase
-    && String(pods.view.fleet.id || "") !== dismissedFleetId)
+  readonly property bool fleetVisible: fleetChoicePeer !== null
+    || (pods.view.fleet.phase !== "idle" && !!pods.view.fleet.phase && String(pods.view.fleet.id || "") !== dismissedFleetId)
 
   function chooseFleet(address, name, peerEnrolled) {
     if (pods.fleetBusy || pods.view.fleetWaitingForKeyring) return
     if (peerEnrolled && pods.view.fleet.enrolled === true) {
-      fleetChoice.stage = "leave"
-      fleetChoice.error = ""
-      fleetChoicePeer = { address: address, name: name }
-    } else {
-      dismissedFleetId = "-"
-      pods.fleetCommand({ action: peerEnrolled ? "join" : "invite", address: address, name: name })
-    }
+      fleetChoice.stage = "leave"; fleetChoice.error = ""; fleetChoicePeer = { address: address, name: name }
+    } else { dismissedFleetId = "-"; pods.fleetCommand({ action: peerEnrolled ? "join" : "invite", address: address, name: name }) }
   }
   function dismissFleetChoice() {
     if (pods.fleetBusy) return
-    var invitationId = fleetChoicePeer ? fleetChoicePeer.invitationId : ""
-    if (invitationId) dismissedFleetId = invitationId
+    var id = fleetChoicePeer ? fleetChoicePeer.invitationId : ""
+    if (id) dismissedFleetId = id
     fleetChoicePeer = null
-    if (invitationId) pods.fleetCommand({ action: "cancel", id: invitationId })
+    if (id) pods.fleetCommand({ action: "cancel", id: id })
   }
   function sendFleetChoice(join) {
     if (!fleetChoicePeer || pods.fleetBusy) return
-    if (join && fleetChoicePeer.invitationId) {
-      pods.fleetCommand({ action: "leave_invitation", id: fleetChoicePeer.invitationId })
-      return
-    }
-    pods.fleetCommand({ action: join ? "join" : "invite", address: fleetChoicePeer.address,
-      name: fleetChoicePeer.name, leave: join })
+    if (join && fleetChoicePeer.invitationId) { pods.fleetCommand({ action: "leave_invitation", id: fleetChoicePeer.invitationId }); return }
+    pods.fleetCommand({ action: join ? "join" : "invite", address: fleetChoicePeer.address, name: fleetChoicePeer.name, leave: join })
   }
   Connections {
     target: pods
     function onFleetRequestFinished(ok, error) {
       if (!root.fleetChoicePeer) return
-      if (ok) { root.fleetChoicePeer = null; root.dismissedFleetId = "-" }
-      else fleetChoice.error = error
+      if (ok) { root.fleetChoicePeer = null; root.dismissedFleetId = "-" } else fleetChoice.error = error
     }
   }
-
   function syncFleet() {
     var state = pods.view.fleet
     if ((state.phase === "incoming" || state.phase === "inviting") && state.id !== shownFleetId) {
-      shownFleetId = state.id
-      dismissedFleetId = "-"
-      fleetAutoOpened = !opened
-      root.open()
-      var peerAddress = Model.normalizeAddress(state.peer_address)
-      var known = pods.view.devices[peerAddress]
+      shownFleetId = state.id; dismissedFleetId = "-"; fleetAutoOpened = !opened; root.open()
+      var peerAddr = Model.normalizeAddress(state.peer_address), known = pods.view.devices[peerAddr]
       if (state.phase === "incoming" && state.enrolled === true && !(known && known.discovered !== true)) {
-        fleetChoice.stage = "leave"
-        fleetChoice.error = ""
-        root.fleetChoicePeer = { address: peerAddress, name: state.peer_name, invitationId: state.id }
+        fleetChoice.stage = "leave"; fleetChoice.error = ""
+        root.fleetChoicePeer = { address: peerAddr, name: state.peer_name, invitationId: state.id }
       }
       Qt.callLater(function() { if (!root.fleetChoicePeer) fleetPane.codeInput.forceActiveFocus() })
     }
@@ -127,82 +90,42 @@ Panel {
 
   property int cursorIndex: 0
   property bool cursorActive: false
-
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property color barIconColor: root.barForeground
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
-  // Say nothing extra once a section already explains the state.
   readonly property bool guidanceVisible: pods.statusLogState.guidanceVisible === true && !pods.schemaUnsupported
   readonly property bool pairingRequired: pods.statusLogState.pairingRequired === true
 
-  readonly property bool podsInCase: {
-    var _ = nearbyTick
-    return !Model.budsOut(pods.view.lidState, pods.view.leftPod, pods.view.rightPod, pods.view.lastAdvertisementMs, Date.now(), pods.view.connected, 20000, pods.view.caseBattery)
-  }
+  property int nearbyTick: 0
+  readonly property real batteryNow: { var _ = nearbyTick; return Date.now() }
+  readonly property bool podsInCase: !Model.budsOut(pods.view.lidState, pods.view.leftPod, pods.view.rightPod, pods.view.lastAdvertisementMs, batteryNow, pods.view.connected, 20000, pods.view.caseBattery)
   readonly property bool showConnecting: (pods.view.connecting || pods.view.holdingOmarchySeat || root.takingOmarchySeat) && !podsInCase && (pods.view.hasAirPods || pods.view.hasBattery || pods.view.holdingOmarchySeat || root.takingOmarchySeat)
-  // Cold Bluetooth setup is about 13s on this box; the ring is not a measured percentage.
-  readonly property int connectionSpinMs: {
-    var value = Number(setting("connectionSpinMs", 13000))
-    return value >= 3000 && value <= 20000 ? value : 13000
-  }
+  readonly property int connectionSpinMs: { var v = Number(setting("connectionSpinMs", 13000)); return v >= 3000 && v <= 20000 ? v : 13000 }
   readonly property int connectionCompleteFillMs: 200
   readonly property int connectionCompleteHoldMs: 500
   readonly property int connectionCompleteFadeMs: 200
-  // 0 hidden, 1 spinning arc, 2 fill from the captured sweep then hold then fade.
-  // Connect end swaps canvases in one frame so the arc is never rewritten in place.
   property int connectionRingState: 0
   property real connectionSweep: 0.15
   property real connectionDoneSweep: 0.15
   property real connectionDoneOpacity: 0
   property bool connectionSpinVisible: false
-
   function syncConnectionRing() {
-    if (pods.view.connecting) {
-      if (connectionRingState !== 1) connectionRingState = 1
-      return
-    }
-    if (connectionRingState === 1) connectionRingState = 2
+    if (pods.view.connecting) { if (connectionRingState !== 1) connectionRingState = 1 }
+    else if (connectionRingState === 1) connectionRingState = 2
   }
 
-  // The daemon names the family, so the mark is the shape of the device actually connected.
   readonly property string podsVariant: Model.iconVariant(pods.view.isHeadset, pods.view.isProSeries, pods.view.modelInt)
   readonly property string barCaseState: pods.caseIconState
-  readonly property bool connectionElsewhere: {
-    var _ = nearbyTick
-    return pods.view.daemonReachable && Model.connectionElsewhere(pods.view.connected,
-      pods.view.bleConnectionState, pods.view.lastAdvertisementMs, Date.now(), pods.view.disconnectedMs,
-      pods.view.bluezConnected)
-  }
-
-  // Rebuilt whenever a section appears, so j and k never land on a hidden control.
-  property int nearbyTick: 0
-  readonly property bool telemetryUnavailable: {
-    var _ = nearbyTick
-    return Model.telemetryUnavailable(pods.view.connected, pods.view.lastAdvertisementMs, Date.now())
-  }
-  // A QML int is 32 bits and wraps a wall-clock millisecond, which kept the last
-  // charge on screen after the case had already gone quiet.
-  readonly property real batteryNow: {
-    var _ = nearbyTick
-    return Date.now()
-  }
+  readonly property bool connectionElsewhere: pods.view.daemonReachable && Model.connectionElsewhere(pods.view.connected, pods.view.bleConnectionState, pods.view.lastAdvertisementMs, batteryNow, pods.view.disconnectedMs, pods.view.bluezConnected)
+  readonly property bool telemetryUnavailable: Model.telemetryUnavailable(pods.view.connected, pods.view.lastAdvertisementMs, batteryNow)
   readonly property string domainDescription: pods.statusLogState.description || ""
   readonly property string domainSubtitle: pods.statusLogState.subtitle || ""
-
-  StatusHistory {
-    id: statusHistory
-    rows: pods.statusLogState.rows
-  }
-  readonly property bool podsNearby: {
-    var _ = nearbyTick
-    return Model.podsNearby(pods.view.lastAdvertisementMs, pods.view.lidState, Date.now())
-  }
-  // The status log computes the seats in the same step as the rest of the panel's status, so they never half-apply.
+  StatusHistory { id: statusHistory; rows: pods.statusLogState.rows }
+  readonly property bool podsNearby: Model.podsNearby(pods.view.lastAdvertisementMs, pods.view.lidState, batteryNow)
   readonly property var seatPresentation: pods.statusLogState.seat
   readonly property var fleetView: root.seatPresentation.fleetView
-  // Diagnostics only: the header showed this line too briefly to read, and it made the panel jump.
   readonly property string localConnectionLabel: pods.view.daemonReachable ? Model.localConnectionLabel(pods.view) : ""
   readonly property var displayedSeats: root.seatPresentation.seats
   readonly property bool ownershipUnknown: root.seatPresentation.ownershipUnknown
@@ -211,49 +134,20 @@ Panel {
   function beginOmarchyClaim(origin) {
     if (root.pairingRequired) return
     console.log("fleetpods ownership requested via " + origin)
-    pods.noteSeatClick()
-    pods.claimOwnership()
+    pods.noteSeatClick(); pods.claimOwnership()
   }
   property string selectedSeat: linuxHeld || pods.view.remoteOmarchyAudio ? "omarchy" : "apple"
-
   readonly property bool showSeats: pods.statusLogState.showSeats === true
   readonly property var cursorRows: root.showSeats && !root.pairingRequired ? ["apple", "omarchy"] : []
+  readonly property string cursorRow: cursorRows.length === 0 ? "" : cursorRows[Math.max(0, Math.min(cursorIndex, cursorRows.length - 1))]
+  function moveCursor(dy) { cursorActive = true; if (cursorRows.length) cursorIndex = Math.max(0, Math.min(cursorRows.length - 1, cursorIndex + dy)) }
+  function nudgeCursor(dx) { if (dx && cursorRows.length) { cursorActive = true; cursorIndex = dx < 0 ? 0 : 1; selectedSeat = cursorRow } }
+  function activateCursor() { if (cursorRow === "apple") seats.activateApple(); else if (cursorRow === "omarchy") beginOmarchyClaim("keyboard Enter") }
 
-  readonly property string cursorRow: cursorRows.length === 0
-    ? ""
-    : cursorRows[Math.max(0, Math.min(cursorIndex, cursorRows.length - 1))]
-
-  function moveCursor(dy) {
-    cursorActive = true
-    if (cursorRows.length === 0) return
-    cursorIndex = Math.max(0, Math.min(cursorRows.length - 1, cursorIndex + dy))
-  }
-
-  function nudgeCursor(dx) {
-    if (dx === 0 || cursorRows.length === 0) return
-    cursorActive = true
-    cursorIndex = dx < 0 ? 0 : 1
-    selectedSeat = cursorRow
-  }
-
-  function activateCursor() {
-    if (cursorRow === "apple") seats.activateApple()
-    else if (cursorRow === "omarchy") beginOmarchyClaim("keyboard Enter")
-  }
-
-  visible: true
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
-  Component.onCompleted: {
-    console.log("fleetpods-ring panel-ready fade_ms=" + connectionCompleteFadeMs
-      + " activity_hold_ms=" + pods.activityHoldMs + " keys=arrows-enter activity=fresh-input audio=domain roster=fleet local-link=explicit caption=local")
-  }
-
+  visible: true; implicitWidth: button.implicitWidth; implicitHeight: button.implicitHeight
+  Component.onCompleted: console.log("fleetpods-ring panel-ready fade_ms=" + connectionCompleteFadeMs + " activity_hold_ms=" + pods.activityHoldMs + " keys=arrows-enter activity=fresh-input audio=domain roster=fleet local-link=explicit caption=local")
   onOpenedChanged: if (opened) {
-    statusConsole.expanded = false
-    cursorActive = false
-    cursorIndex = 0
-    pods.refresh()
+    statusConsole.expanded = false; cursorActive = false; cursorIndex = 0; pods.refresh()
     if (!fleetVisible) pods.requestActivity("panel-opened", Date.now())
     Qt.callLater(function () {
       if (fleetVisible && pods.view.fleet.phase === "incoming") fleetPane.codeInput.forceActiveFocus()
@@ -262,31 +156,17 @@ Panel {
     })
   }
 
-  Service {
-    id: pods
-    settings: root.settings
-    onViewChanged: root.syncFleet()
-  }
+  Service { id: pods; settings: root.settings; onViewChanged: root.syncFleet() }
   readonly property bool podsConnecting: pods.view.connecting === true
-  // Prototype adapter: the host creation context exposes the real scene;
-  // the regular bar facade intentionally has no notification-card API.
-  // If that context changes, ConnectionNotification keeps a plain toast.
   readonly property var notificationHost: typeof shell !== "undefined" ? shell : null
   ConnectionNotification {
     id: connectionNotification
     shell: root.notificationHost || (root.bar ? root.bar.shell : null)
-    status: pods.statusLogState.status
-    reachable: pods.daemonReachable
+    status: pods.statusLogState.status; reachable: pods.daemonReachable
     enabled: !root.settings || root.settings.connectionNotifications !== false
   }
   onPodsConnectingChanged: syncConnectionRing()
-
-  Timer {
-    interval: 2000
-    running: true
-    repeat: true
-    onTriggered: { pods.refresh(); pods.tickCaseIcon(); root.nearbyTick++ }
-  }
+  Timer { interval: 2000; running: true; repeat: true; onTriggered: { pods.refresh(); pods.tickCaseIcon(); root.nearbyTick++ } }
 
   IpcHandler {
     target: root.ipcTarget
@@ -301,165 +181,77 @@ Panel {
     function volumeToastPreview(): string { return connectionNotification.previewVolume() }
     function connectionToastState(): string { return connectionNotification.probe() }
     function iconState(): string {
-      return JSON.stringify({ connected: pods.view.hasAirPods, audioHere: pods.view.audioHere,
-        remoteOmarchyAudio: pods.view.remoteOmarchyAudio, omarchyOwnsAudio: seats.omarchyOwnsAudio,
-        appleOwnsAudio: seats.appleOwnsAudio, subtitle: root.domainSubtitle,
+      return JSON.stringify({
+        connected: pods.view.hasAirPods, audioHere: pods.view.audioHere, remoteOmarchyAudio: pods.view.remoteOmarchyAudio,
+        omarchyOwnsAudio: seats.omarchyOwnsAudio, appleOwnsAudio: seats.appleOwnsAudio, subtitle: root.domainSubtitle,
         fleetRoster: !!root.fleetView, localConnection: root.localConnectionLabel,
-        seatedOmarchy: root.displayedSeats.omarchy.map(function (device) { return device.label }),
-        seatedApple: root.displayedSeats.apple.map(function (device) { return device.label }),
-        omarchyPrompt: root.seatPresentation.omarchyTransitionLabel,
-        appleSeatUnknown: root.seatPresentation.appleSeatUnknown === true,
-        waitingOmarchy: seats.availableOmarchy.map(function (device) { return device.label }),
-        caseState: root.barCaseState, reportedLid: pods.view.lidState,
-        nearbyAccessory: seats.nearbyAccessory,
-        pairingMode: pods.view.pairingMode, batteriesVisible: seats.showBattery,
-        panelAvailable: true, panelOpen: root.opened, seatsVisible: root.showSeats,
-        pluginVersion: root.pluginVersion,
-        diagram: { visible: seats.visible, height: seats.height, contentHeight: panelContent.height,
-          scale: column.scale, connectorPhase: seats.connectorPhase, connectorProgress: seats.connectionProgress },
+        seatedOmarchy: root.displayedSeats.omarchy.map(function (d) { return d.label }),
+        seatedApple: root.displayedSeats.apple.map(function (d) { return d.label }),
+        omarchyPrompt: root.seatPresentation.omarchyTransitionLabel, appleSeatUnknown: root.seatPresentation.appleSeatUnknown === true,
+        waitingOmarchy: seats.availableOmarchy.map(function (d) { return d.label }),
+        caseState: root.barCaseState, reportedLid: pods.view.lidState, nearbyAccessory: seats.nearbyAccessory,
+        pairingMode: pods.view.pairingMode, batteriesVisible: seats.showBattery, panelAvailable: true,
+        panelOpen: root.opened, seatsVisible: root.showSeats, pluginVersion: root.pluginVersion,
+        diagram: { visible: seats.visible, height: seats.height, contentHeight: panelContent.height, scale: column.scale, connectorPhase: seats.connectorPhase, connectorProgress: seats.connectionProgress },
         telemetryUnavailable: root.telemetryUnavailable, ownershipUnknown: root.ownershipUnknown, description: root.domainDescription,
-        color: String(root.barIconColor), foreground: String(root.barForeground) })
+        color: String(root.barIconColor), foreground: String(root.barForeground)
+      })
     }
   }
 
   BarIconButton {
-    id: button
-    anchors.fill: parent
-    bar: root.bar
+    id: button; anchors.fill: parent; bar: root.bar
     iconComponent: Component {
       Item {
-        // The bar fits every icon's measured ink to the same size, so the buds, wide and short, read
-        // small beside the others. The bar measures the box below, `grow` times smaller than the art.
         readonly property real grow: 1.1
-        // Centred on its ink, a wide, short glyph (the case, the buds) still reads high: its base sits above
-        // the taller icons' bases. Drop it by a quarter of the height it lacks; a tall glyph like the Max stays put.
         readonly property real drop: Math.max(0, barPods.inkBox.width - barPods.inkBox.height) / 4
         AirPodsIcon {
-          id: barPods
-          anchors.centerIn: parent
-          // A pair of buds is wider than it is tall, so it takes a size above the stock 12 to carry the row.
-          iconSize: Style.space(13)
-          color: root.barIconColor
-          variant: root.podsVariant
-          caseState: root.barCaseState
-          animatePlacement: pods.caseIconReady
-          // Drawn through the copy below; the bar skips transparent items, which would measure the Shape outline too.
-          // Not `visible: false`: a hidden Shape stops drawing its layer and the copy comes out blank.
-          opacity: 0
+          id: barPods; anchors.centerIn: parent; iconSize: Style.space(13); color: root.barIconColor
+          variant: root.podsVariant; caseState: root.barCaseState; animatePlacement: pods.caseIconReady; opacity: 0
         }
         ShaderEffectSource {
-          x: barPods.x
-          y: barPods.y
-          width: barPods.width
-          height: barPods.height
-          sourceItem: barPods
-          // Rendered well past the painted size, so the scale-up to the bar stays sharp.
-          textureSize: Qt.size(width * 8, height * 8)
-          mipmap: true
+          x: barPods.x; y: barPods.y; width: barPods.width; height: barPods.height
+          sourceItem: barPods; textureSize: Qt.size(width * 8, height * 8); mipmap: true
         }
         Rectangle {
-          color: "transparent"
-          width: barPods.inkBox.width / parent.grow
-          height: barPods.inkBox.height / parent.grow
+          color: "transparent"; width: barPods.inkBox.width / parent.grow; height: barPods.inkBox.height / parent.grow
           x: barPods.x + barPods.inkBox.x + (barPods.inkBox.width - width) / 2
-          // The bar centres this box, so raising it lowers the drawing.
           y: barPods.y + barPods.inkBox.y + (barPods.inkBox.height - height) / 2 - parent.drop
         }
       }
     }
-    onPressed: function (buttonCode) {
-      if (buttonCode === Qt.RightButton) pods.cycleNoiseMode()
-      else root.toggle()
-    }
+    onPressed: function (buttonCode) { if (buttonCode === Qt.RightButton) pods.cycleNoiseMode(); else root.toggle() }
   }
 
   Item {
-    id: connectionMark
-    anchors.centerIn: button
-    width: Style.space(21)
-    height: width
-    z: 1
-
+    id: connectionMark; anchors.centerIn: button; width: Style.space(21); height: width; z: 1
     function applyState() {
+      spinning.stop(); completion.stop()
       if (root.connectionRingState === 1) {
-        completion.stop()
-        root.connectionDoneOpacity = 0
-        root.connectionDoneSweep = 0.15
-        root.connectionSpinVisible = true
-        spinning.restart()
-        return
-      }
-      if (root.connectionRingState === 2) {
-        spinning.stop()
-        completion.stop()
-        var captured = root.connectionSweep
-        fill.from = captured
-        root.connectionDoneSweep = captured
-        root.connectionDoneOpacity = 1
-        root.connectionSpinVisible = false
-        completion.restart()
-        return
-      }
-      spinning.stop()
-      completion.stop()
-      root.connectionSpinVisible = false
-      root.connectionDoneOpacity = 0
+        root.connectionDoneOpacity = 0; root.connectionDoneSweep = 0.15; root.connectionSpinVisible = true; spinning.restart()
+      } else if (root.connectionRingState === 2) {
+        fill.from = root.connectionSweep; root.connectionDoneSweep = root.connectionSweep
+        root.connectionDoneOpacity = 1; root.connectionSpinVisible = false; completion.restart()
+      } else { root.connectionSpinVisible = false; root.connectionDoneOpacity = 0 }
     }
-
     Component.onCompleted: applyState()
-    Connections {
-      target: root
-      function onConnectionRingStateChanged() { connectionMark.applyState() }
-    }
-
+    Connections { target: root; function onConnectionRingStateChanged() { connectionMark.applyState() } }
     ConnectionRing {
-      anchors.fill: parent
-      ringColor: root.barForeground
-      spinning: root.connectionSpinVisible
-      sweep: root.connectionSweep
-      doneSweep: root.connectionDoneSweep
-      doneOpacity: root.connectionDoneOpacity
+      anchors.fill: parent; ringColor: root.barForeground; spinning: root.connectionSpinVisible
+      sweep: root.connectionSweep; doneSweep: root.connectionDoneSweep; doneOpacity: root.connectionDoneOpacity
     }
-
-    NumberAnimation {
-      id: spinning
-      target: root
-      property: "connectionSweep"
-      from: 0.15
-      to: Math.PI * 2
-      duration: root.connectionSpinMs
-      loops: Animation.Infinite
-      alwaysRunToEnd: false
-    }
-
+    NumberAnimation { id: spinning; target: root; property: "connectionSweep"; from: 0.15; to: Math.PI * 2; duration: root.connectionSpinMs; loops: Animation.Infinite; alwaysRunToEnd: false }
     SequentialAnimation {
       id: completion
-      NumberAnimation {
-        id: fill
-        target: root
-        property: "connectionDoneSweep"
-        to: Math.PI * 2
-        duration: root.connectionCompleteFillMs
-      }
-      PauseAnimation {
-        duration: root.connectionCompleteHoldMs
-      }
-      NumberAnimation {
-        target: root
-        property: "connectionDoneOpacity"
-        to: 0
-        duration: root.connectionCompleteFadeMs
-      }
+      NumberAnimation { id: fill; target: root; property: "connectionDoneSweep"; to: Math.PI * 2; duration: root.connectionCompleteFillMs }
+      PauseAnimation { duration: root.connectionCompleteHoldMs }
+      NumberAnimation { target: root; property: "connectionDoneOpacity"; to: 0; duration: root.connectionCompleteFadeMs }
       onFinished: if (root.connectionRingState === 2) root.connectionRingState = 0
     }
   }
 
   KeyboardPanel {
-    id: panel
-    anchorItem: button
-    owner: root
-    bar: root.bar
-    open: root.opened
+    id: panel; anchorItem: button; owner: root; bar: root.bar; open: root.opened
     focusTarget: root.fleetVisible ? (fleetPane.incoming ? fleetPane.codeInput : fleetOverlay) : keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(440))
     contentHeight: panel.fittedContentHeight(Math.max(
@@ -467,268 +259,137 @@ Panel {
       root.fleetVisible ? fleetPane.implicitHeight + Style.space(64) : 0))
 
     SeatKeyCatcher {
-      id: keyCatcher
-      blocked: root.fleetVisible
-      anchors.fill: parent
-      onMoveRequested: function (dx, dy) {
-        if (!root.cursorActive) { root.cursorActive = true; return }
-        if (dy !== 0) root.moveCursor(dy)
-        else if (dx !== 0) root.nudgeCursor(dx)
-      }
+      id: keyCatcher; blocked: root.fleetVisible; anchors.fill: parent
+      onMoveRequested: function (dx, dy) { if (!root.cursorActive) { root.cursorActive = true; return } if (dy) root.moveCursor(dy); else if (dx) root.nudgeCursor(dx) }
       onActivateRequested: if (root.cursorActive) root.activateCursor()
       onCloseRequested: root.close()
-      onTabRequested: function (direction) { root.switchPanel(direction) }
+      onTabRequested: function (dir) { root.switchPanel(dir) }
 
       Item {
         id: panelContent
-        anchors.top: parent.top
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.bottom: statusConsole.top
-        anchors.bottomMargin: statusConsole.visible ? Style.space(12) : 0
+        anchors { top: parent.top; left: parent.left; right: parent.right; bottom: statusConsole.top; bottomMargin: statusConsole.visible ? Style.space(12) : 0 }
         clip: true
-
         Column {
-          id: column
-          width: panelContent.width
+          id: column; width: panelContent.width
           scale: implicitHeight > 0 ? Math.min(1, panelContent.height / implicitHeight) : 1
-          transformOrigin: Item.Top
-          spacing: Style.space(12)
-
+          transformOrigin: Item.Top; spacing: Style.space(12)
           Item {
-            width: parent.width
-            implicitHeight: Math.max(headerIcon.implicitHeight, headerLabels.implicitHeight)
-
+            width: parent.width; implicitHeight: Math.max(headerIcon.implicitHeight, headerLabels.implicitHeight)
             AirPodsIcon {
-              id: headerIcon
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-              iconSize: Style.font.display
-              color: root.foreground
-              variant: root.podsVariant
-              caseState: root.barCaseState
-              animatePlacement: pods.caseIconReady
+              id: headerIcon; anchors { left: parent.left; verticalCenter: parent.verticalCenter }
+              iconSize: Style.font.display; color: root.foreground; variant: root.podsVariant
+              caseState: root.barCaseState; animatePlacement: pods.caseIconReady
             }
-
             Column {
-              id: headerLabels
-              anchors.left: headerIcon.right
-              anchors.leftMargin: Style.space(14)
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
+              id: headerLabels; anchors { left: headerIcon.right; leftMargin: Style.space(14); right: parent.right; verticalCenter: parent.verticalCenter }
               spacing: Style.space(2)
-
               RowLayout {
-                width: parent.width
-                spacing: Style.space(12)
-
+                width: parent.width; spacing: Style.space(12)
                 Text {
-                  textFormat: Text.PlainText
-                  Layout.fillWidth: true
-                  text: pods.view.modelName !== "" ? pods.view.modelName : (pods.view.deviceName !== "" ? pods.view.deviceName : "FleetPods")
-                  color: root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.title
-                  font.bold: true
-                  elide: Text.ElideRight
+                  textFormat: Text.PlainText; Layout.fillWidth: true
+                  text: pods.view.modelName || pods.view.deviceName || "FleetPods"
+                  color: root.foreground; font { family: root.fontFamily; pixelSize: Style.font.title; bold: true } elide: Text.ElideRight
                 }
-
                 Text {
-                  textFormat: Text.PlainText
-                  visible: root.pluginVersion !== ""
-                  text: "beta v" + root.pluginVersion
-                  color: root.dim
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
+                  textFormat: Text.PlainText; visible: root.pluginVersion !== ""; text: "beta v" + root.pluginVersion
+                  color: root.dim; font { family: root.fontFamily; pixelSize: Style.font.caption }
                 }
               }
-
               Text {
-                textFormat: Text.PlainText
-                visible: text !== ""
-                width: parent.width
-                text: root.domainSubtitle.toUpperCase()
-                color: Qt.darker(root.foreground, 1.4)
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-                font.letterSpacing: 1.2
-                elide: Text.ElideRight
+                textFormat: Text.PlainText; visible: text !== ""; width: parent.width
+                text: root.domainSubtitle.toUpperCase(); color: Qt.darker(root.foreground, 1.4)
+                font { family: root.fontFamily; pixelSize: Style.font.caption; bold: true; letterSpacing: 1.2 } elide: Text.ElideRight
               }
-
             }
           }
-
-          PanelSeparator {
-            foreground: root.foreground
-          }
-
+          PanelSeparator { foreground: root.foreground }
           Text {
-            visible: pods.fleetRequestError !== ""
-            width: parent.width
-            text: pods.fleetRequestError
-            textFormat: Text.PlainText
-            color: root.urgent
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
-            wrapMode: Text.WordWrap
+            visible: pods.fleetRequestError !== ""; width: parent.width; text: pods.fleetRequestError
+            textFormat: Text.PlainText; color: root.urgent; font { family: root.fontFamily; pixelSize: Style.font.body } wrapMode: Text.WordWrap
           }
-
           Text {
-            visible: pods.view.fleetWaitingForKeyring
-            width: parent.width
+            visible: pods.view.fleetWaitingForKeyring; width: parent.width
             text: "Waiting for keyring…\nFleet membership will load automatically once it is available."
-            textFormat: Text.PlainText
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
-            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText; color: root.dim; font { family: root.fontFamily; pixelSize: Style.font.body } wrapMode: Text.WordWrap
           }
-
           SeatsView {
-            id: seats
-            enabled: !root.pairingRequired
-            visible: root.showSeats
-            width: parent.width
-            height: implicitHeight
-            captionGap: Style.space(12)
-            presentation: root.seatPresentation
-            fleetWaitingForKeyring: pods.view.fleetWaitingForKeyring
-            // The pulse runs only while the panel is open.
+            id: seats; enabled: !root.pairingRequired; visible: root.showSeats; width: parent.width; height: implicitHeight
+            captionGap: Style.space(12); presentation: root.seatPresentation; fleetWaitingForKeyring: pods.view.fleetWaitingForKeyring
             audioPlaying: root.opened && root.seatPresentation.audioPlaying
             localAddress: pods.view && pods.view.localAddress ? String(pods.view.localAddress) : ""
-            savedOrders: root.seatOrders
-            onOrderDrawn: function (seatName, slot, keys) { root.saveSeatOrder(seatName, slot, keys) }
-            accent: Commons.Color.accent
-            foreground: root.foreground
-            dim: root.dim
-            screenFill: Commons.Color.popups.background
-            fontFamily: root.fontFamily
-            podsVariant: root.podsVariant
-            headsetWorn: pods.view.headset.worn
+            savedOrders: root.seatOrders; onOrderDrawn: function (s, slot, keys) { root.saveSeatOrder(s, slot, keys) }
+            accent: Commons.Color.accent; foreground: root.foreground; dim: root.dim
+            screenFill: Commons.Color.popups.background; fontFamily: root.fontFamily
+            podsVariant: root.podsVariant; headsetWorn: pods.view.headset.worn
             nearbyAccessory: pods.view.daemonReachable ? Model.nearbyAccessory(pods.view.accessories, root.batteryNow) : null
-            primaryAccessoryAddress: {
-              var selected = pods.view.accessories.filter(function (entry) { return entry.selected })
-              return selected.length ? selected[0].address : ""
-            }
-            connectionSpinVisible: root.connectionSpinVisible
-            connectionComplete: Model.localSeatConnected(pods.view)
-            caseState: root.barCaseState
-            animatePlacement: pods.caseIconReady
+            primaryAccessoryAddress: { var sel = pods.view.accessories.filter(function (e) { return e.selected }); return sel.length ? sel[0].address : "" }
+            connectionSpinVisible: root.connectionSpinVisible; connectionComplete: Model.localSeatConnected(pods.view)
+            caseState: root.barCaseState; animatePlacement: pods.caseIconReady
             pairingMode: pods.view.pairingMode && (!pods.view.bluetoothPaired || !pods.view.pairingKeysReady)
-            leftBatteryLevel: (!pods.view.bluetoothPaired || !pods.view.pairingKeysReady) ? Model.LEVEL_UNKNOWN : Model.displayedBatteryLevel(pods.view.leftPod.level, pods.view.daemonReachable, pods.view.connected, pods.view.lastAdvertisementMs, root.batteryNow)
-            rightBatteryLevel: (!pods.view.bluetoothPaired || !pods.view.pairingKeysReady) ? Model.LEVEL_UNKNOWN : Model.displayedBatteryLevel(pods.view.rightPod.level, pods.view.daemonReachable, pods.view.connected, pods.view.lastAdvertisementMs, root.batteryNow)
-            caseBatteryLevel: (!pods.view.bluetoothPaired || !pods.view.pairingKeysReady) ? Model.LEVEL_UNKNOWN : Model.displayedBatteryLevel(pods.view.caseBattery.level, pods.view.daemonReachable, pods.view.connected, pods.view.lastAdvertisementMs, root.batteryNow)
-            headsetBatteryLevel: (!pods.view.bluetoothPaired || !pods.view.pairingKeysReady) ? Model.LEVEL_UNKNOWN : Model.displayedBatteryLevel(pods.view.headsetBattery.level, pods.view.daemonReachable, pods.view.connected, pods.view.lastAdvertisementMs, root.batteryNow)
-            headsetCharging: pods.view.headsetBattery.charging
-            lowBatteryColor: root.urgent
+            function shownBattery(level) {
+              return (!pods.view.bluetoothPaired || !pods.view.pairingKeysReady) ? Model.LEVEL_UNKNOWN
+                : Model.displayedBatteryLevel(level, pods.view.daemonReachable, pods.view.connected, pods.view.lastAdvertisementMs, root.batteryNow)
+            }
+            leftBatteryLevel: shownBattery(pods.view.leftPod.level)
+            rightBatteryLevel: shownBattery(pods.view.rightPod.level)
+            caseBatteryLevel: shownBattery(pods.view.caseBattery.level)
+            headsetBatteryLevel: shownBattery(pods.view.headsetBattery.level)
+            headsetCharging: pods.view.headsetBattery.charging; lowBatteryColor: root.urgent
             reconnectBusy: pods.view.controlConnection && pods.view.controlConnection.peer_reconnect === true
             reconnectEnabled: !pods.busy && !root.connectionSpinVisible && pods.view.bluetoothBonded !== false
-            onEnrollClicked: function(address, name, peerEnrolled) { root.chooseFleet(address, name, peerEnrolled) }
+            onEnrollClicked: function(a, n, e) { root.chooseFleet(a, n, e) }
             onReconnectClicked: pods.reconnectPeer()
             onAppleClicked: { root.selectedSeat = "apple"; pods.releaseOwnership() }
             onOmarchyClicked: root.beginOmarchyClaim("seat click")
           }
-
         }
       }
 
       StatusConsole {
         id: statusConsole
-        // Guidance replaces the console without shrinking its collapsed space.
         guidanceText: Model.pairingWarning(pods.view) || (root.guidanceVisible
           ? Model.emptyGuidance(pods.view.daemonReachable, pods.view.bluetoothPaired && pods.view.pairingKeysReady,
               pods.view.modelInt, Model.podsNearby(pods.view.lastAdvertisementMs, Model.LID_UNKNOWN, root.batteryNow),
-              pods.view.pairingMode, pods.view.pairingCandidates,
-              pods.view.lidState === Model.LID_OPEN && pods.view.caseConfirmedDocked) : "")
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.leftMargin: -panel.padding
-        anchors.rightMargin: -panel.padding
-        anchors.bottom: parent.bottom
-        height: visible ? implicitHeight : 0
-        messages: statusHistory.entries
-        playbackSummary: root.seatPresentation.audioPeer.label
-          + (root.seatPresentation.audioPlaying ? " · Playing" : "")
-        foreground: root.foreground
-        urgent: root.urgent
-        fontFamily: root.fontFamily
-        deviceNames: Model.logDeviceNames(pods.view.devices, pods.view.localName)
-        nameColor: Commons.Color.accent
+              pods.view.pairingMode, pods.view.pairingCandidates, pods.view.lidState === Model.LID_OPEN && pods.view.caseConfirmedDocked) : "")
+        anchors { left: parent.left; right: parent.right; leftMargin: -panel.padding; rightMargin: -panel.padding; bottom: parent.bottom }
+        height: visible ? implicitHeight : 0; messages: statusHistory.entries
+        playbackSummary: root.seatPresentation.audioPeer.label + (root.seatPresentation.audioPlaying ? " · Playing" : "")
+        foreground: root.foreground; urgent: root.urgent; fontFamily: root.fontFamily
+        deviceNames: Model.logDeviceNames(pods.view.devices, pods.view.localName); nameColor: Commons.Color.accent
       }
 
       FocusScope {
-        id: fleetOverlay
-        anchors.fill: parent
-        visible: root.fleetVisible
-        z: 10
+        id: fleetOverlay; anchors.fill: parent; visible: root.fleetVisible; z: 10
         onVisibleChanged: {
-          if (visible) {
-            if (!root.fleetChoicePeer && fleetPane.incoming) fleetPane.codeInput.forceActiveFocus()
-            else forceActiveFocus()
-          } else if (root.opened) keyCatcher.forceActiveFocus()
+          if (visible) { if (!root.fleetChoicePeer && fleetPane.incoming) fleetPane.codeInput.forceActiveFocus(); else forceActiveFocus() }
+          else if (root.opened) keyCatcher.forceActiveFocus()
         }
-        Keys.onEscapePressed: {
-          if (root.fleetChoicePeer) root.dismissFleetChoice()
-          else fleetPane.closeDialog()
-        }
-
+        Keys.onEscapePressed: if (root.fleetChoicePeer) root.dismissFleetChoice(); else fleetPane.closeDialog()
         Rectangle {
-          anchors.fill: parent
-          anchors.margins: -panel.padding
-          color: "#88000000"
-          MouseArea {
-            anchors.fill: parent
-            acceptedButtons: Qt.AllButtons
-            onWheel: function(event) { event.accepted = true }
-          }
+          anchors { fill: parent; margins: -panel.padding } color: "#88000000"
+          MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onWheel: function(e) { e.accepted = true } }
         }
-
         Rectangle {
-          id: fleetCard
-          anchors.centerIn: parent
-          width: parent.width - Style.space(24)
-          height: Math.min(parent.height - Style.space(24), (root.fleetChoicePeer ? fleetChoice.implicitHeight : fleetPane.implicitHeight) + 2 * padding)
+          id: fleetCard; anchors.centerIn: parent; width: parent.width - Style.space(24)
           readonly property int padding: Style.space(18)
-          color: Commons.Color.popups.background
-          border.color: Commons.Color.accent
-          border.width: 1
-
+          height: Math.min(parent.height - Style.space(24), (root.fleetChoicePeer ? fleetChoice.implicitHeight : fleetPane.implicitHeight) + 2 * padding)
+          color: Commons.Color.popups.background; border { color: Commons.Color.accent; width: 1 }
           Flickable {
-            anchors.fill: parent
-            anchors.margins: fleetCard.padding
-            contentWidth: width
+            anchors { fill: parent; margins: fleetCard.padding } contentWidth: width
             contentHeight: root.fleetChoicePeer ? fleetChoice.implicitHeight : fleetPane.implicitHeight
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-            interactive: contentHeight > height
-
+            clip: true; boundsBehavior: Flickable.StopAtBounds; interactive: contentHeight > height
             FleetChoice {
-              id: fleetChoice
-              visible: root.fleetChoicePeer !== null
-              width: parent.width
+              id: fleetChoice; visible: root.fleetChoicePeer !== null; width: parent.width
               peerName: root.fleetChoicePeer ? root.fleetChoicePeer.name : ""
               incoming: !!(root.fleetChoicePeer && root.fleetChoicePeer.invitationId)
-              foreground: root.foreground
-              background: Commons.Color.popups.background
-              urgent: root.urgent
-              fontFamily: root.fontFamily
-              busy: pods.fleetBusy
-              onLeaveAndJoin: root.sendFleetChoice(true)
-              onInviteInstead: root.sendFleetChoice(false)
-              onDismiss: root.dismissFleetChoice()
+              foreground: root.foreground; background: Commons.Color.popups.background; urgent: root.urgent
+              fontFamily: root.fontFamily; busy: pods.fleetBusy
+              onLeaveAndJoin: root.sendFleetChoice(true); onInviteInstead: root.sendFleetChoice(false); onDismiss: root.dismissFleetChoice()
             }
             FleetPairing {
-              id: fleetPane
-              visible: root.fleetChoicePeer === null
-              width: parent.width
-              pairing: pods.view.fleet
-              foreground: root.foreground
-              background: Commons.Color.popups.background
-              accent: Commons.Color.accent
-              urgent: root.urgent
-              codeFontFamily: root.fontFamily
-              busy: pods.fleetBusy
+              id: fleetPane; visible: root.fleetChoicePeer === null; width: parent.width
+              pairing: pods.view.fleet; foreground: root.foreground; background: Commons.Color.popups.background
+              accent: Commons.Color.accent; urgent: root.urgent; codeFontFamily: root.fontFamily; busy: pods.fleetBusy
               onSubmit: function(code) { pods.fleetCommand({ action: "submit", id: pods.view.fleet.id, code: code }) }
               onCancel: pods.fleetCommand({ action: "cancel", id: pods.view.fleet.id })
               onDismiss: { root.dismissedFleetId = String(pods.view.fleet.id || ""); root.fleetAutoOpened = false }

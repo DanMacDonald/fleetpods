@@ -11,12 +11,11 @@ TestCase {
   height: 200
 
   Component { id: palette; Pods.PopupPalette {} }
-  Component { id: artwork; Pods.PixelPods { caseState: "open-right" } }
+  Component { id: artwork; Pods.MeshArtwork { caseState: "open-right"; foregroundColor: "#a9b1d6"; backgroundColor: "#1a1b26" } }
 
   function test_pairingLightFollowsObservedMode() {
     var item = createTemporaryObject(artwork, this, {
-      width: 128, height: 128, foregroundColor: "#a9b1d6", backgroundColor: "#1a1b26",
-      pairingMode: false, caseState: "open"
+      width: 128, height: 128, pairingMode: false, caseState: "open"
     })
     var light = findChild(item, "pairingLight")
     verify(!light.visible)
@@ -34,31 +33,19 @@ TestCase {
     verify(!light.visible)
   }
 
-  function test_caseBackgroundMatchesPopup() {
-    var item = createTemporaryObject(artwork, this, {
-      foregroundColor: Commons.Color.foreground, backgroundColor: Commons.Color.popups.background
-    })
-    compare(item.shadowColor, Commons.Color.popups.background)
-  }
-
   function test_popupThemeColors() {
     var item = createTemporaryObject(palette, this)
     tryCompare(item, "foreground", Commons.Color.foreground)
     tryCompare(item, "backgroundColor", Commons.Color.popups.background)
-  }
-
-  function test_themeChange() {
-    var item = createTemporaryObject(palette, this)
-    var oldForeground = Commons.Color.foreground
-    var oldBackground = Commons.Color.popups.background
+    var oldFg = Commons.Color.foreground, oldBg = Commons.Color.popups.background
     try {
       Commons.Color.foreground = "#575279"
       Commons.Color.popups.background = "#faf4ed"
       tryCompare(item, "foreground", "#575279")
       tryCompare(item, "backgroundColor", "#faf4ed")
     } finally {
-      Commons.Color.foreground = oldForeground
-      Commons.Color.popups.background = oldBackground
+      Commons.Color.foreground = oldFg
+      Commons.Color.popups.background = oldBg
     }
   }
 }

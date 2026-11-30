@@ -11,21 +11,16 @@ Item {
   property var settings: ({})
   readonly property bool fleetBusy: fleetProcess.running
   property string fleetRequestError: ""
-
   signal fleetRequestFinished(bool ok, string error)
 
   function fleetCommand(request) {
     if (fleetProcess.running) return
-    fleetRequestError = ""
-    fleetProcess.request = JSON.stringify(request)
-    fleetProcess.running = true
+    fleetRequestError = ""; fleetProcess.request = JSON.stringify(request); fleetProcess.running = true
   }
-
   Process {
     id: fleetProcess
     property string request: ""
-    command: [root.ctlPath, "fleet"]
-    stdinEnabled: true
+    command: [root.ctlPath, "fleet"]; stdinEnabled: true
     onStarted: { write(request + "\n"); request = "" }
     stdout: StdioCollector { id: fleetReply; waitForEnd: true }
     stderr: StdioCollector { id: fleetError; waitForEnd: true }
@@ -33,217 +28,100 @@ Item {
       var reply = (fleetReply.text || fleetError.text).trim()
       var ok = exitCode === 0 && reply.indexOf("error:") !== 0
       if (!ok) root.fleetRequestError = reply.replace(/^error:\s*/, "") || "Fleet request failed. Check Bluetooth and try again."
-      root.fleetRequestFinished(ok, root.fleetRequestError)
-      root.refresh()
+      root.fleetRequestFinished(ok, root.fleetRequestError); root.refresh()
     }
   }
 
   IdleMonitor {
-    id: desk
-    timeout: 2
-    respectInhibitors: false
-    onIsIdleChanged: {
-      console.log("fleetpods-activity idle=" + isIdle)
-      root.reportDesk(isIdle)
-    }
+    id: desk; timeout: 2; respectInhibitors: false
+    onIsIdleChanged: { console.log("fleetpods-activity idle=" + isIdle); root.reportDesk(isIdle) }
   }
-
-  // Both idle edges go to the daemon unconditionally: it tells a play
-  // started at an idle desk (the pods' own button) from a click or key.
   property string deskPending: ""
   function reportDesk(idle) {
     var report = "desktop-idle:" + (idle ? "1" : "0") + ":" + Date.now().toFixed(0)
-    if (deskProcess.running) deskPending = report
-    else { deskProcess.report = report; deskProcess.running = true }
+    if (deskProcess.running) deskPending = report; else { deskProcess.report = report; deskProcess.running = true }
   }
   Process {
-    id: deskProcess
-    property string report: ""
-    command: [root.ctlPath, report]
-    onExited: {
-      if (!root.deskPending) return
-      report = root.deskPending
-      root.deskPending = ""
-      running = true
-    }
+    id: deskProcess; property string report: ""; command: [root.ctlPath, report]
+    onExited: { if (!root.deskPending) return; report = root.deskPending; root.deskPending = ""; running = true }
   }
-
   ActivityGate {
-    id: activityGate
-    idle: desk.isIdle
-    onResumed: function(observedMs) {
-      if (!screensaverCheck.running) {
-        screensaverCheck.observedMs = observedMs
-        screensaverCheck.running = true
-      }
-    }
+    id: activityGate; idle: desk.isIdle
+    onResumed: function(ms) { if (!screensaverCheck.running) { screensaverCheck.observedMs = ms; screensaverCheck.running = true } }
   }
-
-  // The compositor can report input while Omarchy's screensaver is up without
-  // anyone at the desk (gram, 2026-10-19: a resume 0.3 s after the screensaver
-  // cycle started took the pods from a playing iPhone). Someone who really
-  // comes back closes the screensaver: it exits on a key press, or within about
-  // a second of losing focus. So a resume counts only if no screensaver is up,
-  // or if it closes within 3 s.
   Process {
-    id: screensaverCheck
-    property real observedMs: 0
-    command: ["sh", "-c",
-      "up() { hyprctl clients -j | grep -q '\"class\": \"org.omarchy.screensaver\"'; }; "
-      + "up || exit 0; for i in $(seq 12); do sleep 0.25; up || exit 0; done; exit 1"]
-    onExited: function(exitCode) {
-      if (exitCode === 0) root.requestActivity("desktop-resumed", observedMs)
-      else console.log("fleetpods-activity ignored: the screensaver is still up")
-    }
+    id: screensaverCheck; property real observedMs: 0
+    command: ["sh", "-c", "up() { hyprctl clients -j | grep -q '\"class\": \"org.omarchy.screensaver\"'; }; up || exit 0; for i in $(seq 12); do sleep 0.25; up || exit 0; done; exit 1"]
+    onExited: function(code) { if (code === 0) root.requestActivity("desktop-resumed", observedMs); else console.log("fleetpods-activity ignored: the screensaver is still up") }
   }
 
-  // The control reply returns before the link is up, and the socket has 8s to finish.
-  // "accepted" keeps this hold through that window. "ignored" clears it.
   readonly property int activityHoldMs: 9000
   property bool activityHold: false
-  // A refused route fails within a second; the daemon paces the retry, so the hold must not.
   property real activityRequestedMs: 0
   property real routeFailedMs: 0
-  // The status log and the panel's status view (Model.statusLog), stepped on every status, command and seat click,
-  // and woken when one of its held lines or debounces expires.
   property var statusLogState: Model.statusLogState()
   function stepStatusLog(event) {
     event.t = Date.now()
     statusLogState = Model.statusLog(statusLogState, event)
-    if (statusLogState.wakeAt > 0) {
-      statusLogWake.interval = Math.max(1, statusLogState.wakeAt - event.t)
-      statusLogWake.restart()
-    } else statusLogWake.stop()
+    if (statusLogState.wakeAt > 0) { statusLogWake.interval = Math.max(1, statusLogState.wakeAt - event.t); statusLogWake.restart() }
+    else statusLogWake.stop()
   }
-  function noteSeatClick() {
-    stepStatusLog({ ev: "click" })
-  }
-  Timer {
-    id: statusLogWake
-    repeat: false
-    onTriggered: root.stepStatusLog({ ev: "tick" })
-  }
+  function noteSeatClick() { stepStatusLog({ ev: "click" }) }
+  Timer { id: statusLogWake; repeat: false; onTriggered: root.stepStatusLog({ ev: "tick" }) }
 
   function requestActivity(source, observedMs) {
-    if (!daemonReachable || busy || activityHold || activityProcess.running)
-      return
-    console.log("fleetpods-activity request source=" + String(source || "unspecified")
-      + " connected=" + connected + " idle=" + desk.isIdle)
-    activityHold = !connected
-    activityRequestedMs = Date.now()
-    activityProcess.observedMs = observedMs
-    activityProcess.running = true
+    if (!daemonReachable || busy || activityHold || activityProcess.running) return
+    console.log("fleetpods-activity request source=" + String(source || "unspecified") + " connected=" + connected + " idle=" + desk.isIdle)
+    activityHold = !connected; activityRequestedMs = Date.now()
+    activityProcess.observedMs = observedMs; activityProcess.running = true
   }
-
-  function routeFailedSinceRequest() {
-    return activityRequestedMs > 0 && routeFailedMs >= activityRequestedMs
-  }
-
-  function releaseActivityHold() {
-    activitySettle.stop()
-    activityHold = false
-  }
-
+  function routeFailedSinceRequest() { return activityRequestedMs > 0 && routeFailedMs >= activityRequestedMs }
+  function releaseActivityHold() { activitySettle.stop(); activityHold = false }
   Process {
-    id: activityProcess
-    property real observedMs: 0
+    id: activityProcess; property real observedMs: 0
     command: [root.ctlPath, "desktop-activity:" + observedMs.toFixed(0)]
     stdout: StdioCollector { id: activityOut; waitForEnd: true }
     onExited: function (exitCode) {
-      if (root.connected) {
-        root.releaseActivityHold()
-        return
-      }
-      var reply = String(activityOut.text || "").trim()
-      var last = reply.length ? reply.split("\n").pop().trim() : ""
-      if (exitCode === 0 && last !== "ignored" && !root.routeFailedSinceRequest()) {
-        root.activityHold = true
-        activitySettle.restart()
-        return
-      }
+      if (root.connected) { root.releaseActivityHold(); return }
+      var reply = String(activityOut.text || "").trim(), last = reply.length ? reply.split("\n").pop().trim() : ""
+      if (exitCode === 0 && last !== "ignored" && !root.routeFailedSinceRequest()) { root.activityHold = true; activitySettle.restart(); return }
       root.releaseActivityHold()
     }
   }
+  Timer { id: activitySettle; interval: root.activityHoldMs; onTriggered: root.activityHold = false }
 
-  Timer {
-    id: activitySettle
-    interval: root.activityHoldMs
-    onTriggered: root.activityHold = false
-  }
-
-  // The status as the panel reads it, from the status log; this service keeps only commands, activity, optimistic
-  // control values and the case icon.
   readonly property var view: statusLogState.view
   readonly property bool daemonReachable: view.daemonReachable
   readonly property bool connected: view.connected
   property int noiseMode: Model.NOISE_UNKNOWN
-  property int adaptiveNoiseLevel: 0
-  property bool oneBudANC: false
-  property bool conversationalAwareness: false
-  property int earDetectionBehavior: Model.EAR_PAUSE_ONE_OUT
   property string caseIconState: "closed"
-  // The initial "closed" is a placeholder until actual placement is known.
   property bool caseIconReady: false
   property bool lastAnyInEar: false
   property var rememberedPlacement: ({ left: null, right: null })
   property bool schemaUnsupported: false
-
   readonly property string ctlPath: String(setting("ctlPath", "") || "fleetpods")
   readonly property bool busy: commandProcess.running
-  // The daemon publishes here on change, so there is nothing to poll.
-  readonly property string statePath: (Quickshell.env("XDG_STATE_HOME")
-    || Quickshell.env("HOME") + "/.local/state") + "/fleetpods/status.json"
+  readonly property string statePath: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/fleetpods/status.json"
   onConnectedChanged: if (connected) releaseActivityHold()
-
-  // How long an optimistic value is held before the daemon's own state wins.
   readonly property int settleHoldMs: 4000
-
-  // Held over incoming reads until the daemon agrees, so a write already in flight
-  // when the click landed cannot snap the control back.
   property string _pendingField: ""
   property var _pendingValue: null
-
-  // Single slot: a verb sent while another is in flight replaces the queued one
-  // rather than being dropped, which is what arrow-key repeat produces.
   property var _queued: null
 
-  function setting(name, fallback) {
-    var value = settings ? settings[name] : undefined
-    return value === undefined || value === null ? fallback : value
-  }
-
-  function refresh() {
-    stateFile.reload()
-  }
-
+  function setting(name, fallback) { var v = settings ? settings[name] : undefined; return v === undefined || v === null ? fallback : v }
+  function refresh() { stateFile.reload() }
   function applyLine(raw) {
     var status = Model.parseStatus(raw)
     stepStatusLog({ ev: "status", status: status })
     schemaUnsupported = !status.ok && status.schemaTooNew
-    if (!status.ok) {
-      resetConnectionState()
-      return
-    }
+    if (!status.ok) { resetConnectionState(); return }
     applyStatus(status)
   }
-
-  // The daemon removes the file when it stops, so an absent file is a stopped daemon.
   function resetConnectionState() {
-    caseIconState = "closed"
-    caseIconReady = false
-    lastAnyInEar = false
-    rememberedPlacement = { left: null, right: null }
-    _queued = null
-    _clearPending()
+    caseIconState = "closed"; caseIconReady = false; lastAnyInEar = false
+    rememberedPlacement = { left: null, right: null }; _queued = null; _clearPending()
   }
-
-  function stateGone() {
-    resetConnectionState()
-    schemaUnsupported = false
-    stepStatusLog({ ev: "gone" })
-  }
-
-  // Runs after the status log has taken the line, so view is this status.
+  function stateGone() { resetConnectionState(); schemaUnsupported = false; stepStatusLog({ ev: "gone" }) }
   function applyStatus(status) {
     rememberedPlacement = status.bluetoothPaired === false ? { left: null, right: null } : {
       left: Model.rememberPodPlacement(status.left, rememberedPlacement.left),
@@ -257,136 +135,55 @@ Item {
     caseIconReady = caseIconReady || Model.casePlacementKnown(view)
     if (status.earReported) lastAnyInEar = status.left.inEar || status.right.inEar
     noiseMode = _settle("noiseMode", status.noiseMode)
-    adaptiveNoiseLevel = _settle("adaptiveNoiseLevel", status.adaptiveNoiseLevel)
-    oneBudANC = _settle("oneBudANC", status.oneBudANC)
-    conversationalAwareness = _settle("conversationalAwareness", status.conversationalAwareness)
-    earDetectionBehavior = _settle("earDetectionBehavior", status.earDetectionBehavior)
   }
-
   function _settle(field, reported) {
     if (_pendingField !== field) return reported
-    if (reported === _pendingValue) {
-      _clearPending()
-      return reported
-    }
+    if (reported === _pendingValue) { _clearPending(); return reported }
     return _pendingValue
   }
-
-  function _clearPending() {
-    _pendingField = ""
-    _pendingValue = null
-    settleTimer.stop()
-  }
-
+  function _clearPending() { _pendingField = ""; _pendingValue = null; settleTimer.stop() }
   function _send(verb, field, optimistic) {
     if (verb === "") return
     stepStatusLog({ ev: "send", verb: verb })
-    if (commandProcess.running) {
-      _queued = { verb: verb, field: field, optimistic: optimistic }
-      if (field) {
-        _pendingField = field
-        _pendingValue = optimistic
-        root[field] = optimistic
-      }
-      settleTimer.restart()
-      return
-    }
-    if (field) {
-      _pendingField = field
-      _pendingValue = optimistic
-      root[field] = optimistic
-    }
+    if (field) { _pendingField = field; _pendingValue = optimistic; root[field] = optimistic }
     settleTimer.restart()
-    commandProcess.command = [ctlPath, verb]
-    commandProcess.running = true
+    if (commandProcess.running) { _queued = { verb: verb, field: field, optimistic: optimistic }; return }
+    commandProcess.command = [ctlPath, verb]; commandProcess.running = true
   }
-
-  // Guards the bar's right click and the IPC cycle too.
-  function setNoiseMode(mode) {
-    if (availableModes().indexOf(mode) < 0) return
-    _send(Model.noiseModeVerb(mode), "noiseMode", mode)
-  }
-
-  function availableModes() {
-    return Model.availableModes(view.supportsNoiseControl, view.supportsNoiseOff, view.supportsAdaptive)
-  }
-
+  function availableModes() { return Model.availableModes(view.supportsNoiseControl, view.supportsNoiseOff, view.supportsAdaptive) }
+  function setNoiseMode(mode) { if (availableModes().indexOf(mode) >= 0) _send(Model.noiseModeVerb(mode), "noiseMode", mode) }
   function cycleNoiseMode() {
     if (!view.hasAirPods) return
     var modes = availableModes()
-    if (modes.length === 0) return
+    if (!modes.length) return
     var at = modes.indexOf(noiseMode)
-    // An unknown current mode has no next one, so start at the head instead of past it.
     setNoiseMode(at < 0 ? modes[0] : modes[(at + 1) % modes.length])
   }
-
-  // Daemon timestamps are wall-clock ms. Tests use small counters.
-  function caseIconNowMs(advertisementMs) {
-    return Number(advertisementMs || 0) > 1000000000000 ? Date.now() : 0
-  }
-
+  function caseIconNowMs(advMs) { return Number(advMs || 0) > 1000000000000 ? Date.now() : 0 }
   function tickCaseIcon() {
-    if (view.pairingMode && (!view.bluetoothPaired || !view.pairingKeysReady)) {
-      caseIconState = "open"
-      return
-    }
-    caseIconState = Model.caseIconState(view.isHeadset, view.iconLidState,
-      view.left, view.right, caseIconState, lastAnyInEar,
+    if (view.pairingMode && (!view.bluetoothPaired || !view.pairingKeysReady)) { caseIconState = "open"; return }
+    caseIconState = Model.caseIconState(view.isHeadset, view.iconLidState, view.left, view.right, caseIconState, lastAnyInEar,
       view.lastAdvertisementMs, caseIconNowMs(view.lastAdvertisementMs), 20000, view.connected, view.earReported,
       (!view.bluetoothPaired || !view.pairingKeysReady), rememberedPlacement)
   }
+  function claimOwnership() { _send("connect") }
+  function reconnectPeer() { _send("reconnect-peer") }
+  function releaseOwnership() { _send("handoff:release") }
 
-  // The status log holds the optimistic claim and release from the send event.
-  function claimOwnership() {
-    _send("connect")
-  }
-
-  function reconnectPeer() {
-    _send("reconnect-peer")
-  }
-
-  function releaseOwnership() {
-    _send("handoff:release")
-  }
-
-  Timer {
-    // Bounds the optimistic hold, and re-reads because a verb that changed nothing
-    // leaves the daemon's file untouched, so no watch fires to correct the display.
-    id: settleTimer
-    interval: root.settleHoldMs
-    repeat: false
-    onTriggered: { root._clearPending(); root.refresh() }
-  }
-
+  Timer { id: settleTimer; interval: root.settleHoldMs; repeat: false; onTriggered: { root._clearPending(); root.refresh() } }
   FileView {
-    id: stateFile
-    path: root.statePath
-    watchChanges: true
-    printErrors: false
-    // text() is stale inside the change signal, so both paths go through reload.
-    onFileChanged: reload()
-    onLoaded: root.applyLine(text())
-    onLoadFailed: root.stateGone()
+    id: stateFile; path: root.statePath; watchChanges: true; printErrors: false
+    onFileChanged: reload(); onLoaded: root.applyLine(text()); onLoadFailed: root.stateGone()
   }
-
   Process {
-    id: commandProcess
-    running: false
-    command: []
+    id: commandProcess; running: false; command: []
     stderr: StdioCollector { id: commandErr; waitForEnd: true }
     onExited: function (exitCode) {
       if (exitCode !== 0) {
-        // Clearing the hold also stops the timer that would have re-read, so do it here.
-        root._clearPending()
-        root.refresh()
-        root._queued = null
+        root._clearPending(); root.refresh(); root._queued = null
         root.stepStatusLog({ ev: "reply", error: Model.elideError(commandErr.text || "fleetpods rejected the command") })
       }
-      if (root._queued) {
-        var next = root._queued
-        root._queued = null
-        root._send(next.verb, next.field, next.optimistic)
-      }
+      if (root._queued) { var next = root._queued; root._queued = null; root._send(next.verb, next.field, next.optimistic) }
     }
   }
 }
