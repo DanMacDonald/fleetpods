@@ -36,11 +36,7 @@ pub struct Sight {
 }
 
 pub fn advertise(address: Address, name: &str, sent: UnixMs) -> Option<Vec<u8>> {
-    let body = clear_body(address, name, sent, None)?;
-    let mut frame = Vec::with_capacity(1 + body.len());
-    frame.push(VERSION);
-    frame.extend(body);
-    Some(frame)
+    Some([&[VERSION][..], &clear_body(address, name, sent, None)?].concat())
 }
 
 pub fn advertise_setup(
@@ -49,19 +45,16 @@ pub fn advertise_setup(
     sent: UnixMs,
     enrolled: Option<bool>,
 ) -> Option<Vec<u8>> {
-    let body = clear_body(address, name, sent, None)?;
     let flag = match enrolled {
         None => 0,
         Some(false) => 1,
         Some(true) => 2,
     };
-    let mut frame = vec![SETUP, flag];
-    frame.extend(body);
-    Some(frame)
+    Some([&[SETUP, flag][..], &clear_body(address, name, sent, None)?].concat())
 }
 
 pub fn is_public(data: &[u8]) -> bool {
-    matches!(data.first(), Some(&VERSION) | Some(&SETUP))
+    matches!(data.first(), Some(&VERSION | &SETUP))
 }
 
 pub fn advertise_sealed(
@@ -83,25 +76,20 @@ pub fn observe(
     now: UnixMs,
     keys: Option<&FleetKeys>,
 ) -> Option<Sight> {
-    if data.is_empty() || data.len() > MAX_ADVERTISEMENT {
-        return None;
-    }
-    let version = data[0];
-    if version != VERSION && version != SEALED && version != SEALED_SESSION && version != SETUP {
+    let &version = data.first().filter(|_| data.len() <= MAX_ADVERTISEMENT)?;
+    if !matches!(version, VERSION | SEALED | SEALED_SESSION | SETUP) {
         return None;
     }
     let authenticated = !is_public(data);
-    let enrolled = if version == SETUP {
-        match *data.get(1)? {
+    let enrolled = match version {
+        SETUP => match *data.get(1)? {
             0 => None,
             1 => Some(false),
             2 => Some(true),
             _ => return None,
-        }
-    } else if authenticated {
-        Some(true)
-    } else {
-        None
+        },
+        _ if authenticated => Some(true),
+        _ => None,
     };
     let body = if authenticated {
         let keys = keys?;
@@ -110,7 +98,7 @@ pub fn observe(
         data[if version == SETUP { 2 } else { 1 }..].to_vec()
     };
     let name_at = if version == SEALED_SESSION { 30 } else { 14 };
-    if body.len() < name_at + 1 || body.len() > name_at + MAX_NAME {
+    if body.len() <= name_at || body.len() > name_at + MAX_NAME {
         return None;
     }
     let sent = UnixMs(u64_be_at(&body, 0)?);
@@ -122,11 +110,7 @@ pub fn observe(
         return None;
     }
     let session = (version == SEALED_SESSION).then(|| body[14..30].try_into().ok()).flatten();
-    let name_bytes = &body[name_at..];
-    let name = std::str::from_utf8(name_bytes).ok()?;
-    if !valid_name(name) {
-        return None;
-    }
+    let name = std::str::from_utf8(&body[name_at..]).ok().filter(|n| valid_name(n))?;
     Some(Sight { address, name: name.to_string(), sent, authenticated, session, enrolled })
 }
 

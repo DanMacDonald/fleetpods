@@ -135,39 +135,39 @@ pub fn push(bytes: &[u8]) -> Incoming {
 }
 
 fn framed_prefix(bytes: &[u8]) -> bool {
-    for prefix in [
+    [
         b"playback:".as_slice(),
         b"priority:",
         b"incoming:",
         b"fleet:",
         b"desktop-activity:",
         b"desktop-idle:",
-    ] {
-        if bytes.starts_with(prefix) || prefix.starts_with(bytes) {
-            return true;
-        }
-    }
-    false
+    ]
+    .into_iter()
+    .any(|p| bytes.starts_with(p) || p.starts_with(bytes))
 }
 
 fn parse_text(text: &str) -> Command {
     if let Some(at) = text.strip_prefix("desktop-activity:") {
         return at
-            .parse::<u64>()
+            .parse()
             .ok()
             .map(|at| Command::ActivityAt(UnixMs(at)))
             .unwrap_or(Command::Unknown);
     }
     if let Some(report) = text.strip_prefix("desktop-idle:") {
-        let parsed = report.split_once(':').and_then(|(idle, at)| {
-            let idle = match idle {
-                "1" => true,
-                "0" => false,
-                _ => return None,
-            };
-            Some(Command::DeskIdle { idle, at: UnixMs(at.parse().ok()?) })
-        });
-        return parsed.unwrap_or(Command::Unknown);
+        return report
+            .split_once(':')
+            .and_then(|(idle, at)| {
+                match idle {
+                    "1" => Some(true),
+                    "0" => Some(false),
+                    _ => None,
+                }
+                .zip(at.parse().ok())
+                .map(|(idle, at)| Command::DeskIdle { idle, at: UnixMs(at) })
+            })
+            .unwrap_or(Command::Unknown);
     }
     if let Some(json) = text.strip_prefix("fleet:") {
         return Command::Fleet(parse_fleet(json));
@@ -179,118 +179,78 @@ fn parse_text(text: &str) -> Command {
         return Command::Playback(parse_playback(json));
     }
     if let Some(level) = text.strip_prefix("adaptive:") {
-        if let Some(level) = parse_level(level) {
-            return Command::Adaptive(level);
-        }
-        return Command::Unknown;
+        let parsed = (!level.is_empty() && level.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| level.parse::<u8>().ok().filter(|n| *n <= 100))
+            .flatten();
+        return parsed.map_or(Command::Unknown, Command::Adaptive);
     }
     if let Some(payload) = text.strip_prefix("priority:") {
         return Command::Priority(payload.trim().to_string());
     }
     if let Some(payload) = text.strip_prefix("select:") {
-        return match Address::parse(payload.trim()) {
-            Some(address) => Command::Select(address),
-            None => Command::Unknown,
-        };
+        return Address::parse(payload.trim()).map_or(Command::Unknown, Command::Select);
     }
-    match SIMPLE.iter().find(|verb| verb.wire == text) {
-        Some(verb) => (verb.make)(),
-        None => Command::Unknown,
-    }
-}
-
-fn parse_level(payload: &str) -> Option<u8> {
-    if payload.is_empty() || !payload.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    payload.parse::<u16>().ok().and_then(|n| u8::try_from(n).ok()).filter(|n| *n <= 100)
+    SIMPLE.iter().find(|v| v.wire == text).map_or(Command::Unknown, |v| (v.make)())
 }
 
 fn parse_fleet(json: &str) -> Result<FleetCommand, ()> {
     let value: Value = serde_json::from_str(json).map_err(|_| ())?;
-    let Some(object) = value.as_object() else {
-        return Err(());
-    };
-    let action = object.get("action").and_then(Value::as_str).unwrap_or("");
-    let command = match action {
-        "remove" => match object.get("address").and_then(Value::as_str).and_then(Address::parse) {
-            Some(address) => FleetCommand::Remove { address },
-            None => FleetCommand::Bad,
-        },
-        "invite" | "join" => {
-            let address = object.get("address").and_then(Value::as_str).and_then(Address::parse);
-            let name = object.get("name").and_then(Value::as_str).filter(|name| valid_name(name));
-            match (address, name) {
-                (Some(address), Some(name)) => {
-                    if action == "join" {
-                        FleetCommand::Join {
-                            address,
-                            name: name.to_string(),
-                            leave: object.get("leave").and_then(Value::as_bool).unwrap_or(false),
-                        }
-                    } else {
-                        FleetCommand::Invite { address, name: name.to_string() }
+    let obj = value.as_object().ok_or(())?;
+    let s = |k| obj.get(k).and_then(Value::as_str);
+    let action = s("action").unwrap_or("");
+    let cmd = match action {
+        "remove" => {
+            s("address").and_then(Address::parse).map(|address| FleetCommand::Remove { address })
+        }
+        "invite" | "join" => s("address")
+            .and_then(Address::parse)
+            .zip(s("name").filter(|n| valid_name(n)))
+            .map(|(address, name)| {
+                if action == "join" {
+                    FleetCommand::Join {
+                        address,
+                        name: name.to_string(),
+                        leave: obj.get("leave").and_then(Value::as_bool).unwrap_or(false),
                     }
+                } else {
+                    FleetCommand::Invite { address, name: name.to_string() }
                 }
-                _ => FleetCommand::Bad,
+            }),
+        "submit" => s("id")
+            .and_then(InvitationId::parse_hex)
+            .zip(s("code").and_then(Code::parse))
+            .map(|(id, code)| FleetCommand::Submit { id, code }),
+        "cancel" | "leave_invitation" => s("id").and_then(InvitationId::parse_hex).map(|id| {
+            if action == "leave_invitation" {
+                FleetCommand::LeaveInvitation { id }
+            } else {
+                FleetCommand::Cancel { id }
             }
-        }
-        "submit" => {
-            let id = object.get("id").and_then(Value::as_str).and_then(InvitationId::parse_hex);
-            let code = object.get("code").and_then(Value::as_str).and_then(Code::parse);
-            match (id, code) {
-                (Some(id), Some(code)) => FleetCommand::Submit { id, code },
-                _ => FleetCommand::Bad,
-            }
-        }
-        "cancel" | "leave_invitation" => {
-            match object.get("id").and_then(Value::as_str).and_then(InvitationId::parse_hex) {
-                Some(id) => {
-                    if action == "leave_invitation" {
-                        FleetCommand::LeaveInvitation { id }
-                    } else {
-                        FleetCommand::Cancel { id }
-                    }
-                }
-                None => FleetCommand::Bad,
-            }
-        }
-        _ => FleetCommand::Bad,
+        }),
+        _ => None,
     };
-    Ok(command)
+    Ok(cmd.unwrap_or(FleetCommand::Bad))
 }
 
 fn parse_playback(json: &str) -> Result<PlaybackEvent, ()> {
     let value: Value = serde_json::from_str(json).map_err(|_| ())?;
-    let Some(object) = value.as_object() else {
-        return Err(());
-    };
-    let kind_text = object.get("kind").and_then(Value::as_str).unwrap_or("");
-    let known = matches!(kind_text, "heartbeat" | "reset" | "play" | "pause" | "snapshot");
-    let kind = match kind_text {
-        "reset" => PlayKind::Reset,
-        "play" => PlayKind::Play,
-        "pause" => PlayKind::Pause,
-        "snapshot" => PlayKind::Snapshot,
-        _ => PlayKind::Heartbeat,
-    };
-    let token = if known {
-        object.get("token").and_then(Value::as_str).unwrap_or("").to_string()
-    } else {
-        String::new()
-    };
-    let player = if known {
-        object.get("player").and_then(Value::as_str).unwrap_or("").to_string()
-    } else {
-        String::new()
+    let obj = value.as_object().ok_or(())?;
+    let s = |k| obj.get(k).and_then(Value::as_str).unwrap_or("");
+    let kind = match s("kind") {
+        "heartbeat" => Some(PlayKind::Heartbeat),
+        "reset" => Some(PlayKind::Reset),
+        "play" => Some(PlayKind::Play),
+        "pause" => Some(PlayKind::Pause),
+        "snapshot" => Some(PlayKind::Snapshot),
+        _ => None,
     };
     Ok(PlaybackEvent {
-        kind: if known { kind } else { PlayKind::Play },
-        application: object.get("application").and_then(Value::as_str).unwrap_or("").to_string(),
-        time: UnixMs(object.get("time").and_then(Value::as_u64).unwrap_or(0)),
-        player,
-        token,
-        playing: object.get("playing").and_then(Value::as_bool).unwrap_or(false),
+        kind: kind.unwrap_or(PlayKind::Play),
+        application: s("application").to_string(),
+        time: UnixMs(obj.get("time").and_then(Value::as_u64).unwrap_or(0)),
+        player: if kind.is_some() { s("player").to_string() } else { String::new() },
+        token: if kind.is_some() { s("token").to_string() } else { String::new() },
+        playing: obj.get("playing").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 

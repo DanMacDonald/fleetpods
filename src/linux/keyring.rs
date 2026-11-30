@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use dbus::arg::{RefArg, Variant};
@@ -6,10 +6,14 @@ use dbus::blocking::Connection;
 use dbus::Path;
 use serde_json::{json, Value};
 
-use crate::fleet::members::{Fleet, GroupKey, Member};
+use crate::fleet::cppmsg::{b64, unb64};
+use crate::fleet::members::{AccessoryKeys, Fleet, GroupKey, Member};
 use crate::fleet::wire::{KEYRING_APP, KEYRING_SCHEMA};
 use crate::types::{Address, FleetId};
+
 const ITEM: &str = "fleet-v1";
+const SERVICE: &str = "org.freedesktop.secrets";
+const TIMEOUT: Duration = Duration::from_secs(5);
 pub const IRK_ITEM: &str = "magic-acc-irk";
 pub const ENC_ITEM: &str = "magic-acc-enc-key";
 pub const KEYS_ITEM: &str = "magic-acc-keys-v2";
@@ -24,93 +28,91 @@ pub fn encode(fleet: &Fleet) -> Vec<u8> {
     let members: Vec<_> = fleet
         .members
         .iter()
-        .map(|member| json!({"address": member.address.display(), "label": member.label}))
+        .map(|m| json!({"address": m.address.display(), "label": m.label}))
         .collect();
-    serde_json::to_vec(&json!({
-        "id": fleet.id.hex(),
-        "key": base64_encode(fleet.key.as_bytes()),
-        "members": members,
-    }))
+    serde_json::to_vec(
+        &json!({"id": fleet.id.hex(), "key": b64(fleet.key.as_bytes()), "members": members}),
+    )
     .unwrap_or_default()
 }
 
 pub fn decode(bytes: &[u8]) -> Option<Fleet> {
-    let value: Value = serde_json::from_slice(bytes).ok()?;
-    let id = FleetId::parse_hex(value.get("id")?.as_str()?)?;
-    let key_bytes = base64_decode(value.get("key")?.as_str()?)?;
-    if key_bytes.len() != 32 {
+    let v: Value = serde_json::from_slice(bytes).ok()?;
+    let id = FleetId::parse_hex(v.get("id")?.as_str()?)?;
+    let key: [u8; 32] = unb64(v.get("key")?.as_str()?)?.try_into().ok()?;
+    let arr = v.get("members")?.as_array()?;
+    if arr.len() > 32 {
         return None;
     }
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&key_bytes);
-    let mut members = Vec::new();
-    for member in value.get("members")?.as_array()? {
-        if members.len() == 32 {
-            return None;
-        }
-        members.push(Member {
-            address: Address::parse(member.get("address")?.as_str()?)?,
-            label: member.get("label")?.as_str()?.to_string(),
-        });
-    }
+    let members = arr
+        .iter()
+        .map(|m| {
+            Some(Member {
+                address: Address::parse(m.get("address")?.as_str()?)?,
+                label: m.get("label")?.as_str()?.to_string(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
     Some(Fleet { id, key: GroupKey::new(key), members })
 }
 
-pub fn encode_keys(
-    keys: &std::collections::BTreeMap<Address, crate::fleet::members::AccessoryKeys>,
-) -> Vec<u8> {
+pub fn encode_keys(keys: &BTreeMap<Address, AccessoryKeys>) -> Vec<u8> {
     let entries: Vec<_> = keys
         .iter()
-        .map(|(address, keys)| {
-            json!({
-                "address": address.display(),
-                "irk": base64_encode(&keys.irk),
-                "enc": base64_encode(&keys.encryption),
-            })
-        })
+        .map(
+            |(a, k)| json!({"address": a.display(), "irk": b64(&k.irk), "enc": b64(&k.encryption)}),
+        )
         .collect();
     serde_json::to_vec(&json!({ "keys": entries })).unwrap_or_default()
 }
 
-pub fn decode_keys(
-    bytes: &[u8],
-) -> Option<std::collections::BTreeMap<Address, crate::fleet::members::AccessoryKeys>> {
-    let value: Value = serde_json::from_slice(bytes).ok()?;
-    let mut out = std::collections::BTreeMap::new();
-    for entry in value.get("keys")?.as_array()? {
-        let address = Address::parse(entry.get("address")?.as_str()?)?;
-        let irk = base64_decode(entry.get("irk")?.as_str()?)?;
-        let encryption = base64_decode(entry.get("enc")?.as_str()?)?;
-        out.insert(
-            address,
-            crate::fleet::members::AccessoryKeys {
-                irk: irk.as_slice().try_into().ok()?,
-                encryption: encryption.as_slice().try_into().ok()?,
-            },
-        );
-    }
-    Some(out)
+pub fn decode_keys(bytes: &[u8]) -> Option<BTreeMap<Address, AccessoryKeys>> {
+    let v: Value = serde_json::from_slice(bytes).ok()?;
+    v.get("keys")?
+        .as_array()?
+        .iter()
+        .map(|e| {
+            Some((
+                Address::parse(e.get("address")?.as_str()?)?,
+                AccessoryKeys {
+                    irk: unb64(e.get("irk")?.as_str()?)?.try_into().ok()?,
+                    encryption: unb64(e.get("enc")?.as_str()?)?.try_into().ok()?,
+                },
+            ))
+        })
+        .collect()
 }
 
 type Secret = (Path<'static>, Vec<u8>, Vec<u8>, String);
 
-pub fn load() -> Result<Load, String> {
-    let bus = Connection::new_session().map_err(|err| err.to_string())?;
+enum SecretLoad {
+    Missing,
+    Locked,
+    Found(Vec<u8>),
+}
+
+fn load_item(name: &str) -> Result<SecretLoad, String> {
+    let bus = Connection::new_session().map_err(|e| e.to_string())?;
     let session = open_session(&bus)?;
-    let (unlocked, locked) = search(&bus, ITEM)?;
+    let (unlocked, locked) = search(&bus, name)?;
     if unlocked.is_empty() {
-        return Ok(if locked.is_empty() { Load::Missing } else { Load::Locked });
+        return Ok(if locked.is_empty() { SecretLoad::Missing } else { SecretLoad::Locked });
     }
     let secret = get_secret(&bus, &unlocked[0], &session)?;
-    if secret.is_empty() {
-        Ok(Load::Missing)
-    } else {
-        decode(&secret).map(Load::Open).ok_or_else(|| "fleet keyring item is invalid".into())
+    Ok(if secret.is_empty() { SecretLoad::Missing } else { SecretLoad::Found(secret) })
+}
+
+pub fn load() -> Result<Load, String> {
+    match load_item(ITEM)? {
+        SecretLoad::Missing => Ok(Load::Missing),
+        SecretLoad::Locked => Ok(Load::Locked),
+        SecretLoad::Found(secret) => {
+            decode(&secret).map(Load::Open).ok_or_else(|| "fleet keyring item is invalid".into())
+        }
     }
 }
 
 pub(crate) struct KeyringCleared(());
-
 pub(crate) struct KeyringStoredFleet(());
 
 #[cfg(test)]
@@ -121,38 +123,20 @@ impl KeyringCleared {
 }
 
 pub(super) fn store(fleet: &Fleet) -> Result<KeyringStoredFleet, String> {
-    let bus = Connection::new_session().map_err(|err| err.to_string())?;
-    let session = open_session(&bus)?;
-    let collection = bus.with_proxy(
-        "org.freedesktop.secrets",
-        "/org/freedesktop/secrets/aliases/default",
-        Duration::from_secs(5),
-    );
-    let secret: Secret = (session, Vec::new(), encode(fleet), "application/octet-stream".into());
-    let (item, prompt): (Path<'static>, Path<'static>) = collection
-        .method_call(
-            "org.freedesktop.Secret.Collection",
-            "CreateItem",
-            (properties(ITEM), secret, true),
-        )
-        .map_err(|err| err.to_string())?;
-    if item.as_str() == Some("/") && prompt.as_str() != Some("/") {
-        return Err("keyring is locked".into());
-    }
-    Ok(KeyringStoredFleet(()))
+    store_secret(ITEM, &encode(fleet)).map(|()| KeyringStoredFleet(()))
 }
 
 pub(super) fn clear_fleet() -> Result<KeyringCleared, String> {
-    let bus = Connection::new_session().map_err(|err| err.to_string())?;
+    let bus = Connection::new_session().map_err(|e| e.to_string())?;
     let (unlocked, locked) = search(&bus, ITEM)?;
     if !locked.is_empty() {
         return Err("fleet keyring item is locked; unlock the keyring and retry".into());
     }
     for item in unlocked {
-        let proxy = bus.with_proxy("org.freedesktop.secrets", item, Duration::from_secs(5));
+        let proxy = bus.with_proxy(SERVICE, item, TIMEOUT);
         let (prompt,): (Path<'static>,) = proxy
             .method_call("org.freedesktop.Secret.Item", "Delete", ())
-            .map_err(|err| err.to_string())?;
+            .map_err(|e| e.to_string())?;
         if prompt.as_str() != Some("/") {
             return Err("fleet deletion requires keyring confirmation; unlock and retry".into());
         }
@@ -165,37 +149,29 @@ pub(super) fn clear_fleet() -> Result<KeyringCleared, String> {
 }
 
 fn open_session(bus: &Connection) -> Result<Path<'static>, String> {
-    let proxy = bus.with_proxy(
-        "org.freedesktop.secrets",
-        "/org/freedesktop/secrets",
-        Duration::from_secs(5),
-    );
-    let input: Variant<String> = Variant(String::new());
+    let proxy = bus.with_proxy(SERVICE, "/org/freedesktop/secrets", TIMEOUT);
     let (_output, session): (Variant<Box<dyn RefArg>>, Path<'static>) = proxy
-        .method_call("org.freedesktop.Secret.Service", "OpenSession", ("plain", input))
-        .map_err(|err| err.to_string())?;
+        .method_call(
+            "org.freedesktop.Secret.Service",
+            "OpenSession",
+            ("plain", Variant(String::new())),
+        )
+        .map_err(|e| e.to_string())?;
     Ok(session)
 }
 
 pub fn load_secret(name: &str) -> Result<Option<Vec<u8>>, String> {
-    let bus = Connection::new_session().map_err(|err| err.to_string())?;
-    let session = open_session(&bus)?;
-    let (unlocked, locked) = search(&bus, name)?;
-    if unlocked.is_empty() {
-        return if locked.is_empty() { Ok(None) } else { Err("keyring is locked".into()) };
+    match load_item(name)? {
+        SecretLoad::Missing => Ok(None),
+        SecretLoad::Locked => Err("keyring is locked".into()),
+        SecretLoad::Found(secret) => Ok(Some(secret)),
     }
-    let secret = get_secret(&bus, &unlocked[0], &session)?;
-    Ok(if secret.is_empty() { None } else { Some(secret) })
 }
 
 pub(super) fn store_secret(name: &str, bytes: &[u8]) -> Result<(), String> {
-    let bus = Connection::new_session().map_err(|err| err.to_string())?;
+    let bus = Connection::new_session().map_err(|e| e.to_string())?;
     let session = open_session(&bus)?;
-    let collection = bus.with_proxy(
-        "org.freedesktop.secrets",
-        "/org/freedesktop/secrets/aliases/default",
-        Duration::from_secs(5),
-    );
+    let collection = bus.with_proxy(SERVICE, "/org/freedesktop/secrets/aliases/default", TIMEOUT);
     let secret: Secret = (session, Vec::new(), bytes.to_vec(), "application/octet-stream".into());
     let (item, prompt): (Path<'static>, Path<'static>) = collection
         .method_call(
@@ -203,7 +179,7 @@ pub(super) fn store_secret(name: &str, bytes: &[u8]) -> Result<(), String> {
             "CreateItem",
             (properties(name), secret, true),
         )
-        .map_err(|err| err.to_string())?;
+        .map_err(|e| e.to_string())?;
     if item.as_str() == Some("/") && prompt.as_str() != Some("/") {
         return Err("keyring is locked".into());
     }
@@ -214,14 +190,9 @@ fn search(
     bus: &Connection,
     name: &str,
 ) -> Result<(Vec<Path<'static>>, Vec<Path<'static>>), String> {
-    let proxy = bus.with_proxy(
-        "org.freedesktop.secrets",
-        "/org/freedesktop/secrets",
-        Duration::from_secs(5),
-    );
-    proxy
+    bus.with_proxy(SERVICE, "/org/freedesktop/secrets", TIMEOUT)
         .method_call("org.freedesktop.Secret.Service", "SearchItems", (attributes(name),))
-        .map_err(|err| err.to_string())
+        .map_err(|e| e.to_string())
 }
 
 fn get_secret(
@@ -229,11 +200,10 @@ fn get_secret(
     item: &Path<'static>,
     session: &Path<'static>,
 ) -> Result<Vec<u8>, String> {
-    let proxy = bus.with_proxy("org.freedesktop.secrets", item, Duration::from_secs(5));
-    // GetSecret returns one struct, not four separate arguments.
-    let (secret,): (Secret,) = proxy
+    let (secret,): (Secret,) = bus
+        .with_proxy(SERVICE, item, TIMEOUT)
         .method_call("org.freedesktop.Secret.Item", "GetSecret", (session,))
-        .map_err(|err| err.to_string())?;
+        .map_err(|e| e.to_string())?;
     Ok(secret.2)
 }
 
@@ -246,79 +216,16 @@ fn attributes(name: &str) -> HashMap<String, String> {
 }
 
 fn properties(name: &str) -> HashMap<String, Variant<Box<dyn RefArg>>> {
-    let mut properties = HashMap::new();
-    properties.insert(
-        "org.freedesktop.Secret.Item.Label".into(),
-        Variant(Box::new(format!("FleetPods {name}")) as Box<dyn RefArg>),
-    );
-    properties.insert(
-        "org.freedesktop.Secret.Item.Attributes".into(),
-        Variant(Box::new(attributes(name)) as Box<dyn RefArg>),
-    );
-    properties
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    let mut index = 0;
-    while index + 3 <= bytes.len() {
-        let n = u32::from_be_bytes([0, bytes[index], bytes[index + 1], bytes[index + 2]]);
-        for shift in [18, 12, 6, 0] {
-            out.push(DIGITS[((n >> shift) & 0x3f) as usize] as char);
-        }
-        index += 3;
-    }
-    if index < bytes.len() {
-        let rest = &bytes[index..];
-        let n = match rest.len() {
-            1 => u32::from(rest[0]) << 16,
-            _ => (u32::from(rest[0]) << 16) | (u32::from(rest[1]) << 8),
-        };
-        out.push(DIGITS[((n >> 18) & 0x3f) as usize] as char);
-        out.push(DIGITS[((n >> 12) & 0x3f) as usize] as char);
-        if rest.len() == 1 {
-            out.push('=');
-        } else {
-            out.push(DIGITS[((n >> 6) & 0x3f) as usize] as char);
-        }
-        out.push('=');
-    }
-    out
-}
-
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    fn val(byte: u8) -> Option<u8> {
-        match byte {
-            b'A'..=b'Z' => Some(byte - b'A'),
-            b'a'..=b'z' => Some(byte - b'a' + 26),
-            b'0'..=b'9' => Some(byte - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let bytes = text.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
-        return None;
-    }
-    let mut out = Vec::new();
-    for chunk in bytes.chunks(4) {
-        let pad = chunk.iter().filter(|byte| **byte == b'=').count();
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        let c = if chunk[2] == b'=' { 0 } else { val(chunk[2])? };
-        let d = if chunk[3] == b'=' { 0 } else { val(chunk[3])? };
-        let n = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
-        out.push((n >> 16) as u8);
-        if pad < 2 {
-            out.push((n >> 8) as u8);
-        }
-        if pad < 1 {
-            out.push(n as u8);
-        }
-    }
-    Some(out)
+    HashMap::from([
+        (
+            "org.freedesktop.Secret.Item.Label".into(),
+            Variant(Box::new(format!("FleetPods {name}")) as Box<dyn RefArg>),
+        ),
+        (
+            "org.freedesktop.Secret.Item.Attributes".into(),
+            Variant(Box::new(attributes(name)) as Box<dyn RefArg>),
+        ),
+    ])
 }
 
 #[cfg(test)]

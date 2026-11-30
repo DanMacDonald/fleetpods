@@ -101,14 +101,13 @@ fn skip_value(body: &mut &[u8]) -> Option<()> {
 }
 
 fn put_string(body: &mut Vec<u8>, text: &str) {
-    let bytes = text.as_bytes();
-    if bytes.len() <= 32 {
-        body.push(0x40 + bytes.len() as u8);
+    let b = text.as_bytes();
+    if b.len() <= 32 {
+        body.push(0x40 + b.len() as u8);
     } else {
-        body.push(0x61);
-        body.push(bytes.len() as u8);
+        body.extend([0x61, b.len() as u8]);
     }
-    body.extend_from_slice(bytes);
+    body.extend(b);
 }
 
 fn envelope(target: Address, body: Vec<u8>) -> Vec<u8> {
@@ -119,26 +118,24 @@ fn envelope(target: Address, body: Vec<u8>) -> Vec<u8> {
     packet
 }
 
-/// Current desktop playback, independently of the Bluetooth source category.
 pub fn media_information(local: Address, peer: Address, host: &str, playing: bool) -> Vec<u8> {
     let host: String = host.chars().filter(|c| !c.is_control()).take(48).collect();
     let label = format!("Omarchy - {host}");
     let mut media = vec![1, 0xe5];
-    for (key, value) in [
+    for (k, v) in [
         ("playingApp", if playing { "Omarchy" } else { "NA" }),
         ("hostStreamingState", if playing { "YES" } else { "NO" }),
         ("btAddress", local.display().as_str()),
         ("btName", label.as_str()),
     ] {
-        put_string(&mut media, key);
-        put_string(&mut media, value);
+        put_string(&mut media, k);
+        put_string(&mut media, v);
     }
     put_string(&mut media, "otherDeviceAudioCategory");
-    media.extend_from_slice(if playing { &[0x31, 0x2d, 1] } else { &[0x30, 100] });
+    media.extend(if playing { &[0x31, 0x2d, 1][..] } else { &[0x30, 100][..] });
     envelope(peer, media)
 }
 
-/// Introduce this host once when a peer joins. No audio ownership request.
 pub fn introduction(local: Address, peer: Address, host: &str, playing: bool) -> Vec<Vec<u8>> {
     if local == peer {
         return Vec::new();

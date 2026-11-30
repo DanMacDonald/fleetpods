@@ -24,31 +24,21 @@ fn main() {
         return;
     }
 
-    let paths = match session_paths() {
-        Ok(paths) => paths,
-        Err(err) => {
-            eprintln!("fleetpodsd: {err}");
-            std::process::exit(1);
-        }
+    let die = |err: String| -> ! {
+        eprintln!("fleetpodsd: {err}");
+        std::process::exit(1);
     };
-    let listener = match bind_socket(&paths.socket) {
-        Ok(listener) => listener,
-        Err(err) => {
-            eprintln!("fleetpodsd: {err}");
-            std::process::exit(1);
-        }
-    };
+    let paths = session_paths().unwrap_or_else(|e| die(e));
+    let listener = bind_socket(&paths.socket).unwrap_or_else(|e| die(e.to_string()));
 
     os::install_stop_signals();
     let boot = Boot::now();
     let mut session = Session::start(os::hostname());
-    let watermark = paths.status.with_file_name("roster.watermark");
-    session.use_roster_file(&watermark);
+    session.use_roster_file(&paths.status.with_file_name("roster.watermark"));
     let mut published = String::new();
     if let Err(err) = publish(&paths.status, &session.status(boot.clock()), &mut published) {
-        eprintln!("fleetpodsd: {err}");
         let _ = fs::remove_file(&paths.socket);
-        std::process::exit(1);
+        die(err.to_string());
     }
     eprintln!("fleetpodsd: watching BlueZ, the accessory, the keyring, and PipeWire");
 
@@ -65,22 +55,21 @@ fn main() {
                 break;
             }
         }
-        let mut stream = match listener.accept() {
-            Ok((stream, _)) => stream,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(err) => {
+        let Ok((mut stream, _)) = listener.accept().map_err(|err| {
+            if err.kind() != io::ErrorKind::WouldBlock {
                 eprintln!("fleetpodsd: {err}");
-                continue;
             }
+        }) else {
+            continue;
         };
         if !same_user(&stream) {
             eprintln!("fleetpodsd: command socket connection from another user refused");
             continue;
         }
-        if let Some(command) = read_command(&mut stream) {
-            if let Some(body) = session.command(command, boot.clock()) {
-                let _ = stream.write_all(body.as_bytes());
-            }
+        if let Some(body) =
+            read_command(&mut stream).and_then(|cmd| session.command(cmd, boot.clock()))
+        {
+            let _ = stream.write_all(body.as_bytes());
         }
         if let Err(err) = publish(&paths.status, &session.status(boot.clock()), &mut published) {
             eprintln!("fleetpodsd: {err}");

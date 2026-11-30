@@ -1,4 +1,5 @@
 use crate::fleet::crypto::Pake;
+use crate::fleet::enroll::Phase;
 use crate::fleet::letter::Letter;
 use crate::fleet::members::{Member, Proposal, Reject};
 use crate::fleet::wire::enrollment_context;
@@ -11,9 +12,7 @@ impl Daemon {
     pub(crate) fn deliver(&mut self, from: Address, letter: Letter, now: Clock) {
         match letter {
             Letter::JoinRequest { id, name } => {
-                if self.enrollment.id() == Some(id)
-                    && self.enrollment.peer().map(|(peer, _)| peer) == Some(from)
-                {
+                if self.matches_enrolled_peer(from, id) {
                     return;
                 }
                 if self.keyring_locked
@@ -25,18 +24,15 @@ impl Daemon {
                 }
                 if let Ok(code) = crate::types::code::from_os() {
                     if self.invite(from, &name, code, id, now) {
-                        self.pake = None;
-                        self.offer = None;
+                        (self.pake, self.offer) = (None, None);
                         self.send(from, Letter::Hello { id, name: self.local_name.clone() });
                     }
                 }
             }
-
             Letter::Hello { id, name } => {
                 let requested = !self.enrollment.initiator()
-                    && self.enrollment.id() == Some(id)
-                    && self.enrollment.peer().map(|(peer, _)| peer) == Some(from)
-                    && self.enrollment.phase() == crate::fleet::enroll::Phase::WaitingOffer;
+                    && self.matches_enrolled_peer(from, id)
+                    && self.enrollment.phase() == Phase::WaitingOffer;
                 let fresh = !requested
                     && self.enrollment.receive_invite(
                         self.local_address.unwrap_or(from),
@@ -46,8 +42,7 @@ impl Daemon {
                         now.mono,
                     );
                 if fresh {
-                    self.pake = None;
-                    self.offer = None;
+                    (self.pake, self.offer) = (None, None);
                 }
                 if requested || fresh {
                     self.send(from, Letter::Ack { id });
@@ -76,7 +71,7 @@ impl Daemon {
             Letter::Saved { id, .. } => {
                 if self.enrollment.initiator()
                     && self.matches_enrolled_peer(from, id)
-                    && self.enrollment.phase() == crate::fleet::enroll::Phase::WaitingDone
+                    && self.enrollment.phase() == Phase::WaitingDone
                 {
                     self.send(from, Letter::Commit { id });
                 }
@@ -84,7 +79,7 @@ impl Daemon {
             Letter::Commit { id } => {
                 if !self.enrollment.initiator()
                     && self.matches_enrolled_peer(from, id)
-                    && self.enrollment.phase() == crate::fleet::enroll::Phase::WaitingCommit
+                    && self.enrollment.phase() == Phase::WaitingCommit
                 {
                     self.send(from, Letter::Done { id });
                     self.enrollment.note_confirmed(id);
@@ -96,43 +91,35 @@ impl Daemon {
                 }
             }
             Letter::Cancel { id } => {
-                if self.enrollment.id() != Some(id)
-                    || self.enrollment.peer().map(|(peer, _)| peer) != Some(from)
-                    || !self.enrollment.phase().active()
-                {
+                if !self.matches_enrolled_peer(from, id) || !self.enrollment.phase().active() {
                     return;
                 }
-                if self.enrollment.phase().active()
-                    && matches!(
-                        self.enrollment.phase(),
-                        crate::fleet::enroll::Phase::Exchanging
-                            | crate::fleet::enroll::Phase::WaitingAck
-                            | crate::fleet::enroll::Phase::WaitingCommit
-                            | crate::fleet::enroll::Phase::WaitingDone
-                    )
-                {
+                if matches!(
+                    self.enrollment.phase(),
+                    Phase::Exchanging
+                        | Phase::WaitingAck
+                        | Phase::WaitingCommit
+                        | Phase::WaitingDone
+                ) {
                     self.enrollment.fail(id, "The other device could not finish fleet setup. Check its message before trying again.");
                 } else {
                     self.enrollment.cancel(id);
                 }
                 self.commit.clear();
                 self.effects.keyring_dirty = false;
-                self.pake = None;
-                self.offer = None;
+                (self.pake, self.offer) = (None, None);
             }
             Letter::Rejected { id, attempt } => {
                 if self.matches_enrolled_peer(from, id) {
                     self.enrollment.code_rejected(id, attempt);
-                    self.pake = None;
-                    self.offer = None;
+                    (self.pake, self.offer) = (None, None);
                 }
             }
         }
     }
 
     fn matches_enrolled_peer(&self, from: Address, id: InvitationId) -> bool {
-        self.enrollment.id() == Some(id)
-            && self.enrollment.peer().map(|(peer, _)| peer) == Some(from)
+        self.enrollment.id() == Some(id) && self.enrollment.peer().map(|(p, _)| p) == Some(from)
     }
 
     pub(crate) fn answer_submit(&mut self) {
@@ -144,35 +131,28 @@ impl Daemon {
         ) else {
             return;
         };
-        let context = self.pake_context();
-        let (mut pake, public) = Pake::start(false, code.as_bytes(), &context);
+        let (mut pake, public) = Pake::start(false, code.as_bytes(), &self.pake_context());
         if !pake.finish(&offer) {
             return;
         }
-        let Some(confirm) = pake.confirm() else {
-            return;
-        };
+        let Some(confirm) = pake.confirm() else { return };
         let attempt = self.enrollment.code_attempt();
         self.pake = Some(pake);
         self.send(peer, Letter::Response { id, attempt, public, confirm });
     }
 
     fn on_response(&mut self, id: InvitationId, attempt: u8, public: &[u8], confirm: [u8; 32]) {
-        if attempt != self.enrollment.code_attempt()
-            || self.enrollment.phase() != crate::fleet::enroll::Phase::Inviting
-        {
+        if attempt != self.enrollment.code_attempt() || self.enrollment.phase() != Phase::Inviting {
             return;
         }
-        let Some(pake) = self.pake.as_mut() else {
-            return;
-        };
+        let Some(pake) = self.pake.as_mut() else { return };
         if !pake.finish(public) || !pake.verify(&confirm) {
             let rejected = self.enrollment.auth_rejected(id, attempt);
             self.pake = None;
             if !rejected {
                 return;
             }
-            if self.enrollment.phase() == crate::fleet::enroll::Phase::Error {
+            if self.enrollment.phase() == Phase::Error {
                 if let Some((peer, _)) = self.enrollment.peer() {
                     self.send(peer, Letter::Rejected { id, attempt });
                 }
@@ -181,41 +161,33 @@ impl Daemon {
             }
             return;
         }
-        let Some(proposal) = self.proposal_for_peer() else {
+        let Some(proposal) = self.proposal_for_peer().and_then(|p| self.prepare_enrollment(id, p))
+        else {
             return;
         };
-        let Some(proposal) = self.prepare_enrollment(id, proposal) else { return };
-        let Some(tag) = self.pake.as_ref().and_then(Pake::confirm) else {
-            return;
-        };
+        let Some(tag) = self.pake.as_ref().and_then(Pake::confirm) else { return };
         if !self.enrollment.auth_accepted(id, proposal.clone()) {
             return;
         }
-        let Some((peer, _)) = self.enrollment.peer() else {
-            return;
-        };
+        let Some((peer, _)) = self.enrollment.peer() else { return };
         self.commit.stage_grant(peer, id, tag, proposal);
         self.effects.keyring_dirty = true;
     }
 
     fn on_grant(&mut self, from: Address, id: InvitationId, confirm: [u8; 32], proposal: Proposal) {
-        let verified = self.pake.as_ref().is_some_and(|pake| pake.verify(&confirm));
-        if !verified || !self.enrollment.grant_accepted(id, proposal.clone()) {
+        if !self.pake.as_ref().is_some_and(|p| p.verify(&confirm))
+            || !self.enrollment.grant_accepted(id, proposal.clone())
+        {
             return;
         }
-        let Some(proposal) = self.prepare_enrollment(id, proposal) else { return };
-        self.commit.stage_saved(from, id, proposal);
-        self.effects.keyring_dirty = true;
+        if let Some(proposal) = self.prepare_enrollment(id, proposal) {
+            self.commit.stage_saved(from, id, proposal);
+            self.effects.keyring_dirty = true;
+        }
     }
 
     fn prepare_enrollment(&mut self, id: InvitationId, proposal: Proposal) -> Option<Proposal> {
-        match self.membership.prepare(proposal) {
-            Ok(fleet) => Some(Proposal { id: fleet.id, key: fleet.key, members: fleet.members }),
-            Err(reject) => {
-                self.reject_enrollment(id, reject);
-                None
-            }
-        }
+        self.membership.prepare(proposal).map_err(|r| self.reject_enrollment(id, r)).ok()
     }
 
     pub(crate) fn reject_enrollment(&mut self, id: InvitationId, reject: Reject) {
@@ -240,44 +212,43 @@ impl Daemon {
         else {
             return;
         };
-        let context = self.pake_context();
-        let (pake, public) = Pake::start(true, code.as_bytes(), &context);
+        let (pake, public) = Pake::start(true, code.as_bytes(), &self.pake_context());
         let attempt = self.enrollment.code_attempt();
         self.pake = Some(pake);
         self.send(peer, Letter::Offer { id, attempt, public });
     }
 
     fn proposal_for_peer(&self) -> Option<Proposal> {
-        let (peer, peer_name) = self.enrollment.peer()?;
-        let local = self.local_address?;
+        let ((peer, peer_name), local) = (self.enrollment.peer()?, self.local_address?);
+        let pair = [
+            Member { address: local, label: self.local_name.clone() },
+            Member { address: peer, label: peer_name.to_string() },
+        ];
         if let Some(fleet) = self.membership.fleet() {
             let mut members = fleet.members.clone();
-            upsert_member(&mut members, Member { address: local, label: self.local_name.clone() });
-            upsert_member(&mut members, Member { address: peer, label: peer_name.to_string() });
+            for m in pair {
+                if let Some(e) = members.iter_mut().find(|i| i.address == m.address) {
+                    e.label = m.label;
+                } else {
+                    members.push(m);
+                }
+            }
             return Some(Proposal { id: fleet.id, key: fleet.key.clone(), members });
         }
-        let mut id = [0u8; 16];
-        let mut key = [0u8; 32];
+        let (mut id, mut key) = ([0u8; 16], [0u8; 32]);
         os::random_bytes(&mut id).ok()?;
         os::random_bytes(&mut key).ok()?;
         Some(Proposal {
             id: FleetId::new(id),
             key: crate::fleet::members::GroupKey::new(key),
-            members: vec![
-                Member { address: local, label: self.local_name.clone() },
-                Member { address: peer, label: peer_name.to_string() },
-            ],
+            members: pair.into(),
         })
     }
 
     fn pake_context(&self) -> Vec<u8> {
-        let Some((peer, peer_name)) = self.enrollment.peer() else {
-            return Vec::new();
-        };
-        let Some(local) = self.local_address else {
-            return Vec::new();
-        };
-        let Some(id) = self.enrollment.id() else {
+        let (Some((peer, peer_name)), Some(local), Some(id)) =
+            (self.enrollment.peer(), self.local_address, self.enrollment.id())
+        else {
             return Vec::new();
         };
         enrollment_context(
@@ -293,14 +264,6 @@ impl Daemon {
 
     pub(crate) fn send(&mut self, to: Address, body: Letter) {
         self.outbox.push(crate::fleet::letter::Outbound { to, body });
-    }
-}
-
-fn upsert_member(members: &mut Vec<Member>, member: Member) {
-    if let Some(existing) = members.iter_mut().find(|item| item.address == member.address) {
-        existing.label = member.label;
-    } else {
-        members.push(member);
     }
 }
 

@@ -122,7 +122,7 @@ pub fn resolves(irk: &[u8; 16], address: Address) -> bool {
 }
 
 pub fn open_block(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
-    aes_decrypt(key, block)
+    aes_block(key, block, false)
 }
 
 pub fn levels(plain: &[u8; 16], primary_left: bool, pod_in_case: bool, headset: bool) -> Levels {
@@ -136,34 +136,26 @@ pub fn levels(plain: &[u8; 16], primary_left: bool, pod_in_case: bool, headset: 
 
 fn cell(byte: u8) -> Option<Cell> {
     let level = byte & 0x7f;
-    if level > 100 {
-        None
-    } else {
-        Some(Cell { level, charging: byte & 0x80 != 0 })
-    }
+    (level <= 100).then_some(Cell { level, charging: byte & 0x80 != 0 })
 }
 
 fn security_e(key: &[u8; 16], plaintext: &[u8; 16]) -> [u8; 16] {
-    let mut secret = *key;
+    let (mut secret, mut block) = (*key, *plaintext);
     secret.reverse();
-    let mut block = *plaintext;
     block.reverse();
-    let mut out = aes_encrypt(&secret, &block);
+    let mut out = aes_block(&secret, &block, true);
     out.reverse();
     out
 }
 
-fn aes_encrypt(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
+fn aes_block(key: &[u8; 16], block: &[u8; 16], encrypt: bool) -> [u8; 16] {
     let cipher = aes::Aes128::new(key.into());
     let mut out = aes::cipher::generic_array::GenericArray::from(*block);
-    cipher.encrypt_block(&mut out);
-    out.into()
-}
-
-fn aes_decrypt(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
-    let cipher = aes::Aes128::new(key.into());
-    let mut out = aes::cipher::generic_array::GenericArray::from(*block);
-    cipher.decrypt_block(&mut out);
+    if encrypt {
+        cipher.encrypt_block(&mut out);
+    } else {
+        cipher.decrypt_block(&mut out);
+    }
     out.into()
 }
 

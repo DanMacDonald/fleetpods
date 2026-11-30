@@ -28,46 +28,26 @@ pub fn codec_bitrate_kbps(codec: &str) -> i32 {
 
 pub fn codec_from_profile_name(name: &str) -> Option<String> {
     let suffix = name.rsplit_once('-')?.1;
-    if matches!(suffix, "sink" | "source" | "unit" | "headset") {
-        return None;
-    }
-    Some(suffix.to_ascii_uppercase().replace('_', "-"))
+    (!matches!(suffix, "sink" | "source" | "unit" | "headset"))
+        .then(|| suffix.to_ascii_uppercase().replace('_', "-"))
 }
 
-pub fn codec_from_description(description: &str) -> Option<String> {
-    let rest = description.split_once("codec ")?.1;
+pub fn codec_from_description(desc: &str) -> Option<String> {
+    let rest = desc.split_once("codec ")?.1;
     let codec = rest.split(')').next().unwrap_or(rest).trim();
-    if codec.is_empty() {
-        None
-    } else {
-        Some(codec.to_string())
-    }
+    (!codec.is_empty()).then(|| codec.to_string())
 }
 
 pub fn best_playback(candidates: &[Profile]) -> Option<&Profile> {
-    let mut best: Option<&Profile> = None;
-    let mut best_bitrate = -1;
-    let mut best_priority = i32::MIN;
-    for candidate in candidates {
-        if !candidate.available || candidate.sinks == 0 || candidate.sources > 0 {
-            continue;
-        }
-        let mut bitrate = codec_from_profile_name(&candidate.name)
-            .map(|codec| codec_bitrate_kbps(&codec))
-            .unwrap_or(0);
-        if bitrate == 0 {
-            bitrate = codec_from_description(&candidate.description)
-                .map(|codec| codec_bitrate_kbps(&codec))
-                .unwrap_or(0);
-        }
-        if bitrate > best_bitrate || (bitrate == best_bitrate && candidate.priority > best_priority)
-        {
-            best_bitrate = bitrate;
-            best_priority = candidate.priority;
-            best = Some(candidate);
-        }
-    }
-    best
+    candidates.iter().filter(|c| c.available && c.sinks > 0 && c.sources == 0).max_by_key(|c| {
+        let br = codec_from_profile_name(&c.name).map_or(0, |s| codec_bitrate_kbps(&s));
+        let br = if br != 0 {
+            br
+        } else {
+            codec_from_description(&c.description).map_or(0, |s| codec_bitrate_kbps(&s))
+        };
+        (br, c.priority)
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -91,10 +71,7 @@ impl Eq for StreamSnap {}
 
 impl std::hash::Hash for StreamSnap {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
-        self.generation.hash(state);
-        self.mute.hash(state);
-        self.volume.to_bits().hash(state);
+        (self.id, self.generation, self.mute, self.volume.to_bits()).hash(state);
     }
 }
 
@@ -136,6 +113,18 @@ impl Default for Ears {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayerSeen {
+    pub service: String,
+    pub playing: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudibleStream {
+    pub target: StreamTarget,
+    pub initial: bool,
+}
+
 #[derive(Default)]
 pub struct Audio {
     offers: Vec<Profile>,
@@ -154,18 +143,6 @@ pub struct Audio {
     yielded: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PlayerSeen {
-    pub service: String,
-    pub playing: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AudibleStream {
-    pub target: StreamTarget,
-    pub initial: bool,
-}
-
 impl Audio {
     pub fn new() -> Self {
         Self::default()
@@ -182,9 +159,7 @@ impl Audio {
 
     pub fn yield_playback(&mut self) -> Vec<String> {
         self.forget_ear_pause();
-        for active in self.audible_streams.values_mut() {
-            *active = false;
-        }
+        self.audible_streams.values_mut().for_each(|v| *v = false);
         self.step_aside()
     }
 
@@ -197,43 +172,30 @@ impl Audio {
     }
 
     pub fn playing_players(&self) -> Vec<String> {
-        self.known_players
-            .iter()
-            .filter(|(_, on)| **on)
-            .map(|(service, _)| service.clone())
-            .collect()
+        self.known_players.iter().filter(|(_, on)| **on).map(|(s, _)| s.clone()).collect()
     }
 
     pub fn clear_yield(&mut self) {
         self.yielded = false;
-        for active in self.audible_streams.values_mut() {
-            *active = true;
-        }
+        self.audible_streams.values_mut().for_each(|v| *v = true);
         self.recompute_local();
     }
 
     pub fn yielded(&self) -> bool {
         self.yielded
     }
-
     pub fn player_playing(&self, service: &str) -> bool {
         self.known_players.get(service).copied().unwrap_or(false)
     }
-
     pub fn any_mpris_playing(&self) -> bool {
-        self.known_players.values().any(|playing| *playing)
+        self.known_players.values().any(|p| *p)
     }
-
     pub fn has_audible_streams(&self) -> bool {
         !self.audible_streams.is_empty()
     }
-
     pub fn local_playing(&self) -> bool {
         self.local_playing
     }
-
-    /// An observed desktop player can explicitly pause even while the accessory
-    /// retains its previous nonzero source category. Absence alone is not a pause.
     pub fn observed_playback(&self) -> Option<bool> {
         (!self.known_players.is_empty()
             || !self.audible_streams.is_empty()
@@ -241,24 +203,19 @@ impl Audio {
             || self.socket_playing)
             .then_some(self.local_playing)
     }
-
     pub fn routed(&self) -> bool {
         self.routed
     }
-
     pub fn selected(&self) -> Option<&str> {
         self.selected.as_deref()
     }
-
     pub fn set_offers(&mut self, offers: Vec<Profile>) {
         self.offers = offers;
     }
-
     pub fn activate(&mut self) -> Option<&str> {
-        self.selected = best_playback(&self.offers).map(|profile| profile.name.clone());
+        self.selected = best_playback(&self.offers).map(|p| p.name.clone());
         self.selected.as_deref()
     }
-
     pub fn set_routed(&mut self, routed: bool) {
         self.routed = routed;
     }
@@ -298,7 +255,7 @@ impl Audio {
                     PlayKind::Play => true,
                     PlayKind::Pause => false,
                     PlayKind::Snapshot => event.playing,
-                    PlayKind::Heartbeat | PlayKind::Reset => self.socket_playing,
+                    _ => self.socket_playing,
                 };
                 self.recompute_local();
                 PlayReply::Accepted { claim: event.kind == PlayKind::Play }
@@ -306,28 +263,22 @@ impl Audio {
         }
     }
 
-    /// The first picture. Players already playing do not claim.
     pub fn startup_players(&mut self, seen: &[PlayerSeen]) {
         self.players_primed = true;
         self.known_players.clear();
-        for player in seen {
-            if player.service.is_empty() || player.service.chars().count() > 256 {
-                continue;
+        for p in seen {
+            if !p.service.is_empty() && p.service.chars().count() <= 256 {
+                self.known_players.insert(p.service.clone(), p.playing);
             }
-            self.known_players.insert(player.service.clone(), player.playing);
         }
         self.recompute_local();
     }
 
-    /// One player changed. A transition to playing after the startup picture claims.
-    /// One player pausing leaves `local_playing` set while another is still playing.
-    /// After a yield, a player that was already playing does not claim again.
     pub fn update_player(&mut self, service: &str, playing: Option<bool>) -> bool {
         if service.is_empty() || service.chars().count() > 256 {
             return false;
         }
-        if !self.players_primed {
-            self.players_primed = true;
+        if !std::mem::replace(&mut self.players_primed, true) {
             if let Some(playing) = playing {
                 self.known_players.insert(service.to_string(), playing);
             }
@@ -340,12 +291,10 @@ impl Audio {
                 let fresh = now_playing && was != Some(true);
                 self.known_players.insert(service.to_string(), now_playing);
                 if fresh {
-                    // The user's new play supersedes an earlier removal pause.
-                    // Snapshots and repeated Playing reports do not clear it.
                     self.forget_ear_pause();
                 }
                 if self.yielded {
-                    if was != Some(true) && now_playing {
+                    if fresh {
                         self.yielded = false;
                         true
                     } else {
@@ -365,21 +314,21 @@ impl Audio {
     }
 
     pub fn update_audible_streams(&mut self, seen: &[AudibleStream]) -> bool {
-        let was_playing = self.local_playing;
-        let was_yielded = self.yielded;
-        let was_mpris = self.any_mpris_playing();
+        let (was_playing, was_yielded, was_mpris) =
+            (self.local_playing, self.yielded, self.any_mpris_playing());
         let mut fresh = false;
         let mut next = BTreeMap::new();
-        for stream in seen {
+        for s in seen {
             self.stream_observed = true;
-            if let Some(&prev_active) = self.audible_streams.get(&stream.target) {
-                next.insert(stream.target, prev_active);
-            } else if stream.initial {
-                next.insert(stream.target, !self.yielded);
-            } else {
-                fresh = true;
-                next.insert(stream.target, true);
-            }
+            let active = match self.audible_streams.get(&s.target) {
+                Some(&prev) => prev,
+                None if s.initial => !self.yielded,
+                None => {
+                    fresh = true;
+                    true
+                }
+            };
+            next.insert(s.target, active);
         }
         if fresh {
             self.forget_ear_pause();
@@ -390,8 +339,6 @@ impl Audio {
         fresh && !was_mpris && (!was_playing || was_yielded)
     }
 
-    /// Drop tracked PipeWire stream audibility. `forget_observed` clears the
-    /// pause-observation latch too (used on audio-server loss).
     pub fn clear_audible_streams(&mut self, forget_observed: bool) {
         self.audible_streams.clear();
         if forget_observed {
@@ -401,26 +348,21 @@ impl Audio {
     }
 
     fn recompute_local(&mut self) {
-        if self.ears.paused_by_us {
-            return;
+        if !self.ears.paused_by_us {
+            self.local_playing = self.socket_playing
+                || self.known_players.values().any(|p| *p)
+                || self.audible_streams.values().any(|a| *a);
         }
-        let mpris = self.known_players.values().any(|playing| *playing);
-        let streams = self.audible_streams.values().any(|active| *active);
-        self.local_playing = self.socket_playing || mpris || streams;
     }
 
     pub fn suspend_conversation(&mut self, currently_on: bool) {
-        if self.conversation_suspended.is_none() {
-            self.conversation_suspended = Some(currently_on);
-        }
+        self.conversation_suspended.get_or_insert(currently_on);
     }
 
     pub fn resume_conversation(&mut self) -> Option<bool> {
         self.conversation_suspended.take()
     }
 
-    /// Closely spaced ear reports wait out the debounce before pausing or resuming.
-    /// Resume only happens for playback this daemon paused.
     pub fn ears(
         &mut self,
         left: Option<bool>,
@@ -429,9 +371,14 @@ impl Audio {
         headset: bool,
         now: MonoMs,
     ) -> EarAction {
-        let Some(removal) = removal(left, right) else {
-            self.ears.pending = None;
-            return EarAction::Hold;
+        let removal = match (left, right) {
+            (Some(true), Some(true)) => Removal::None,
+            (Some(false), Some(false)) => Removal::Both,
+            (Some(_), Some(_)) => Removal::One,
+            _ => {
+                self.ears.pending = None;
+                return EarAction::Hold;
+            }
         };
         if self.ears.settled.is_none() {
             self.ears.settled = Some(removal);
@@ -441,7 +388,7 @@ impl Audio {
             self.ears.pending = None;
             return EarAction::Hold;
         }
-        if !self.ears.pending.is_some_and(|(pending, _)| pending == removal) {
+        if !self.ears.pending.is_some_and(|(p, _)| p == removal) {
             let delay = if headset && removal != Removal::None {
                 HEAD_REMOVAL_DEBOUNCE_MS
             } else {
@@ -453,25 +400,12 @@ impl Audio {
     }
 
     pub fn ears_tick(&mut self, behavior: EarBehavior, now: MonoMs) -> EarAction {
-        let Some((removal, deadline)) = self.ears.pending else {
-            return EarAction::Hold;
-        };
+        let Some((removal, deadline)) = self.ears.pending else { return EarAction::Hold };
         if now < deadline {
             return EarAction::Hold;
         }
         self.ears.pending = None;
-        self.settle(removal, behavior)
-    }
-
-    /// A removal pauses when fewer buds are worn than before, so a bud left
-    /// in the case is not a removal. Only a partial removal (one bud out, one
-    /// cup up) pauses: taking the pods fully off moves playback to the
-    /// speakers instead (`Daemon::follow_removal`). Only MPRIS players playing through the
-    /// pods are paused: the daemon cannot pause anything else, and playback on
-    /// the speakers is not the pods' to pause. `local_playing` follows only a
-    /// pause that is sent.
-    fn settle(&mut self, removal: Removal, behavior: EarBehavior) -> EarAction {
-        let worn = |removal: Removal| match removal {
+        let worn = |r| match r {
             Removal::None => 2,
             Removal::One => 1,
             Removal::Both => 0,
@@ -479,18 +413,11 @@ impl Audio {
         let before = self.ears.settled.map_or(2, worn);
         self.ears.settled = Some(removal);
         let now_worn = worn(removal);
-        let should_pause =
-            now_worn < before && removal == Removal::One && behavior == EarBehavior::PauseOne;
-        if should_pause {
+        if now_worn < before && removal == Removal::One && behavior == EarBehavior::PauseOne {
             if self.ears.paused_by_us || !self.routed || self.yielded {
                 return EarAction::Hold;
             }
-            let playing: Vec<String> = self
-                .known_players
-                .iter()
-                .filter(|(_, on)| **on)
-                .map(|(service, _)| service.clone())
-                .collect();
+            let playing = self.playing_players();
             if playing.is_empty() {
                 return EarAction::Hold;
             }
@@ -514,33 +441,18 @@ impl Audio {
         }
     }
 
-    /// The players the last removal paused. A resume takes them.
     pub fn ear_paused(&self) -> &[String] {
         &self.ears.paused
     }
-
     pub fn take_ear_paused(&mut self) -> Vec<String> {
         std::mem::take(&mut self.ears.paused)
     }
-
-    /// The pods came fully off after one bud out paused playback: hand back
-    /// what that paused, to play on the speakers instead.
     pub fn release_ear_pause(&mut self) -> Vec<String> {
         self.ears.paused_by_us = false;
         std::mem::take(&mut self.ears.paused)
     }
-
     fn forget_ear_pause(&mut self) {
         self.ears.paused_by_us = false;
         self.ears.paused.clear();
-    }
-}
-
-fn removal(left: Option<bool>, right: Option<bool>) -> Option<Removal> {
-    match (left, right) {
-        (Some(true), Some(true)) => Some(Removal::None),
-        (Some(false), Some(false)) => Some(Removal::Both),
-        (Some(_), Some(_)) => Some(Removal::One),
-        _ => None,
     }
 }

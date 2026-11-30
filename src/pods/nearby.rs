@@ -1,10 +1,10 @@
 use super::{air, reports::Accessory};
-use crate::types::{Address, LidState, Model, MonoMs};
+use crate::types::{Address, Battery, LidState, Model, MonoMs};
 use serde_json::{json, Value};
 
 const MAX_CANDIDATES: usize = 32;
 const SESSION_MS: u64 = 120_000;
-const PAIRING_MS: u64 = 3000;
+const PAIRING_MS: u64 = 3_000;
 
 struct Candidate {
     address: Address,
@@ -16,11 +16,10 @@ struct Candidate {
 
 impl Candidate {
     fn open_and_docked(&self, now: MonoMs) -> bool {
-        let mut report = self.report.clone();
-        report.expire(now, false);
-        report.lid.latest.as_fresh() == Some(&LidState::Open) && report.both_docked()
+        let mut r = self.report.clone();
+        r.expire(now, false);
+        r.lid.latest.as_fresh() == Some(&LidState::Open) && r.both_docked()
     }
-
     fn pairing(&self, now: MonoMs) -> bool {
         self.report.pairing_at.is_some_and(|at| now.saturating_since(at) < PAIRING_MS)
     }
@@ -35,25 +34,24 @@ pub struct Nearby {
 
 impl Nearby {
     pub fn hear(&mut self, address: Address, payload: &[u8], now: MonoMs) -> bool {
-        let pairing = air::pairing_model(payload);
-        let frame = air::parse(payload);
-        let model = pairing.or_else(|| frame.as_ref().map(|frame| frame.model));
-        let Some(model) = model.filter(|model| *model != Model::Unknown) else {
+        let (pairing, frame) = (air::pairing_model(payload), air::parse(payload));
+        let Some(model) =
+            pairing.or_else(|| frame.as_ref().map(|f| f.model)).filter(|m| *m != Model::Unknown)
+        else {
             return false;
         };
-        self.candidates.retain(|candidate| {
-            Some(candidate.address) == self.selected
-                || now.saturating_since(candidate.seen) < SESSION_MS
+        self.candidates.retain(|c| {
+            Some(c.address) == self.selected || now.saturating_since(c.seen) < SESSION_MS
         });
-        if !self.candidates.iter().any(|candidate| candidate.address == address) {
+        if !self.candidates.iter().any(|c| c.address == address) {
             if self.candidates.len() >= MAX_CANDIDATES {
                 let oldest = self
                     .candidates
                     .iter()
                     .enumerate()
-                    .filter(|(_, candidate)| Some(candidate.address) != self.selected)
-                    .max_by_key(|(_, candidate)| now.saturating_since(candidate.seen))
-                    .map(|(index, _)| index)
+                    .filter(|(_, c)| Some(c.address) != self.selected)
+                    .max_by_key(|(_, c)| now.saturating_since(c.seen))
+                    .map(|(i, _)| i)
                     .unwrap();
                 self.candidates.remove(oldest);
             }
@@ -65,49 +63,33 @@ impl Nearby {
                 signal: None,
             });
         }
-        let candidate =
-            self.candidates.iter_mut().find(|candidate| candidate.address == address).unwrap();
-        candidate.seen = now;
-        candidate.report.note_model(model);
+        let cand = self.candidates.iter_mut().find(|c| c.address == address).unwrap();
+        cand.seen = now;
+        cand.report.note_model(model);
         if pairing.is_some() {
-            candidate.report.note_advertisement(now, 255);
-            candidate.report.pairing_at = Some(now);
+            cand.report.note_advertisement(now, 255);
+            cand.report.pairing_at = Some(now);
         } else if let Some(frame) = frame {
-            candidate.report.note_advertisement(now, frame.connection);
+            cand.report.note_advertisement(now, frame.connection);
             if let Some(worn) = frame.head_worn {
-                candidate.report.note_head_worn(worn, now);
+                cand.report.note_head_worn(worn, now);
             }
             if !model.is_headset() {
                 for right in [false, true] {
-                    let ear = if frame.both_in_case {
-                        false
-                    } else if right {
-                        frame.right_in_ear
-                    } else {
-                        frame.left_in_ear
-                    };
-                    let docked = if frame.both_in_case {
-                        Some(true)
-                    } else if ear {
-                        Some(false)
-                    } else {
-                        None
-                    };
-                    candidate.report.note_placement(right, Some(ear), docked, now);
+                    let ear = !frame.both_in_case
+                        && if right { frame.right_in_ear } else { frame.left_in_ear };
+                    let docked = if frame.both_in_case { Some(true) } else { ear.then_some(false) };
+                    cand.report.note_placement(right, Some(ear), docked, now);
                 }
-            }
-            if !model.is_headset() {
-                if let Some(battery) = frame
-                    .case_level
-                    .and_then(|level| crate::types::Battery::new(level, frame.case_charging))
+                if let Some(b) = frame.case_level.and_then(|l| Battery::new(l, frame.case_charging))
                 {
-                    candidate.report.note_case(battery, now);
+                    cand.report.note_case(b, now);
                 }
             }
             if let Some(lid) = frame.lid {
-                candidate.report.note_lid(lid, now);
+                cand.report.note_lid(lid, now);
                 if lid == LidState::Closed {
-                    candidate.report.pairing_at = None;
+                    cand.report.pairing_at = None;
                 }
             }
         }
@@ -123,65 +105,62 @@ impl Nearby {
     }
 
     pub fn metadata(&mut self, address: Address, name: &str, rssi: Option<i16>, now: MonoMs) {
-        if let Some(candidate) =
-            self.candidates.iter_mut().find(|candidate| candidate.address == address)
-        {
+        if let Some(cand) = self.candidates.iter_mut().find(|c| c.address == address) {
             if !name.trim().is_empty() {
-                candidate.report.name = name.chars().take(128).collect();
+                cand.report.name = name.chars().take(128).collect();
             }
-            if let Some(rssi) = rssi.filter(|rssi| (-127..=20).contains(rssi)) {
-                candidate.rssi = Some(rssi);
-                let smoothed = match candidate.signal {
-                    Some((previous, at)) if now.saturating_since(at) < SESSION_MS => {
-                        previous * 0.75 + f64::from(rssi) * 0.25
+            if let Some(rssi) = rssi.filter(|r| (-127..=20).contains(r)) {
+                cand.rssi = Some(rssi);
+                let smoothed = match cand.signal {
+                    Some((prev, at)) if now.saturating_since(at) < SESSION_MS => {
+                        prev * 0.75 + f64::from(rssi) * 0.25
                     }
                     _ => f64::from(rssi),
                 };
-                candidate.signal = Some((smoothed, now));
+                cand.signal = Some((smoothed, now));
             }
         }
         self.prefer_signal(now);
     }
 
     pub fn refresh(&mut self, now: MonoMs) -> bool {
-        let previous = self.selected;
+        let prev = self.selected;
         self.prefer_signal(now);
-        previous != self.selected
+        prev != self.selected
     }
 
     fn prefer_signal(&mut self, now: MonoMs) {
         if self.focused_at.is_some_and(|at| now.saturating_since(at) < PAIRING_MS) {
             return;
         }
-        let signal = |candidate: &Candidate| {
-            candidate
-                .signal
+        let signal = |c: &Candidate| {
+            c.signal
                 .filter(|(_, at)| {
                     now.saturating_since(*at) < SESSION_MS
-                        && now.saturating_since(candidate.seen) < SESSION_MS
+                        && now.saturating_since(c.seen) < SESSION_MS
                 })
-                .map(|(strength, _)| strength)
+                .map_or(f64::NEG_INFINITY, |(s, _)| s)
         };
-        let have_open_case = self.candidates.iter().any(|candidate| candidate.open_and_docked(now));
-        let eligible = |candidate: &&Candidate| {
-            (candidate.report.ear_reported || candidate.report.model.is_headset())
-                && (!have_open_case || candidate.open_and_docked(now))
+        let have_open = self.candidates.iter().any(|c| c.open_and_docked(now));
+        let eligible = |c: &&Candidate| {
+            (c.report.ear_reported || c.report.model.is_headset())
+                && (!have_open || c.open_and_docked(now))
         };
         let best = self
             .candidates
             .iter()
             .filter(eligible)
-            .map(|candidate| (candidate.address, signal(candidate).unwrap_or(f64::NEG_INFINITY)))
+            .map(|c| (c.address, signal(c)))
             .max_by(|a, b| a.1.total_cmp(&b.1));
-        let current = self
+        let cur = self
             .candidates
             .iter()
             .filter(eligible)
-            .find(|candidate| Some(candidate.address) == self.selected)
-            .map(|candidate| signal(candidate).unwrap_or(f64::NEG_INFINITY));
-        if let Some((address, strength)) = best {
-            if current.is_none_or(|current| strength > current && strength >= current + 8.0) {
-                self.selected = Some(address);
+            .find(|c| Some(c.address) == self.selected)
+            .map(signal);
+        if let Some((addr, strength)) = best {
+            if cur.is_none_or(|c| strength > c && strength >= c + 8.0) {
+                self.selected = Some(addr);
             }
         }
     }
@@ -190,75 +169,75 @@ impl Nearby {
         if self.candidates.is_empty() {
             return None;
         }
-        let mut report = self
+        let mut r = self
             .candidates
             .iter()
-            .find(|candidate| candidate.address == address)
-            .map(|candidate| candidate.report.clone())
+            .find(|c| c.address == address)
+            .map(|c| c.report.clone())
             .unwrap_or_default();
-        report.pairing_at = None;
-        report.expire(now, false);
-        Some(report)
+        r.pairing_at = None;
+        r.expire(now, false);
+        Some(r)
     }
 
     pub fn selected_report(&self, now: MonoMs) -> Option<Accessory> {
-        let mut report = self
-            .candidates
-            .iter()
-            .find(|candidate| Some(candidate.address) == self.selected)?
-            .report
-            .clone();
-        report.expire(now, false);
-        Some(report)
+        let mut r =
+            self.candidates.iter().find(|c| Some(c.address) == self.selected)?.report.clone();
+        r.expire(now, false);
+        Some(r)
     }
 
     pub fn pairing_count(&self, now: MonoMs) -> usize {
-        self.candidates.iter().filter(|candidate| candidate.pairing(now)).count()
+        self.candidates.iter().filter(|c| c.pairing(now)).count()
     }
 
     pub fn status(&self, now: MonoMs) -> Value {
-        json!(self.candidates.iter().filter(|candidate| Some(candidate.address) == self.selected
-            || now.saturating_since(candidate.seen) < SESSION_MS).map(|candidate| {
-            let report = &candidate.report;
-            json!({
-                "address": candidate.address.display(), "name": report.name,
-                "model_name": report.model.display_name(), "model_int": report.model.wire(),
-                "selected": self.selected == Some(candidate.address), "rssi_dbm": candidate.rssi,
-                "smoothed_rssi_dbm": candidate.signal.map(|(strength, _)| strength),
-                "last_seen_age_ms": now.saturating_since(candidate.seen), "pairing_mode": candidate.pairing(now),
-                "last_known_lid_state": report.lid.last_known.map(LidState::wire),
-                "left_in_case": report.left_placement.known().and_then(|pod| pod.in_case),
-                "right_in_case": report.right_placement.known().and_then(|pod| pod.in_case),
+        json!(self
+            .candidates
+            .iter()
+            .filter(|c| Some(c.address) == self.selected || now.saturating_since(c.seen) < SESSION_MS)
+            .map(|c| {
+                let r = &c.report;
+                json!({
+                    "address": c.address.display(), "name": r.name,
+                    "model_name": r.model.display_name(), "model_int": r.model.wire(),
+                    "selected": self.selected == Some(c.address), "rssi_dbm": c.rssi,
+                    "smoothed_rssi_dbm": c.signal.map(|(s, _)| s),
+                    "last_seen_age_ms": now.saturating_since(c.seen), "pairing_mode": c.pairing(now),
+                    "last_known_lid_state": r.lid.last_known.map(LidState::wire),
+                    "left_in_case": r.left_placement.known().and_then(|p| p.in_case),
+                    "right_in_case": r.right_placement.known().and_then(|p| p.in_case),
+                })
             })
-        }).collect::<Vec<_>>())
+            .collect::<Vec<_>>())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn address(n: u8) -> Address {
+    fn addr(n: u8) -> Address {
         Address::new([2, 0, 0, 0, 0, n]).unwrap()
     }
     fn frame(model: u8, mode: u8, lid: u8) -> Vec<u8> {
-        let mut bytes = vec![0x07, 0x19, mode, model, 0x20, 0x55, 0x87, 0xb1, lid, 0, 4];
-        bytes.extend_from_slice(&[0; 16]);
-        bytes
+        let mut b = vec![7, 0x19, mode, model, 0x20, 0x55, 0x87, 0xb1, lid, 0, 4];
+        b.extend_from_slice(&[0; 16]);
+        b
     }
 
     #[test]
     fn candidates_are_bounded_and_metadata_cannot_create_or_refresh_presence() {
         let mut nearby = Nearby::default();
-        nearby.metadata(address(1), "Not an AirPods advertisement", Some(-10), MonoMs(0));
+        nearby.metadata(addr(1), "Not an AirPods advertisement", Some(-10), MonoMs(0));
         assert!(nearby.candidates.is_empty());
         for n in 1..64 {
-            nearby.hear(address(n), &frame(0x27, 1, 0x31), MonoMs(n as u64));
+            nearby.hear(addr(n), &frame(0x27, 1, 0x31), MonoMs(n as u64));
         }
         assert_eq!(nearby.candidates.len(), MAX_CANDIDATES);
-        nearby.metadata(address(1), "name update", Some(-40), MonoMs(120_002));
-        nearby.hear(address(100), &frame(0x27, 1, 0x39), MonoMs(120_064));
+        nearby.metadata(addr(1), "name update", Some(-40), MonoMs(120_002));
+        nearby.hear(addr(100), &frame(0x27, 1, 0x39), MonoMs(120_064));
         assert!(nearby.candidates.len() <= 2);
-        nearby.metadata(address(100), "Fresh", Some(-80), MonoMs(120_064));
-        assert_eq!(nearby.selected, Some(address(100)));
+        nearby.metadata(addr(100), "Fresh", Some(-80), MonoMs(120_064));
+        assert_eq!(nearby.selected, Some(addr(100)));
     }
 }

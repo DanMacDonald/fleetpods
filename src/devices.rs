@@ -54,32 +54,23 @@ pub fn store(labels: &HashMap<Address, String>) -> std::io::Result<()> {
 }
 
 fn merge(labels: &mut HashMap<Address, String>, path: &Path, fill_gaps: bool) {
-    let Ok(text) = fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(document) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return;
-    };
-    let Some(rows) = document.get("devices").and_then(|value| value.as_array()) else {
-        return;
-    };
+    let Ok(text) = fs::read_to_string(path) else { return };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    let Some(rows) = doc.get("devices").and_then(|v| v.as_array()) else { return };
     for row in rows {
-        let kind = row.get("kind").and_then(|value| value.as_str()).unwrap_or("apple");
-        if kind != "apple" {
+        if row.get("kind").and_then(|v| v.as_str()).unwrap_or("apple") != "apple" {
             continue;
         }
-        let Some(address) =
-            row.get("address").and_then(|value| value.as_str()).and_then(Address::parse)
+        let Some(address) = row.get("address").and_then(|v| v.as_str()).and_then(Address::parse)
         else {
             continue;
         };
-        let Some(label) = row.get("label").and_then(|value| value.as_str()) else {
-            continue;
-        };
-        if omarchy_label(label) {
-            continue;
-        }
-        let Some(label) = valid_label(label) else {
+        let Some(label) = row
+            .get("label")
+            .and_then(|v| v.as_str())
+            .filter(|l| !omarchy_label(l))
+            .and_then(valid_label)
+        else {
             continue;
         };
         if fill_gaps {
@@ -103,37 +94,25 @@ fn save(path: &Path, labels: &HashMap<Address, String>) -> std::io::Result<()> {
     }
     let mut rows: Vec<_> = labels
         .iter()
-        .map(|(address, label)| {
-            serde_json::json!({
-                "address": address.display(),
-                "kind": "apple",
-                "label": label,
-            })
-        })
+        .map(|(a, l)| serde_json::json!({"address": a.display(), "kind": "apple", "label": l}))
         .collect();
-    rows.sort_by(|left, right| left["address"].as_str().cmp(&right["address"].as_str()));
+    rows.sort_by(|a, b| a["address"].as_str().cmp(&b["address"].as_str()));
     let text = serde_json::to_string_pretty(&serde_json::json!({ "devices": rows }))
         .unwrap_or_else(|_| "{}".to_string());
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, text)?;
-    fs::rename(temporary, path)
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text)?;
+    fs::rename(tmp, path)
 }
 
 fn config_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(|home| PathBuf::from(home).join(".config"))
-        })
+    std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| {
+        std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".config"))
+    })
 }
 
 fn fleet_path() -> Option<PathBuf> {
     Some(config_home()?.join("fleetpods/devices.json"))
 }
-
 fn legacy_path() -> Option<PathBuf> {
     Some(config_home()?.join("omnipods/devices.json"))
 }

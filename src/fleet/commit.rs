@@ -14,10 +14,9 @@ impl Pending {
     }
 
     pub fn fleet(&self) -> Fleet {
-        let proposal = match self {
-            Self::Grant { proposal, .. } | Self::Saved { proposal, .. } => proposal,
-        };
-        Fleet { id: proposal.id, key: proposal.key.clone(), members: proposal.members.clone() }
+        match self {
+            Self::Grant { proposal, .. } | Self::Saved { proposal, .. } => proposal.clone(),
+        }
     }
 }
 

@@ -105,70 +105,45 @@ pub fn fresh(sent: UnixMs, now: UnixMs) -> bool {
     fresh_within(sent, now, SKEW_MS, LIFETIME_MS, false)
 }
 
-fn encode_body(snapshot: &Snapshot) -> Option<Vec<u8>> {
-    if !valid(snapshot) {
+fn encode_body(s: &Snapshot) -> Option<Vec<u8>> {
+    if !valid(s) {
         return None;
     }
     let mut body = Vec::with_capacity(72);
-    body.extend_from_slice(&snapshot.reporter.bytes());
-    body.extend_from_slice(&snapshot.session);
-    body.extend_from_slice(&snapshot.sequence.to_be_bytes());
-    body.extend_from_slice(&snapshot.sent.0.to_be_bytes());
-    body.extend_from_slice(&snapshot.accessory.bytes());
-    body.push(snapshot.peers.len() as u8);
+    body.extend(s.reporter.bytes());
+    body.extend(s.session);
+    body.extend(s.sequence.to_be_bytes());
+    body.extend(s.sent.0.to_be_bytes());
+    body.extend(s.accessory.bytes());
+    body.push(s.peers.len() as u8);
     for slot in 0..2 {
-        match snapshot.peers.get(slot) {
-            Some(peer) => body.extend_from_slice(&peer.bytes()),
-            None => body.extend_from_slice(&[0; 6]),
-        }
+        body.extend(s.peers.get(slot).map_or([0; 6], |p| p.bytes()));
     }
-    match snapshot.audio_source {
-        Some(source) => body.extend_from_slice(&source.bytes()),
-        None => body.extend_from_slice(&[0; 6]),
-    }
-    body.extend_from_slice(&snapshot.last_use.0.to_be_bytes());
-    if let Some(byte) = snapshot.flag.wire() {
+    body.extend(s.audio_source.map_or([0; 6], |a| a.bytes()));
+    body.extend(s.last_use.0.to_be_bytes());
+    if let Some(byte) = s.flag.wire() {
         body.push(byte);
     }
     Some(body)
 }
 
-fn valid(snapshot: &Snapshot) -> bool {
-    match snapshot.flag {
-        RosterFlag::Plain => {}
-        RosterFlag::Pending => {
-            if snapshot.peers.len() != 2 || snapshot.audio_source.is_some() {
-                return false;
-            }
-        }
-        RosterFlag::AudioIdle => {
-            if snapshot.audio_source.is_none() {
-                return false;
-            }
-        }
-        RosterFlag::Intent => {
-            if snapshot.audio_source == Some(snapshot.reporter) {
-                return false;
-            }
-        }
-    }
-    if snapshot.reporter == snapshot.accessory || snapshot.sequence == 0 || snapshot.sent.0 == 0 {
-        return false;
-    }
-    if snapshot.last_use.0 > snapshot.sent.0 || snapshot.peers.len() > 2 {
-        return false;
-    }
-    if !snapshot.peers.is_empty() && !snapshot.peers.contains(&snapshot.reporter) {
-        return false;
-    }
-    let mut seen = Vec::new();
-    for peer in &snapshot.peers {
-        if *peer == snapshot.accessory || seen.contains(peer) {
-            return false;
-        }
-        seen.push(*peer);
-    }
-    snapshot.audio_source.is_none_or(|source| snapshot.peers.contains(&source))
+fn valid(s: &Snapshot) -> bool {
+    let flag_ok = match s.flag {
+        RosterFlag::Plain => true,
+        RosterFlag::Pending => s.peers.len() == 2 && s.audio_source.is_none(),
+        RosterFlag::AudioIdle => s.audio_source.is_some(),
+        RosterFlag::Intent => s.audio_source != Some(s.reporter),
+    };
+    flag_ok
+        && s.reporter != s.accessory
+        && s.sequence != 0
+        && s.sent.0 != 0
+        && s.last_use.0 <= s.sent.0
+        && s.peers.len() <= 2
+        && (s.peers.is_empty() || s.peers.contains(&s.reporter))
+        && s.peers.iter().all(|p| *p != s.accessory)
+        && (s.peers.len() < 2 || s.peers[0] != s.peers[1])
+        && s.audio_source.is_none_or(|src| s.peers.contains(&src))
 }
 
 fn peers_at(body: &[u8]) -> Option<Vec<Address>> {

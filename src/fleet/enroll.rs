@@ -69,61 +69,48 @@ struct Exchange {
     proposal: Option<Proposal>,
 }
 
+#[derive(Default)]
 pub struct Enrollment {
     current: Option<Exchange>,
 }
 
 impl Enrollment {
     pub fn new() -> Self {
-        Self { current: None }
+        Self::default()
     }
-
     pub fn phase(&self) -> Phase {
-        self.current.as_ref().map(|exchange| exchange.phase).unwrap_or(Phase::Idle)
+        self.current.as_ref().map_or(Phase::Idle, |e| e.phase)
     }
-
     pub fn id(&self) -> Option<InvitationId> {
-        self.current.as_ref().map(|exchange| exchange.id)
+        self.current.as_ref().map(|e| e.id)
     }
-
     pub fn initiator(&self) -> bool {
-        self.current.as_ref().is_some_and(|exchange| exchange.initiator)
+        self.current.as_ref().is_some_and(|e| e.initiator)
     }
-
     pub fn peer(&self) -> Option<(Address, &str)> {
-        self.current.as_ref().map(|exchange| (exchange.peer, exchange.peer_name.as_str()))
+        self.current.as_ref().map(|e| (e.peer, e.peer_name.as_str()))
     }
-
     pub fn code_attempt(&self) -> u8 {
-        self.current.as_ref().map(|exchange| exchange.code_attempt).unwrap_or(0)
+        self.current.as_ref().map_or(0, |e| e.code_attempt)
     }
-
     pub fn error(&self) -> &str {
-        self.current.as_ref().map(|exchange| exchange.error.as_str()).unwrap_or("")
+        self.current.as_ref().map_or("", |e| e.error.as_str())
     }
-
     pub fn expiry(&self) -> Option<MonoMs> {
-        self.current
-            .as_ref()
-            .filter(|exchange| exchange.phase.active())
-            .map(|exchange| exchange.expiry)
+        self.current.as_ref().filter(|e| e.phase.active()).map(|e| e.expiry)
+    }
+    pub fn proposal(&self) -> Option<&Proposal> {
+        self.current.as_ref().and_then(|e| e.proposal.as_ref())
+    }
+    pub fn password(&self) -> Option<Code> {
+        self.current.as_ref().and_then(|e| e.code.clone())
     }
 
     pub fn displayed_code(&self) -> Option<String> {
-        let exchange = self.current.as_ref()?;
-        if exchange.initiator && matches!(exchange.phase, Phase::Connecting | Phase::Inviting) {
-            exchange.code.as_ref().map(Code::display)
-        } else {
-            None
-        }
-    }
-
-    pub fn proposal(&self) -> Option<&Proposal> {
-        self.current.as_ref().and_then(|exchange| exchange.proposal.as_ref())
-    }
-
-    pub fn password(&self) -> Option<Code> {
-        self.current.as_ref().and_then(|exchange| exchange.code.clone())
+        let e = self.current.as_ref()?;
+        (e.initiator && matches!(e.phase, Phase::Connecting | Phase::Inviting))
+            .then(|| e.code.as_ref().map(Code::display))
+            .flatten()
     }
 
     fn early(&self) -> bool {
@@ -137,6 +124,33 @@ impl Enrollment {
         )
     }
 
+    fn current_mut(&mut self, id: InvitationId) -> Option<&mut Exchange> {
+        self.current.as_mut().filter(|e| e.id == id)
+    }
+
+    fn start(
+        &mut self,
+        id: InvitationId,
+        peer: Address,
+        name: &str,
+        code: Option<Code>,
+        now: MonoMs,
+    ) {
+        let initiator = code.is_some();
+        self.current = Some(Exchange {
+            id,
+            initiator,
+            peer,
+            peer_name: name.to_string(),
+            code,
+            expiry: now.saturating_add(TTL_MS),
+            code_attempt: 0,
+            phase: if initiator { Phase::Connecting } else { Phase::WaitingOffer },
+            error: String::new(),
+            proposal: None,
+        });
+    }
+
     pub fn begin_invite(
         &mut self,
         local: Address,
@@ -146,35 +160,19 @@ impl Enrollment {
         id: InvitationId,
         now: MonoMs,
     ) -> bool {
-        if peer == local || !valid_name(name) {
+        if peer == local || !valid_name(name) || (self.phase().active() && !self.early()) {
             return false;
         }
-        if self.phase().active() && !self.early() {
-            return false;
-        }
-        self.current = Some(Exchange {
-            id,
-            initiator: true,
-            peer,
-            peer_name: name.to_string(),
-            code: Some(code),
-            expiry: now.saturating_add(TTL_MS),
-            code_attempt: 0,
-            phase: Phase::Connecting,
-            error: String::new(),
-            proposal: None,
-        });
+        self.start(id, peer, name, Some(code), now);
         true
     }
 
     pub fn mark_delivered(&mut self, id: InvitationId) -> bool {
-        let Some(exchange) = self.current.as_mut() else {
+        let Some(e) = self.current_mut(id).filter(|e| e.initiator && e.phase == Phase::Connecting)
+        else {
             return false;
         };
-        if exchange.id != id || exchange.phase != Phase::Connecting || !exchange.initiator {
-            return false;
-        }
-        exchange.phase = Phase::Inviting;
+        e.phase = Phase::Inviting;
         true
     }
 
@@ -192,212 +190,152 @@ impl Enrollment {
         if self.phase().active() || peer == local || !valid_name(name) {
             return false;
         }
-        self.current = Some(Exchange {
-            id,
-            initiator: false,
-            peer,
-            peer_name: name.to_string(),
-            code: None,
-            expiry: now.saturating_add(TTL_MS),
-            code_attempt: 0,
-            phase: Phase::WaitingOffer,
-            error: String::new(),
-            proposal: None,
-        });
+        self.start(id, peer, name, None, now);
         true
     }
 
     pub fn offer(&mut self, id: InvitationId, attempt: u8) -> bool {
-        let Some(exchange) = self.current.as_mut() else {
-            return false;
-        };
-        if exchange.initiator || exchange.id != id {
-            return false;
-        }
-        if exchange.phase == Phase::WaitingOffer && attempt == 0 {
-            exchange.phase = Phase::Incoming;
+        let Some(e) = self.current_mut(id).filter(|e| !e.initiator) else { return false };
+        if e.phase == Phase::WaitingOffer && attempt == 0 {
+            e.phase = Phase::Incoming;
             return true;
         }
-        if exchange.phase == Phase::Exchanging && attempt == exchange.code_attempt + 1 {
-            exchange.code_attempt = attempt;
-            exchange.error = "Incorrect code. Try again.".to_string();
-            exchange.phase = Phase::Incoming;
-            exchange.proposal = None;
+        if e.phase == Phase::Exchanging && attempt == e.code_attempt + 1 {
+            e.code_attempt = attempt;
+            e.error = "Incorrect code. Try again.".to_string();
+            e.phase = Phase::Incoming;
+            e.proposal = None;
             return true;
         }
         false
     }
 
     pub fn submit_code(&mut self, id: InvitationId, code: Code) -> bool {
-        let Some(exchange) = self.current.as_mut() else {
+        let Some(e) = self.current_mut(id).filter(|e| !e.initiator && e.phase == Phase::Incoming)
+        else {
             return false;
         };
-        if exchange.id != id || exchange.phase != Phase::Incoming || exchange.initiator {
-            return false;
-        }
-        exchange.code = Some(code);
-        exchange.error.clear();
-        exchange.phase = Phase::Exchanging;
+        e.code = Some(code);
+        e.error.clear();
+        e.phase = Phase::Exchanging;
         true
     }
 
     pub fn auth_rejected(&mut self, id: InvitationId, attempt: u8) -> bool {
-        let Some(exchange) = self.current.as_mut() else {
+        let Some(e) = self
+            .current_mut(id)
+            .filter(|e| e.initiator && e.phase == Phase::Inviting && e.code_attempt == attempt)
+        else {
             return false;
         };
-        if !exchange.initiator || exchange.id != id || exchange.phase != Phase::Inviting {
-            return false;
+        if u16::from(e.code_attempt) + 1 >= u16::from(ATTEMPT_LIMIT) {
+            e.fail("Too many incorrect codes. Start a new invitation.");
+        } else {
+            e.code_attempt += 1;
         }
-        if attempt != exchange.code_attempt {
-            return false;
-        }
-        if u16::from(exchange.code_attempt) + 1 >= u16::from(ATTEMPT_LIMIT) {
-            exchange.fail("Too many incorrect codes. Start a new invitation.");
-            return true;
-        }
-        exchange.code_attempt += 1;
         true
     }
 
     pub fn code_rejected(&mut self, id: InvitationId, attempt: u8) -> bool {
-        let Some(exchange) = self.current.as_mut() else {
+        let Some(e) = self
+            .current_mut(id)
+            .filter(|e| !e.initiator && e.phase == Phase::Exchanging && e.code_attempt == attempt)
+        else {
             return false;
         };
-        if exchange.initiator || exchange.id != id || exchange.phase != Phase::Exchanging {
-            return false;
-        }
-        if attempt != exchange.code_attempt {
-            return false;
-        }
-        exchange.fail("Too many incorrect codes. Start a new invitation.");
+        e.fail("Too many incorrect codes. Start a new invitation.");
         true
     }
 
     pub fn auth_accepted(&mut self, id: InvitationId, proposal: Proposal) -> bool {
-        let Some(exchange) = self.current.as_mut() else {
+        let Some(e) = self
+            .current_mut(id)
+            .filter(|e| e.initiator && e.phase == Phase::Inviting && !proposal.members.is_empty())
+        else {
             return false;
         };
-        if exchange.id != id || !exchange.initiator || exchange.phase != Phase::Inviting {
-            return false;
-        }
-        if proposal.members.is_empty() {
-            return false;
-        }
-        exchange.code = None;
-        exchange.proposal = Some(proposal);
-        exchange.phase = Phase::WaitingAck;
+        e.code = None;
+        e.proposal = Some(proposal);
+        e.phase = Phase::WaitingAck;
         true
     }
 
     pub fn grant_accepted(&mut self, id: InvitationId, proposal: Proposal) -> bool {
-        let Some(exchange) = self.current.as_mut() else {
+        let Some(e) = self
+            .current_mut(id)
+            .filter(|e| !e.initiator && e.phase == Phase::Exchanging && e.proposal.is_none())
+        else {
             return false;
         };
-        if exchange.id != id || exchange.initiator || exchange.phase != Phase::Exchanging {
-            return false;
-        }
-        if exchange.proposal.is_some() {
-            return false;
-        }
-        exchange.code = None;
-        exchange.proposal = Some(proposal);
+        e.code = None;
+        e.proposal = Some(proposal);
         true
     }
 
     pub fn fail(&mut self, id: InvitationId, message: &str) -> bool {
-        let Some(exchange) = self.current.as_mut() else { return false };
-        if exchange.id != id || !exchange.phase.active() {
-            return false;
-        }
-        exchange.fail(message);
+        let Some(e) = self.current_mut(id).filter(|e| e.phase.active()) else { return false };
+        e.fail(message);
         true
     }
 
     pub fn note_store_failed(&mut self, id: InvitationId) {
-        let Some(exchange) = self.current.as_mut() else {
-            return;
-        };
-        if exchange.id != id {
-            return;
+        if let Some(e) = self.current_mut(id) {
+            e.fail("keyring write failed");
         }
-        exchange.fail("keyring write failed");
     }
 
     pub fn note_persisted(&mut self, id: InvitationId) -> bool {
-        let Some(exchange) = self.current.as_mut() else {
+        let Some(e) = self.current_mut(id).filter(|e| e.proposal.is_some()) else {
             return false;
         };
-        if exchange.id != id || exchange.proposal.is_none() {
-            return false;
-        }
-        match (exchange.initiator, exchange.phase) {
-            (true, Phase::WaitingAck) => exchange.phase = Phase::WaitingDone,
-            (false, Phase::Exchanging) => exchange.phase = Phase::WaitingCommit,
+        e.phase = match (e.initiator, e.phase) {
+            (true, Phase::WaitingAck) => Phase::WaitingDone,
+            (false, Phase::Exchanging) => Phase::WaitingCommit,
             _ => return false,
-        }
-        exchange.proposal = None;
+        };
+        e.proposal = None;
         true
     }
 
     pub fn note_confirmed(&mut self, id: InvitationId) -> bool {
-        let Some(exchange) = self.current.as_mut() else {
+        let Some(e) = self.current_mut(id).filter(|e| {
+            matches!(
+                (e.initiator, e.phase),
+                (true, Phase::WaitingDone) | (false, Phase::WaitingCommit)
+            )
+        }) else {
             return false;
         };
-        if exchange.id != id {
-            return false;
-        }
-        let ready = matches!(
-            (exchange.initiator, exchange.phase),
-            (true, Phase::WaitingDone) | (false, Phase::WaitingCommit)
-        );
-        if !ready {
-            return false;
-        }
-        exchange.proposal = None;
-        exchange.code = None;
-        exchange.phase = Phase::Success;
+        e.finish(Phase::Success);
         true
     }
 
     pub fn cancel(&mut self, id: InvitationId) -> bool {
-        let Some(exchange) = self.current.as_mut() else {
-            return false;
-        };
-        if exchange.id != id || !exchange.phase.active() {
-            return false;
-        }
-        exchange.code = None;
-        exchange.proposal = None;
-        exchange.phase = Phase::Cancelled;
+        let Some(e) = self.current_mut(id).filter(|e| e.phase.active()) else { return false };
+        e.finish(Phase::Cancelled);
         true
     }
 
     pub fn on_tick(&mut self, now: MonoMs) -> bool {
-        let Some(exchange) = self.current.as_mut() else {
+        let Some(e) = self.current.as_mut().filter(|e| e.phase.active() && now.0 >= e.expiry.0)
+        else {
             return false;
         };
-        if exchange.phase.active() && now.0 >= exchange.expiry.0 {
-            exchange.code = None;
-            exchange.proposal = None;
-            exchange.phase = Phase::Expired;
-            return true;
-        }
-        false
-    }
-}
-
-impl Default for Enrollment {
-    fn default() -> Self {
-        Self::new()
+        e.finish(Phase::Expired);
+        true
     }
 }
 
 impl Exchange {
-    fn fail(&mut self, message: &str) {
-        self.error = message.to_string();
+    fn finish(&mut self, phase: Phase) {
         self.code = None;
         self.proposal = None;
-        self.phase = Phase::Error;
+        self.phase = phase;
+    }
+
+    fn fail(&mut self, message: &str) {
+        self.error = message.to_string();
+        self.finish(Phase::Error);
     }
 }
 

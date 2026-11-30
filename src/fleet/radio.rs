@@ -17,30 +17,29 @@ const MAX_LETTERS: usize = 4;
 const REPEAT_MS: u64 = 120_000;
 
 pub fn fragments(frame: &[u8], source: Address, target: Address, id: [u8; 8]) -> Vec<Vec<u8>> {
-    if frame.is_empty() || frame.len() > MAX_FRAME {
-        return Vec::new();
-    }
     let count = frame.len().div_ceil(CHUNK);
-    if count > MAX_PARTS {
+    if frame.is_empty() || frame.len() > MAX_FRAME || count > MAX_PARTS {
         return Vec::new();
     }
     let digest = Sha256::digest(frame);
-    let mut out = Vec::with_capacity(count);
-    for (part, chunk) in frame.chunks(CHUNK).enumerate() {
-        let mut bytes = Vec::with_capacity(HEADER + chunk.len());
-        bytes.push(1);
-        bytes.extend_from_slice(&source.bytes());
-        bytes.extend_from_slice(&target.bytes());
-        bytes.extend_from_slice(&id);
-        bytes.push(part as u8);
-        bytes.push(count as u8);
-        bytes.extend_from_slice(&digest[..8]);
-        bytes.extend_from_slice(chunk);
-        out.push(bytes);
-    }
-    out
+    frame
+        .chunks(CHUNK)
+        .enumerate()
+        .map(|(part, chunk)| {
+            let mut b = Vec::with_capacity(HEADER + chunk.len());
+            b.push(1);
+            b.extend(source.bytes());
+            b.extend(target.bytes());
+            b.extend(id);
+            b.extend([part as u8, count as u8]);
+            b.extend(&digest[..8]);
+            b.extend(chunk);
+            b
+        })
+        .collect()
 }
 
+#[derive(Default)]
 struct Assembly {
     count: u8,
     digest: [u8; 8],
@@ -48,12 +47,7 @@ struct Assembly {
     seen: MonoMs,
 }
 
-impl Default for Assembly {
-    fn default() -> Self {
-        Self { count: 0, digest: [0; 8], parts: BTreeMap::new(), seen: MonoMs(0) }
-    }
-}
-
+#[derive(Default)]
 pub struct Inbox {
     pending: BTreeMap<Vec<u8>, Assembly>,
     done: VecDeque<Vec<u8>>,
@@ -61,7 +55,7 @@ pub struct Inbox {
 
 impl Inbox {
     pub fn new() -> Self {
-        Self { pending: BTreeMap::new(), done: VecDeque::new() }
+        Self::default()
     }
 
     pub fn accept(
@@ -70,51 +64,41 @@ impl Inbox {
         local: Option<Address>,
         now: MonoMs,
     ) -> Option<(Address, Vec<u8>)> {
-        self.pending.retain(|_, assembly| now.saturating_since(assembly.seen) <= EXPIRE_MS);
+        self.pending.retain(|_, a| now.saturating_since(a.seen) <= EXPIRE_MS);
         if data.len() <= HEADER || data.len() > HEADER + CHUNK || data[0] != 1 {
             return None;
         }
         let local = local?;
         let target = Address::new(data[7..13].try_into().ok()?)?;
-        if target != local {
-            return None;
-        }
         let source = Address::new(data[1..7].try_into().ok()?)?;
-        if source == local {
+        if target != local || source == local {
             return None;
         }
-        let mut id = data[1..7].to_vec();
-        id.extend_from_slice(&data[13..21]);
+        let id = [&data[1..7], &data[13..21]].concat();
         if self.done.iter().any(|seen| seen == &id) {
             return None;
         }
-        let part = data[21];
-        let count = data[22];
+        let (part, count) = (data[21], data[22]);
         if count == 0 || count as usize > MAX_PARTS || part >= count {
             return None;
         }
-        let mut digest = [0u8; 8];
-        digest.copy_from_slice(&data[23..31]);
+        let digest: [u8; 8] = data[23..31].try_into().ok()?;
         if !self.pending.contains_key(&id) && self.pending.len() >= MAX_PENDING {
             self.pending.pop_first();
         }
-        if let Some(existing) = self.pending.get(&id) {
-            if existing.count != count || existing.digest != digest {
-                self.pending.remove(&id);
-                return None;
-            }
+        if self.pending.get(&id).is_some_and(|e| e.count != count || e.digest != digest) {
+            self.pending.remove(&id);
+            return None;
         }
-        let assembly = self.pending.entry(id.clone()).or_default();
-        assembly.count = count;
-        assembly.digest = digest;
-        assembly.seen = now;
-        assembly.parts.insert(part, data[HEADER..].to_vec());
-        if assembly.parts.len() != count as usize {
+        let a = self.pending.entry(id.clone()).or_default();
+        (a.count, a.digest, a.seen) = (count, digest, now);
+        a.parts.insert(part, data[HEADER..].to_vec());
+        if a.parts.len() != count as usize {
             return None;
         }
         let mut payload = Vec::new();
-        for index in 0..count {
-            payload.extend(assembly.parts.get(&index)?.clone());
+        for i in 0..count {
+            payload.extend(a.parts.get(&i)?.as_slice());
         }
         self.pending.remove(&id);
         if payload.is_empty()
@@ -128,12 +112,6 @@ impl Inbox {
             self.done.pop_front();
         }
         Some((source, payload))
-    }
-}
-
-impl Default for Inbox {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -174,6 +152,7 @@ struct RouteSlot {
     slot: u8,
 }
 
+#[derive(Default)]
 pub struct Schedule {
     waiting: VecDeque<Queued>,
     parts: VecDeque<Vec<Vec<u8>>>,
@@ -192,97 +171,66 @@ pub struct Schedule {
 
 impl Schedule {
     pub fn new() -> Self {
-        Self {
-            waiting: VecDeque::new(),
-            parts: VecDeque::new(),
-            part_at: 0,
-            repeat: None,
-            letter_slot: 0,
-            on_air: None,
-            presence: None,
-            activity: None,
-            pod_state: None,
-            roster: None,
-            defer_routine: false,
-            roster_next: false,
-            route: None,
-        }
+        Self::default()
     }
 
     pub fn offer(&mut self, frame: Vec<u8>) {
         self.presence = Some(PresenceSlot { frame, urgent: false });
     }
-
     pub fn offer_handoff_presence(&mut self, frame: Vec<u8>) {
         self.presence = Some(PresenceSlot { frame, urgent: true });
     }
-
     pub fn offer_activity(&mut self, mut offer: super::activity::Offer) {
-        offer.changed |= self.activity.as_ref().is_some_and(|pending| pending.changed);
+        offer.changed |= self.activity.as_ref().is_some_and(|p| p.changed);
         self.activity = Some(offer);
     }
-
     pub fn offer_pod_state(&mut self, frame: Vec<u8>) {
         self.pod_state = Some(frame);
     }
-
     pub fn clear_pod_state(&mut self) {
         self.pod_state = None;
     }
-
     pub fn clear_activity(&mut self) {
         self.activity = None;
     }
-
     pub fn clear_presence(&mut self) {
         self.presence = None;
     }
-
     pub fn offer_roster(&mut self, frame: Vec<u8>) {
         self.roster =
             Some(RosterSlot { frame, remaining: 1, urgent: false, kind: RosterKind::Routine });
     }
-
     pub fn offer_roster_change(&mut self, frame: Vec<u8>) {
         self.roster =
             Some(RosterSlot { frame, remaining: 3, urgent: true, kind: RosterKind::Change });
     }
-
     pub fn offer_roster_intent(&mut self, frame: Vec<u8>) {
         self.roster =
             Some(RosterSlot { frame, remaining: 3, urgent: true, kind: RosterKind::Intent });
     }
-
     pub fn clear_roster(&mut self) {
         self.roster = None;
     }
-
     pub fn has_roster(&self) -> bool {
         self.roster.is_some()
     }
-
     pub fn defer_routine(&mut self, defer: bool) -> bool {
-        let changed = self.defer_routine != defer;
-        self.defer_routine = defer;
-        changed
+        std::mem::replace(&mut self.defer_routine, defer) != defer
     }
 
     pub fn offer_route(&mut self, frame: Vec<u8>, until: MonoMs) {
-        if let Some(existing) = &mut self.route {
-            if existing.frame == frame {
-                existing.until = until;
-                return;
-            }
+        if let Some(existing) = self.route.as_mut().filter(|e| e.frame == frame) {
+            existing.until = until;
+        } else {
+            self.route = Some(RouteSlot { frame, urgent: true, until, slot: 2 });
         }
-        self.route = Some(RouteSlot { frame, urgent: true, until, slot: 2 });
     }
 
     pub fn clear_route(&mut self) {
         self.route = None;
     }
-
     pub fn has_live_route(&self, now: MonoMs) -> bool {
-        self.route.as_ref().is_some_and(|route| now <= route.until)
+        self.route.as_ref().is_some_and(|r| now <= r.until)
     }
 
     pub fn push(&mut self, to: Address, frame: Vec<u8>) {
@@ -296,8 +244,7 @@ impl Schedule {
     }
 
     pub fn note_source(&mut self, source: Address, mut ident: impl FnMut() -> Option<[u8; 8]>) {
-        let waiting = std::mem::take(&mut self.waiting);
-        for letter in waiting {
+        for letter in std::mem::take(&mut self.waiting) {
             let Some(id) = ident() else {
                 self.waiting.push_back(letter);
                 continue;
@@ -311,16 +258,16 @@ impl Schedule {
     }
 
     pub fn due(&mut self, now: MonoMs) -> Duty {
-        if self.route.as_ref().is_some_and(|route| now.0 > route.until.0) {
-            self.clear_route();
+        if self.route.as_ref().is_some_and(|r| now.0 > r.until.0) {
+            self.route = None;
         }
-        if self.repeat.as_ref().is_some_and(|repeat| now.0 > repeat.until.0) {
+        if self.repeat.as_ref().is_some_and(|r| now.0 > r.until.0) {
             self.repeat = None;
         }
         if let Some(bytes) = self.take_part(now) {
             return Duty::Publish(Item::Letter(bytes));
         }
-        if self.busy() {
+        if !self.waiting.is_empty() || !self.parts.is_empty() {
             return Duty::Hold;
         }
         if let Some(item) = self.take_idle(now) {
@@ -333,15 +280,17 @@ impl Schedule {
         Duty::Hold
     }
 
-    fn busy(&self) -> bool {
-        !self.waiting.is_empty() || !self.parts.is_empty()
+    fn air_busy(&self, now: MonoMs) -> bool {
+        self.on_air.is_some_and(|at| now.saturating_since(at) < AIR_MS)
+    }
+
+    fn emit(&mut self, now: MonoMs, item: Item) -> Option<Item> {
+        self.on_air = Some(now);
+        Some(item)
     }
 
     fn take_part(&mut self, now: MonoMs) -> Option<Vec<u8>> {
-        if self.parts.is_empty() {
-            return None;
-        }
-        if self.on_air.is_some_and(|at| now.saturating_since(at) < AIR_MS) {
+        if self.parts.is_empty() || self.air_busy(now) {
             return None;
         }
         let letter = self.parts.front()?;
@@ -354,11 +303,8 @@ impl Schedule {
         self.part_at += 1;
         if self.part_at >= letter.len() {
             if let Some(parts) = self.parts.pop_front() {
-                self.repeat = Some(RepeatSlot {
-                    parts,
-                    next: 0,
-                    until: MonoMs(now.0.saturating_add(REPEAT_MS)),
-                });
+                self.repeat =
+                    Some(RepeatSlot { parts, next: 0, until: now.saturating_add(REPEAT_MS) });
             }
             self.part_at = 0;
         }
@@ -367,32 +313,26 @@ impl Schedule {
     }
 
     fn take_repeat(&mut self, now: MonoMs) -> Option<Item> {
-        if self.on_air.is_some_and(|at| now.saturating_since(at) < AIR_MS) {
+        if self.air_busy(now) {
             return None;
         }
-        let repeat = self.repeat.as_mut()?;
-        if repeat.parts.is_empty() {
-            return None;
-        }
-        let part = repeat.parts[repeat.next % repeat.parts.len()].clone();
-        repeat.next = (repeat.next + 1) % repeat.parts.len();
-        self.on_air = Some(now);
-        Some(Item::Letter(part))
+        let r = self.repeat.as_mut().filter(|r| !r.parts.is_empty())?;
+        let part = r.parts[r.next % r.parts.len()].clone();
+        r.next = (r.next + 1) % r.parts.len();
+        self.emit(now, Item::Letter(part))
     }
 
     fn take_idle(&mut self, now: MonoMs) -> Option<Item> {
-        if self.on_air.is_some_and(|at| now.saturating_since(at) < AIR_MS) {
+        if self.air_busy(now) {
             return None;
         }
         if self.roster.as_ref().is_some_and(|r| r.urgent && r.kind == RosterKind::Intent) {
             return self.take_roster(now);
         }
         if let Some(route) = self.route.as_mut().filter(|r| r.urgent) {
-            route.urgent = false;
-            route.slot = 0;
+            (route.urgent, route.slot) = (false, 0);
             let bytes = route.frame.clone();
-            self.on_air = Some(now);
-            return Some(Item::Route(bytes));
+            return self.emit(now, Item::Route(bytes));
         }
         if self.roster.as_ref().is_some_and(|r| r.urgent) {
             return self.take_roster(now);
@@ -400,68 +340,57 @@ impl Schedule {
         if self.presence.as_ref().is_some_and(|p| p.urgent) && self.route.is_none() {
             return self.take_presence(now);
         }
-        if self.activity.as_ref().is_some_and(|offer| offer.changed || !self.defer_routine) {
+        if self.activity.as_ref().is_some_and(|o| o.changed || !self.defer_routine) {
             let offer = self.activity.take().unwrap();
-            self.on_air = Some(now);
-            return Some(Item::Activity(offer.frame));
+            return self.emit(now, Item::Activity(offer.frame));
         }
         if self.defer_routine && self.route.is_none() {
-            if self.roster.as_ref().is_some_and(|r| r.kind != RosterKind::Routine) {
-                return self.take_roster(now);
-            }
-            return self.take_repeat(now);
+            return if self.roster.as_ref().is_some_and(|r| r.kind != RosterKind::Routine) {
+                self.take_roster(now)
+            } else {
+                self.take_repeat(now)
+            };
         }
         if self.route.is_none() {
             if let Some(bytes) = self.pod_state.take() {
-                self.on_air = Some(now);
-                return Some(Item::PodState(bytes));
+                return self.emit(now, Item::PodState(bytes));
             }
+            if self.repeat.is_some() {
+                let slot = self.letter_slot % 4;
+                self.letter_slot = self.letter_slot.wrapping_add(1);
+                if slot == 0 && self.presence.is_some() {
+                    return self.take_announcement(now);
+                }
+                if slot == 1 && self.roster.is_some() {
+                    return self.take_roster(now);
+                }
+                return self.take_repeat(now);
+            }
+            return self.take_announcement(now);
         }
-        if self.repeat.is_some() && self.route.is_none() {
-            let slot = self.letter_slot % 4;
-            self.letter_slot = self.letter_slot.wrapping_add(1);
-            if slot == 0 && self.presence.is_some() {
-                return self.take_announcement(now);
-            }
-            if slot == 1 && self.roster.is_some() {
-                return self.take_roster(now);
-            }
-            return self.take_repeat(now);
+        let route = self.route.as_mut().unwrap();
+        let slot = route.slot % 3;
+        route.slot = route.slot.wrapping_add(1);
+        let bytes = route.frame.clone();
+        match slot {
+            0 => self.take_presence(now),
+            1 => self.take_roster(now),
+            _ => None,
         }
-        if let Some(route) = self.route.as_mut() {
-            let slot = route.slot % 3;
-            route.slot = route.slot.wrapping_add(1);
-            let bytes = route.frame.clone();
-            let announcement = match slot {
-                0 => self.take_presence(now),
-                1 => self.take_roster(now),
-                _ => None,
-            };
-            if let Some(item) = announcement {
-                return Some(item);
-            }
-            self.on_air = Some(now);
-            return Some(Item::Route(bytes));
-        }
-        self.take_announcement(now)
+        .or_else(|| self.emit(now, Item::Route(bytes)))
     }
 
     fn take_announcement(&mut self, now: MonoMs) -> Option<Item> {
-        let roster_first = self.roster_next && self.roster.is_some();
-        if roster_first {
+        if self.roster_next && self.roster.is_some() {
             return self.take_roster(now);
         }
-        if let Some(item) = self.take_presence(now) {
-            return Some(item);
-        }
-        self.take_roster(now)
+        self.take_presence(now).or_else(|| self.take_roster(now))
     }
 
     fn take_presence(&mut self, now: MonoMs) -> Option<Item> {
         let slot = self.presence.take()?;
         self.roster_next = self.roster.is_some();
-        self.on_air = Some(now);
-        Some(Item::Presence(slot.frame))
+        self.emit(now, Item::Presence(slot.frame))
     }
 
     fn take_roster(&mut self, now: MonoMs) -> Option<Item> {
@@ -473,14 +402,7 @@ impl Schedule {
             self.roster = None;
         }
         self.roster_next = false;
-        self.on_air = Some(now);
-        Some(Item::Roster(bytes))
-    }
-}
-
-impl Default for Schedule {
-    fn default() -> Self {
-        Self::new()
+        self.emit(now, Item::Roster(bytes))
     }
 }
 

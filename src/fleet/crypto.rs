@@ -132,11 +132,7 @@ pub fn seal_frame(
     key: &[u8; 32],
     body: &[u8],
 ) -> Option<Vec<u8>> {
-    let sealed = seal_fleet(domain, id, key, body)?;
-    let mut frame = Vec::with_capacity(1 + sealed.len());
-    frame.push(version);
-    frame.extend_from_slice(&sealed);
-    Some(frame)
+    Some([&[version][..], &seal_fleet(domain, id, key, body)?].concat())
 }
 
 pub fn open_fixed_frame(
@@ -150,8 +146,7 @@ pub fn open_fixed_frame(
     if packet.len() != body_len + 29 || packet.first() != Some(&version) {
         return None;
     }
-    let body = open_fleet(domain, id, key, &packet[1..])?;
-    (body.len() == body_len).then_some(body)
+    open_fleet(domain, id, key, &packet[1..]).filter(|b| b.len() == body_len)
 }
 
 pub fn address_at(body: &[u8], at: usize) -> Option<Address> {
@@ -187,10 +182,7 @@ pub fn seal_fleet(domain: &[u8], id: &[u8; 16], key: &[u8; 32], clear: &[u8]) ->
     OsRng.fill_bytes(&mut nonce);
     let body =
         cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: clear, aad: &context }).ok()?;
-    let mut out = Vec::with_capacity(nonce.len() + body.len());
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&body);
-    Some(out)
+    Some([nonce.as_slice(), &body].concat())
 }
 
 pub fn open_fleet(domain: &[u8], id: &[u8; 16], key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
@@ -208,9 +200,7 @@ fn fleet_cipher(
     id: &[u8; 16],
     key: &[u8; 32],
 ) -> Option<(ChaCha20Poly1305, Vec<u8>)> {
-    let mut context = Vec::with_capacity(domain.len() + id.len());
-    context.extend_from_slice(domain);
-    context.extend_from_slice(id);
+    let context = [domain, id.as_slice()].concat();
     let mut derived = Zeroizing::new([0u8; 32]);
     Hkdf::<Sha256>::new(Some(id), key).expand(&context, derived.as_mut()).ok()?;
     Some((ChaCha20Poly1305::new_from_slice(derived.as_ref()).ok()?, context))

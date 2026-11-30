@@ -132,41 +132,38 @@ impl Routing {
     pub fn phase(&self) -> Phase {
         self.phase
     }
-
     pub fn tx(&self) -> u64 {
         self.tx
     }
-
     pub fn peer(&self) -> Option<Address> {
         self.peer
     }
-
     pub fn retain(&self) -> Option<Address> {
         self.retain
     }
-
     pub fn error(&self) -> &'static str {
         self.error
     }
-
     pub fn admission(&self) -> &'static str {
         self.admission
     }
-
     pub fn intent(&self) -> Intent {
         self.intent
     }
-
     pub fn want_seat(&self) -> bool {
         self.want_seat
     }
-
     pub fn handoff_result(&self) -> &'static str {
         self.handoff_result
     }
-
     pub fn outcome(&self) -> Option<&Outcome> {
         self.outcome.as_ref()
+    }
+    pub fn session(&self) -> SessionId {
+        self.session
+    }
+    pub fn claim_queued(&self) -> bool {
+        self.claim_queued
     }
 
     fn reset_retry(&mut self) {
@@ -174,39 +171,28 @@ impl Routing {
         self.retry_id = None;
     }
 
-    fn launch_retry(&mut self) {
+    fn begin(&mut self, peer: Address, tx: u64, phase: Phase, helper: bool) {
+        (self.tx, self.peer, self.retain, self.phase, self.error, self.admission, self.helper) =
+            (tx, Some(peer), None, phase, "", "none", helper);
         self.reset_retry();
-        self.retry_id = self.retry.launch(&mut self.retry_requests, Generation(self.tx), MonoMs(0));
-    }
-
-    pub fn session(&self) -> SessionId {
-        self.session
-    }
-
-    pub fn claim_queued(&self) -> bool {
-        self.claim_queued
+        self.retry_id = self.retry.launch(&mut self.retry_requests, Generation(tx), MonoMs(0));
     }
 
     pub fn restart(&mut self) {
         self.session = SessionId(self.session.0 + 1);
         self.tx = self.tx.wrapping_add(1);
         if self.phase.busy() {
-            self.phase = Phase::Failed;
-            self.error = "interrupted";
+            (self.phase, self.error) = (Phase::Failed, "interrupted");
         }
         self.reset_retry();
         self.claim_queued = false;
     }
 
     pub fn clear_failure(&mut self) {
-        if self.phase != Phase::Failed {
-            return;
+        if self.phase == Phase::Failed {
+            (self.phase, self.error, self.peer, self.retain, self.admission) =
+                (Phase::Idle, "", None, None, "none");
         }
-        self.phase = Phase::Idle;
-        self.error = "";
-        self.peer = None;
-        self.retain = None;
-        self.admission = "none";
     }
 
     pub fn start(&mut self, peer: Address) -> Start {
@@ -214,30 +200,17 @@ impl Routing {
             return if self.peer == Some(peer) { Start::Duplicate } else { Start::Busy };
         }
         self.next_tx += 1;
-        self.tx = self.next_tx;
-        self.peer = Some(peer);
-        self.retain = None;
-        self.phase = Phase::WaitingAdmission;
-        self.error = "";
-        self.admission = "none";
-        self.launch_retry();
-        self.helper = false;
-        Start::Sent { tx: self.tx }
+        let tx = self.next_tx;
+        self.begin(peer, tx, Phase::WaitingAdmission, false);
+        Start::Sent { tx }
     }
 
     pub fn accept_request(&mut self, peer: Address, tx: u64) -> bool {
         if self.phase.busy() {
             return false;
         }
-        self.tx = tx;
         self.next_tx = self.next_tx.max(tx);
-        self.peer = Some(peer);
-        self.retain = None;
-        self.phase = Phase::Admitting;
-        self.error = "";
-        self.admission = "none";
-        self.launch_retry();
-        self.helper = true;
+        self.begin(peer, tx, Phase::Admitting, true);
         true
     }
 
@@ -245,9 +218,7 @@ impl Routing {
         if tx != self.tx || self.phase != Phase::Admitting {
             return false;
         }
-        self.retain = retain;
-        self.phase = Phase::WaitingConnection;
-        self.admission = "ok";
+        (self.retain, self.phase, self.admission) = (retain, Phase::WaitingConnection, "ok");
         true
     }
 
@@ -277,14 +248,12 @@ impl Routing {
         if tx != self.tx || self.phase != Phase::WaitingAdmission {
             return Admit::Stale;
         }
-        self.retain = retain;
+        (self.retain, self.admission) = (retain, "ok");
         if free_slot {
             self.phase = Phase::Connecting;
-            self.admission = "ok";
             Admit::Beside
         } else {
             self.phase = Phase::Admitting;
-            self.admission = "ok";
             Admit::NeedsHandoff
         }
     }
@@ -298,63 +267,45 @@ impl Routing {
     }
 
     pub fn complete(&mut self, tx: u64, alongside: bool, at: UnixMs) -> bool {
-        if tx != self.tx || !self.phase.busy() {
-            return false;
-        }
-        let Some(peer) = self.peer else {
+        let (true, Some(peer)) = (tx == self.tx && self.phase.busy(), self.peer) else {
             return false;
         };
-        self.phase = Phase::Success;
-        self.error = "";
+        (self.phase, self.error) = (Phase::Success, "");
         self.reset_retry();
-        let result = if self.helper {
-            if alongside {
-                "admitted_alongside"
-            } else {
-                "admitted"
-            }
-        } else if alongside {
-            "joined_alongside"
-        } else {
-            "joined"
+        let result = match (self.helper, alongside) {
+            (true, true) => "admitted_alongside",
+            (true, false) => "admitted",
+            (false, true) => "joined_alongside",
+            (false, false) => "joined",
         };
         self.outcome = Some(Outcome { at, result, peer, retain: self.retain });
         true
     }
 
     pub fn fail(&mut self, tx: u64, reason: &'static str, at: UnixMs) -> bool {
-        if tx != self.tx || !self.phase.busy() {
-            return false;
-        }
-        if !self.helper && self.admission == "ok" {
-            return false;
-        }
-        let Some(peer) = self.peer else {
+        let (true, Some(peer)) = (
+            tx == self.tx && self.phase.busy() && (self.helper || self.admission != "ok"),
+            self.peer,
+        ) else {
             return false;
         };
-        self.phase = Phase::Failed;
-        self.error = reason;
+        (self.phase, self.error) = (Phase::Failed, reason);
         self.reset_retry();
         self.outcome = Some(Outcome { at, result: reason, peer, retain: self.retain });
         true
     }
 
     pub fn claim_audio(&mut self) {
-        self.want_seat = true;
-        self.intent = Intent::Claim;
-        self.handoff_result = "none";
+        (self.want_seat, self.intent, self.handoff_result) = (true, Intent::Claim, "none");
     }
 
     pub fn release_audio(&mut self) {
-        self.want_seat = false;
-        self.intent = Intent::Release;
-        self.handoff_result = "none";
+        (self.want_seat, self.intent, self.handoff_result) = (false, Intent::Release, "none");
     }
 
     pub fn note_alongside(&mut self, peer: Address, at: UnixMs) {
         self.outcome = Some(Outcome { at, result: "joined_alongside", peer, retain: Some(peer) });
-        self.phase = Phase::Success;
-        self.error = "";
+        (self.phase, self.error) = (Phase::Success, "");
         self.reset_retry();
     }
 
@@ -362,8 +313,7 @@ impl Routing {
         if self.phase != Phase::WaitingCompletion {
             return false;
         }
-        self.claim_queued = true;
-        self.want_seat = true;
+        (self.claim_queued, self.want_seat) = (true, true);
         true
     }
 }

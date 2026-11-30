@@ -15,13 +15,14 @@ pub struct Nearby {
     pub enrolled: Option<bool>,
 }
 
+#[derive(Default)]
 pub struct Discovery {
     hosts: Vec<Nearby>,
 }
 
 impl Discovery {
     pub fn new() -> Self {
-        Self { hosts: Vec::new() }
+        Self::default()
     }
 
     pub fn observe(
@@ -34,19 +35,14 @@ impl Discovery {
         session: Option<[u8; 16]>,
     ) -> bool {
         let name = name.into();
-        if let Some(existing) = self.hosts.iter_mut().find(|item| item.host == host) {
-            if existing.authenticated && !authenticated {
+        if let Some(e) = self.hosts.iter_mut().find(|item| item.host == host) {
+            if (e.authenticated && !authenticated)
+                || (e.authenticated == authenticated && sent <= e.sent)
+            {
                 return false;
             }
-            if existing.authenticated == authenticated && sent <= existing.sent {
-                return false;
-            }
-            existing.address = address;
-            existing.name = name;
-            existing.fresh = existing.fresh.max(sent);
-            existing.sent = sent;
-            existing.authenticated = authenticated;
-            existing.session = session;
+            (e.address, e.name, e.fresh, e.sent, e.authenticated, e.session) =
+                (address, name, e.fresh.max(sent), sent, authenticated, session);
             return true;
         }
         if self.hosts.len() >= MAX_HOSTS && !self.make_room(sent, authenticated) {
@@ -74,40 +70,21 @@ impl Discovery {
             sight.authenticated,
             sight.session,
         ) {
-            if let Some(peer) = self.hosts.iter_mut().find(|peer| peer.host == host) {
+            if let Some(peer) = self.hosts.iter_mut().find(|p| p.host == host) {
                 peer.enrolled = sight.enrolled;
             }
         }
     }
 
     fn make_room(&mut self, sent: UnixMs, authenticated: bool) -> bool {
-        let unauthenticated = self
-            .hosts
-            .iter()
-            .enumerate()
-            .filter(|(_, host)| !host.authenticated)
-            .min_by_key(|(_, host)| host.sent)
-            .map(|(index, host)| (index, host.sent));
-        if let Some((index, oldest)) = unauthenticated {
-            if !authenticated && sent <= oldest {
-                return false;
-            }
-            self.hosts.remove(index);
-            return true;
-        }
-        if !authenticated {
-            return false;
-        }
-        let Some((index, oldest)) = self
-            .hosts
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, host)| host.sent)
-            .map(|(index, host)| (index, host.sent))
+        let Some((index, victim)) =
+            self.hosts.iter().enumerate().min_by_key(|(_, h)| (h.authenticated, h.sent))
         else {
             return false;
         };
-        if sent <= oldest {
+        if (victim.authenticated && !authenticated)
+            || (victim.authenticated == authenticated && sent <= victim.sent)
+        {
             return false;
         }
         self.hosts.remove(index);
@@ -115,31 +92,26 @@ impl Discovery {
     }
 
     pub fn expire(&mut self, now: UnixMs) {
-        self.hosts.retain(|host| host.fresh.0.saturating_add(FRESH_MS) >= now.0);
+        self.hosts.retain(|h| h.fresh.0.saturating_add(FRESH_MS) >= now.0);
     }
 
     pub fn refresh_session(&mut self, address: Address, session: [u8; 16], sent: UnixMs) -> bool {
-        let Some(host) = self.hosts.iter_mut().find(|host| {
-            host.address == address && host.authenticated && host.session == Some(session)
-        }) else {
+        let Some(h) = self
+            .hosts
+            .iter_mut()
+            .find(|h| h.address == address && h.authenticated && h.session == Some(session))
+        else {
             return false;
         };
-        host.fresh = host.fresh.max(sent);
+        h.fresh = h.fresh.max(sent);
         true
     }
 
     pub fn hosts(&self) -> &[Nearby] {
         &self.hosts
     }
-
     pub(crate) fn forget(&mut self, address: Address) {
-        self.hosts.retain(|host| host.address != address);
-    }
-}
-
-impl Default for Discovery {
-    fn default() -> Self {
-        Self::new()
+        self.hosts.retain(|h| h.address != address);
     }
 }
 

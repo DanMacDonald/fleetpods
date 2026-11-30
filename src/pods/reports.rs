@@ -22,7 +22,6 @@ impl SourceKind {
             other => Self::Other(other),
         }
     }
-
     pub const fn wire(self) -> u8 {
         match self {
             Self::Inactive => 0,
@@ -31,7 +30,6 @@ impl SourceKind {
             Self::Other(raw) => raw,
         }
     }
-
     pub const fn is_playing(self) -> bool {
         !matches!(self, Self::Inactive)
     }
@@ -114,7 +112,7 @@ impl Accessory {
     }
 
     pub fn note_ownership(&mut self, local: bool, at: MonoMs) {
-        if self.source.known().is_some_and(|source| source.local != local) {
+        if self.source.known().is_some_and(|s| s.local != local) {
             self.source = Evidence::Unknown;
         }
         self.ownership = Evidence::fresh(local, at);
@@ -130,11 +128,11 @@ impl Accessory {
     }
 
     pub fn note_pod(&mut self, right: bool, mut pod: Pod, at: MonoMs) {
-        let placement = if right { &self.right_placement } else { &self.left_placement };
-        pod.in_ear = pod.in_ear.or(placement.known().and_then(|placement| placement.in_ear));
+        let pl = if right { &self.right_placement } else { &self.left_placement };
+        pod.in_ear = pod.in_ear.or(pl.known().and_then(|p| p.in_ear));
         let slot = if right { &mut self.right } else { &mut self.left };
-        if let Some(previous) = slot.known() {
-            pod.in_ear = pod.in_ear.or(previous.in_ear);
+        if let Some(prev) = slot.known() {
+            pod.in_ear = pod.in_ear.or(prev.in_ear);
         }
         *slot = Evidence::fresh(pod, at);
         self.note_placement(right, pod.in_ear, pod.in_case, at);
@@ -154,12 +152,26 @@ impl Accessory {
         }
     }
 
-    pub fn note_case(&mut self, battery: Battery, at: MonoMs) {
-        self.case_battery = Evidence::fresh(battery, at);
+    pub fn note_case(&mut self, b: Battery, at: MonoMs) {
+        self.case_battery = Evidence::fresh(b, at);
     }
-
-    pub fn note_headset(&mut self, battery: Battery, at: MonoMs) {
-        self.headset = Evidence::fresh(battery, at);
+    pub fn note_headset(&mut self, b: Battery, at: MonoMs) {
+        self.headset = Evidence::fresh(b, at);
+    }
+    pub fn note_lid(&mut self, state: LidState, at: MonoMs) {
+        self.lid.observe(state, at);
+    }
+    pub fn note_noise(&mut self, mode: NoiseMode, at: MonoMs) {
+        self.noise = Evidence::fresh(mode, at);
+    }
+    pub fn note_model(&mut self, model: Model) {
+        if model != Model::Unknown {
+            self.model = model;
+        }
+    }
+    pub fn note_advertisement(&mut self, at: MonoMs, connection: u8) {
+        self.advertised_at = Some(at);
+        self.ble_connection = Some(connection);
     }
 
     pub fn note_head_worn(&mut self, worn: bool, at: MonoMs) {
@@ -179,18 +191,13 @@ impl Accessory {
         self.ear_reported = true;
     }
 
-    pub fn head_worn(&self) -> Option<bool> {
-        let (primary, secondary) = self.head_wear_state()?;
-        any_worn(primary, secondary)
-    }
-
     fn head_wear_state(&self) -> Option<(Option<bool>, Option<bool>)> {
         match self.head_worn.as_fresh()? {
-            HeadWear::Advertised(worn) => Some((Some(*worn), Some(*worn))),
-            HeadWear::Control { primary, secondary } => {
-                let secondary = if self.model == Model::AirPodsMax2 { secondary } else { primary };
-                Some((*primary, *secondary))
-            }
+            HeadWear::Advertised(w) => Some((Some(*w), Some(*w))),
+            HeadWear::Control { primary, secondary } => Some((
+                *primary,
+                if self.model == Model::AirPodsMax2 { *secondary } else { *primary },
+            )),
         }
     }
 
@@ -198,24 +205,27 @@ impl Accessory {
         matches!(self.head_worn.as_fresh(), Some(HeadWear::Control { .. }))
     }
 
+    pub fn head_worn(&self) -> Option<bool> {
+        let (p, s) = self.head_wear_state()?;
+        any_worn(p, s)
+    }
+
     pub fn wear_state(&self) -> (Option<bool>, Option<bool>) {
-        if let Some(wear) = self.head_wear_state() {
-            return wear;
+        if let Some(w) = self.head_wear_state() {
+            return w;
         }
         if self.model.is_headset() {
             return (None, None);
         }
-        let ear = |pod: &Evidence<Placement>| pod.as_fresh().and_then(|pod| pod.in_ear);
-        (ear(&self.left_placement), ear(&self.right_placement))
+        (
+            self.left_placement.as_fresh().and_then(|p| p.in_ear),
+            self.right_placement.as_fresh().and_then(|p| p.in_ear),
+        )
     }
 
     pub fn wearing(&self) -> Option<bool> {
-        let (primary, secondary) = self.wear_state();
-        any_worn(primary, secondary)
-    }
-
-    pub fn note_lid(&mut self, state: LidState, at: MonoMs) {
-        self.lid.observe(state, at);
+        let (p, s) = self.wear_state();
+        any_worn(p, s)
     }
 
     pub fn connection_available(&self, now: MonoMs) -> bool {
@@ -232,11 +242,9 @@ impl Accessory {
         if self.model.is_headset() {
             return self.advertised_at.is_some_and(recent);
         }
-        [&self.left_placement, &self.right_placement].into_iter().any(|pod| {
-            pod.at().is_some_and(recent)
-                && pod
-                    .as_fresh()
-                    .is_some_and(|pod| pod.in_ear == Some(true) || pod.in_case == Some(false))
+        [&self.left_placement, &self.right_placement].into_iter().any(|p| {
+            p.at().is_some_and(recent)
+                && p.as_fresh().is_some_and(|p| p.in_ear == Some(true) || p.in_case == Some(false))
         })
     }
 
@@ -251,8 +259,8 @@ impl Accessory {
     }
 
     pub fn stowed(&self) -> bool {
-        let docked = |pod: &Evidence<Placement>| {
-            pod.known().is_some_and(|pod| pod.in_case == Some(true) && pod.in_ear != Some(true))
+        let docked = |p: &Evidence<Placement>| {
+            p.known().is_some_and(|p| p.in_case == Some(true) && p.in_ear != Some(true))
         };
         !self.model.is_headset()
             && self.lid.last_known == Some(LidState::Closed)
@@ -261,25 +269,10 @@ impl Accessory {
     }
 
     pub fn both_docked(&self) -> bool {
-        let docked = |pod: &Evidence<Placement>| {
-            pod.as_fresh().is_some_and(|pod| pod.in_case == Some(true) && pod.in_ear != Some(true))
+        let docked = |p: &Evidence<Placement>| {
+            p.as_fresh().is_some_and(|p| p.in_case == Some(true) && p.in_ear != Some(true))
         };
         !self.model.is_headset() && docked(&self.left_placement) && docked(&self.right_placement)
-    }
-
-    pub fn note_model(&mut self, model: Model) {
-        if model != Model::Unknown {
-            self.model = model;
-        }
-    }
-
-    pub fn note_advertisement(&mut self, at: MonoMs, connection: u8) {
-        self.advertised_at = Some(at);
-        self.ble_connection = Some(connection);
-    }
-
-    pub fn note_noise(&mut self, mode: NoiseMode, at: MonoMs) {
-        self.noise = Evidence::fresh(mode, at);
     }
 
     pub fn expire(&mut self, now: MonoMs, linked: bool) {
@@ -313,8 +306,8 @@ impl Accessory {
     }
 }
 
-fn any_worn(primary: Option<bool>, secondary: Option<bool>) -> Option<bool> {
-    match (primary, secondary) {
+fn any_worn(p: Option<bool>, s: Option<bool>) -> Option<bool> {
+    match (p, s) {
         (Some(true), _) | (_, Some(true)) => Some(true),
         (Some(false), Some(false)) => Some(false),
         _ => None,

@@ -53,7 +53,7 @@ struct AirMark {
     sent: UnixMs,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Peers {
     reports: Vec<RosterReport>,
     air_seen: BTreeMap<Address, AirMark>,
@@ -61,29 +61,28 @@ pub struct Peers {
 
 impl Peers {
     pub fn new() -> Self {
-        Self { reports: Vec::new(), air_seen: BTreeMap::new() }
+        Self::default()
     }
 
     fn cap_reports(&mut self, reporter: Address) {
-        const KEEP_PER_REPORTER: usize = 4;
         let total = self.reports.iter().filter(|r| r.reporter_address == reporter).count();
-        if total <= KEEP_PER_REPORTER {
-            return;
+        let mut drop = total.saturating_sub(4);
+        if drop > 0 {
+            self.reports.retain(|r| {
+                if drop > 0 && r.reporter_address == reporter {
+                    drop -= 1;
+                    return false;
+                }
+                true
+            });
         }
-        let mut drop = total - KEEP_PER_REPORTER;
-        self.reports.retain(|report| {
-            if drop > 0 && report.reporter_address == reporter {
-                drop -= 1;
-                return false;
-            }
-            true
-        });
     }
 
     pub fn fresh(&self, now: Clock, accessory: Address) -> Option<&RosterReport> {
-        self.reports.iter().rev().find(|report| {
-            report.accessory == accessory && super::roster_air::fresh(report.sent, now.unix)
-        })
+        self.reports
+            .iter()
+            .rev()
+            .find(|r| r.accessory == accessory && super::roster_air::fresh(r.sent, now.unix))
     }
 
     pub fn fresh_from(
@@ -92,10 +91,10 @@ impl Peers {
         accessory: Address,
         reporter: Address,
     ) -> Option<&RosterReport> {
-        self.reports.iter().rev().find(|report| {
-            report.accessory == accessory
-                && report.reporter_address == reporter
-                && super::roster_air::fresh(report.sent, now.unix)
+        self.reports.iter().rev().find(|r| {
+            r.accessory == accessory
+                && r.reporter_address == reporter
+                && super::roster_air::fresh(r.sent, now.unix)
         })
     }
 
@@ -105,26 +104,23 @@ impl Peers {
     }
 
     pub(crate) fn forget(&mut self, address: Address) {
-        self.reports.retain(|report| report.reporter_address != address);
+        self.reports.retain(|r| r.reporter_address != address);
     }
 
     pub fn ingest_air(&mut self, report: RosterReport, configured: Option<Address>) -> Ingest {
         if report.seq == 0 || report.sent.0 == 0 {
             return Ingest::Replay;
         }
-        if let Some(old) = self.air_seen.get(&report.reporter_address) {
-            if report.sent <= old.sent
-                || (report.air_session == old.session && report.seq <= old.seq)
-            {
-                return Ingest::Replay;
-            }
+        if self.air_seen.get(&report.reporter_address).is_some_and(|old| {
+            report.sent <= old.sent || (report.air_session == old.session && report.seq <= old.seq)
+        }) {
+            return Ingest::Replay;
         }
         self.air_seen.insert(
             report.reporter_address,
             AirMark { session: report.air_session, seq: report.seq, sent: report.sent },
         );
-        let mismatched = configured.is_some_and(|accessory| accessory != report.accessory);
-        if mismatched {
+        if configured.is_some_and(|a| a != report.accessory) {
             return Ingest::Mismatched;
         }
         let reporter = report.reporter_address;
@@ -136,19 +132,17 @@ impl Peers {
     pub fn export_air(&self) -> Vec<u8> {
         let mut lines = vec!["v1".to_string()];
         let mut marks: Vec<_> = self.air_seen.iter().collect();
-        marks.sort_by_key(|(address, _)| address.display());
-        for (address, mark) in marks {
+        marks.sort_by_key(|(a, _)| a.display());
+        for (a, m) in marks {
             lines.push(format!(
                 "{} {} {} {}",
-                address.display(),
-                hex16(&mark.session),
-                mark.seq,
-                mark.sent.0
+                a.display(),
+                crate::types::id::hex16(&m.session),
+                m.seq,
+                m.sent.0
             ));
         }
-        let mut bytes = lines.join("\n").into_bytes();
-        bytes.push(b'\n');
-        bytes
+        format!("{}\n", lines.join("\n")).into_bytes()
     }
 
     pub fn has_air(&self) -> bool {
@@ -156,54 +150,25 @@ impl Peers {
     }
 
     pub fn import_air(&mut self, bytes: &[u8]) {
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            return;
-        };
+        let Ok(text) = std::str::from_utf8(bytes) else { return };
         let mut lines = text.lines();
         if lines.next() != Some("v1") {
             return;
         }
         self.air_seen.clear();
-        for line in lines {
-            let mut parts = line.split_whitespace();
-            let Some(address) = parts.next().and_then(Address::parse) else {
-                continue;
-            };
-            let Some(session) = parts.next().and_then(unhex16) else {
-                continue;
-            };
-            let Some(seq) = parts.next().and_then(|part| part.parse().ok()) else {
-                continue;
-            };
-            let Some(sent) = parts.next().and_then(|part| part.parse().ok()) else {
-                continue;
-            };
-            if parts.next().is_some() {
-                continue;
-            }
-            self.air_seen.insert(address, AirMark { session, seq, sent: UnixMs(sent) });
-        }
-    }
-}
-
-fn hex16(bytes: &[u8; 16]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn unhex16(text: &str) -> Option<[u8; 16]> {
-    if text.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (slot, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[slot * 2..slot * 2 + 2], 16).ok()?;
-    }
-    Some(out)
-}
-
-impl Default for Peers {
-    fn default() -> Self {
-        Self::new()
+        let parse = |line: &str| -> Option<(Address, AirMark)> {
+            let [a, h, seq, sent]: [&str; 4] =
+                line.split_whitespace().collect::<Vec<_>>().try_into().ok()?;
+            Some((
+                Address::parse(a)?,
+                AirMark {
+                    session: crate::types::id::parse_hex16(h)?,
+                    seq: seq.parse().ok()?,
+                    sent: UnixMs(sent.parse().ok()?),
+                },
+            ))
+        };
+        self.air_seen.extend(lines.filter_map(parse));
     }
 }
 

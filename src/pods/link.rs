@@ -1,12 +1,13 @@
 use crate::retry::{Delay, Failure, Limit, Policy, Requests, State as TaskState, Task};
-use crate::types::{Generation, MonoMs};
+use crate::types::{Address, Generation, MonoMs};
 
 pub use super::setup::{HANDSHAKE_WAIT_MS, NOTIFY_WAIT_MS, SETUP_BUDGET_MS};
 use super::{
     observe::Observation,
+    reconnect::{Advance, Facts as ReconnectFacts, Reconnect},
     setup::{FollowUp, Setup},
 };
-use crate::types::Address;
+
 pub const RETRY_LIMIT: u8 = 5;
 pub const RESUME_GRACE_MS: u64 = 2_000;
 pub const CASE_WAKE_GRACE_MS: u64 = 2_000;
@@ -105,15 +106,12 @@ impl InterruptReason {
             Self::Switch => "switch",
         }
     }
-
     pub const fn is_resumable(self) -> bool {
         !matches!(self, Self::Disconnect | Self::LinkLost | Self::Switch)
     }
-
     pub const fn is_service_outage(self) -> bool {
         matches!(self, Self::Suspend | Self::Bluez | Self::Adapter)
     }
-
     pub const fn resets_fleet_routing(self) -> bool {
         matches!(self, Self::Suspend | Self::Bluez | Self::Adapter | Self::Disconnect)
     }
@@ -140,11 +138,17 @@ pub struct Connection {
     task: Task,
     requests: Requests,
     profile_pending: bool,
-    reconnect: super::reconnect::Reconnect,
+    reconnect: Reconnect,
     peer_reconnect_error: &'static str,
     resumable: bool,
     resume_at: Option<MonoMs>,
     reopen_at: Option<MonoMs>,
+}
+
+impl Default for Connection {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Connection {
@@ -159,7 +163,7 @@ impl Connection {
             task: opening_task(RETRY_LIMIT),
             requests: Requests::default(),
             profile_pending: false,
-            reconnect: super::reconnect::Reconnect::new(),
+            reconnect: Reconnect::new(),
             peer_reconnect_error: "",
             resumable: false,
             resume_at: None,
@@ -170,23 +174,18 @@ impl Connection {
     pub fn generation(&self) -> Generation {
         self.generation
     }
-
     pub fn bluez(&self) -> Option<bool> {
         self.bluez
     }
-
     pub fn socket_up(&self) -> Option<bool> {
         self.socket
     }
-
     pub fn apple_reconnect(&self) -> bool {
         self.reconnect.active()
     }
-
     pub fn apple_reconnect_releasing(&self) -> bool {
         self.reconnect.releasing()
     }
-
     pub fn peer_reconnect_error(&self) -> &'static str {
         self.peer_reconnect_error
     }
@@ -223,7 +222,7 @@ impl Connection {
 
     pub fn reason(&self) -> &'static str {
         match self.live {
-            Live::Setup { failure: Some(reason), .. } => reason.label(),
+            Live::Setup { failure: Some(r) } => r.label(),
             Live::Interrupted { reason } => reason.as_str(),
             _ => "",
         }
@@ -261,19 +260,17 @@ impl Connection {
     pub fn note_bluez(&mut self, up: bool) {
         self.bluez = Some(up);
     }
-
     pub fn note_profile_pending(&mut self, pending: bool) {
         self.profile_pending = pending;
     }
 
     pub fn prepare(&mut self) {
-        if self.stage().is_opening()
-            || matches!(self.stage(), Stage::Retrying | Stage::Ready | Stage::Waiting)
+        if !self.stage().is_opening()
+            && !matches!(self.stage(), Stage::Retrying | Stage::Ready | Stage::Waiting)
         {
-            return;
+            self.task.reset();
+            self.live = Live::Waiting;
         }
-        self.task.reset();
-        self.live = Live::Waiting;
     }
 
     pub fn may_open(&self, now: MonoMs) -> bool {
@@ -283,7 +280,7 @@ impl Connection {
     }
 
     pub fn claim(&mut self, now: MonoMs) -> Claim {
-        self.claim_after(now, now)
+        self.claim_with_budget(now, now, RETRY_LIMIT)
     }
 
     pub fn claim_after(&mut self, now: MonoMs, not_before: MonoMs) -> Claim {
@@ -381,13 +378,11 @@ impl Connection {
     }
 
     pub fn mark_ready(&mut self, generation: Generation) -> bool {
-        if generation != self.generation || self.socket != Some(true) {
-            return false;
-        }
-        if !matches!(self.live, Live::Setup { .. }) {
-            return false;
-        }
-        if !matches!(self.task.state(), TaskState::Running { .. }) {
+        if generation != self.generation
+            || self.socket != Some(true)
+            || !matches!(self.live, Live::Setup { .. })
+            || !matches!(self.task.state(), TaskState::Running { .. })
+        {
             return false;
         }
         self.task.observed_success();
@@ -406,7 +401,7 @@ impl Connection {
             return false;
         }
         if self.apple_reconnect_releasing() {
-            if let Live::Ready | Live::Setup { .. } = self.live {
+            if matches!(self.live, Live::Ready | Live::Setup { .. }) {
                 self.task.reset();
                 self.live = Live::Releasing;
             }
@@ -426,14 +421,13 @@ impl Connection {
         now: MonoMs,
         intent_valid: bool,
     ) {
-        if generation != self.generation {
-            return;
-        }
-        if reason == FailReason::InProgress && self.profile_pending {
+        if generation != self.generation
+            || (reason == FailReason::InProgress && self.profile_pending)
+        {
             return;
         }
         let TaskState::Running { id, .. } = self.task.state() else { return };
-        let Live::Setup { failure, .. } = &mut self.live else { return };
+        let Live::Setup { failure } = &mut self.live else { return };
         *failure = Some(reason);
         let action = if reason == FailReason::Busy {
             Failure::Defer(BUSY_WAIT_MS)
@@ -456,17 +450,13 @@ impl Connection {
     }
 
     pub fn on_tick(&mut self, now: MonoMs, intent_valid: bool) {
-        if let Some(at) = self.resume_at {
-            if now >= at {
-                self.resume_at = None;
-                if intent_valid && self.resumable {
-                    if let Live::Interrupted { .. } = self.live {
-                        self.resumable = false;
-                        self.task = opening_task(RETRY_LIMIT);
-                        self.launch(Generation(self.generation.0 + 1), now, now);
-                        return;
-                    }
-                }
+        if self.resume_at.is_some_and(|at| now >= at) {
+            self.resume_at = None;
+            if intent_valid && self.resumable && matches!(self.live, Live::Interrupted { .. }) {
+                self.resumable = false;
+                self.task = opening_task(RETRY_LIMIT);
+                self.launch(Generation(self.generation.0 + 1), now, now);
+                return;
             }
         }
         if self.stage() == Stage::Failed
@@ -480,10 +470,9 @@ impl Connection {
         if self.stage().is_opening() && self.deadline().is_some_and(|at| now >= at) {
             self.setup_failed(self.generation, FailReason::Setup, now, intent_valid);
         }
-        if self.stage() != Stage::Retrying {
-            return;
+        if self.stage() == Stage::Retrying {
+            self.launch(Generation(self.generation.0 + 1), now, now);
         }
-        self.launch(Generation(self.generation.0 + 1), now, now);
     }
 
     pub fn interrupt(&mut self, reason: InterruptReason) {
@@ -527,24 +516,10 @@ impl Connection {
         Ok(())
     }
 
-    fn fail_apple_reconnect(&mut self, message: &'static str) {
-        self.reconnect.cancel();
-        if self.socket != Some(true) {
-            self.interrupt(InterruptReason::LinkLost);
-        }
-        self.peer_reconnect_error = message;
-    }
-
-    pub fn advance_reconnect(
-        &mut self,
-        now: MonoMs,
-        quiet: bool,
-        peers_left: bool,
-    ) -> super::reconnect::Advance {
-        use super::reconnect::{Advance, Facts};
+    pub fn advance_reconnect(&mut self, now: MonoMs, quiet: bool, peers_left: bool) -> Advance {
         let action = self.reconnect.advance(
             now,
-            Facts {
+            ReconnectFacts {
                 quiet,
                 peers_left,
                 link_down: self.socket != Some(true) || self.bluez == Some(false),
@@ -555,21 +530,19 @@ impl Connection {
             },
         );
         match action {
-            Advance::Rejoin => self.reopen_after_reconnect(now),
-            Advance::Fail(reason) => self.fail_apple_reconnect(reason),
+            Advance::Rejoin => {
+                self.task = opening_task(RETRY_LIMIT);
+                self.launch(Generation(self.generation.0 + 1), now, now);
+            }
+            Advance::Fail(reason) => {
+                self.reconnect.cancel();
+                if self.socket != Some(true) {
+                    self.interrupt(InterruptReason::LinkLost);
+                }
+                self.peer_reconnect_error = reason;
+            }
             _ => {}
         }
         action
-    }
-
-    fn reopen_after_reconnect(&mut self, now: MonoMs) {
-        self.task = opening_task(RETRY_LIMIT);
-        self.launch(Generation(self.generation.0 + 1), now, now);
-    }
-}
-
-impl Default for Connection {
-    fn default() -> Self {
-        Self::new()
     }
 }

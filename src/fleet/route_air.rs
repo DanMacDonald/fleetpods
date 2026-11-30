@@ -110,43 +110,32 @@ fn encode_body(message: &Message) -> Option<Vec<u8>> {
     Some(body)
 }
 
-fn valid(message: &Message) -> bool {
-    if message.source == message.target
-        || message.accessory == message.source
-        || message.accessory == message.target
-        || message.sequence == 0
-        || message.sent.0 == 0
+fn valid(m: &Message) -> bool {
+    if m.source == m.target
+        || m.accessory == m.source
+        || m.accessory == m.target
+        || m.sequence == 0
+        || m.sent.0 == 0
+        || (m.result == Answer::VerifyConnection && m.kind != Kind::Admission)
+        || (m.kind == Kind::Request && m.result != Answer::Ok)
     {
         return false;
     }
-    if message.result == Answer::VerifyConnection && message.kind != Kind::Admission {
-        return false;
-    }
-    if message.kind == Kind::Request && message.result != Answer::Ok {
-        return false;
-    }
-    let automatic_ok = message.retain.is_none()
-        && (message.kind == Kind::Request
-            || (message.kind == Kind::Admission
-                && message.result != Answer::Ok
-                && message.result != Answer::VerifyConnection));
-    if message.retain.is_none() && !automatic_ok {
-        return false;
-    }
-    if let Some(retain) = message.retain {
-        if retain == message.accessory {
-            return false;
+    match m.retain {
+        None => {
+            m.kind == Kind::Request
+                || (m.kind == Kind::Admission
+                    && !matches!(m.result, Answer::Ok | Answer::VerifyConnection))
         }
-        let blocked = if message.kind == Kind::Request || message.kind == Kind::Connection {
-            message.source
-        } else {
-            message.target
-        };
-        if retain == blocked {
-            return false;
+        Some(retain) => {
+            let blocked = if matches!(m.kind, Kind::Request | Kind::Connection) {
+                m.source
+            } else {
+                m.target
+            };
+            retain != m.accessory && retain != blocked
         }
     }
-    true
 }
 
 fn kind_at(byte: u8) -> Option<Kind> {

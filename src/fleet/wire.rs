@@ -3,36 +3,19 @@ use serde_json::{json, Value};
 use crate::types::{Address, InvitationId};
 
 pub const FLEET_SERVICE_UUID: &str = "bf3f771e-2938-4a3e-b227-746d5d706f64";
-
-/// Prefix of the enrollment SPAKE2 context.
 pub const ENROLLMENT_CONTEXT: &str = "omnipods-fleet-v1";
-
 pub const KEYRING_SCHEMA: &str = "io.github.danmacdonald.omnipods.Pairing";
-
 pub const KEYRING_APP: &str = "omnipods";
-
 pub const PRESENCE_DOMAIN: &[u8] = b"omnipods-presence-v1";
-
 pub const ROSTER_DOMAIN: &[u8] = b"omnipods-roster-v1";
-
 pub const ROUTE_DOMAIN: &[u8] = b"omnipods-routing-v1";
 
-/// SPAKE2 identity for one role: `{context}/{role}/` plus the enrollment transcript.
 pub fn role_identity(role: &str, context: &[u8]) -> Vec<u8> {
-    let mut identity =
-        Vec::with_capacity(ENROLLMENT_CONTEXT.len() + role.len() + 2 + context.len());
-    identity.extend_from_slice(ENROLLMENT_CONTEXT.as_bytes());
-    identity.push(b'/');
-    identity.extend_from_slice(role.as_bytes());
-    identity.push(b'/');
-    identity.extend_from_slice(context);
-    identity
+    [ENROLLMENT_CONTEXT.as_bytes(), b"/", role.as_bytes(), b"/", context].concat()
 }
 
 pub fn session_label() -> Vec<u8> {
-    let mut label = ENROLLMENT_CONTEXT.as_bytes().to_vec();
-    label.extend_from_slice(b"/session");
-    label
+    [ENROLLMENT_CONTEXT.as_bytes(), b"/session"].concat()
 }
 
 pub fn enrollment_context(

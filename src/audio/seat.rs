@@ -2,6 +2,8 @@ use crate::fleet::roster::RosterReport;
 use crate::pods::reports::SourceReport;
 use crate::types::{Address, Clock, Evidence, MonoMs, UnixMs};
 
+pub const USER_WINDOW_MS: u64 = 30_000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Holder {
     Unknown,
@@ -41,16 +43,15 @@ pub struct Inputs<'a> {
     pub playback_blocked: bool,
 }
 
-pub const USER_WINDOW_MS: u64 = 30_000;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SeatState {
+    #[default]
     Neutral,
     Held,
     Yielded,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Seat {
     state: SeatState,
     failure: &'static str,
@@ -61,27 +62,17 @@ pub struct Seat {
 
 impl Seat {
     pub fn new() -> Self {
-        Self {
-            state: SeatState::Neutral,
-            failure: "",
-            updated: None,
-            ownership_at_claim: None,
-            user_claimed_at: None,
-        }
+        Self::default()
     }
-
     pub fn held(&self) -> bool {
         self.state == SeatState::Held
     }
-
     pub fn yielded(&self) -> bool {
         self.state == SeatState::Yielded
     }
-
     pub fn failure(&self) -> &'static str {
         self.failure
     }
-
     pub fn updated(&self) -> Option<UnixMs> {
         self.updated
     }
@@ -121,8 +112,7 @@ impl Seat {
 
     pub fn note_failure_if_empty(&mut self, reason: &'static str, now: Clock) {
         if self.failure.is_empty() {
-            self.failure = reason;
-            self.updated = Some(now.unix);
+            self.note_failure(reason, now);
         }
     }
 
@@ -144,15 +134,12 @@ impl Seat {
         ownership: &Evidence<bool>,
         now: MonoMs,
     ) -> bool {
-        if !want || audio_yielded {
-            return false;
-        }
-        if !local_playing && !self.user_intent_fresh(now) {
+        if !want || audio_yielded || (!local_playing && !self.user_intent_fresh(now)) {
             return false;
         }
         match ownership {
             Evidence::Fresh { value: false, at } => {
-                matches!(self.ownership_at_claim, Some(seen) if *at <= seen)
+                self.ownership_at_claim.is_some_and(|seen| *at <= seen)
             }
             _ => true,
         }
@@ -174,13 +161,13 @@ impl Seat {
         );
         match &mut resolved.holder {
             Holder::Local { playing } => {
-                if let Some(observed) = inputs.observed_local {
-                    *playing = observed;
+                if let Some(obs) = inputs.observed_local {
+                    *playing = obs;
                 }
             }
             Holder::Remote { address: Some(peer), playing } => {
-                if let Some(observed) = observed_remote(*peer) {
-                    *playing = observed;
+                if let Some(obs) = observed_remote(*peer) {
+                    *playing = obs;
                 }
             }
             _ => {}
@@ -195,12 +182,6 @@ impl Seat {
     }
 }
 
-impl Default for Seat {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 pub fn resolve(
     ownership: &Evidence<bool>,
     source_report: &Evidence<SourceReport>,
@@ -212,18 +193,16 @@ pub fn resolve(
 ) -> Resolved {
     if let Some(mut holder) = from_direct(ownership, source_report, remote) {
         if let Holder::Local { playing } = &mut holder {
-            *playing = *playing || (local_playing && routed_here);
+            *playing |= local_playing && routed_here;
         }
         return Resolved { holder, source: Source::Direct };
     }
-    if let Some(report) = fleet.filter(|report| !report.flag.is_pending()) {
+    if let Some(report) = fleet.filter(|r| !r.flag.is_pending()) {
         let holder = match report.audio_source {
-            Some(address) if Some(address) == local_address => Holder::Local {
+            Some(a) if Some(a) == local_address => Holder::Local {
                 playing: !report.flag.is_audio_idle() || (local_playing && routed_here),
             },
-            Some(address) => {
-                Holder::Remote { address: Some(address), playing: !report.flag.is_audio_idle() }
-            }
+            Some(a) => Holder::Remote { address: Some(a), playing: !report.flag.is_audio_idle() },
             None => Holder::Unknown,
         };
         if !matches!(holder, Holder::Unknown) {
@@ -246,13 +225,13 @@ fn from_last_report(
 ) -> Option<Holder> {
     let local = source_report
         .known()
-        .filter(|source| source.kind.is_playing())
+        .filter(|s| s.kind.is_playing())
         .filter(|_| match (source_report.at(), ownership.at()) {
-            (Some(source), Some(owner)) => source > owner,
+            (Some(s), Some(o)) => s > o,
             (Some(_), None) => true,
             _ => false,
         })
-        .map(|source| source.local)
+        .map(|s| s.local)
         .or_else(|| ownership.known().copied())?;
     Some(if local {
         Holder::Local { playing: false }
@@ -267,8 +246,18 @@ fn from_direct(
     remote: &Evidence<Address>,
 ) -> Option<Holder> {
     if let Evidence::Fresh { value, at } = source_report {
-        if value.kind.is_playing() && source_takes_precedence(*at, value.local, ownership) {
-            return Some(holder(value.local, true, remote));
+        let takes = match ownership {
+            Evidence::Fresh { at: own_at, value: own_local } => {
+                value.local == *own_local || *at > *own_at
+            }
+            _ => true,
+        };
+        if value.kind.is_playing() && takes {
+            return Some(if value.local {
+                Holder::Local { playing: true }
+            } else {
+                Holder::Remote { address: remote.as_fresh().copied(), playing: true }
+            });
         }
     }
     match ownership {
@@ -277,20 +266,5 @@ fn from_direct(
             Some(Holder::Remote { address: remote.as_fresh().copied(), playing: false })
         }
         _ => None,
-    }
-}
-
-fn source_takes_precedence(source_at: MonoMs, local: bool, ownership: &Evidence<bool>) -> bool {
-    match ownership {
-        Evidence::Fresh { at, value } => local == *value || source_at > *at,
-        _ => true,
-    }
-}
-
-fn holder(local: bool, playing: bool, remote: &Evidence<Address>) -> Holder {
-    if local {
-        Holder::Local { playing }
-    } else {
-        Holder::Remote { address: remote.as_fresh().copied(), playing }
     }
 }

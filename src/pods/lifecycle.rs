@@ -10,7 +10,7 @@ pub const RETRY_WINDOW_MS: u64 = 30_000;
 const AUDIO_POLICY: Policy = Policy {
     delay: Delay::Fixed(RETRY_MS),
     limit: Limit::FailureWindow(RETRY_WINDOW_MS),
-    request_timeout_ms: None, // BlueZ reports its existing bounded call timeout.
+    request_timeout_ms: None,
     confirmation_timeout_ms: None,
 };
 const CODEC_POLICY: Policy = Policy {
@@ -34,6 +34,7 @@ pub enum State {
     Failed,
     Interrupted,
 }
+
 impl State {
     pub fn wire(self) -> &'static str {
         match self {
@@ -61,6 +62,7 @@ impl Default for AudioProfile {
         Self { task: Task::new(AUDIO_POLICY), early: false }
     }
 }
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Handsfree {
     #[default]
@@ -76,14 +78,10 @@ pub enum Handsfree {
     },
     Unsupported,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct CodecTarget {
-    card: String,
-    profile: String,
-}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Codec {
-    target: Option<CodecTarget>,
+    target: Option<(String, String)>,
     task: Task,
 }
 impl Default for Codec {
@@ -100,6 +98,7 @@ pub struct Profiles {
     pub handsfree: bool,
     pub busy: bool,
 }
+
 pub struct Facts<'a> {
     pub accessory: Option<Address>,
     pub generation: Generation,
@@ -115,6 +114,7 @@ pub struct Facts<'a> {
     pub output_running: bool,
     pub transport_active: bool,
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
     JoinInBackground,
@@ -136,6 +136,7 @@ pub struct Progress<'a> {
     pub handsfree: &'a Handsfree,
     pub codec: &'a Task,
 }
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Lifecycle {
     scope: Option<(Address, Generation)>,
@@ -148,6 +149,7 @@ pub struct Lifecycle {
     codec: Codec,
     profiles: Option<Profiles>,
 }
+
 impl Lifecycle {
     pub fn progress(&self) -> Progress<'_> {
         Progress {
@@ -161,8 +163,6 @@ impl Lifecycle {
     pub fn link_requested(&self, generation: Generation) -> bool {
         self.link_requested == Some(generation)
     }
-    /// End this playback claim, including codec work on the same connection.
-    /// In-flight platform work may finish; retired IDs cannot change this owner.
     pub fn reset_audio(&mut self) {
         self.audio = AudioProfile::default();
         self.handsfree = Handsfree::Idle;
@@ -178,7 +178,7 @@ impl Lifecycle {
         self.audio.task.reply(id, reply == TransportReply::Connected, now)
     }
     pub fn note_handsfree(&mut self, id: RequestId, ok: bool) {
-        if matches!(self.handsfree, Handsfree::Connecting { id: current } if current == id) {
+        if matches!(self.handsfree, Handsfree::Connecting { id: cur } if cur == id) {
             self.handsfree = Handsfree::Finished { ok };
         }
     }
@@ -186,11 +186,8 @@ impl Lifecycle {
         self.codec.task.reply(id, ok, now)
     }
 
-    /// Walk the launch/transition gates in order. The first unmet gate is the
-    /// current phase; tasks retain in-flight work as later gates are crossed.
-    /// Rechecking resources here also handles loss, without a separate repair path.
     pub fn advance(&mut self, f: &Facts<'_>, now: MonoMs) -> Vec<Action> {
-        let scope = f.accessory.map(|address| (address, f.generation));
+        let scope = f.accessory.map(|a| (a, f.generation));
         if self.scope != scope {
             self.reset_audio();
             self.link_requested = None;
@@ -205,7 +202,6 @@ impl Lifecycle {
         if f.intent != Intent::TakeAudio {
             self.reset_audio();
         }
-        // Cancellation and retry admission are owned by the link subtask.
         match f.control {
             Stage::Idle | Stage::Waiting | Stage::Retrying | Stage::Failed | Stage::Interrupted => {
                 self.reset_audio();
@@ -256,19 +252,11 @@ impl Lifecycle {
             self.waiting_for = "link_admission";
             return actions;
         }
-        // An existing sink may still be hands-free: start A2DP when needed.
-        // Once acquisition has started, an output satisfies its join even if
-        // the method reply failed or has not arrived yet.
-        // A failed ask is still retried on its backoff while the transport
-        // stays inactive, even when a dual-connected sink already exists:
-        // that output satisfies the join, but only a successful profile ask
-        // starts the transport.
         let retry_failed =
             matches!(self.audio.task.state(), TaskState::Backoff { .. }) && !f.transport_active;
         if !output || self.audio.task.state() == TaskState::Idle || retry_failed {
             self.open_audio(f, now, audio_present, &mut actions);
         }
-        // Codec work starts here and continues once per step in later phases.
         self.select_codec(f, now, &mut actions);
         if !output
             && !audio_present
@@ -286,7 +274,6 @@ impl Lifecycle {
                 self.handsfree = Handsfree::Waiting { audio: id };
             }
         }
-        // HFP joins discovery and A2DP success, but never holds up routing.
         self.finish_profiles(f, &mut actions);
         if !output {
             self.waiting_for = "output";
@@ -308,9 +295,6 @@ impl Lifecycle {
     }
 
     fn open_audio(&mut self, f: &Facts<'_>, now: MonoMs, present: bool, actions: &mut Vec<Action>) {
-        // A present A2DP profile needs no ask, unless a previous ask failed
-        // and the transport never started (a busy dual-connected peer): the
-        // backoff retry is then the only way to start it.
         if present
             && (f.transport_active || !matches!(self.audio.task.state(), TaskState::Backoff { .. }))
         {
@@ -328,6 +312,7 @@ impl Lifecycle {
             actions.push(Action::ConnectAudio(id));
         }
     }
+
     fn finish_profiles(&mut self, f: &Facts<'_>, actions: &mut Vec<Action>) {
         let Handsfree::Waiting { audio } = self.handsfree else { return };
         if !matches!(self.audio.task.state(), TaskState::Succeeded { id: Some(id) } if id == audio)
@@ -346,22 +331,21 @@ impl Lifecycle {
             self.handsfree = Handsfree::Unsupported;
         }
     }
+
     fn select_codec(&mut self, f: &Facts<'_>, now: MonoMs, actions: &mut Vec<Action>) {
-        // A deadline retires the attempt even while recovery or a missing card
-        // prevents launching another one. Neither consumes additional attempts.
         self.codec.task.tick(now);
         let Some(profile) = f.selected_codec else {
             self.codec = Codec::default();
             return;
         };
-        if self.codec.target.as_ref().is_some_and(|target| target.profile != profile) {
+        if self.codec.target.as_ref().is_some_and(|(_, p)| p != profile) {
             self.codec = Codec::default();
         }
         if f.control != Stage::Ready || f.intent != Intent::TakeAudio || f.recovering {
             return;
         }
         let Some(card) = card(f) else { return };
-        let target = CodecTarget { card: card.name.clone(), profile: profile.into() };
+        let target = (card.name.clone(), profile.to_string());
         if self.codec.target.as_ref() != Some(&target) {
             self.codec.target = Some(target);
             self.codec.task.reset();
@@ -373,8 +357,6 @@ impl Lifecycle {
         if !card.profiles.iter().any(|p| p == profile) {
             return;
         }
-        // A completed selection changed externally: this is a new operation.
-        // Temporary graph gaps alone never replenish a failed target's budget.
         if matches!(self.codec.task.state(), TaskState::Succeeded { .. }) {
             self.codec.task.reset();
         }
@@ -387,9 +369,11 @@ impl Lifecycle {
         }
     }
 }
+
 fn card<'a>(f: &Facts<'a>) -> Option<&'a Card> {
     f.graph?.cards.iter().find(|c| c.address.is_some() && c.address == f.accessory)
 }
+
 fn audio_present(f: &Facts<'_>) -> bool {
     card(f).and_then(|c| c.active.as_deref()).is_some_and(|p| p.contains("a2dp-sink"))
         || f.graph.is_some_and(|g| {

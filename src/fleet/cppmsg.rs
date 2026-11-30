@@ -16,241 +16,167 @@ pub fn encode(
         Letter::JoinRequest { id, name } => {
             json!({"type": "join_request", "id": id.hex(), "name": name})
         }
-        Letter::Hello { id, name } => json!({
-            "address": from.display(),
-            "id": id.hex(),
-            "name": name,
-            "target": to.display(),
-            "type": "invite",
-            "version": 1,
-        }),
-        Letter::Ack { id } => json!({
-            "id": id.hex(),
-            "name": local_name,
-            "type": "ready",
-        }),
-        Letter::Offer { id, attempt, public } => json!({
-            "attempt": attempt,
-            "id": id.hex(),
-            "public": b64(public),
-            "type": "offer",
-        }),
-        Letter::Response { id, attempt, public, confirm } => json!({
-            "attempt": attempt,
-            "confirm": b64(confirm),
-            "id": id.hex(),
-            "public": b64(public),
-            "type": "response",
-        }),
+        Letter::Hello { id, name } => {
+            json!({"address": from.display(), "id": id.hex(), "name": name, "target": to.display(), "type": "invite", "version": 1})
+        }
+        Letter::Ack { id } => json!({"id": id.hex(), "name": local_name, "type": "ready"}),
+        Letter::Offer { id, attempt, public } => {
+            json!({"attempt": attempt, "id": id.hex(), "public": b64(public), "type": "offer"})
+        }
+        Letter::Response { id, attempt, public, confirm } => {
+            json!({"attempt": attempt, "confirm": b64(confirm), "id": id.hex(), "public": b64(public), "type": "response"})
+        }
         Letter::Grant { id, confirm, proposal } => {
             let sealed = pake?.seal(&fleet_bytes(proposal)?)?;
-            json!({
-                "confirm": b64(confirm),
-                "id": id.hex(),
-                "sealed": b64(&sealed),
-                "type": "grant",
-            })
+            json!({"confirm": b64(confirm), "id": id.hex(), "sealed": b64(&sealed), "type": "grant"})
         }
         Letter::Saved { id, members } => {
             let pake = pake?;
             let stored = pake.seal(b"stored")?;
             let listed = pake.seal(&serde_json::to_vec(&member_json(members)).ok()?)?;
-            json!({
-                "id": id.hex(),
-                "members_sealed": b64(&listed),
-                "sealed": b64(&stored),
-                "type": "saved",
-            })
+            json!({"id": id.hex(), "members_sealed": b64(&listed), "sealed": b64(&stored), "type": "saved"})
         }
-        Letter::Commit { id } => json!({
-            "id": id.hex(),
-            "sealed": b64(&pake?.seal(b"commit")?),
-            "type": "commit",
-        }),
-        Letter::Done { id } => json!({
-            "id": id.hex(),
-            "sealed": b64(&pake?.seal(b"done")?),
-            "type": "done",
-        }),
-        Letter::Cancel { id } => json!({
-            "id": id.hex(),
-            "type": "cancel",
-        }),
-        Letter::Rejected { id, attempt } => json!({
-            "attempt": attempt,
-            "id": id.hex(),
-            "type": "code_rejected",
-        }),
+        Letter::Commit { id } => {
+            json!({"id": id.hex(), "sealed": b64(&pake?.seal(b"commit")?), "type": "commit"})
+        }
+        Letter::Done { id } => {
+            json!({"id": id.hex(), "sealed": b64(&pake?.seal(b"done")?), "type": "done"})
+        }
+        Letter::Cancel { id } => json!({"id": id.hex(), "type": "cancel"}),
+        Letter::Rejected { id, attempt } => {
+            json!({"attempt": attempt, "id": id.hex(), "type": "code_rejected"})
+        }
     };
     serde_json::to_vec(&value).ok()
 }
 
 pub fn sender_name(payload: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(payload).ok()?;
-    let name = value.get("name")?.as_str()?;
-    crate::types::valid_name(name).then(|| name.to_string())
+    value.get("name")?.as_str().filter(|n| crate::types::valid_name(n)).map(str::to_string)
 }
 
 pub fn decode(payload: &[u8], pake: Option<&Pake>) -> Option<Letter> {
-    let value: Value = serde_json::from_slice(payload).ok()?;
-    let id = InvitationId::parse_hex(value.get("id")?.as_str()?)?;
-    match value.get("type")?.as_str()? {
+    let v: Value = serde_json::from_slice(payload).ok()?;
+    let id = InvitationId::parse_hex(v.get("id")?.as_str()?)?;
+    let field_b64 = |k| unb64(v.get(k)?.as_str()?);
+    match v.get("type")?.as_str()? {
         "join_request" => {
-            let name = value.get("name")?.as_str()?;
-            crate::types::valid_name(name).then(|| Letter::JoinRequest { id, name: name.into() })
+            let name = v.get("name")?.as_str().filter(|n| crate::types::valid_name(n))?;
+            Some(Letter::JoinRequest { id, name: name.into() })
         }
-        "invite" => {
-            if value.get("version")?.as_i64()? != 1 {
-                return None;
-            }
-            Some(Letter::Hello { id, name: value.get("name")?.as_str()?.to_string() })
+        "invite" if v.get("version")?.as_i64()? == 1 => {
+            Some(Letter::Hello { id, name: v.get("name")?.as_str()?.to_string() })
         }
         "ready" => Some(Letter::Ack { id }),
-        "offer" => Some(Letter::Offer {
-            id,
-            attempt: attempt(&value),
-            public: unb64(value.get("public")?.as_str()?)?,
-        }),
+        "offer" => Some(Letter::Offer { id, attempt: attempt(&v), public: field_b64("public")? }),
         "response" => Some(Letter::Response {
             id,
-            attempt: attempt(&value),
-            public: unb64(value.get("public")?.as_str()?)?,
-            confirm: fixed(&unb64(value.get("confirm")?.as_str()?)?)?,
+            attempt: attempt(&v),
+            public: field_b64("public")?,
+            confirm: fixed(&field_b64("confirm")?)?,
         }),
-        "grant" => {
-            let clear = pake?.open(&unb64(value.get("sealed")?.as_str()?)?)?;
-            Some(Letter::Grant {
-                id,
-                confirm: fixed(&unb64(value.get("confirm")?.as_str()?)?)?,
-                proposal: proposal(&clear)?,
-            })
-        }
+        "grant" => Some(Letter::Grant {
+            id,
+            confirm: fixed(&field_b64("confirm")?)?,
+            proposal: proposal(&pake?.open(&field_b64("sealed")?)?)?,
+        }),
         "saved" => {
-            let stored = pake?.open(&unb64(value.get("sealed")?.as_str()?)?)?;
-            if stored != b"stored" {
+            if pake?.open(&field_b64("sealed")?)? != b"stored" {
                 return None;
             }
-            let members = value
-                .get("members_sealed")
-                .and_then(Value::as_str)
-                .and_then(unb64)
-                .and_then(|bytes| pake?.open(&bytes))
+            let members = field_b64("members_sealed")
+                .and_then(|b| pake?.open(&b))
                 .and_then(|clear| members_of(&clear))
                 .unwrap_or_default();
             Some(Letter::Saved { id, members })
         }
-        "commit" => opened(pake, &value, b"commit").map(|()| Letter::Commit { id }),
-        "done" => opened(pake, &value, b"done").map(|()| Letter::Done { id }),
+        "commit" => opened(pake, &v, b"commit").map(|()| Letter::Commit { id }),
+        "done" => opened(pake, &v, b"done").map(|()| Letter::Done { id }),
         "cancel" => Some(Letter::Cancel { id }),
-        "code_rejected" => Some(Letter::Rejected { id, attempt: attempt(&value) }),
+        "code_rejected" => Some(Letter::Rejected { id, attempt: attempt(&v) }),
         _ => None,
     }
 }
 
-fn opened(pake: Option<&Pake>, value: &Value, expect: &[u8]) -> Option<()> {
-    let clear = pake?.open(&unb64(value.get("sealed")?.as_str()?)?)?;
-    (clear == expect).then_some(())
+fn opened(pake: Option<&Pake>, v: &Value, expect: &[u8]) -> Option<()> {
+    (pake?.open(&unb64(v.get("sealed")?.as_str()?)?)? == expect).then_some(())
 }
 
-fn attempt(value: &Value) -> u8 {
-    value.get("attempt").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()).unwrap_or(0)
+fn attempt(v: &Value) -> u8 {
+    v.get("attempt").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()).unwrap_or(0)
 }
 
-fn fleet_bytes(proposal: &Proposal) -> Option<Vec<u8>> {
-    serde_json::to_vec(&json!({
-        "id": proposal.id.hex(),
-        "key": b64(proposal.key.as_bytes()),
-        "members": member_json(&proposal.members),
-    }))
-    .ok()
+fn fleet_bytes(p: &Proposal) -> Option<Vec<u8>> {
+    serde_json::to_vec(&json!({"id": p.id.hex(), "key": b64(p.key.as_bytes()), "members": member_json(&p.members)})).ok()
 }
 
 fn member_json(members: &[Member]) -> Vec<Value> {
-    members
-        .iter()
-        .map(|member| json!({"address": member.address.display(), "label": member.label}))
-        .collect()
+    members.iter().map(|m| json!({"address": m.address.display(), "label": m.label})).collect()
 }
 
 fn proposal(bytes: &[u8]) -> Option<Proposal> {
-    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let v: Value = serde_json::from_slice(bytes).ok()?;
     Some(Proposal {
-        id: FleetId::parse_hex(value.get("id")?.as_str()?)?,
-        key: GroupKey::new(fixed(&unb64(value.get("key")?.as_str()?)?)?),
-        members: members_of(&serde_json::to_vec(value.get("members")?).ok()?)?,
+        id: FleetId::parse_hex(v.get("id")?.as_str()?)?,
+        key: GroupKey::new(fixed(&unb64(v.get("key")?.as_str()?)?)?),
+        members: members_of(&serde_json::to_vec(v.get("members")?).ok()?)?,
     })
 }
 
 fn members_of(bytes: &[u8]) -> Option<Vec<Member>> {
-    let value: Value = serde_json::from_slice(bytes).ok()?;
-    let mut members = Vec::new();
-    for item in value.as_array()? {
-        members.push(Member {
-            address: Address::parse(item.get("address")?.as_str()?)?,
-            label: item.get("label")?.as_str()?.to_string(),
-        });
-    }
-    Some(members)
+    let v: Value = serde_json::from_slice(bytes).ok()?;
+    v.as_array()?
+        .iter()
+        .map(|i| {
+            Some(Member {
+                address: Address::parse(i.get("address")?.as_str()?)?,
+                label: i.get("label")?.as_str()?.to_string(),
+            })
+        })
+        .collect()
 }
 
 fn fixed<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
     bytes.try_into().ok()
 }
 
-fn b64(bytes: &[u8]) -> String {
-    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    let mut index = 0;
-    while index + 3 <= bytes.len() {
-        let n = u32::from_be_bytes([0, bytes[index], bytes[index + 1], bytes[index + 2]]);
-        for shift in [18, 12, 6, 0] {
-            out.push(DIGITS[((n >> shift) & 0x3f) as usize] as char);
-        }
-        index += 3;
-    }
-    if index < bytes.len() {
-        let rest = &bytes[index..];
-        let n = match rest.len() {
-            1 => u32::from(rest[0]) << 16,
-            _ => (u32::from(rest[0]) << 16) | (u32::from(rest[1]) << 8),
-        };
-        out.push(DIGITS[((n >> 18) & 0x3f) as usize] as char);
-        out.push(DIGITS[((n >> 12) & 0x3f) as usize] as char);
-        if rest.len() == 1 {
-            out.push('=');
-        } else {
-            out.push(DIGITS[((n >> 6) & 0x3f) as usize] as char);
-        }
-        out.push('=');
+pub(crate) fn b64(bytes: &[u8]) -> String {
+    const D: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = u32::from_be_bytes([0, c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)]);
+        out.push(D[((n >> 18) & 63) as usize] as char);
+        out.push(D[((n >> 12) & 63) as usize] as char);
+        out.push(if c.len() > 1 { D[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { D[(n & 63) as usize] as char } else { '=' });
     }
     out
 }
 
-fn unb64(text: &str) -> Option<Vec<u8>> {
-    fn val(byte: u8) -> Option<u8> {
-        match byte {
-            b'A'..=b'Z' => Some(byte - b'A'),
-            b'a'..=b'z' => Some(byte - b'a' + 26),
-            b'0'..=b'9' => Some(byte - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            b'=' => Some(0),
-            _ => None,
-        }
-    }
+pub(crate) fn unb64(text: &str) -> Option<Vec<u8>> {
+    let val = |b| match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
     let bytes = text.as_bytes();
     if !bytes.len().is_multiple_of(4) {
         return None;
     }
-    let mut out = Vec::new();
-    for chunk in bytes.chunks(4) {
-        let (a, b, c, d) = (val(chunk[0])?, val(chunk[1])?, val(chunk[2])?, val(chunk[3])?);
-        let n = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for c in bytes.chunks(4) {
+        let (a, b) = (val(c[0])?, val(c[1])?);
+        let c2 = if c[2] == b'=' { 0 } else { val(c[2])? };
+        let c3 = if c[3] == b'=' { 0 } else { val(c[3])? };
+        let n = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c2) << 6) | u32::from(c3);
         out.push((n >> 16) as u8);
-        if chunk[2] != b'=' {
+        if c[2] != b'=' {
             out.push((n >> 8) as u8);
         }
-        if chunk[3] != b'=' {
+        if c[3] != b'=' {
             out.push(n as u8);
         }
     }

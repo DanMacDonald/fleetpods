@@ -43,12 +43,7 @@ pub struct Member {
     pub label: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Proposal {
-    pub id: FleetId,
-    pub key: GroupKey,
-    pub members: Vec<Member>,
-}
+pub type Proposal = Fleet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Store {
@@ -84,70 +79,53 @@ impl Membership {
     pub fn new() -> Self {
         Self { store: Store::Unloaded, accessory_keys: std::collections::BTreeMap::new() }
     }
-
     pub fn store(&self) -> &Store {
         &self.store
     }
-
     pub fn fleet(&self) -> Option<&Fleet> {
         match &self.store {
             Store::Open(fleet) => Some(fleet),
             _ => None,
         }
     }
-
     pub fn contains(&self, address: Address) -> bool {
-        self.fleet()
-            .is_some_and(|fleet| fleet.members.iter().any(|member| member.address == address))
+        self.fleet().is_some_and(|f| f.members.iter().any(|m| m.address == address))
     }
-
     pub(crate) fn remove(&mut self, address: Address) {
         if let Store::Open(fleet) = &mut self.store {
-            fleet.members.retain(|member| member.address != address);
+            fleet.members.retain(|m| m.address != address);
         }
     }
-
     pub fn accessory_keys_ready(&self, address: Address) -> bool {
         self.accessory_keys.contains_key(&address)
     }
-
     pub fn any_accessory_keys(&self) -> bool {
         !self.accessory_keys.is_empty()
     }
-
     pub fn accessory_keys(&self, address: Address) -> Option<&AccessoryKeys> {
         self.accessory_keys.get(&address)
     }
-
     pub fn accessory_key_map(&self) -> &std::collections::BTreeMap<Address, AccessoryKeys> {
         &self.accessory_keys
     }
-
     pub fn set_accessory_keys(&mut self, address: Address, keys: AccessoryKeys) {
         self.accessory_keys.insert(address, keys);
     }
-
     pub fn accessory_for_advertiser(
         &self,
         advertiser: Address,
         resolves: impl Fn(&[u8; 16], Address) -> bool,
     ) -> Option<Address> {
-        self.accessory_keys
-            .iter()
-            .find(|(_, keys)| resolves(&keys.irk, advertiser))
-            .map(|(address, _)| *address)
+        self.accessory_keys.iter().find(|(_, k)| resolves(&k.irk, advertiser)).map(|(a, _)| *a)
     }
-
     pub fn mark_unavailable(&mut self) {
         self.store = Store::Unavailable;
     }
-
     pub fn mark_unlocked(&mut self) {
         if matches!(self.store, Store::Unavailable) {
             self.store = Store::Unloaded;
         }
     }
-
     pub fn mark_confirmed_empty(&mut self) -> bool {
         if matches!(self.store, Store::Unavailable) {
             return false;
@@ -157,16 +135,39 @@ impl Membership {
     }
 
     pub fn prepare(&self, proposal: Proposal) -> Result<Fleet, Reject> {
-        accept(&self.store, proposal)
+        if proposal.members.is_empty() {
+            return Err(Reject::Empty);
+        }
+        if proposal.members.len() > MEMBER_LIMIT {
+            return Err(Reject::Oversized);
+        }
+        if proposal.members.iter().any(|m| !valid_name(&m.label)) {
+            return Err(Reject::InvalidMember);
+        }
+        match &self.store {
+            Store::Unavailable => Err(Reject::Unavailable),
+            Store::Unloaded | Store::None => {
+                let mut members = Vec::new();
+                for member in proposal.members {
+                    let _ = upsert(&mut members, member);
+                }
+                Ok(Fleet { id: proposal.id, key: proposal.key, members })
+            }
+            Store::Open(c) if c.id != proposal.id => Err(Reject::ForeignFleet),
+            Store::Open(c) if c.key != proposal.key => Err(Reject::KeyMismatch),
+            Store::Open(c) => {
+                let mut merged = c.clone();
+                for member in proposal.members {
+                    upsert(&mut merged.members, member)?;
+                }
+                Ok(merged)
+            }
+        }
     }
 
     pub fn apply(&mut self, proposal: Proposal) -> Result<&Fleet, Reject> {
-        let fleet = self.prepare(proposal)?;
-        self.store = Store::Open(fleet);
-        match &self.store {
-            Store::Open(fleet) => Ok(fleet),
-            _ => unreachable!("just stored"),
-        }
+        self.store = Store::Open(self.prepare(proposal)?);
+        Ok(self.fleet().expect("just stored"))
     }
 }
 
@@ -176,41 +177,8 @@ impl Default for Membership {
     }
 }
 
-fn accept(store: &Store, proposal: Proposal) -> Result<Fleet, Reject> {
-    if proposal.members.is_empty() {
-        return Err(Reject::Empty);
-    }
-    if proposal.members.len() > MEMBER_LIMIT {
-        return Err(Reject::Oversized);
-    }
-    if proposal.members.iter().any(|member| !valid_name(&member.label)) {
-        return Err(Reject::InvalidMember);
-    }
-    match store {
-        Store::Unavailable => Err(Reject::Unavailable),
-        Store::Unloaded | Store::None => Ok(dedup(proposal)),
-        Store::Open(current) if current.id != proposal.id => Err(Reject::ForeignFleet),
-        Store::Open(current) if current.key != proposal.key => Err(Reject::KeyMismatch),
-        Store::Open(current) => {
-            let mut merged = current.clone();
-            for member in proposal.members {
-                upsert(&mut merged.members, member)?;
-            }
-            Ok(merged)
-        }
-    }
-}
-
-fn dedup(proposal: Proposal) -> Fleet {
-    let mut members = Vec::new();
-    for member in proposal.members {
-        let _ = upsert(&mut members, member);
-    }
-    Fleet { id: proposal.id, key: proposal.key, members }
-}
-
 fn upsert(members: &mut Vec<Member>, member: Member) -> Result<(), Reject> {
-    if let Some(existing) = members.iter_mut().find(|item| item.address == member.address) {
+    if let Some(existing) = members.iter_mut().find(|i| i.address == member.address) {
         existing.label = member.label;
         return Ok(());
     }
