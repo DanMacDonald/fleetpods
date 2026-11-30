@@ -63,7 +63,7 @@ Item {
       }
       var fromCase = seatedState !== ""
       seatedState = ""; droppingIntoClosed = false; snapSeats(0, 0)
-      if (animate && fromCase) budsDrop.start(); else budsIn = 1
+      if (animate && fromCase && !isMax) budsDrop.start(); else budsIn = 1
       return
     }
     budsDrop.stop(); budsIn = 1

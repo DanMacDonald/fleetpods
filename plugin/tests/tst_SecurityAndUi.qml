@@ -79,4 +79,21 @@ TestCase {
     item.playing = false
     tryCompare(findChild(item, "halo"), "opacity", 0, 800)
   }
+
+  Component { id: podsIcon; Pods.AirPodsIcon { iconSize: 128; pixelArt: true } }
+
+  function test_closedPanelAndHeadsetNeverDropMeshFromAbove() {
+    var closed = createTemporaryObject(podsIcon, this, { variant: "pro", caseState: "closed", animatePlacement: false })
+    closed.caseState = ""
+    closed.animatePlacement = true
+    wait(20)
+    compare(closed.budsIn, 1)
+    compare(findChild(closed, "artworkMotion").y, 0)
+
+    var max = createTemporaryObject(podsIcon, this, { variant: "max", caseState: "closed", animatePlacement: true })
+    max.caseState = ""
+    wait(20)
+    compare(max.budsIn, 1)
+    compare(findChild(max, "artworkMotion").y, 0)
+  }
 }

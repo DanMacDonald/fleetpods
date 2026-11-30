@@ -230,7 +230,7 @@ Panel {
           id: column; width: panelContent.width; scale: implicitHeight > 0 ? Math.min(1, panelContent.height / implicitHeight) : 1; transformOrigin: Item.Top; spacing: Style.space(12)
           Item {
             width: parent.width; implicitHeight: Math.max(headerIcon.implicitHeight, headerLabels.implicitHeight)
-            AirPodsIcon { id: headerIcon; anchors { left: parent.left; verticalCenter: parent.verticalCenter } iconSize: Style.font.display; color: root.foreground; variant: root.podsVariant; caseState: root.barCaseState; animatePlacement: pods.caseIconReady }
+            AirPodsIcon { id: headerIcon; anchors { left: parent.left; verticalCenter: parent.verticalCenter } iconSize: Style.font.display; color: root.foreground; variant: root.podsVariant; caseState: root.barCaseState; animatePlacement: root.opened && pods.caseIconReady }
             Column {
               id: headerLabels; anchors { left: headerIcon.right; leftMargin: Style.space(14); right: parent.right; verticalCenter: parent.verticalCenter } spacing: Style.space(2)
               RowLayout {
@@ -255,7 +255,7 @@ Panel {
             nearbyAccessory: pods.view.daemonReachable ? Model.nearbyAccessory(pods.view.accessories, root.batteryNow) : null
             primaryAccessoryAddress: { var sel = pods.view.accessories.filter(function (e) { return e.selected }); return sel.length ? sel[0].address : "" }
             connectionSpinVisible: root.connectionSpinVisible; connectionComplete: Model.localSeatConnected(pods.view)
-            caseState: root.barCaseState; animatePlacement: pods.caseIconReady; pairingMode: pods.view.pairingMode && (!pods.view.bluetoothPaired || !pods.view.pairingKeysReady)
+            caseState: root.barCaseState; animatePlacement: root.opened && pods.caseIconReady; pairingMode: pods.view.pairingMode && (!pods.view.bluetoothPaired || !pods.view.pairingKeysReady)
             function shownBattery(level) {
               return (!pods.view.bluetoothPaired || !pods.view.pairingKeysReady) ? Model.LEVEL_UNKNOWN
                 : Model.displayedBatteryLevel(level, pods.view.daemonReachable, pods.view.connected, pods.view.lastAdvertisementMs, root.batteryNow)
