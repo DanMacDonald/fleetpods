@@ -127,10 +127,10 @@ pub struct AudibleStream {
 
 #[derive(Default)]
 pub struct Audio {
-    offers: Vec<Profile>,
-    selected: Option<String>,
-    local_playing: bool,
-    routed: bool,
+    pub offers: Vec<Profile>,
+    pub selected: Option<String>,
+    pub local_playing: bool,
+    pub routed: bool,
     tokens: VecDeque<String>,
     token_set: BTreeSet<String>,
     ears: Ears,
@@ -140,14 +140,10 @@ pub struct Audio {
     stream_observed: bool,
     socket_playing: bool,
     players_primed: bool,
-    yielded: bool,
+    pub yielded: bool,
 }
 
 impl Audio {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn reset_accessory(&mut self) {
         self.offers.clear();
         self.selected = None;
@@ -181,9 +177,6 @@ impl Audio {
         self.recompute_local();
     }
 
-    pub fn yielded(&self) -> bool {
-        self.yielded
-    }
     pub fn player_playing(&self, service: &str) -> bool {
         self.known_players.get(service).copied().unwrap_or(false)
     }
@@ -193,9 +186,6 @@ impl Audio {
     pub fn has_audible_streams(&self) -> bool {
         !self.audible_streams.is_empty()
     }
-    pub fn local_playing(&self) -> bool {
-        self.local_playing
-    }
     pub fn observed_playback(&self) -> Option<bool> {
         (!self.known_players.is_empty()
             || !self.audible_streams.is_empty()
@@ -203,21 +193,9 @@ impl Audio {
             || self.socket_playing)
             .then_some(self.local_playing)
     }
-    pub fn routed(&self) -> bool {
-        self.routed
-    }
-    pub fn selected(&self) -> Option<&str> {
-        self.selected.as_deref()
-    }
-    pub fn set_offers(&mut self, offers: Vec<Profile>) {
-        self.offers = offers;
-    }
     pub fn activate(&mut self) -> Option<&str> {
         self.selected = best_playback(&self.offers).map(|p| p.name.clone());
         self.selected.as_deref()
-    }
-    pub fn set_routed(&mut self, routed: bool) {
-        self.routed = routed;
     }
 
     pub fn player_event(&mut self, event: &PlaybackEvent, now: UnixMs) -> PlayReply {
@@ -292,17 +270,9 @@ impl Audio {
                 self.known_players.insert(service.to_string(), now_playing);
                 if fresh {
                     self.forget_ear_pause();
+                    self.yielded = false;
                 }
-                if self.yielded {
-                    if fresh {
-                        self.yielded = false;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    fresh
-                }
+                fresh
             }
             None => {
                 self.known_players.remove(service);

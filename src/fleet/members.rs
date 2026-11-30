@@ -45,8 +45,9 @@ pub struct Member {
 
 pub type Proposal = Fleet;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Store {
+    #[default]
     Unloaded,
     Unavailable,
     None,
@@ -70,18 +71,13 @@ pub enum Reject {
     InvalidMember,
 }
 
+#[derive(Default)]
 pub struct Membership {
-    store: Store,
-    accessory_keys: std::collections::BTreeMap<Address, AccessoryKeys>,
+    pub store: Store,
+    pub accessory_keys: std::collections::BTreeMap<Address, AccessoryKeys>,
 }
 
 impl Membership {
-    pub fn new() -> Self {
-        Self { store: Store::Unloaded, accessory_keys: std::collections::BTreeMap::new() }
-    }
-    pub fn store(&self) -> &Store {
-        &self.store
-    }
     pub fn fleet(&self) -> Option<&Fleet> {
         match &self.store {
             Store::Open(fleet) => Some(fleet),
@@ -96,30 +92,12 @@ impl Membership {
             fleet.members.retain(|m| m.address != address);
         }
     }
-    pub fn accessory_keys_ready(&self, address: Address) -> bool {
-        self.accessory_keys.contains_key(&address)
-    }
-    pub fn any_accessory_keys(&self) -> bool {
-        !self.accessory_keys.is_empty()
-    }
-    pub fn accessory_keys(&self, address: Address) -> Option<&AccessoryKeys> {
-        self.accessory_keys.get(&address)
-    }
-    pub fn accessory_key_map(&self) -> &std::collections::BTreeMap<Address, AccessoryKeys> {
-        &self.accessory_keys
-    }
-    pub fn set_accessory_keys(&mut self, address: Address, keys: AccessoryKeys) {
-        self.accessory_keys.insert(address, keys);
-    }
     pub fn accessory_for_advertiser(
         &self,
         advertiser: Address,
         resolves: impl Fn(&[u8; 16], Address) -> bool,
     ) -> Option<Address> {
         self.accessory_keys.iter().find(|(_, k)| resolves(&k.irk, advertiser)).map(|(a, _)| *a)
-    }
-    pub fn mark_unavailable(&mut self) {
-        self.store = Store::Unavailable;
     }
     pub fn mark_unlocked(&mut self) {
         if matches!(self.store, Store::Unavailable) {
@@ -171,12 +149,6 @@ impl Membership {
     }
 }
 
-impl Default for Membership {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 fn upsert(members: &mut Vec<Member>, member: Member) -> Result<(), Reject> {
     if let Some(existing) = members.iter_mut().find(|i| i.address == member.address) {
         existing.label = member.label;
@@ -205,15 +177,14 @@ mod tests {
 
     #[test]
     fn fleet_isolation_key_check_member_cap_and_redaction() {
-        let mut m = Membership::new();
-        m.mark_unavailable();
+        let mut m = Membership { store: Store::Unavailable, ..Default::default() };
         assert_eq!(
             m.apply(proposal(1, 9, vec![member(1, "gram")])).err(),
             Some(Reject::Unavailable)
         );
-        assert!(!m.mark_confirmed_empty() && matches!(m.store(), Store::Unavailable));
+        assert!(!m.mark_confirmed_empty() && matches!(m.store, Store::Unavailable));
 
-        let mut open = Membership::new();
+        let mut open = Membership::default();
         let pair = vec![member(1, "gram"), member(2, "xps")];
         open.apply(proposal(1, 9, pair.clone())).unwrap();
         open.apply(proposal(1, 9, pair)).unwrap();
@@ -229,7 +200,7 @@ mod tests {
 
         let too_many = (1..=33).map(|n| member(n, &format!("m{n}"))).collect();
         assert_eq!(
-            Membership::new().apply(proposal(1, 1, too_many)).err(),
+            Membership::default().apply(proposal(1, 1, too_many)).err(),
             Some(Reject::Oversized)
         );
         assert!(!format!("{:?}", GroupKey::new([0xab; 32])).contains("ab"));
@@ -237,20 +208,22 @@ mod tests {
 
     #[test]
     fn accessory_keys_are_isolated_per_accessory() {
-        let mut m = Membership::new();
+        let mut m = Membership::default();
         let (k1, k2) = (
             AccessoryKeys { irk: [1; 16], encryption: [2; 16] },
             AccessoryKeys { irk: [3; 16], encryption: [4; 16] },
         );
-        m.set_accessory_keys(addr(1), k1);
-        m.set_accessory_keys(addr(2), k2.clone());
+        m.accessory_keys.insert(addr(1), k1);
+        m.accessory_keys.insert(addr(2), k2.clone());
         let rotated = AccessoryKeys { irk: [9; 16], encryption: [9; 16] };
-        m.set_accessory_keys(addr(1), rotated.clone());
+        m.accessory_keys.insert(addr(1), rotated.clone());
         assert_eq!(
-            (m.accessory_keys(addr(1)), m.accessory_keys(addr(2))),
+            (m.accessory_keys.get(&addr(1)), m.accessory_keys.get(&addr(2))),
             (Some(&rotated), Some(&k2))
         );
-        assert!(m.accessory_keys_ready(addr(2)) && !m.accessory_keys_ready(addr(3)));
+        assert!(
+            m.accessory_keys.contains_key(&addr(2)) && !m.accessory_keys.contains_key(&addr(3))
+        );
         assert_eq!(m.accessory_for_advertiser(addr(7), |irk, _| *irk == [3; 16]), Some(addr(2)));
     }
 }

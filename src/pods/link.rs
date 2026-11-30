@@ -157,17 +157,17 @@ enum Live {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Connection {
-    generation: Generation,
+    pub generation: Generation,
     open_at: MonoMs,
-    bluez: Option<bool>,
-    socket: Option<bool>,
+    pub bluez: Option<bool>,
+    pub socket: Option<bool>,
     live: Live,
     setup: Setup,
     task: Task,
     requests: Requests,
-    profile_pending: bool,
+    pub profile_pending: bool,
     reconnect: Reconnect,
-    peer_reconnect_error: &'static str,
+    pub peer_reconnect_error: &'static str,
     resumable: bool,
     resume_at: Option<MonoMs>,
     reopen_at: Option<MonoMs>,
@@ -187,7 +187,7 @@ impl Connection {
             bluez: None,
             socket: None,
             live: Live::Idle,
-            setup: Setup::new(),
+            setup: Setup::default(),
             task: opening_task(RETRY_LIMIT),
             requests: Requests::default(),
             profile_pending: false,
@@ -199,15 +199,6 @@ impl Connection {
         }
     }
 
-    pub fn generation(&self) -> Generation {
-        self.generation
-    }
-    pub fn bluez(&self) -> Option<bool> {
-        self.bluez
-    }
-    pub fn socket_up(&self) -> Option<bool> {
-        self.socket
-    }
     pub fn apple_reconnect(&self) -> bool {
         !matches!(self.reconnect, Reconnect::Idle | Reconnect::Complete)
     }
@@ -219,9 +210,6 @@ impl Connection {
                 | Reconnect::Dropping(_)
                 | Reconnect::Waiting { sent: false, .. }
         )
-    }
-    pub fn peer_reconnect_error(&self) -> &'static str {
-        self.peer_reconnect_error
     }
 
     pub fn stage(&self) -> Stage {
@@ -285,13 +273,6 @@ impl Connection {
         } else {
             None
         }
-    }
-
-    pub fn note_bluez(&mut self, up: bool) {
-        self.bluez = Some(up);
-    }
-    pub fn note_profile_pending(&mut self, pending: bool) {
-        self.profile_pending = pending;
     }
 
     pub fn prepare(&mut self) {

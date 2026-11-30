@@ -278,7 +278,7 @@ impl World {
         };
         let packet = vec![4, 0, 4, 0, 6, 0, b(left), b(right)];
         self.defer(move |w| {
-            let generation = w.hosts[&h].daemon.connection().generation();
+            let generation = w.hosts[&h].daemon.connection().generation;
             let clock = Clock::new(at.0, w.unix.saturating_sub(w.mono.saturating_sub(at.0)));
             let entry = w.hosts.get_mut(&h).expect("host");
             let out = entry.daemon.step(Input::Accessory { generation, packet }, clock);
@@ -421,7 +421,7 @@ impl World {
         text(&self.status(host), &["audio_owner", "holder"])
     }
     pub fn selected_profile(&self, host: &str) -> Option<String> {
-        self.hosts[host].daemon.audio().selected().map(str::to_string)
+        self.hosts[host].daemon.audio().selected.clone()
     }
     pub fn connect_attempts(&self, host: &str) -> u32 {
         self.hosts[host].connect_attempts
@@ -485,7 +485,7 @@ impl World {
             }
             Effect::Advertise(bytes) => {
                 self.advertisements.push((name.to_owned(), bytes.clone()));
-                if bytes.first() == Some(&fleetpods::fleet::route_air::VERSION) {
+                if bytes.first() == Some(&fleetpods::fleet::route::VERSION) {
                     if let Some(left) = self.dropped_routes.get_mut(name).filter(|l| **l > 0) {
                         *left -= 1;
                         self.dropped_fragments += 1;
@@ -521,7 +521,7 @@ impl World {
                 self.answer_accessory(name, generation, &bytes)
             }
             Effect::Disconnect { accessory } => {
-                let generation = self.hosts[name].daemon.connection().generation();
+                let generation = self.hosts[name].daemon.connection().generation;
                 self.step_host(name, Input::ControlSocket { up: false, generation });
                 self.step_host(name, Input::Bluez(false));
                 self.step_host(name, Input::LinkReleased { accessory, generation, ok: true });
@@ -543,7 +543,7 @@ impl World {
                 .filter(|(_, h)| {
                     h.daemon.connection().stage() == fleetpods::pods::link::Stage::Ready
                 })
-                .map(|(n, h)| (n.clone(), h.daemon.connection().generation()))
+                .map(|(n, h)| (n.clone(), h.daemon.connection().generation))
                 .collect();
             for (target, gen) in ready {
                 let own = vec![4, 0, 4, 0, 9, 0, 6, u8::from(target == name), 0, 0, 0];
@@ -569,7 +569,7 @@ impl World {
     fn run_open(&mut self, name: &str, generation: Generation) {
         let Some(host) = self.hosts.get_mut(name) else { return };
         let c = host.daemon.connection();
-        if !c.stage().is_opening() || c.generation() != generation {
+        if !c.stage().is_opening() || c.generation != generation {
             return;
         }
         let reconnect = c.apple_reconnect();
@@ -584,7 +584,7 @@ impl World {
         if !self.case_open || reconnect {
             return;
         }
-        if self.hosts[name].daemon.audio().selected().is_none() {
+        if self.hosts[name].daemon.audio().selected.is_none() {
             self.step_host(name, Input::Profiles(default_profiles()));
             self.step_host(name, Input::ActivateAudio);
         }

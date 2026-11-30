@@ -89,10 +89,6 @@ pub struct Accessory {
 }
 
 impl Accessory {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn set_identity(&mut self, name: impl Into<String>, sku: &str) {
         self.name = name.into();
         self.sku = sku.to_string();
@@ -100,9 +96,8 @@ impl Accessory {
     }
 
     pub fn drop_control_reports(&mut self) {
-        self.ownership = Evidence::Unknown;
-        self.source = Evidence::Unknown;
-        self.remote_address = Evidence::Unknown;
+        (self.ownership, self.source, self.remote_address) =
+            (Evidence::Unknown, Evidence::Unknown, Evidence::Unknown);
         if self.control_head_wear() {
             self.head_worn = Evidence::Unknown;
         }
@@ -121,10 +116,6 @@ impl Accessory {
     pub fn note_source(&mut self, local: bool, kind: u8, at: MonoMs) {
         self.source =
             Evidence::fresh(SourceReport { local, kind: SourceKind::from_wire(kind) }, at);
-    }
-
-    pub fn note_remote_address(&mut self, address: Address, at: MonoMs) {
-        self.remote_address = Evidence::fresh(address, at);
     }
 
     pub fn note_pod(&mut self, right: bool, mut pod: Pod, at: MonoMs) {
@@ -152,26 +143,13 @@ impl Accessory {
         }
     }
 
-    pub fn note_case(&mut self, b: Battery, at: MonoMs) {
-        self.case_battery = Evidence::fresh(b, at);
-    }
-    pub fn note_headset(&mut self, b: Battery, at: MonoMs) {
-        self.headset = Evidence::fresh(b, at);
-    }
-    pub fn note_lid(&mut self, state: LidState, at: MonoMs) {
-        self.lid.observe(state, at);
-    }
-    pub fn note_noise(&mut self, mode: NoiseMode, at: MonoMs) {
-        self.noise = Evidence::fresh(mode, at);
-    }
     pub fn note_model(&mut self, model: Model) {
         if model != Model::Unknown {
             self.model = model;
         }
     }
     pub fn note_advertisement(&mut self, at: MonoMs, connection: u8) {
-        self.advertised_at = Some(at);
-        self.ble_connection = Some(connection);
+        (self.advertised_at, self.ble_connection) = (Some(at), Some(connection));
     }
 
     pub fn note_head_worn(&mut self, worn: bool, at: MonoMs) {
@@ -276,33 +254,38 @@ impl Accessory {
     }
 
     pub fn expire(&mut self, now: MonoMs, linked: bool) {
-        self.lid.latest.expire_in_place(now, REPORT_TTL_MS);
+        macro_rules! exp {
+            ($($f:expr),+) => { $($f.expire_in_place(now, REPORT_TTL_MS);)+ };
+        }
+        exp!(self.lid.latest);
         if self.pairing_at.is_some_and(|at| now.saturating_since(at) >= PAIRING_TTL_MS) {
             self.pairing_at = None;
         }
         if !linked || !self.control_head_wear() {
-            self.head_worn.expire_in_place(now, REPORT_TTL_MS);
+            exp!(self.head_worn);
         }
         if linked {
             return;
         }
-        self.ownership.expire_in_place(now, REPORT_TTL_MS);
-        self.source.expire_in_place(now, REPORT_TTL_MS);
-        self.remote_address.expire_in_place(now, REPORT_TTL_MS);
-        self.left.expire_in_place(now, REPORT_TTL_MS);
-        self.right.expire_in_place(now, REPORT_TTL_MS);
-        self.left_placement.expire_in_place(now, REPORT_TTL_MS);
-        self.right_placement.expire_in_place(now, REPORT_TTL_MS);
+        exp!(
+            self.ownership,
+            self.source,
+            self.remote_address,
+            self.left,
+            self.right,
+            self.left_placement,
+            self.right_placement,
+            self.case_battery,
+            self.headset,
+            self.noise,
+            self.adaptive,
+            self.conversation,
+            self.one_bud,
+            self.ear
+        );
         if self.wear_state() == (None, None) {
             self.ear_reported = false;
         }
-        self.case_battery.expire_in_place(now, REPORT_TTL_MS);
-        self.headset.expire_in_place(now, REPORT_TTL_MS);
-        self.noise.expire_in_place(now, REPORT_TTL_MS);
-        self.adaptive.expire_in_place(now, REPORT_TTL_MS);
-        self.conversation.expire_in_place(now, REPORT_TTL_MS);
-        self.one_bud.expire_in_place(now, REPORT_TTL_MS);
-        self.ear.expire_in_place(now, REPORT_TTL_MS);
     }
 }
 
@@ -335,9 +318,6 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn new() -> Self {
-        Self::default()
-    }
     pub fn live_prefs(&self) -> PairPrefs {
         PairPrefs {
             ear: self.ear,

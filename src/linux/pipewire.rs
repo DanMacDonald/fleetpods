@@ -16,9 +16,8 @@ use libpulse_binding::mainloop::standard::{IterateResult, Mainloop};
 use libpulse_binding::operation::Operation;
 use libpulse_binding::volume::{Volume, VolumeLinear};
 
-use crate::audio::health::{Output, SinkState};
 use crate::audio::play::{AudibleStream, StreamSnap};
-use crate::audio::route::{Card, Graph, LiveStream, Sink, StreamTarget};
+use crate::audio::route::{Card, Graph, LiveStream, Output, Sink, SinkState, StreamTarget};
 use crate::linux::wake::Wake;
 use crate::pods::lifecycle::RequestId;
 use crate::retry::{Delay, Limit, Policy, Requests, Task};

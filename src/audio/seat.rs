@@ -54,33 +54,22 @@ enum SeatState {
 #[derive(Clone, Debug, Default)]
 pub struct Seat {
     state: SeatState,
-    failure: &'static str,
-    updated: Option<UnixMs>,
-    ownership_at_claim: Option<MonoMs>,
+    pub failure: &'static str,
+    pub updated: Option<UnixMs>,
+    pub ownership_at_claim: Option<MonoMs>,
     user_claimed_at: Option<MonoMs>,
 }
 
 impl Seat {
-    pub fn new() -> Self {
-        Self::default()
-    }
     pub fn held(&self) -> bool {
         self.state == SeatState::Held
     }
     pub fn yielded(&self) -> bool {
         self.state == SeatState::Yielded
     }
-    pub fn failure(&self) -> &'static str {
-        self.failure
-    }
-    pub fn updated(&self) -> Option<UnixMs> {
-        self.updated
-    }
 
     pub fn claim(&mut self, now: Clock) -> Intent {
-        self.state = SeatState::Held;
-        self.failure = "";
-        self.updated = Some(now.unix);
+        (self.state, self.failure, self.updated) = (SeatState::Held, "", Some(now.unix));
         Intent::Claim
     }
 
@@ -93,31 +82,20 @@ impl Seat {
         self.user_claimed_at.is_some_and(|at| now.saturating_since(at) < USER_WINDOW_MS)
     }
 
-    pub fn note_claim(&mut self, ownership_at: Option<MonoMs>) {
-        self.ownership_at_claim = ownership_at;
-    }
-
     pub fn step_back(&mut self, now: Clock) -> Intent {
-        self.state = SeatState::Yielded;
-        self.failure = "";
-        self.updated = Some(now.unix);
-        self.user_claimed_at = None;
+        (self.state, self.failure, self.updated, self.user_claimed_at) =
+            (SeatState::Yielded, "", Some(now.unix), None);
         Intent::Release
     }
 
     pub fn note_failure(&mut self, reason: &'static str, now: Clock) {
-        self.failure = reason;
-        self.updated = Some(now.unix);
+        (self.failure, self.updated) = (reason, Some(now.unix));
     }
 
     pub fn note_failure_if_empty(&mut self, reason: &'static str, now: Clock) {
         if self.failure.is_empty() {
             self.note_failure(reason, now);
         }
-    }
-
-    pub fn note_reconnected(&mut self, now: Clock) {
-        self.updated = Some(now.unix);
     }
 
     pub fn mark_local_owned(&mut self) {
@@ -147,21 +125,38 @@ impl Seat {
 
     pub fn resolve(
         &self,
-        inputs: Inputs<'_>,
+        i: Inputs<'_>,
         observed_remote: &dyn Fn(Address) -> Option<bool>,
     ) -> Resolved {
-        let mut resolved = resolve(
-            inputs.ownership,
-            inputs.source_report,
-            inputs.remote,
-            inputs.fleet,
-            inputs.local_address,
-            inputs.local_playing,
-            inputs.routed_here,
-        );
+        let mut resolved = if let Some(mut holder) =
+            from_direct(i.ownership, i.source_report, i.remote)
+        {
+            if let Holder::Local { playing } = &mut holder {
+                *playing |= i.local_playing && i.routed_here;
+            }
+            Resolved { holder, source: Source::Direct }
+        } else if let Some(r) = i.fleet.filter(|r| !r.flag.is_pending() && r.audio_source.is_some())
+        {
+            let a = r.audio_source.unwrap();
+            let holder = if Some(a) == i.local_address {
+                Holder::Local {
+                    playing: !r.flag.is_audio_idle() || (i.local_playing && i.routed_here),
+                }
+            } else {
+                Holder::Remote { address: Some(a), playing: !r.flag.is_audio_idle() }
+            };
+            Resolved { holder, source: Source::Fleet }
+        } else if let Some(mut holder) = from_last_report(i.ownership, i.source_report, i.remote) {
+            if let Holder::Local { playing } = &mut holder {
+                *playing = i.local_playing && i.routed_here;
+            }
+            Resolved { holder, source: Source::Direct }
+        } else {
+            Resolved { holder: Holder::Unknown, source: Source::None }
+        };
         match &mut resolved.holder {
             Holder::Local { playing } => {
-                if let Some(obs) = inputs.observed_local {
+                if let Some(obs) = i.observed_local {
                     *playing = obs;
                 }
             }
@@ -172,50 +167,14 @@ impl Seat {
             }
             _ => {}
         }
-        if inputs.playback_blocked {
-            match &mut resolved.holder {
-                Holder::Local { playing } | Holder::Remote { playing, .. } => *playing = false,
-                Holder::Unknown => {}
+        if i.playback_blocked {
+            if let Holder::Local { playing } | Holder::Remote { playing, .. } = &mut resolved.holder
+            {
+                *playing = false;
             }
         }
         resolved
     }
-}
-
-pub fn resolve(
-    ownership: &Evidence<bool>,
-    source_report: &Evidence<SourceReport>,
-    remote: &Evidence<Address>,
-    fleet: Option<&RosterReport>,
-    local_address: Option<Address>,
-    local_playing: bool,
-    routed_here: bool,
-) -> Resolved {
-    if let Some(mut holder) = from_direct(ownership, source_report, remote) {
-        if let Holder::Local { playing } = &mut holder {
-            *playing |= local_playing && routed_here;
-        }
-        return Resolved { holder, source: Source::Direct };
-    }
-    if let Some(report) = fleet.filter(|r| !r.flag.is_pending()) {
-        let holder = match report.audio_source {
-            Some(a) if Some(a) == local_address => Holder::Local {
-                playing: !report.flag.is_audio_idle() || (local_playing && routed_here),
-            },
-            Some(a) => Holder::Remote { address: Some(a), playing: !report.flag.is_audio_idle() },
-            None => Holder::Unknown,
-        };
-        if !matches!(holder, Holder::Unknown) {
-            return Resolved { holder, source: Source::Fleet };
-        }
-    }
-    if let Some(mut holder) = from_last_report(ownership, source_report, remote) {
-        if let Holder::Local { playing } = &mut holder {
-            *playing = local_playing && routed_here;
-        }
-        return Resolved { holder, source: Source::Direct };
-    }
-    Resolved { holder: Holder::Unknown, source: Source::None }
 }
 
 fn from_last_report(

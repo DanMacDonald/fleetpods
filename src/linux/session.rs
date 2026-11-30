@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use dbus::arg::{RefArg, Variant};
 
-use crate::audio::queue::{MicConsumer, MicPath};
+use crate::audio::mic::{MicConsumer, MicPath};
 use crate::fleet::members::{AccessoryKeys, Fleet};
 use crate::panel::ipc::{Command, FleetCommand};
 use crate::pods::lifecycle::{Profiles, RequestId};
@@ -275,7 +275,7 @@ impl Session {
             match input {
                 Input::KeyringStored | Input::KeyringFailed => {}
                 Input::KeyringUnlocked { keys: Some(keys), .. }
-                    if !self.daemon.membership().any_accessory_keys() =>
+                    if self.daemon.membership().accessory_keys.is_empty() =>
                 {
                     self.daemon.set_accessory_key_map(keys);
                 }
@@ -2023,7 +2023,7 @@ fn update_advertisement(bus: &Bus, live: &mut Live) -> bool {
         return false;
     }
     let services = HashMap::from([(
-        crate::fleet::wire::FLEET_SERVICE_UUID.to_string(),
+        crate::fleet::crypto::FLEET_SERVICE_UUID.to_string(),
         Variant(live.air.current.clone()),
     )]);
     let changed: HashMap<String, Variant<Box<dyn RefArg>>> =
@@ -2091,7 +2091,7 @@ fn serve_advertisement(bus: &Bus, live: &mut Live, msg: &dbus::Message) -> bool 
 }
 
 fn adv_prop(name: &str, payload: &[u8]) -> Option<Variant<Box<dyn RefArg>>> {
-    let uuid = crate::fleet::wire::FLEET_SERVICE_UUID.to_string();
+    let uuid = crate::fleet::crypto::FLEET_SERVICE_UUID.to_string();
     match name {
         "Type" => Some(Variant(Box::new("broadcast".to_string()))),
         "SecondaryChannel" => Some(Variant(Box::new("1M".to_string()))),
@@ -2207,7 +2207,7 @@ mod fleet_reset_tests {
             .unwrap()
             .starts_with("Fleet reset"));
         assert!(s.daemon.saved_fleet().is_none());
-        assert_eq!(s.daemon.membership().accessory_keys(acc), Some(&keys));
+        assert_eq!(s.daemon.membership().accessory_keys.get(&acc), Some(&keys));
         t.join().unwrap();
     }
 }

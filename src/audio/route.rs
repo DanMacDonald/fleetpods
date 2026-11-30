@@ -1,7 +1,138 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::audio::play::StreamSnap;
 use crate::types::{Address, MonoMs};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SinkState {
+    Running,
+    Idle,
+    Suspended,
+    Invalid,
+    Init,
+    Unlinked,
+    Other(i32),
+}
+
+impl SinkState {
+    pub const fn from_raw(raw: i32) -> Self {
+        match raw {
+            0 => Self::Running,
+            1 => Self::Idle,
+            2 => Self::Suspended,
+            -1 => Self::Invalid,
+            -2 => Self::Init,
+            -3 => Self::Unlinked,
+            other => Self::Other(other),
+        }
+    }
+    pub const fn raw(self) -> i32 {
+        match self {
+            Self::Running => 0,
+            Self::Idle => 1,
+            Self::Suspended => 2,
+            Self::Invalid => -1,
+            Self::Init => -2,
+            Self::Unlinked => -3,
+            Self::Other(other) => other,
+        }
+    }
+    pub const fn is_unhealthy(self) -> bool {
+        matches!(self, Self::Unlinked | Self::Init | Self::Invalid | Self::Idle | Self::Suspended)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    pub name: String,
+    pub index: u32,
+    pub address: Option<Address>,
+    pub profile: Option<String>,
+    pub state: SinkState,
+    pub muted: bool,
+    pub volume_percent: f64,
+}
+
+#[derive(Default)]
+pub struct Health {
+    pub outputs: Vec<Output>,
+    failed: HashSet<(String, u32)>,
+    suspect: Option<(u32, MonoMs)>,
+    last_reset: Option<MonoMs>,
+}
+
+impl Health {
+    pub fn observe(&mut self, outputs: Vec<Output>) {
+        self.failed.retain(|(name, index)| {
+            outputs
+                .iter()
+                .any(|o| o.name == *name && o.index == *index && o.state != SinkState::Running)
+        });
+        for o in &outputs {
+            if o.state == SinkState::Unlinked {
+                self.failed.insert((o.name.clone(), o.index));
+            }
+        }
+        self.outputs = outputs;
+    }
+    pub fn failed(&self, address: Address) -> bool {
+        self.output(address).is_some_and(|o| self.failed.contains(&(o.name.clone(), o.index)))
+    }
+    pub fn running(&self, address: Address) -> bool {
+        self.output(address).is_some_and(|o| o.state == SinkState::Running)
+    }
+    pub fn forget_server(&mut self) {
+        self.outputs.clear();
+        self.failed.clear();
+        self.suspect = None;
+    }
+    pub fn output(&self, address: Address) -> Option<&Output> {
+        self.outputs.iter().find(|o| {
+            o.address == Some(address)
+                && o.profile.as_deref().is_some_and(|p| p.contains("a2dp-sink"))
+        })
+    }
+    pub fn check(
+        &mut self,
+        address: Option<Address>,
+        graph: Option<&Graph>,
+        eligible: bool,
+        now: MonoMs,
+    ) -> Option<Output> {
+        let bad = address.and_then(|a| self.output(a)).filter(|o| {
+            eligible
+                && o.state.is_unhealthy()
+                && !o.muted
+                && o.volume_percent > 0.0
+                && graph.is_some_and(|g| {
+                    g.streams.iter().any(|s| {
+                        s.sink == o.name
+                            && !s.corked
+                            && !s.mute
+                            && !s.temporarily_muted
+                            && s.volume > 0.0
+                    })
+                })
+        });
+        let Some(output) = bad.cloned() else {
+            self.suspect = None;
+            return None;
+        };
+        let since = match self.suspect {
+            Some((i, since)) if i == output.index => since,
+            _ => {
+                self.suspect = Some((output.index, now));
+                now
+            }
+        };
+        (now.saturating_since(since) >= 3_000
+            && !self.last_reset.is_some_and(|last| now.saturating_since(last) < 30_000))
+        .then_some(output)
+    }
+    pub fn started(&mut self, now: MonoMs) {
+        (self.last_reset, self.suspect) = (Some(now), None);
+    }
+}
 
 const HANDOFF_DRAIN_MS: u64 = 500;
 const HANDOFF_MUTE_MS: u64 = 1_000;
@@ -154,6 +285,15 @@ struct RouteState {
 }
 
 impl RouteState {
+    fn note_from(&mut self, graph: &Graph, exclude: Option<&str>) {
+        if self.from.is_none()
+            && !graph.default_sink.is_empty()
+            && exclude != Some(graph.default_sink.as_str())
+        {
+            self.from = Some(graph.default_sink.clone());
+        }
+    }
+
     fn prune_sets(&mut self) {
         let held = &self.held;
         let has = |k: &(u32, u64)| held.iter().any(|s| (s.id, s.generation) == *k);
@@ -473,12 +613,7 @@ impl Router {
         {
             return self.release_route(pods, graph, now, work, Some("audio takeover timed out"));
         }
-        if self.state.from.is_none()
-            && !graph.default_sink.is_empty()
-            && pods.is_none_or(|s| graph.default_sink != s.name)
-        {
-            self.state.from = Some(graph.default_sink.clone());
-        }
+        self.state.note_from(graph, pods.map(|s| s.name.as_str()));
         let mut quiet = Vec::new();
         for s in graph.streams.iter().filter(|s| {
             managed(s)
@@ -573,12 +708,7 @@ impl Router {
             return self.hold_for_takeover(accessory, graph, now, work);
         };
         self.state.takeover_started = None;
-        if self.state.from.is_none()
-            && !graph.default_sink.is_empty()
-            && graph.default_sink != sink.name
-        {
-            self.state.from = Some(graph.default_sink.clone());
-        }
+        self.state.note_from(graph, Some(&sink.name));
         let on_from: Vec<&LiveStream> = self
             .state
             .from

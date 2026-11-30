@@ -4,8 +4,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use crate::audio::mic::SOURCE_NAME;
-use crate::audio::queue::{MicConsumer, MicPath};
+use crate::audio::mic::{self, MicConsumer, MicPath, SOURCE_NAME};
 use crate::types::Address;
 
 #[repr(C)]
@@ -79,7 +78,7 @@ impl Running {
         });
         match spawned {
             Ok(thread) => Ok(Self { stop, thread: Some(thread) }),
-            Err(_) => Err(crate::audio::queue::spsc().1),
+            Err(_) => Err(mic::spsc().1),
         }
     }
 

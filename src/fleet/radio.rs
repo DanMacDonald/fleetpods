@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use sha2::{Digest, Sha256};
 
-use super::roster_air::RosterFlag;
+use super::roster::RosterFlag;
 use crate::types::{Address, FleetId, MonoMs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,9 +27,6 @@ pub struct PresenceAir {
 }
 
 impl PresenceAir {
-    pub fn new() -> Self {
-        Self::default()
-    }
     pub fn due(&self, mark: &PresenceMark, now: MonoMs, refresh_ms: u64) -> Option<PresenceDue> {
         let changed = self.mark.as_ref() != Some(mark);
         let aged = self.aired.is_none_or(|at| now.saturating_since(at) >= refresh_ms);
@@ -41,9 +38,6 @@ impl PresenceAir {
     }
     pub fn note_aired(&mut self, mark: PresenceMark, now: MonoMs) {
         (self.aired, self.mark) = (Some(now), Some(mark));
-    }
-    pub fn reset(&mut self) {
-        *self = Self::default();
     }
 }
 
@@ -66,15 +60,12 @@ pub struct Assessment {
 
 #[derive(Default)]
 pub struct RosterAir {
-    mark: Option<RosterMark>,
-    aired: Option<MonoMs>,
-    seq: u64,
+    pub mark: Option<RosterMark>,
+    pub aired: Option<MonoMs>,
+    pub seq: u64,
 }
 
 impl RosterAir {
-    pub fn new() -> Self {
-        Self::default()
-    }
     pub fn assess(&self, mark: &RosterMark, now: MonoMs, refresh_ms: u64) -> Assessment {
         Assessment {
             changed: self.mark.as_ref() != Some(mark),
@@ -82,24 +73,9 @@ impl RosterAir {
             aged: self.aired.is_none_or(|at| now.saturating_since(at) >= refresh_ms),
         }
     }
-    pub fn has_mark(&self) -> bool {
-        self.mark.is_some()
-    }
     pub fn next_seq(&mut self) -> u64 {
         self.seq = self.seq.saturating_add(1);
         self.seq
-    }
-    pub fn seq(&self) -> u64 {
-        self.seq
-    }
-    pub fn note_queued(&mut self, mark: RosterMark) {
-        self.mark = Some(mark);
-    }
-    pub fn note_aired(&mut self, now: MonoMs) {
-        self.aired = Some(now);
-    }
-    pub fn reset(&mut self) {
-        *self = Self::default();
     }
 }
 
@@ -153,10 +129,6 @@ pub struct Inbox {
 }
 
 impl Inbox {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn accept(
         &mut self,
         data: &[u8],
@@ -231,7 +203,7 @@ struct PresenceSlot {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RosterKind {
+pub enum RosterKind {
     Routine,
     Change,
     Intent,
@@ -269,25 +241,15 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn offer(&mut self, frame: Vec<u8>) {
-        self.presence = Some(PresenceSlot { frame, urgent: false });
-    }
-    pub fn offer_handoff_presence(&mut self, frame: Vec<u8>) {
-        self.presence = Some(PresenceSlot { frame, urgent: true });
+    pub fn offer(&mut self, frame: Vec<u8>, urgent: bool) {
+        self.presence = Some(PresenceSlot { frame, urgent });
     }
     pub fn offer_activity(&mut self, mut offer: super::activity::Offer) {
         offer.changed |= self.activity.as_ref().is_some_and(|p| p.changed);
         self.activity = Some(offer);
     }
-    pub fn offer_pod_state(&mut self, frame: Vec<u8>) {
-        self.pod_state = Some(frame);
-    }
-    pub fn clear_pod_state(&mut self) {
-        self.pod_state = None;
+    pub fn offer_pod_state(&mut self, frame: Option<Vec<u8>>) {
+        self.pod_state = frame;
     }
     pub fn clear_activity(&mut self) {
         self.activity = None;
@@ -295,17 +257,10 @@ impl Schedule {
     pub fn clear_presence(&mut self) {
         self.presence = None;
     }
-    pub fn offer_roster(&mut self, frame: Vec<u8>) {
+    pub fn offer_roster(&mut self, frame: Vec<u8>, kind: RosterKind) {
+        let urgent = kind != RosterKind::Routine;
         self.roster =
-            Some(RosterSlot { frame, remaining: 1, urgent: false, kind: RosterKind::Routine });
-    }
-    pub fn offer_roster_change(&mut self, frame: Vec<u8>) {
-        self.roster =
-            Some(RosterSlot { frame, remaining: 3, urgent: true, kind: RosterKind::Change });
-    }
-    pub fn offer_roster_intent(&mut self, frame: Vec<u8>) {
-        self.roster =
-            Some(RosterSlot { frame, remaining: 3, urgent: true, kind: RosterKind::Intent });
+            Some(RosterSlot { frame, remaining: if urgent { 3 } else { 1 }, urgent, kind });
     }
     pub fn clear_roster(&mut self) {
         self.roster = None;
@@ -535,7 +490,7 @@ mod tests {
         let frame = vec![7u8; 200];
         let parts = fragments(&frame, addr(1), addr(2), [9; 8]);
         assert_eq!(parts.len(), 2);
-        let mut inbox = Inbox::new();
+        let mut inbox = Inbox::default();
         assert!(inbox.accept(&parts[0], Some(addr(2)), MonoMs(0)).is_none());
         let got = inbox.accept(&parts[1], Some(addr(2)), MonoMs(10)).unwrap();
         assert_eq!(got, (addr(1), frame));
@@ -547,9 +502,9 @@ mod tests {
     fn the_wrong_host_a_bad_checksum_and_an_oversized_frame_are_dropped() {
         let frame = b"pf1\n{}".to_vec();
         let mut parts = fragments(&frame, addr(1), addr(2), [3; 8]);
-        assert!(Inbox::new().accept(&parts[0], Some(addr(4)), MonoMs(0)).is_none());
+        assert!(Inbox::default().accept(&parts[0], Some(addr(4)), MonoMs(0)).is_none());
         parts[0][23] ^= 0xff;
-        assert!(Inbox::new().accept(&parts[0], Some(addr(2)), MonoMs(0)).is_none());
+        assert!(Inbox::default().accept(&parts[0], Some(addr(2)), MonoMs(0)).is_none());
         assert!(fragments(&vec![1u8; MAX_FRAME + 1], addr(1), addr(2), [0; 8]).is_empty());
     }
 }

@@ -1,7 +1,6 @@
-use fleetpods::audio::seat::{resolve, Holder};
+use fleetpods::audio::seat::{Holder, Inputs, Seat};
 use fleetpods::daemon::formal_reopen::{ReopenHold, OUTSIDE_PLAYING_HOLD_MS, REOPEN_HOLD_MS};
-use fleetpods::fleet::roster::{Ingest, Peers, RosterReport};
-use fleetpods::fleet::roster_air::RosterFlag;
+use fleetpods::fleet::roster::{Ingest, Peers, RosterFlag, RosterReport};
 use fleetpods::pods::reports::{Accessory, SourceKind};
 use fleetpods::types::{Clock, Evidence, HostId, MonoMs, SessionId, UnixMs};
 use stateright::{Model, Property};
@@ -257,7 +256,7 @@ impl Model for PodOwnershipModel {
         let mut next = state.clone();
         next.steps += 1;
         next.now += 10;
-        let mut acc = Accessory::new();
+        let mut acc = Accessory::default();
         if let Some((local, at)) = next.ownership_local {
             acc.note_ownership(local, MonoMs(at));
         }
@@ -268,7 +267,7 @@ impl Model for PodOwnershipModel {
                 MonoMs(at),
             );
         }
-        acc.note_remote_address(peer_addr(), MonoMs(next.now));
+        acc.remote_address = Evidence::fresh(peer_addr(), MonoMs(next.now));
         match action {
             PodAct::RemoteMediaStart => {
                 acc.note_source(false, SourceKind::Media.wire(), MonoMs(next.now));
@@ -299,7 +298,21 @@ impl Model for PodOwnershipModel {
                 || matches!((acc.source.as_fresh(), acc.ownership.as_fresh()), (Some(s), None) if !s.local && s.kind.is_playing())
         } else {
             matches!(
-                resolve(&acc.ownership, &acc.source, &acc.remote_address, None, None, false, false)
+                Seat::default()
+                    .resolve(
+                        Inputs {
+                            ownership: &acc.ownership,
+                            source_report: &acc.source,
+                            remote: &acc.remote_address,
+                            fleet: None,
+                            local_address: None,
+                            local_playing: false,
+                            routed_here: false,
+                            observed_local: None,
+                            playback_blocked: false,
+                        },
+                        &|_| None,
+                    )
                     .holder,
                 Holder::Remote { playing: true, .. }
             )

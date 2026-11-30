@@ -115,13 +115,6 @@ pub fn reconnect_request(peer: Address, local: Address) -> Option<Vec<u8>> {
     if peer == local {
         return None;
     }
-    let push_key = |out: &mut Vec<u8>, text: &str| {
-        let b = text.as_bytes();
-        let len = u8::try_from(b.len()).ok().filter(|l| (1..=32).contains(l))?;
-        out.push(0x40 + len);
-        out.extend_from_slice(b);
-        Some(())
-    };
     let mut body = vec![0x01, 0xe7];
     for (k, v) in [
         ("localscore", &[0x30, 0x64][..]),
@@ -130,18 +123,160 @@ pub fn reconnect_request(peer: Address, local: Address) -> Option<Vec<u8>> {
         ("audioRoutingSetOwnershipToFalse", &[0x01]),
         ("remotescore", &[0xa5]),
     ] {
-        push_key(&mut body, k)?;
+        put_string(&mut body, k);
         body.extend_from_slice(v);
     }
-    push_key(&mut body, "btAddress")?;
-    push_key(&mut body, &local.display())?;
-    push_key(&mut body, "omarchyReconnect")?;
+    put_string(&mut body, "btAddress");
+    put_string(&mut body, &local.display());
+    put_string(&mut body, "omarchyReconnect");
     body.push(0x01);
-    let mut pkt = vec![4, 0, 4, 0, 0x10, 0];
-    pkt.extend(peer.bytes().into_iter().rev());
-    pkt.extend(u16::try_from(body.len()).ok()?.to_le_bytes());
-    pkt.extend(body);
-    Some(pkt)
+    Some(peer_envelope(peer, body))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PeerReport {
+    pub sender: Address,
+    pub name: Option<String>,
+    pub playing: Option<bool>,
+}
+
+pub fn parse_peer_relay(packet: &[u8]) -> Option<PeerReport> {
+    if packet.len() < 16 || packet.len() > 2048 || !packet.starts_with(&[4, 0, 4, 0, 0x11, 0]) {
+        return None;
+    }
+    let mut bytes: [u8; 6] = packet[6..12].try_into().ok()?;
+    bytes.reverse();
+    if bytes[0] & 1 != 0 {
+        return None;
+    }
+    let sender = Address::new(bytes)?;
+    let length = usize::from(u16::from_le_bytes([packet[12], packet[13]]));
+    if packet.len() != 14 + length || packet[14] != 1 {
+        return None;
+    }
+    let fields = packet[15].checked_sub(0xe0).filter(|n| *n <= 14)?;
+    let mut body = &packet[16..];
+    let (mut name, mut app, mut streaming) = (None, None, None);
+    let mut keys = std::collections::BTreeSet::new();
+    for _ in 0..fields {
+        let key = relay_string(&mut body)?;
+        if !keys.insert(key) {
+            return None;
+        }
+        match key {
+            "btName" => {
+                name = Some(crate::devices::valid_label(relay_string(&mut body)?)?.to_owned())
+            }
+            "playingApp" => {
+                let value = relay_string(&mut body)?;
+                if value != "Unknown" {
+                    // Dictation (`com.apple.inputmethod.ironwood`) names itself while holding the mic.
+                    app = Some(
+                        !value.is_empty()
+                            && value != "NA"
+                            && !value.starts_with("com.apple.inputmethod."),
+                    );
+                }
+            }
+            "hostStreamingState" => {
+                streaming = match relay_string(&mut body)? {
+                    "YES" => Some(true),
+                    "NO" => Some(false),
+                    _ => None,
+                }
+            }
+            _ => skip_relay_value(&mut body)?,
+        }
+    }
+    body.is_empty().then_some(PeerReport { sender, name, playing: app.or(streaming) })
+}
+
+fn take<'a>(body: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+    let (v, rest) = body.split_at_checked(len)?;
+    *body = rest;
+    Some(v)
+}
+
+fn relay_string<'a>(body: &mut &'a [u8]) -> Option<&'a str> {
+    let len = match take(body, 1)?[0] {
+        m @ 0x40..=0x60 => usize::from(m - 0x40),
+        0x61 => usize::from(take(body, 1)?[0]),
+        0x62 => usize::from(u16::from_le_bytes(take(body, 2)?.try_into().ok()?)),
+        _ => return None,
+    };
+    std::str::from_utf8(take(body, len)?).ok()
+}
+
+fn skip_relay_value(body: &mut &[u8]) -> Option<()> {
+    match *body.first()? {
+        0x40..=0x62 => {
+            relay_string(body)?;
+        }
+        0x01..=0x04 | 0x08..=0x2f => {
+            take(body, 1)?;
+        }
+        m @ 0x30..=0x33 => {
+            take(body, 1 + (1 << (m - 0x30)))?;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn put_string(body: &mut Vec<u8>, text: &str) {
+    let b = text.as_bytes();
+    if b.len() <= 32 {
+        body.push(0x40 + b.len() as u8);
+    } else {
+        body.extend([0x61, b.len() as u8]);
+    }
+    body.extend(b);
+}
+
+fn peer_envelope(target: Address, body: Vec<u8>) -> Vec<u8> {
+    let mut packet = vec![4, 0, 4, 0, 0x10, 0];
+    packet.extend(target.bytes().into_iter().rev());
+    packet.extend((body.len() as u16).to_le_bytes());
+    packet.extend(body);
+    packet
+}
+
+pub fn media_information(local: Address, peer: Address, host: &str, playing: bool) -> Vec<u8> {
+    let host: String = host.chars().filter(|c| !c.is_control()).take(48).collect();
+    let label = format!("Omarchy - {host}");
+    let mut media = vec![1, 0xe5];
+    for (k, v) in [
+        ("playingApp", if playing { "Omarchy" } else { "NA" }),
+        ("hostStreamingState", if playing { "YES" } else { "NO" }),
+        ("btAddress", local.display().as_str()),
+        ("btName", label.as_str()),
+    ] {
+        put_string(&mut media, k);
+        put_string(&mut media, v);
+    }
+    put_string(&mut media, "otherDeviceAudioCategory");
+    media.extend(if playing { &[0x31, 0x2d, 1][..] } else { &[0x30, 100][..] });
+    peer_envelope(peer, media)
+}
+
+pub fn introduction(local: Address, peer: Address, host: &str, playing: bool) -> Vec<Vec<u8>> {
+    if local == peer {
+        return Vec::new();
+    }
+    let host: String = host.chars().filter(|c| !c.is_control()).take(48).collect();
+    let label = format!("Omarchy - {host}");
+    let mut join = vec![1, 0xe5];
+    put_string(&mut join, "idleTime");
+    join.push(8);
+    put_string(&mut join, "newTipi");
+    join.push(1);
+    put_string(&mut join, "btAddress");
+    put_string(&mut join, &local.display());
+    put_string(&mut join, "btName");
+    put_string(&mut join, &label);
+    put_string(&mut join, "nearbyAudioScore");
+    join.push(0x0e);
+    vec![media_information(local, peer, &host, playing), peer_envelope(peer, join)]
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -249,7 +384,7 @@ impl Setup {
             }
         }
         let mut events = Vec::new();
-        if let Some(r) = super::peer::parse(p) {
+        if let Some(r) = parse_peer_relay(p) {
             if let Some(label) = r.name {
                 events.push(Observation::PeerName { address: r.sender, label });
             }
@@ -509,5 +644,77 @@ mod tests {
         assert!(Setup::new().observe(&keys, None, Some(MonoMs(0))).1.is_empty());
         assert!(priority(first, Some(first)).is_none());
         assert!(reconnect_request(first, first).is_none());
+    }
+
+    #[test]
+    fn relay_names_introductions_and_playback_bind_sender_and_reject_malformed_frames() {
+        let name = |p: &[u8]| parse_peer_relay(p).and_then(|r| Some((r.sender, r.name?)));
+        let sender = Address::parse("F0:2F:4B:14:DE:29").unwrap();
+        let report = |label: &str| {
+            let mut body = vec![1, 0xe3];
+            put_string(&mut body, "newTipi");
+            body.push(1);
+            put_string(&mut body, "btName");
+            put_string(&mut body, label);
+            put_string(&mut body, "nearbyAudioScore");
+            body.extend([0x31, 0x2d, 1]);
+            let mut packet = peer_envelope(sender, body);
+            packet[4] = 0x11;
+            packet
+        };
+        for label in
+            ["MacBook Pro", "Dan’s iPhone", "A MacBook Pro name longer than thirty two bytes"]
+        {
+            let packet = report(label);
+            assert_eq!(name(&packet), Some((sender, label.into())));
+            for end in 0..packet.len() {
+                assert!(name(&packet[..end]).is_none());
+            }
+            let mut invalid = packet.clone();
+            invalid.push(0);
+            assert!(name(&invalid).is_none());
+            invalid = packet;
+            invalid[15] += 1;
+            assert!(name(&invalid).is_none());
+        }
+        for label in ["", "Unknown", "Apple device", "F0:2F:4B:14:DE:29", "bad\nname"] {
+            assert!(name(&report(label)).is_none());
+        }
+        let local = Address::parse("A8:72:4D:0C:7C:EE").unwrap();
+        assert!(introduction(local, local, "xps", false).is_empty());
+        for mut packet in introduction(local, sender, "xps", false) {
+            assert_eq!(packet[4], 0x10);
+            packet[4] = 0x11;
+            packet[6..12].copy_from_slice(&local.bytes().into_iter().rev().collect::<Vec<_>>());
+            assert_eq!(name(&packet), Some((local, "Omarchy - xps".into())));
+        }
+        for (app, stream, expected) in [
+            ("NA", "NO", false),
+            ("com.brave.Browser", "NO", true),
+            ("Unknown", "YES", true),
+            ("com.apple.inputmethod.ironwood", "YES", false),
+        ] {
+            let mut body = vec![1, 0xe2];
+            put_string(&mut body, "playingApp");
+            put_string(&mut body, app);
+            put_string(&mut body, "hostStreamingState");
+            put_string(&mut body, stream);
+            let mut packet = peer_envelope(sender, body);
+            packet[4] = 0x11;
+            assert_eq!(
+                parse_peer_relay(&packet),
+                Some(PeerReport { sender, name: None, playing: Some(expected) })
+            );
+            for end in 0..packet.len() {
+                assert!(parse_peer_relay(&packet[..end]).is_none());
+            }
+            let mut duplicate = packet.clone();
+            duplicate[15] = 0xe3;
+            put_string(&mut duplicate, "playingApp");
+            put_string(&mut duplicate, "NA");
+            let length = (duplicate.len() - 14) as u16;
+            duplicate[12..14].copy_from_slice(&length.to_le_bytes());
+            assert!(parse_peer_relay(&duplicate).is_none());
+        }
     }
 }

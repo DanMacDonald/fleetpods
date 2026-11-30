@@ -1,8 +1,7 @@
 use fleetpods::fleet::members::{Fleet, GroupKey, Member};
 use fleetpods::fleet::presence::{self, FleetKeys};
-use fleetpods::fleet::roster_air::{self, RosterFlag, Snapshot};
-use fleetpods::fleet::route::Phase;
-use fleetpods::fleet::route_air::{self, Answer, Kind};
+use fleetpods::fleet::roster::{self as roster_air, RosterFlag, Snapshot};
+use fleetpods::fleet::route::{self as route_air, Answer, Kind, Phase};
 use fleetpods::panel::ipc::Command;
 use fleetpods::step::{Effect, Input};
 use fleetpods::types::{Address, Clock, FleetId, UnixMs};
@@ -78,7 +77,7 @@ fn a30_roster_and_route_run_both_directions() {
         let admission = route_air::read(advertised_route(&reply.effects), &keys).unwrap();
         assert_eq!(admission.result, Answer::Ok);
         req.step(Input::Advertisement(route_air::advertise(&admission, &keys).unwrap()), a_clock);
-        assert_ne!(req.routing().phase(), Phase::WaitingAdmission);
+        assert_ne!(req.routing().phase, Phase::WaitingAdmission);
     }
 }
 
@@ -109,7 +108,7 @@ fn make_daemon(fleet: &Fleet, pods: Address, local: Address, name: &str, seat: b
     if seat {
         let now = Clock::new(1_000, 1_700_000_000_000);
         d.handle(Command::Connect, now);
-        let gen = d.connection().generation();
+        let gen = d.connection().generation;
         d.step(Input::ControlSocket { up: true, generation: gen }, now);
         for packet in [
             accessory::handshake_ack(),

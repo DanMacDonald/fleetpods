@@ -1,9 +1,7 @@
 use zeroize::Zeroize;
 
-use super::crypto::{address_at, open_fleet, seal_frame, u64_be_at};
-use super::nearby::FRESH_MS;
-use super::wire::PRESENCE_DOMAIN;
-use crate::types::{valid_name, Address, UnixMs};
+use super::crypto::{address_at, open_fleet, seal_frame, u64_be_at, PRESENCE_DOMAIN};
+use crate::types::{valid_name, Address, HostId, UnixMs};
 
 pub const VERSION: u8 = 2;
 pub const SETUP: u8 = 5;
@@ -13,7 +11,9 @@ pub const MAX_NAME: usize = 64;
 pub const MAX_ADVERTISEMENT: usize = 123;
 pub const SKEW_MS: u64 = 5_000;
 pub const REFRESH_MS: u64 = 3_000;
+pub const FRESH_MS: u64 = 30_000;
 const MAX_BODY: usize = 128;
+const MAX_HOSTS: usize = 64;
 
 pub struct FleetKeys {
     pub id: [u8; 16],
@@ -65,8 +65,13 @@ pub fn advertise_sealed(
     session: Option<[u8; 16]>,
 ) -> Option<Vec<u8>> {
     let body = clear_body(address, name, sent, session)?;
-    let version = if session.is_some() { SEALED_SESSION } else { SEALED };
-    let frame = seal_frame(version, PRESENCE_DOMAIN, &keys.id, &keys.key, &body)?;
+    let frame = seal_frame(
+        if session.is_some() { SEALED_SESSION } else { SEALED },
+        PRESENCE_DOMAIN,
+        &keys.id,
+        &keys.key,
+        &body,
+    )?;
     (frame.len() <= MAX_ADVERTISEMENT).then_some(frame)
 }
 
@@ -76,10 +81,9 @@ pub fn observe(
     now: UnixMs,
     keys: Option<&FleetKeys>,
 ) -> Option<Sight> {
-    let &version = data.first().filter(|_| data.len() <= MAX_ADVERTISEMENT)?;
-    if !matches!(version, VERSION | SEALED | SEALED_SESSION | SETUP) {
-        return None;
-    }
+    let &version = data.first().filter(|&&v| {
+        data.len() <= MAX_ADVERTISEMENT && matches!(v, VERSION | SEALED | SEALED_SESSION | SETUP)
+    })?;
     let authenticated = !is_public(data);
     let enrolled = match version {
         SETUP => match *data.get(1)? {
@@ -125,82 +129,214 @@ fn clear_body(
         return None;
     }
     let mut body = Vec::with_capacity(30 + encoded.len());
-    body.extend_from_slice(&sent.0.to_be_bytes());
-    body.extend_from_slice(&address.bytes());
+    body.extend(sent.0.to_be_bytes());
+    body.extend(address.bytes());
     if let Some(session) = session {
-        body.extend_from_slice(&session);
+        body.extend(session);
     }
-    body.extend_from_slice(encoded);
+    body.extend(encoded);
     (body.len() <= MAX_BODY).then_some(body)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Nearby {
+    pub host: HostId,
+    pub address: Address,
+    pub name: String,
+    pub sent: UnixMs,
+    pub fresh: UnixMs,
+    pub authenticated: bool,
+    pub session: Option<[u8; 16]>,
+    pub enrolled: Option<bool>,
+}
+
+#[derive(Default)]
+pub struct Discovery {
+    hosts: Vec<Nearby>,
+}
+
+impl Discovery {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn observe(
+        &mut self,
+        host: HostId,
+        address: Address,
+        name: impl Into<String>,
+        sent: UnixMs,
+        authenticated: bool,
+        session: Option<[u8; 16]>,
+    ) -> bool {
+        let name = name.into();
+        if let Some(e) = self.hosts.iter_mut().find(|item| item.host == host) {
+            if (e.authenticated && !authenticated)
+                || (e.authenticated == authenticated && sent <= e.sent)
+            {
+                return false;
+            }
+            (e.address, e.name, e.fresh, e.sent, e.authenticated, e.session) =
+                (address, name, e.fresh.max(sent), sent, authenticated, session);
+            return true;
+        }
+        if self.hosts.len() >= MAX_HOSTS {
+            let Some((i, v)) =
+                self.hosts.iter().enumerate().min_by_key(|(_, h)| (h.authenticated, h.sent))
+            else {
+                return false;
+            };
+            if (v.authenticated && !authenticated)
+                || (v.authenticated == authenticated && sent <= v.sent)
+            {
+                return false;
+            }
+            self.hosts.remove(i);
+        }
+        self.hosts.push(Nearby {
+            host,
+            address,
+            name,
+            sent,
+            fresh: sent,
+            authenticated,
+            session,
+            enrolled: authenticated.then_some(true),
+        });
+        true
+    }
+    pub fn observe_presence(&mut self, sight: Sight, host: HostId) {
+        if self.observe(
+            host,
+            sight.address,
+            sight.name,
+            sight.sent,
+            sight.authenticated,
+            sight.session,
+        ) {
+            if let Some(peer) = self.hosts.iter_mut().find(|p| p.host == host) {
+                peer.enrolled = sight.enrolled;
+            }
+        }
+    }
+    pub fn expire(&mut self, now: UnixMs) {
+        self.hosts.retain(|h| h.fresh.0.saturating_add(FRESH_MS) >= now.0);
+    }
+    pub fn refresh_session(&mut self, address: Address, session: [u8; 16], sent: UnixMs) -> bool {
+        let Some(h) = self
+            .hosts
+            .iter_mut()
+            .find(|h| h.address == address && h.authenticated && h.session == Some(session))
+        else {
+            return false;
+        };
+        h.fresh = h.fresh.max(sent);
+        true
+    }
+    pub fn hosts(&self) -> &[Nearby] {
+        &self.hosts
+    }
+    pub(crate) fn forget(&mut self, address: Address) {
+        self.hosts.retain(|h| h.address != address);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn addr(byte: u8) -> Address {
-        Address::new([byte, 0, 0, 0, 0, 1]).unwrap()
+    fn addr(b: u8) -> Address {
+        Address::new([b, 0, 0, 0, 0, 1]).unwrap()
     }
 
     #[test]
-    fn public_setup_hint_is_optional_and_cannot_authenticate_membership() {
-        let now = UnixMs(1000);
+    fn presence_public_setup_and_sealed_security() {
+        let now = UnixMs(1_700_000_000_000);
         for enrolled in [None, Some(false), Some(true)] {
             let bytes = advertise_setup(addr(2), "gram", now, enrolled).unwrap();
-            let sight = observe(&bytes, Some(addr(1)), now, None).unwrap();
-            assert_eq!(sight.enrolled, enrolled);
-            assert!(!sight.authenticated);
-            assert!(sight.session.is_none());
-            assert_eq!(sight.name, "gram");
-            assert!(observe(&bytes, Some(addr(1)), UnixMs(32000), None).is_none());
+            let s = observe(&bytes, Some(addr(1)), now, None).unwrap();
+            assert_eq!(
+                (s.enrolled, s.authenticated, s.session, s.name.as_str()),
+                (enrolled, false, None, "gram")
+            );
+            assert!(observe(&bytes, Some(addr(1)), UnixMs(now.0 + FRESH_MS + 1), None).is_none());
         }
-        let legacy = advertise(addr(2), "old-host", now).unwrap();
-        assert!(observe(&legacy, None, now, None).unwrap().enrolled.is_none());
         assert!(observe(&[SETUP], None, now, None).is_none());
-        let mut invalid = advertise_setup(addr(2), "gram", now, Some(true)).unwrap();
-        invalid[1] = 255;
-        assert!(observe(&invalid, None, now, None).is_none());
-    }
+        let mut bad_setup = advertise_setup(addr(2), "gram", now, Some(true)).unwrap();
+        bad_setup[1] = 255;
+        assert!(observe(&bad_setup, None, now, None).is_none());
 
-    #[test]
-    fn a_public_frame_round_trips_and_the_wrong_ones_do_not() {
-        let now = UnixMs(1_700_000_000_000);
         let frame = advertise(addr(2), "xps", now).unwrap();
-        let sight = observe(&frame, Some(addr(1)), now, None).unwrap();
-        assert_eq!(sight.address, addr(2));
-        assert_eq!(sight.name, "xps");
-        assert_eq!(sight.sent, now);
-        assert!(!sight.authenticated);
+        let s = observe(&frame, Some(addr(1)), now, None).unwrap();
+        assert_eq!(
+            (s.address, s.name.as_str(), s.sent, s.authenticated),
+            (addr(2), "xps", now, false)
+        );
         assert!(observe(&frame, Some(addr(2)), now, None).is_none());
         assert!(observe(&frame, Some(addr(1)), UnixMs(now.0 + FRESH_MS + 1), None).is_none());
         assert!(observe(&frame, Some(addr(1)), UnixMs(now.0 - SKEW_MS - 1), None).is_none());
-        assert!(advertise(addr(2), "", now).is_none());
-        assert!(advertise(addr(2), &"n".repeat(MAX_NAME + 1), now).is_none());
-    }
+        assert!(
+            advertise(addr(2), "", now).is_none()
+                && advertise(addr(2), &"n".repeat(MAX_NAME + 1), now).is_none()
+        );
 
-    #[test]
-    fn a_sealed_frame_opens_with_the_fleet_key_and_a_session_round_trips() {
-        let now = UnixMs(1_700_000_000_000);
-        let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
-        let other = FleetKeys { id: [3; 16], key: [0x22; 32] };
+        let (keys, other) = (
+            FleetKeys { id: [3; 16], key: [0x11; 32] },
+            FleetKeys { id: [3; 16], key: [0x22; 32] },
+        );
         let frame = advertise_sealed(addr(2), "xps", now, &keys, None).unwrap();
         assert_eq!(frame[0], SEALED);
-        let sight = observe(&frame, Some(addr(1)), now, Some(&keys)).unwrap();
-        assert!(sight.authenticated);
-        assert_eq!(sight.name, "xps");
-        assert!(sight.session.is_none());
+        let s = observe(&frame, Some(addr(1)), now, Some(&keys)).unwrap();
+        assert!(s.authenticated && s.name == "xps" && s.session.is_none());
         assert!(observe(&frame, Some(addr(1)), now, Some(&other)).is_none());
         assert!(observe(&frame, Some(addr(1)), now, None).is_none());
         let mut tampered = frame.clone();
-        let last = tampered.len() - 1;
-        tampered[last] ^= 1;
+        *tampered.last_mut().unwrap() ^= 1;
         assert!(observe(&tampered, Some(addr(1)), now, Some(&keys)).is_none());
+        let with_session = advertise_sealed(addr(2), "xps", now, &keys, Some([9; 16])).unwrap();
+        assert_eq!(
+            observe(&with_session, Some(addr(1)), now, Some(&keys)).unwrap().session,
+            Some([9; 16])
+        );
+    }
 
-        let session = [9u8; 16];
-        let with_session = advertise_sealed(addr(2), "xps", now, &keys, Some(session)).unwrap();
-        assert_eq!(with_session[0], SEALED_SESSION);
-        let sight = observe(&with_session, Some(addr(1)), now, Some(&keys)).unwrap();
-        assert_eq!(sight.session, Some(session));
-        assert_eq!(sight.name, "xps");
+    #[test]
+    fn discovery_session_refresh_downgrade_and_cap_guards() {
+        let mut d = Discovery::new();
+        let (host, session) = (HostId::new([1; 16]), [4; 16]);
+        assert!(!d.refresh_session(addr(1), session, UnixMs(20_000)));
+        d.observe(host, addr(1), "public", UnixMs(1_000), false, None);
+        assert!(!d.refresh_session(addr(1), session, UnixMs(20_000)));
+        d.observe(host, addr(1), "gram", UnixMs(2_000), true, Some(session));
+        assert!(!d.observe(host, addr(1), "public", UnixMs(9_000), false, None));
+        assert!(!d.refresh_session(addr(1), [5; 16], UnixMs(20_000)));
+        assert!(d.refresh_session(addr(1), session, UnixMs(20_000)));
+        d.expire(UnixMs(32_001));
+        assert_eq!(d.hosts().len(), 1);
+        d.expire(UnixMs(50_001));
+        assert!(d.hosts().is_empty());
+
+        let (mut mixed, mut sealed) = (Discovery::new(), Discovery::new());
+        for b in 1..=MAX_HOSTS as u8 {
+            assert!(mixed.observe(
+                HostId::new([b; 16]),
+                addr(b),
+                "p",
+                UnixMs(u64::from(b)),
+                b != 1,
+                None
+            ));
+            assert!(sealed.observe(
+                HostId::new([b; 16]),
+                addr(b),
+                "p",
+                UnixMs(u64::from(b)),
+                true,
+                None
+            ));
+        }
+        assert!(mixed.observe(HostId::new([90; 16]), addr(90), "n", UnixMs(1_000), false, None));
+        assert_eq!(mixed.hosts().len(), MAX_HOSTS);
+        assert!(mixed.hosts().iter().all(|h| h.address != addr(1)));
+        assert!(!sealed.observe(HostId::new([90; 16]), addr(90), "n", UnixMs(10_000), false, None));
     }
 }

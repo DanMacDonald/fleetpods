@@ -7,8 +7,8 @@ use dbus::Path;
 use serde_json::{json, Value};
 
 use crate::fleet::cppmsg::{b64, unb64};
+use crate::fleet::crypto::{KEYRING_APP, KEYRING_SCHEMA};
 use crate::fleet::members::{AccessoryKeys, Fleet, GroupKey, Member};
-use crate::fleet::wire::{KEYRING_APP, KEYRING_SCHEMA};
 use crate::types::{Address, FleetId};
 
 const ITEM: &str = "fleet-v1";

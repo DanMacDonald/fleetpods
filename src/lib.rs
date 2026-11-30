@@ -11,4 +11,4 @@ pub mod step;
 pub mod types;
 
 pub use daemon::Daemon;
-pub use types::time::Clock;
+pub use types::Clock;

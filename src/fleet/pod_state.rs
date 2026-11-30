@@ -111,11 +111,11 @@ impl State {
                 && prior.is_none_or(|at| observed > now.unix_at(at))
         };
         if let Some(r) = self.case.filter(|r| newer(r.observed, direct.case_battery.at())) {
-            direct.note_case(r.value, mono_at(now, r.observed));
+            direct.case_battery = Evidence::fresh(r.value, mono_at(now, r.observed));
             used.push("case");
         }
         if let Some(r) = self.lid.filter(|r| newer(r.observed, direct.lid.latest.at())) {
-            direct.note_lid(r.value, mono_at(now, r.observed));
+            direct.lid.observe(r.value, mono_at(now, r.observed));
             used.push("lid");
         }
         used
@@ -350,7 +350,7 @@ mod tests {
         Clock::new(ms, ms + 1_000_000)
     }
     fn direct(now: Clock) -> Accessory {
-        let mut a = Accessory::new();
+        let mut a = Accessory::default();
         a.note_pod(
             false,
             Pod {
@@ -361,8 +361,8 @@ mod tests {
             now.mono,
         );
         a.note_placement(true, None, Some(true), now.mono);
-        a.note_case(Battery::new(80, true).unwrap(), now.mono);
-        a.note_lid(LidState::Open, now.mono);
+        a.case_battery = Evidence::fresh(Battery::new(80, true).unwrap(), now.mono);
+        a.lid.observe(LidState::Open, now.mono);
         a
     }
     fn packet(now: Clock) -> Packet {

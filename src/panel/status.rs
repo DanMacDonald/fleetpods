@@ -14,7 +14,7 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
     let projected = telemetry
         .map(|p| crate::fleet::pod_state::Sharing::project(p, &d.accessory, d.ready(), now));
     let acc = projected.as_ref().map(|(a, _)| a).unwrap_or(&d.accessory);
-    let connected = d.connection.socket_up() == Some(true);
+    let connected = d.connection.socket == Some(true);
     let model = acc.model;
     let (retry, limit) = d.connection.retry();
     let mut control = json!({
@@ -26,7 +26,7 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         "reason": d.connection.reason(), "failed_stage": d.connection.failed_stage(),
         "recovering": d.connection.recovering(), "retry": retry, "retry_limit": limit,
         "peer_reconnect": d.connection.apple_reconnect(),
-        "peer_reconnect_error": d.connection.peer_reconnect_error(),
+        "peer_reconnect_error": d.connection.peer_reconnect_error,
     });
     if let Some(deadline) = d.connection.deadline() {
         control["next_retry_ms"] = json!(now.unix_at(deadline).0);
@@ -64,9 +64,9 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         "supports_adaptive": model.supports_adaptive(),
         "supports_conversational_awareness": model.supports_conversation_awareness(),
         "supports_one_bud_anc": model.supports_one_bud_anc(),
-        "connected": connected, "bluez_connected": d.connection.bluez() == Some(true),
+        "connected": connected, "bluez_connected": d.connection.bluez == Some(true),
         "ear_reported": acc.ear_reported,
-        "pairing_keys_ready": d.membership.any_accessory_keys(),
+        "pairing_keys_ready": !d.membership.accessory_keys.is_empty(),
         "bluetooth_paired": d.config.accessory.is_some(), "bluetooth_bonded": d.bluetooth_bonded,
         "handoff_ready": d.link_up(), "control_connection": control,
         "noise_mode": acc.noise.known().map_or(-1, |m| m.wire()),
@@ -76,7 +76,7 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
     }));
     status.extend(as_map(json!({
         "pairing_mode": d.config.accessory.is_none()
-            && d.connection.bluez() != Some(true)
+            && d.connection.bluez != Some(true)
             && acc.pairing_at.is_some_and(|at| now.mono.saturating_since(at) < 3000),
         "lid_state": live_lid(acc),
         "last_known_lid_state": acc.lid.last_known.map_or(2, LidState::wire),
@@ -94,16 +94,16 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         "ownership_updated_ms": unix_at(now, acc.ownership.at()),
         "source_updated_ms": unix_at(now, acc.source.at()),
         "peer_list_updated_ms": peer_list_at,
-        "ownership_intent": d.routing.intent().wire(),
-        "handoff_result": d.routing.handoff_result(),
+        "ownership_intent": d.routing.intent.wire(),
+        "handoff_result": d.routing.handoff_result,
         "remote_peer_count": peer_count,
         "connected_peers": connected_peers(d, connected, pod_list, roster),
-        "want_omarchy_seat": d.routing.want_seat(),
-        "holding_omarchy_seat": d.routing.want_seat() && !connected,
+        "want_omarchy_seat": d.routing.want_seat,
+        "holding_omarchy_seat": d.routing.want_seat && !connected,
         "fleet": fleet_value(d, roster, now),
         "microphone": {
-            "phase": d.microphone.phase_wire(), "frames": d.microphone.frames(),
-            "malformed": d.microphone.malformed(), "max_gap_ms": d.microphone.max_gap_ms(),
+            "phase": d.microphone.phase_wire(), "frames": d.microphone.frames,
+            "malformed": d.microphone.malformed, "max_gap_ms": d.microphone.max_gap_ms,
             "decode_errors": d.mic_path.decode_errors.load(Ordering::Relaxed),
             "dropped": d.mic_path.dropped.load(Ordering::Relaxed),
             "missing": d.mic_path.missing.load(Ordering::Relaxed),
@@ -119,8 +119,8 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         })),
         "connection_lifecycle": lifecycle(&d.lifecycle.progress()),
         "audio_transport_active": d.selected.transport_active,
-        "pods_volume": d.selected.pods_volume.map(|v| json!({
-            "percent": v.level.percent(), "adjusted_ms": v.adjusted.map_or(0, |at| at.0),
+        "pods_volume": d.selected.pods_volume.map(|(raw, adjusted)| json!({
+            "percent": (u32::from(raw) * 100 + 63) / 127, "adjusted_ms": adjusted.map_or(0, |at| at.0),
         })),
         "nearby_airpods": d.nearby_pods.status(now.mono),
         "audio_output_health": d.output_health_status(),
@@ -142,7 +142,7 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
     if !devs.is_empty() {
         status.insert("devices".into(), Value::Array(devs));
     }
-    if let Some(o) = d.routing.outcome().filter(|o| o.at.0 > 0) {
+    if let Some(o) = d.routing.outcome.as_ref().filter(|o| o.at.0 > 0) {
         status.insert(
             "fleet_outcome".into(),
             json!({
@@ -152,15 +152,15 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         );
     }
     let (yielded, failure, reconnecting) =
-        (d.seat.yielded(), d.seat.failure(), d.connection.apple_reconnect());
+        (d.seat.yielded(), d.seat.failure, d.connection.apple_reconnect());
     if d.last_graph.is_some() || yielded || reconnecting || !failure.is_empty() {
-        let (active_play, routed) = (d.audio.local_playing() && !yielded, d.audio.routed());
+        let (active_play, routed) = (d.audio.local_playing && !yielded, d.audio.routed);
         status.insert(
             "native_handoff".into(),
             json!({
                 "enabled": true, "yielded": yielded, "playing": active_play,
                 "connecting": reconnecting, "failure": failure,
-                "updated_ms": d.seat.updated().map_or(0, |at| at.0),
+                "updated_ms": d.seat.updated.map_or(0, |at| at.0),
                 "audio_output": if !yielded && routed { "airpods" } else { "" },
                 "audio_active": active_play && routed,
                 "audio_state": if active_play { "playing" } else { "unavailable" },
@@ -198,13 +198,13 @@ fn accessories(d: &Daemon, now: Clock) -> Vec<Value> {
         list.push(Value::Object(obj));
     };
     if let Some(a) = d.config.accessory {
-        push(a, &d.accessory, true, d.membership.accessory_keys_ready(a));
+        push(a, &d.accessory, true, d.membership.accessory_keys.contains_key(&a));
     }
     for (&a, report) in &d.tracked {
-        push(a, report, false, d.membership.accessory_keys_ready(a));
+        push(a, report, false, d.membership.accessory_keys.contains_key(&a));
     }
-    let empty = Accessory::new();
-    for &a in d.membership.accessory_key_map().keys() {
+    let empty = Accessory::default();
+    for &a in d.membership.accessory_keys.keys() {
         if d.config.accessory != Some(a) && !d.tracked.contains_key(&a) {
             push(a, &empty, false, true);
         }
@@ -247,11 +247,11 @@ fn connected_peers(
     }
     if !direct
         && matches!(
-            d.routing.phase(),
+            d.routing.phase,
             crate::fleet::route::Phase::Connecting | crate::fleet::route::Phase::WaitingCompletion
         )
     {
-        if let (Some(helper), Some(retained)) = (d.routing.peer(), d.routing.retain()) {
+        if let (Some(helper), Some(retained)) = (d.routing.peer, d.routing.retain) {
             if helper != retained {
                 let helper = helper.display();
                 peers.retain(|p| p != &helper);
@@ -317,6 +317,7 @@ fn fleet_value(
     now: Clock,
 ) -> Value {
     let e = &d.enrollment;
+    let cur = e.current.as_ref();
     let (peer_address, peer_name) =
         e.peer().map_or_else(Default::default, |(a, n)| (a.display(), n.to_string()));
     let roster_json = roster.map_or_else(
@@ -333,19 +334,20 @@ fn fleet_value(
     );
     let mut fleet = json!({
         "phase": e.phase().wire(),
-        "id": e.id().map(|id| id.hex()).unwrap_or_default(),
+        "id": cur.map(|x| x.id.hex()).unwrap_or_default(),
         "peer_address": peer_address, "peer_name": peer_name,
-        "initiator": e.initiator(),
-        "expires_ms": e.expiry().map_or(0, |at| now.unix_at(at).0),
-        "error": e.error(), "code_attempt": e.code_attempt(),
-        "enrolled": matches!(d.membership.store(), Store::Open(_)),
-        "waiting_for_keyring": matches!(d.membership.store(), Store::Unavailable),
+        "initiator": cur.is_some_and(|x| x.initiator),
+        "expires_ms": cur.filter(|x| x.phase.active()).map_or(0, |x| now.unix_at(x.expiry).0),
+        "error": cur.map_or("", |x| x.error.as_str()),
+        "code_attempt": cur.map_or(0, |x| x.code_attempt),
+        "enrolled": matches!(d.membership.store, Store::Open(_)),
+        "waiting_for_keyring": matches!(d.membership.store, Store::Unavailable),
         "available": false,
         "routing": {
-            "phase": d.routing.phase().wire(), "busy": d.routing.phase().busy(),
-            "admission": d.routing.admission(), "error": d.routing.error(),
-            "peer": d.routing.peer().map(Address::display).unwrap_or_default(),
-            "retain": d.routing.retain().map(Address::display).unwrap_or_default(),
+            "phase": d.routing.phase.wire(), "busy": d.routing.phase.busy(),
+            "admission": d.routing.admission, "error": d.routing.error,
+            "peer": d.routing.peer.map(Address::display).unwrap_or_default(),
+            "retain": d.routing.retain.map(Address::display).unwrap_or_default(),
         },
         "roster": roster_json,
     });
@@ -360,7 +362,7 @@ fn devices(d: &Daemon) -> Vec<Value> {
     let seen = |rows: &[Value], text: &str| {
         rows.iter().any(|r| r.get("address").and_then(Value::as_str) == Some(text))
     };
-    if let Store::Open(fleet) = d.membership.store() {
+    if let Store::Open(fleet) = &d.membership.store {
         for member in &fleet.members {
             let presence = d.discovery.hosts().iter().find(|h| h.address == member.address);
             let unjoined = presence.is_some_and(|h| !h.authenticated && h.enrolled == Some(false));

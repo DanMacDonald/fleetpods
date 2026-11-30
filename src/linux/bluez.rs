@@ -405,7 +405,7 @@ fn byte_list(value: &dyn RefArg) -> Vec<u8> {
 
 fn fleet_service_data(value: Option<&dyn RefArg>) -> Option<Vec<u8>> {
     let mut items = value?.as_iter()?;
-    let uuid = crate::fleet::wire::FLEET_SERVICE_UUID;
+    let uuid = crate::fleet::crypto::FLEET_SERVICE_UUID;
     while let (Some(key), Some(data)) = (items.next(), items.next()) {
         if key.as_str().is_some_and(|k| k.eq_ignore_ascii_case(uuid)) {
             return Some(byte_list(data));

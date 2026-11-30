@@ -20,43 +20,6 @@ impl Pending {
     }
 }
 
-#[derive(Default)]
-pub struct Commit {
-    pending: Option<Pending>,
-}
-
-impl Commit {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn stage_grant(
-        &mut self,
-        to: Address,
-        id: InvitationId,
-        confirm: [u8; 32],
-        proposal: Proposal,
-    ) {
-        debug_assert!(self.pending.is_none(), "commit staged while another commit is pending");
-        self.pending = Some(Pending::Grant { to, id, confirm, proposal });
-    }
-    pub fn stage_saved(&mut self, to: Address, id: InvitationId, proposal: Proposal) {
-        debug_assert!(self.pending.is_none(), "commit staged while another commit is pending");
-        self.pending = Some(Pending::Saved { to, id, proposal });
-    }
-    pub fn is_staged(&self) -> bool {
-        self.pending.is_some()
-    }
-    pub fn fleet(&self) -> Option<Fleet> {
-        self.pending.as_ref().map(Pending::fleet)
-    }
-    pub fn clear(&mut self) {
-        self.pending = None;
-    }
-    pub fn take(&mut self) -> Option<Pending> {
-        self.pending.take()
-    }
-}
-
 pub const ATTEMPT_LIMIT: u8 = 5;
 pub const TTL_MS: u64 = 120_000;
 
@@ -111,56 +74,31 @@ impl Phase {
     }
 }
 
-struct Exchange {
-    id: InvitationId,
-    initiator: bool,
-    peer: Address,
-    peer_name: String,
-    code: Option<Code>,
-    expiry: MonoMs,
-    code_attempt: u8,
-    phase: Phase,
-    error: String,
-    proposal: Option<Proposal>,
+pub struct Exchange {
+    pub id: InvitationId,
+    pub initiator: bool,
+    pub peer: Address,
+    pub peer_name: String,
+    pub code: Option<Code>,
+    pub expiry: MonoMs,
+    pub code_attempt: u8,
+    pub phase: Phase,
+    pub error: String,
+    pub proposal: Option<Proposal>,
 }
 
 #[derive(Default)]
 pub struct Enrollment {
-    current: Option<Exchange>,
+    pub current: Option<Exchange>,
 }
 
 impl Enrollment {
-    pub fn new() -> Self {
-        Self::default()
-    }
     pub fn phase(&self) -> Phase {
         self.current.as_ref().map_or(Phase::Idle, |e| e.phase)
-    }
-    pub fn id(&self) -> Option<InvitationId> {
-        self.current.as_ref().map(|e| e.id)
-    }
-    pub fn initiator(&self) -> bool {
-        self.current.as_ref().is_some_and(|e| e.initiator)
     }
     pub fn peer(&self) -> Option<(Address, &str)> {
         self.current.as_ref().map(|e| (e.peer, e.peer_name.as_str()))
     }
-    pub fn code_attempt(&self) -> u8 {
-        self.current.as_ref().map_or(0, |e| e.code_attempt)
-    }
-    pub fn error(&self) -> &str {
-        self.current.as_ref().map_or("", |e| e.error.as_str())
-    }
-    pub fn expiry(&self) -> Option<MonoMs> {
-        self.current.as_ref().filter(|e| e.phase.active()).map(|e| e.expiry)
-    }
-    pub fn proposal(&self) -> Option<&Proposal> {
-        self.current.as_ref().and_then(|e| e.proposal.as_ref())
-    }
-    pub fn password(&self) -> Option<Code> {
-        self.current.as_ref().and_then(|e| e.code.clone())
-    }
-
     pub fn displayed_code(&self) -> Option<String> {
         let e = self.current.as_ref()?;
         (e.initiator && matches!(e.phase, Phase::Connecting | Phase::Inviting))
@@ -239,7 +177,10 @@ impl Enrollment {
         id: InvitationId,
         now: MonoMs,
     ) -> bool {
-        if self.initiator() && peer.bytes() < local.bytes() && self.early() {
+        if self.current.as_ref().is_some_and(|e| e.initiator)
+            && peer.bytes() < local.bytes()
+            && self.early()
+        {
             self.current = None;
         }
         if self.phase().active() || peer == local || !valid_name(name) {
@@ -404,7 +345,7 @@ mod tests {
 
     #[test]
     fn five_wrong_codes_stop_and_a_replay_does_not_burn_two_attempts() {
-        let mut e = Enrollment::new();
+        let mut e = Enrollment::default();
         let id = InvitationId::new([9; 16]);
         assert!(e.begin_invite(
             addr(1),
@@ -417,13 +358,13 @@ mod tests {
         assert!(e.mark_delivered(id));
         assert_eq!(e.displayed_code().as_deref(), Some("012345"));
         assert!(e.auth_rejected(id, 0) && !e.auth_rejected(id, 0));
-        assert_eq!(e.code_attempt(), 1);
+        assert_eq!(e.current.as_ref().unwrap().code_attempt, 1);
         for attempt in 1..4 {
             assert!(e.auth_rejected(id, attempt));
         }
         assert_eq!(e.phase(), Phase::Inviting);
         assert!(e.auth_rejected(id, 4));
         assert_eq!(e.phase(), Phase::Error);
-        assert!(e.proposal().is_none() && e.displayed_code().is_none());
+        assert!(e.current.as_ref().unwrap().proposal.is_none() && e.displayed_code().is_none());
     }
 }

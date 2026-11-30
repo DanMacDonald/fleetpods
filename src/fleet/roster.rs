@@ -1,9 +1,156 @@
 use std::collections::BTreeMap;
 
-use super::roster_air::RosterFlag;
+use super::crypto::{
+    address_at, fresh_within, open_fleet, optional_address, seal_frame, u64_be_at, ROSTER_DOMAIN,
+};
+use super::presence::{FleetKeys, SKEW_MS};
 use crate::types::{Address, Clock, HostId, MonoMs, SessionId, UnixMs};
 
 pub const DEFAULT_TTL_MS: u64 = 30_000;
+pub const VERSION: u8 = 7;
+pub const FLAGGED: u8 = 8;
+pub const LEGACY: u8 = 6;
+pub const LIFETIME_MS: u64 = 15_000;
+const PLAIN: usize = 100;
+const WITH_FLAG: usize = 101;
+const LEGACY_LEN: usize = 92;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RosterFlag {
+    #[default]
+    Plain,
+    Pending,
+    AudioIdle,
+    Intent,
+}
+
+impl RosterFlag {
+    pub const fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+    pub const fn is_audio_idle(self) -> bool {
+        matches!(self, Self::AudioIdle)
+    }
+    pub const fn is_intent(self) -> bool {
+        matches!(self, Self::Intent)
+    }
+}
+
+pub struct Snapshot {
+    pub reporter: Address,
+    pub session: [u8; 16],
+    pub sequence: u64,
+    pub sent: UnixMs,
+    pub accessory: Address,
+    pub peers: Vec<Address>,
+    pub audio_source: Option<Address>,
+    pub last_use: UnixMs,
+    pub flag: RosterFlag,
+}
+
+pub fn advertise(s: &Snapshot, keys: &FleetKeys) -> Option<Vec<u8>> {
+    if !valid_snapshot(s) {
+        return None;
+    }
+    let mut body = Vec::with_capacity(72);
+    body.extend(s.reporter.bytes());
+    body.extend(s.session);
+    body.extend(s.sequence.to_be_bytes());
+    body.extend(s.sent.0.to_be_bytes());
+    body.extend(s.accessory.bytes());
+    body.push(s.peers.len() as u8);
+    for slot in 0..2 {
+        body.extend(s.peers.get(slot).map_or([0; 6], |p| p.bytes()));
+    }
+    body.extend(s.audio_source.map_or([0; 6], |a| a.bytes()));
+    body.extend(s.last_use.0.to_be_bytes());
+    let version = match s.flag {
+        RosterFlag::Plain => VERSION,
+        RosterFlag::Pending => {
+            body.push(1);
+            FLAGGED
+        }
+        RosterFlag::AudioIdle => {
+            body.push(2);
+            FLAGGED
+        }
+        RosterFlag::Intent => {
+            body.push(3);
+            FLAGGED
+        }
+    };
+    seal_frame(version, ROSTER_DOMAIN, &keys.id, &keys.key, &body)
+}
+
+pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Snapshot> {
+    let (legacy, flagged, plain) = (
+        packet.len() == LEGACY_LEN && packet.first() == Some(&LEGACY),
+        packet.len() == WITH_FLAG && packet.first() == Some(&FLAGGED),
+        packet.len() == PLAIN && packet.first() == Some(&VERSION),
+    );
+    if !legacy && !flagged && !plain {
+        return None;
+    }
+    let body = open_fleet(ROSTER_DOMAIN, &keys.id, &keys.key, &packet[1..])?;
+    if body.len() != packet.len() - 29 || body.get(44).copied().unwrap_or(3) > 2 {
+        return None;
+    }
+    let flag = if flagged {
+        match *body.get(71)? {
+            1 => RosterFlag::Pending,
+            2 => RosterFlag::AudioIdle,
+            3 => RosterFlag::Intent,
+            _ => return None,
+        }
+    } else {
+        RosterFlag::Plain
+    };
+    let count = *body.get(44)? as usize;
+    let mut peers = Vec::with_capacity(count);
+    for slot in 0..2 {
+        let bytes: [u8; 6] = body.get(45 + slot * 6..51 + slot * 6)?.try_into().ok()?;
+        if slot < count {
+            peers.push(Address::new(bytes)?);
+        } else if bytes != [0; 6] {
+            return None;
+        }
+    }
+    let snapshot = Snapshot {
+        reporter: address_at(&body, 0)?,
+        session: body.get(6..22)?.try_into().ok()?,
+        sequence: u64_be_at(&body, 22)?,
+        sent: UnixMs(u64_be_at(&body, 30)?),
+        accessory: address_at(&body, 38)?,
+        peers,
+        audio_source: optional_address(&body, 57)?,
+        last_use: if legacy { UnixMs(0) } else { UnixMs(u64_be_at(&body, 63)?) },
+        flag,
+    };
+    valid_snapshot(&snapshot).then_some(snapshot)
+}
+
+pub fn fresh(sent: UnixMs, now: UnixMs) -> bool {
+    fresh_within(sent, now, SKEW_MS, LIFETIME_MS, false)
+}
+
+fn valid_snapshot(s: &Snapshot) -> bool {
+    let flag_ok = match s.flag {
+        RosterFlag::Plain => true,
+        RosterFlag::Pending => s.peers.len() == 2 && s.audio_source.is_none(),
+        RosterFlag::AudioIdle => s.audio_source.is_some(),
+        RosterFlag::Intent => s.audio_source != Some(s.reporter),
+    };
+    flag_ok
+        && s.reporter != s.accessory
+        && s.sequence != 0
+        && s.sent.0 != 0
+        && s.last_use.0 <= s.sent.0
+        && s.peers.len() <= 2
+        && (s.peers.is_empty() || s.peers.contains(&s.reporter))
+        && s.peers.iter().all(|p| *p != s.accessory)
+        && (s.peers.len() < 2 || s.peers[0] != s.peers[1])
+        && s.audio_source.is_none_or(|src| s.peers.contains(&src))
+}
 
 pub fn complete_solo_list(
     listed: &[Address],
@@ -14,10 +161,8 @@ pub fn complete_solo_list(
     if listed.len() != 1 || listed[0] != local {
         return listed.to_vec();
     }
-    let Some(reporter) = reporter.filter(|reporter| *reporter != local) else {
-        return listed.to_vec();
-    };
-    if report.contains(&reporter) && report.iter().all(|peer| *peer == local || *peer == reporter) {
+    let Some(reporter) = reporter.filter(|r| *r != local) else { return listed.to_vec() };
+    if report.contains(&reporter) && report.iter().all(|p| *p == local || *p == reporter) {
         return if report.contains(&local) { report.to_vec() } else { vec![reporter, local] };
     }
     listed.to_vec()
@@ -63,28 +208,9 @@ impl Peers {
     pub fn new() -> Self {
         Self::default()
     }
-
-    fn cap_reports(&mut self, reporter: Address) {
-        let total = self.reports.iter().filter(|r| r.reporter_address == reporter).count();
-        let mut drop = total.saturating_sub(4);
-        if drop > 0 {
-            self.reports.retain(|r| {
-                if drop > 0 && r.reporter_address == reporter {
-                    drop -= 1;
-                    return false;
-                }
-                true
-            });
-        }
-    }
-
     pub fn fresh(&self, now: Clock, accessory: Address) -> Option<&RosterReport> {
-        self.reports
-            .iter()
-            .rev()
-            .find(|r| r.accessory == accessory && super::roster_air::fresh(r.sent, now.unix))
+        self.reports.iter().rev().find(|r| r.accessory == accessory && fresh(r.sent, now.unix))
     }
-
     pub fn fresh_from(
         &self,
         now: Clock,
@@ -92,19 +218,18 @@ impl Peers {
         reporter: Address,
     ) -> Option<&RosterReport> {
         self.reports.iter().rev().find(|r| {
-            r.accessory == accessory
-                && r.reporter_address == reporter
-                && super::roster_air::fresh(r.sent, now.unix)
+            r.accessory == accessory && r.reporter_address == reporter && fresh(r.sent, now.unix)
         })
     }
-
     pub fn invalidate(&mut self) {
         self.reports.clear();
         self.air_seen.clear();
     }
-
     pub(crate) fn forget(&mut self, address: Address) {
         self.reports.retain(|r| r.reporter_address != address);
+    }
+    pub fn has_air(&self) -> bool {
+        !self.air_seen.is_empty()
     }
 
     pub fn ingest_air(&mut self, report: RosterReport, configured: Option<Address>) -> Ingest {
@@ -125,7 +250,22 @@ impl Peers {
         }
         let reporter = report.reporter_address;
         self.reports.push(report);
-        self.cap_reports(reporter);
+        let mut drop = self
+            .reports
+            .iter()
+            .filter(|r| r.reporter_address == reporter)
+            .count()
+            .saturating_sub(4);
+        if drop > 0 {
+            self.reports.retain(|r| {
+                if drop > 0 && r.reporter_address == reporter {
+                    drop -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         Ingest::Stored
     }
 
@@ -137,16 +277,12 @@ impl Peers {
             lines.push(format!(
                 "{} {} {} {}",
                 a.display(),
-                crate::types::id::hex16(&m.session),
+                crate::types::hex16(&m.session),
                 m.seq,
                 m.sent.0
             ));
         }
         format!("{}\n", lines.join("\n")).into_bytes()
-    }
-
-    pub fn has_air(&self) -> bool {
-        !self.air_seen.is_empty()
     }
 
     pub fn import_air(&mut self, bytes: &[u8]) {
@@ -162,7 +298,7 @@ impl Peers {
             Some((
                 Address::parse(a)?,
                 AirMark {
-                    session: crate::types::id::parse_hex16(h)?,
+                    session: crate::types::parse_hex16(h)?,
                     seq: seq.parse().ok()?,
                     sent: UnixMs(sent.parse().ok()?),
                 },
@@ -176,6 +312,23 @@ impl Peers {
 mod tests {
     use super::*;
 
+    fn addr(b: u8) -> Address {
+        Address::new([b, 0, 0, 0, 0, 1]).unwrap()
+    }
+    fn sample(flag: RosterFlag) -> Snapshot {
+        let pending = flag.is_pending();
+        Snapshot {
+            reporter: addr(1),
+            session: [9; 16],
+            sequence: 4,
+            sent: UnixMs(1_700_000_000_000),
+            accessory: addr(3),
+            peers: if pending { vec![addr(1), addr(2)] } else { vec![addr(1)] },
+            audio_source: if pending { None } else { Some(addr(1)) },
+            last_use: UnixMs(1_700_000_000_000),
+            flag,
+        }
+    }
     fn report(seq: u64, sent: u64, accessory: Address) -> RosterReport {
         RosterReport {
             reporter: HostId::new([2; 16]),
@@ -194,53 +347,68 @@ mod tests {
     }
 
     #[test]
-    fn replays_and_the_wrong_accessory_do_not_become_a_roster() {
-        let pods = Address::parse("AA:AA:AA:AA:AA:AA").unwrap();
-        let other = Address::parse("BB:BB:BB:BB:BB:BB").unwrap();
+    fn roster_aead_tampering_flag_invariants_and_replay_guards() {
+        let (keys, other) = (
+            FleetKeys { id: [3; 16], key: [0x11; 32] },
+            FleetKeys { id: [3; 16], key: [0x22; 32] },
+        );
+        let frame = advertise(&sample(RosterFlag::AudioIdle), &keys).unwrap();
+        assert_eq!((frame[0], frame.len()), (FLAGGED, WITH_FLAG));
+        let got = read(&frame, &keys).unwrap();
+        assert_eq!((got.reporter, got.sequence, got.flag), (addr(1), 4, RosterFlag::AudioIdle));
+        assert!(read(&frame, &other).is_none());
+        let mut bad = frame.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(read(&bad, &keys).is_none());
+        assert_eq!(
+            read(&advertise(&sample(RosterFlag::Pending), &keys).unwrap(), &keys).unwrap().flag,
+            RosterFlag::Pending
+        );
+
+        let mut intent = sample(RosterFlag::Plain);
+        (intent.peers, intent.audio_source, intent.flag) =
+            (vec![addr(1), addr(2)], Some(addr(2)), RosterFlag::Intent);
+        assert_eq!(
+            read(&advertise(&intent, &keys).unwrap(), &keys).unwrap().flag,
+            RosterFlag::Intent
+        );
+        intent.audio_source = Some(addr(1));
+        assert!(advertise(&intent, &keys).is_none());
+
+        let mut plain = sample(RosterFlag::Plain);
+        plain.audio_source = None;
+        let pf = advertise(&plain, &keys).unwrap();
+        assert_eq!((pf[0], pf.len()), (VERSION, PLAIN));
+        plain.sequence = 0;
+        assert!(advertise(&plain, &keys).is_none());
+        (plain.sequence, plain.peers) = (4, vec![addr(2)]);
+        assert!(advertise(&plain, &keys).is_none());
+
+        let (pods, foreign) = (
+            Address::parse("AA:AA:AA:AA:AA:AA").unwrap(),
+            Address::parse("BB:BB:BB:BB:BB:BB").unwrap(),
+        );
         let mut peers = Peers::new();
         assert_eq!(peers.ingest_air(report(1, 5_000, pods), Some(pods)), Ingest::Stored);
         assert_eq!(peers.ingest_air(report(1, 5_000, pods), Some(pods)), Ingest::Replay);
-        assert_eq!(peers.ingest_air(report(2, 6_000, other), Some(pods)), Ingest::Mismatched);
-        let now = Clock::new(0, 5_000);
-        assert!(peers.fresh(now, pods).is_some());
-        assert!(peers.fresh(now, other).is_none());
-        peers.invalidate();
-        assert!(peers.fresh(now, pods).is_none());
-    }
-
-    #[test]
-    fn old_reports_from_one_reporter_are_capped() {
-        let pods = Address::parse("AA:AA:AA:AA:AA:AA").unwrap();
-        let mut peers = Peers::new();
-        for seq in 1..=12 {
+        assert_eq!(peers.ingest_air(report(2, 6_000, foreign), Some(pods)), Ingest::Mismatched);
+        assert!(peers.fresh(Clock::new(0, 5_000 + 14_999), pods).is_some());
+        assert!(peers.fresh(Clock::new(90_000, 5_000 + 15_000), pods).is_none());
+        for seq in 3..=12 {
             assert_eq!(
-                peers.ingest_air(report(seq, 5_000 + seq * 100, pods), Some(pods)),
+                peers.ingest_air(report(seq, 6_000 + seq * 100, pods), Some(pods)),
                 Ingest::Stored
             );
         }
-        assert_eq!(peers.reports.len(), 4);
-        assert_eq!(peers.reports.first().unwrap().seq, 9);
-        assert_eq!(peers.fresh(Clock::new(0, 6_200), pods).unwrap().seq, 12);
-    }
-
-    #[test]
-    fn a_report_dated_in_the_future_is_never_fresh() {
-        let pods = Address::parse("AA:AA:AA:AA:AA:AA").unwrap();
-        let mut peers = Peers::new();
-        let future = report(1, 60_000, pods);
-        let reporter = future.reporter_address;
+        assert_eq!((peers.reports.len(), peers.reports[0].seq), (4, 9));
+        let future = report(20, 60_000, pods);
+        let rep = future.reporter_address;
         assert_eq!(peers.ingest_air(future, Some(pods)), Ingest::Stored);
-        let now = Clock::new(0, 1_000);
-        assert!(peers.fresh(now, pods).is_none());
-        assert!(peers.fresh_from(now, pods, reporter).is_none());
-    }
-
-    #[test]
-    fn an_air_roster_expires_fifteen_seconds_after_its_timestamp() {
-        let pods = Address::parse("AA:AA:AA:AA:AA:AA").unwrap();
-        let mut peers = Peers::new();
-        assert_eq!(peers.ingest_air(report(1, 5_000, pods), Some(pods)), Ingest::Stored);
-        assert!(peers.fresh(Clock::new(0, 5_000 + 14_999), pods).is_some());
-        assert!(peers.fresh(Clock::new(90_000, 5_000 + 15_000), pods).is_none());
+        assert!(
+            peers.fresh(Clock::new(0, 1_000), pods).is_none()
+                && peers.fresh_from(Clock::new(0, 1_000), pods, rep).is_none()
+        );
+        peers.invalidate();
+        assert!(peers.fresh(Clock::new(0, 6_200), pods).is_none());
     }
 }

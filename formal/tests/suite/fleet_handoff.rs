@@ -48,19 +48,19 @@ impl Model for FleetHandoffModel {
     }
 
     fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
-        if s.routing.phase() == Phase::Idle {
+        if s.routing.phase == Phase::Idle {
             actions.push(Act::StartRoute);
         }
-        if s.routing.phase() == Phase::WaitingAdmission {
+        if s.routing.phase == Phase::WaitingAdmission {
             actions.push(Act::AdmitSuccess);
         }
-        if s.stale_tx.is_some() && s.routing.phase() == Phase::Connecting {
+        if s.stale_tx.is_some() && s.routing.phase == Phase::Connecting {
             actions.push(Act::DeliverStaleAdmissionFailure);
         }
         if s.conn.stage().is_opening() {
             actions.extend([Act::LinkConnectFails, Act::LinkBecomesReady]);
         }
-        if !s.retained_self && s.ticks == 0 && s.routing.phase() == Phase::Idle {
+        if !s.retained_self && s.ticks == 0 && s.routing.phase == Phase::Idle {
             actions.extend([Act::HelperAdmitsRequester(true), Act::HelperAdmitsRequester(false)]);
         }
         if s.ticks < 6 {
@@ -79,7 +79,7 @@ impl Model for FleetHandoffModel {
                 }
             }
             Act::AdmitSuccess => {
-                let tx = next.routing.tx();
+                let tx = next.routing.tx;
                 let _ = next.routing.admit(tx, true, None);
                 next.admitted_tx = Some(tx);
                 if let Claim::Started(_) = next.conn.claim(next.now) {
@@ -88,7 +88,7 @@ impl Model for FleetHandoffModel {
             }
             Act::DeliverStaleAdmissionFailure => {
                 let stale = next.stale_tx.take()?;
-                let (cur, before) = (next.routing.tx(), next.routing.phase());
+                let (cur, before) = (next.routing.tx, next.routing.phase);
                 if self.bug == Bug::StaleAdmissionRewindsConnecting {
                     next.routing.restart();
                 } else {
@@ -96,15 +96,15 @@ impl Model for FleetHandoffModel {
                     let _ = next.routing.fail(cur, "busy", UnixMs(next.now.0));
                 }
                 next.rewound_connecting |=
-                    before == Phase::Connecting && next.routing.phase() != Phase::Connecting;
+                    before == Phase::Connecting && next.routing.phase != Phase::Connecting;
             }
             Act::LinkConnectFails => {
-                let gen = next.conn.generation();
+                let gen = next.conn.generation;
                 next.conn.setup_failed(gen, FailReason::Transport, next.now, true);
             }
             Act::LinkBecomesReady => {
-                let gen = next.conn.generation();
-                next.conn.note_bluez(true);
+                let gen = next.conn.generation;
+                next.conn.bluez = Some(true);
                 next.conn.note_socket(true, gen);
                 let _ = next.conn.mark_ready(gen);
                 if let Some(tx) = next.admitted_tx {
@@ -120,25 +120,25 @@ impl Model for FleetHandoffModel {
                     p != peer && (self.bug == Bug::SelfRetainOnStaleSeatedCache || p != local)
                 });
                 assert!(helper.grant(1, retain));
-                next.retained_self |= helper.retain() == Some(local);
+                next.retained_self |= helper.retain == Some(local);
             }
             Act::Tick(ms) => {
                 next.ticks += 1;
                 next.now = next.now.saturating_add(ms);
             }
         }
-        let intended = next.routing.intent() == Intent::Claim
-            || matches!(next.routing.phase(), Phase::Connecting | Phase::WaitingCompletion);
-        let (prev_gen, prev_stage) = (next.conn.generation(), next.conn.stage());
+        let intended = next.routing.intent == Intent::Claim
+            || matches!(next.routing.phase, Phase::Connecting | Phase::WaitingCompletion);
+        let (prev_gen, prev_stage) = (next.conn.generation, next.conn.stage());
         next.conn.on_tick(next.now, intended);
-        if next.conn.generation() != prev_gen
+        if next.conn.generation != prev_gen
             || (!prev_stage.is_opening() && next.conn.stage().is_opening())
         {
             next.open_count = next.open_count.saturating_add(1);
         }
         if self.bug != Bug::InfiniteRedialOnFailedLink
             && next.conn.stage() == Stage::Failed
-            && matches!(next.routing.phase(), Phase::Connecting | Phase::WaitingCompletion)
+            && matches!(next.routing.phase, Phase::Connecting | Phase::WaitingCompletion)
         {
             next.routing.restart();
         }
@@ -156,7 +156,7 @@ impl Model for FleetHandoffModel {
             prop!("helper never retains the requester itself", |s| !s.retained_self),
             prop!("failed link retires Connecting/WaitingCompletion route", |s| {
                 s.conn.stage() != Stage::Failed
-                    || !matches!(s.routing.phase(), Phase::Connecting | Phase::WaitingCompletion)
+                    || !matches!(s.routing.phase, Phase::Connecting | Phase::WaitingCompletion)
             }),
         ]
     }

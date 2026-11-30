@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 
-use crate::audio::health::Output;
 use crate::audio::play::{AudibleStream, PlayerSeen, Profile, StreamSnap};
-use crate::audio::route::{Graph, Move, StreamTarget};
-use crate::daemon::{AvrcpVolume, Daemon, PodsVolume};
+use crate::audio::route::{Graph, Move, Output, StreamTarget};
+use crate::daemon::Daemon;
 use crate::fleet::members::{AccessoryKeys, Fleet};
 use crate::fleet::radio::{Duty, Item};
 use crate::panel::ipc::Command;
@@ -130,17 +129,17 @@ impl Daemon {
                 self.selected.transport_active = active;
             }
             Input::Volume { accessory, level } if self.config.accessory == Some(accessory) => {
-                let level = AvrcpVolume::new(level);
+                let raw = level.min(127);
                 let on_accessory = self
                     .output_health
                     .outputs
                     .iter()
                     .find(|o| o.address == Some(accessory))
-                    .is_some_and(|o| (o.volume_percent * 1.27).round() != f64::from(level.raw()));
+                    .is_some_and(|o| (o.volume_percent * 1.27).round() != f64::from(raw));
                 let adjusted = on_accessory
                     .then_some(now.unix)
-                    .or_else(|| self.selected.pods_volume.and_then(|v| v.adjusted));
-                self.selected.pods_volume = Some(PodsVolume { level, adjusted });
+                    .or_else(|| self.selected.pods_volume.and_then(|(_, at)| at));
+                self.selected.pods_volume = Some((raw, adjusted));
             }
             Input::Transport { .. } | Input::Volume { .. } | Input::Command(_) | Input::Tick => {}
             Input::OutputRestarted { id, ok } => self.output_restarted(id, ok, now),
@@ -167,7 +166,7 @@ impl Daemon {
                         self.set_identity(name, &sku);
                     }
                 }
-                if !known && self.audio.local_playing() && !self.audio.yielded() {
+                if !known && self.audio.local_playing && !self.audio.yielded {
                     self.claim_playback(now);
                 }
             }
@@ -184,15 +183,13 @@ impl Daemon {
                     (self.selected.transport_active, self.selected.pods_volume) = (false, None);
                 }
                 self.note_acl(up, now.unix);
-                self.connection.note_bluez(up);
+                self.connection.bluez = Some(up);
             }
             Input::AttachAvailable { generation } => self.attach_available(generation, now.mono),
             Input::ControlSocket { up, generation } => {
                 self.control_socket_changed(up, generation, now)
             }
-            Input::Accessory { generation, packet }
-                if generation == self.connection.generation() =>
-            {
+            Input::Accessory { generation, packet } if generation == self.connection.generation => {
                 self.feed_accessory(&packet, generation, now);
             }
             Input::Accessory { .. } => {}
@@ -203,11 +200,9 @@ impl Daemon {
                     self.enrollment.note_store_failed(p.id());
                 }
             }
-            Input::ProfilePending(pending) => self.connection.note_profile_pending(pending),
-            Input::Observation(obs) => {
-                self.apply_observation(obs, self.connection.generation(), now)
-            }
-            Input::Profiles(profiles) => self.audio.set_offers(profiles),
+            Input::ProfilePending(pending) => self.connection.profile_pending = pending,
+            Input::Observation(obs) => self.apply_observation(obs, self.connection.generation, now),
+            Input::Profiles(profiles) => self.audio.offers = profiles,
             Input::ActivateAudio => {
                 let _ = self.audio.activate();
             }
@@ -313,7 +308,7 @@ impl Daemon {
                     None => (None, None),
                 };
                 match bud {
-                    Bud::Headset => self.accessory.note_headset(battery, now.mono),
+                    Bud::Headset => self.accessory.headset = Evidence::fresh(battery, now.mono),
                     Bud::Left => self.note_pod(false, Pod { battery, in_ear, in_case }, now.mono),
                     Bud::Right => self.note_pod(true, Pod { battery, in_ear, in_case }, now.mono),
                 }
@@ -324,14 +319,14 @@ impl Daemon {
             }
             Observation::CaseBattery { level, charging } => {
                 if let Some(b) = Battery::new(level, charging) {
-                    self.accessory.note_case(b, now.mono);
+                    self.accessory.case_battery = Evidence::fresh(b, now.mono);
                 }
             }
             Observation::Ownership(local) => self.observe_ownership(local, now),
             Observation::Source { local, kind, remote } => {
                 self.observe_source(local, kind, remote, now);
             }
-            Observation::Noise(mode) => self.accessory.note_noise(mode, now.mono),
+            Observation::Noise(mode) => self.accessory.noise = Evidence::fresh(mode, now.mono),
             Observation::Identity { name, model } => {
                 let sku = if model.is_empty() { self.accessory.sku.clone() } else { model };
                 if !name.is_empty() || !sku.is_empty() {
@@ -343,7 +338,7 @@ impl Daemon {
                 if let Some(a) = self
                     .config
                     .accessory
-                    .filter(|a| self.membership.accessory_keys(*a) != Some(&keys))
+                    .filter(|a| self.membership.accessory_keys.get(a) != Some(&keys))
                 {
                     self.set_accessory_keys(a, keys);
                     self.queue_accessory_keys();
@@ -358,7 +353,7 @@ impl Daemon {
                         {
                             self.accessory.source = Evidence::Unknown;
                         }
-                        self.accessory.note_remote_address(owner, now.mono);
+                        self.accessory.remote_address = Evidence::fresh(owner, now.mono);
                     }
                     self.observe_ownership(owner == local, now);
                 }
@@ -414,8 +409,8 @@ impl Daemon {
             self.radio_silenced = false;
             let connecting = self.connection.stage() == Stage::Connecting
                 && self.connection.may_open(now.mono)
-                && self.connection.bluez() != Some(true)
-                && self.connection.socket_up() != Some(true);
+                && self.connection.bluez != Some(true)
+                && self.connection.socket != Some(true);
             self.outbound.defer_routine(connecting);
             self.offer_presence(now);
             self.offer_roster(now);
@@ -448,7 +443,7 @@ impl Daemon {
             effects.push(Effect::FollowLink);
         }
         if std::mem::take(&mut self.effects.keyring_dirty) {
-            if let Some(fleet) = self.commit.fleet() {
+            if let Some(fleet) = self.commit.as_ref().map(|p| p.fleet()) {
                 effects.push(Effect::WriteKeyring(fleet));
             }
         }

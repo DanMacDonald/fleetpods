@@ -2,7 +2,7 @@ use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use fleetpods::audio::queue;
+use fleetpods::audio::mic as queue;
 use fleetpods::linux::control::ControlLink;
 
 #[test]

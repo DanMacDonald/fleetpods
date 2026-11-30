@@ -57,7 +57,7 @@ impl Nearby {
             }
             self.candidates.push(Candidate {
                 address,
-                report: Accessory::new(),
+                report: Accessory::default(),
                 seen: now,
                 rssi: None,
                 signal: None,
@@ -83,11 +83,11 @@ impl Nearby {
                 }
                 if let Some(b) = frame.case_level.and_then(|l| Battery::new(l, frame.case_charging))
                 {
-                    cand.report.note_case(b, now);
+                    cand.report.case_battery = crate::types::Evidence::fresh(b, now);
                 }
             }
             if let Some(lid) = frame.lid {
-                cand.report.note_lid(lid, now);
+                cand.report.lid.observe(lid, now);
                 if lid == LidState::Closed {
                     cand.report.pairing_at = None;
                 }

@@ -45,7 +45,7 @@ impl Model for SuspendWakeModel {
     fn init_states(&self) -> Vec<Self::State> {
         let mut conn = Connection::new();
         let Claim::Started(gen) = conn.claim(MonoMs(0)) else { unreachable!() };
-        conn.note_bluez(true);
+        conn.bluez = Some(true);
         conn.note_socket(true, gen);
         assert!(conn.mark_ready(gen));
         vec![WakeState {
@@ -63,7 +63,7 @@ impl Model for SuspendWakeModel {
         if s.sleeping {
             actions.extend([Act::BluezLost, Act::Resume(false), Act::Resume(true)]);
         }
-        if !s.sleeping && s.conn.stage() == Stage::Interrupted && s.conn.bluez() != Some(true) {
+        if !s.sleeping && s.conn.stage() == Stage::Interrupted && s.conn.bluez != Some(true) {
             actions.push(Act::BluezReturnedWithAcl);
         }
         if s.pending_close_gen.is_some() {
@@ -83,7 +83,7 @@ impl Model for SuspendWakeModel {
         match action {
             Act::Suspend => {
                 next.sleeping = true;
-                next.conn.note_bluez(false);
+                next.conn.bluez = Some(false);
                 if self.bug == Bug::SocketCloseBeforeSuspend {
                     if let Some(gen) = next.pending_close_gen.take() {
                         next.conn.note_socket(false, gen);
@@ -92,19 +92,19 @@ impl Model for SuspendWakeModel {
                 next.conn.interrupt(InterruptReason::Suspend);
             }
             Act::BluezLost => {
-                next.conn.note_bluez(false);
+                next.conn.bluez = Some(false);
                 next.conn.interrupt(InterruptReason::Bluez);
             }
             Act::Resume(acl_up) => {
                 (next.sleeping, next.resume_at) = (false, Some(next.now));
                 if acl_up {
-                    next.conn.note_bluez(true);
+                    next.conn.bluez = Some(true);
                     next.acl_up_before_grace_end = true;
                 }
                 next.conn.arm_resume(next.now.saturating_add(grace));
             }
             Act::BluezReturnedWithAcl => {
-                next.conn.note_bluez(true);
+                next.conn.bluez = Some(true);
                 next.acl_up_before_grace_end = true;
                 if !next.resume_at.is_some_and(|at| next.now.saturating_since(at) < RESUME_GRACE_MS)
                 {
@@ -115,7 +115,7 @@ impl Model for SuspendWakeModel {
             Act::DeliverDelayedSocketClose => {
                 let old_gen = next.pending_close_gen.take()?;
                 if self.bug == Bug::UnfencedSocketClose {
-                    next.conn.note_socket(false, next.conn.generation());
+                    next.conn.note_socket(false, next.conn.generation);
                     if next.conn.stage() == Stage::Interrupted {
                         next.conn.interrupt(InterruptReason::LinkLost);
                     }
@@ -133,7 +133,7 @@ impl Model for SuspendWakeModel {
             }
         }
         if !next.sleeping {
-            let resume_existing = next.conn.bluez() == Some(true)
+            let resume_existing = next.conn.bluez == Some(true)
                 && next.conn.interrupt_reason().is_some_and(InterruptReason::is_service_outage);
             let before = next.conn.stage();
             next.conn.on_tick(next.now, resume_existing);
