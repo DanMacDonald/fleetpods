@@ -1,22 +1,16 @@
 use fleetpods::linux::session::formal_air::{Action, AdvMachine, InFlight};
 use fleetpods::types::MonoMs;
-use stateright::{Checker, Model, Property};
+use stateright::{Model, Property};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Bug {
     None,
-    /// Historical bug 228e69c: mutating advertisement properties while a
-    /// Register/Unregister call is still in flight on BlueZ 5.88.
     MutateInFlight,
-    /// Historical bug 6cc77a4: withdrawing an advertisement inside BlueZ's
-    /// 1 s PropertiesChanged settle window.
     SkipUpdateSettle,
-    /// Historical bug e7b555d: retrying Register after a D-Bus timeout without
-    /// waiting for confirmed Unregister cleanup of the possibly-reserved slot.
     SkipTimeoutCleanup,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct AdvState {
     adv: AdvMachine,
     now: MonoMs,
@@ -53,56 +47,42 @@ impl Model for BluezAdvModel {
     type Action = AdvAction;
 
     fn init_states(&self) -> Vec<Self::State> {
-        vec![AdvState {
-            adv: AdvMachine::new(),
-            now: MonoMs(0),
-            in_flight: None,
-            bluez_has_slot: false,
-            last_prop_change: None,
-            ticks: 0,
-            req_ops: 0,
-            restarts: 0,
-            mutated_in_flight: false,
-            withdrew_before_settle: false,
-            overlapped_slot: false,
-        }]
+        vec![AdvState::default()]
     }
 
-    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
-        if state.ticks < 3 {
-            actions.push(AdvAction::Tick(500));
-            actions.push(AdvAction::Tick(1_000));
-            actions.push(AdvAction::Tick(5_000));
+    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
+        if s.ticks < 3 {
+            actions.extend([AdvAction::Tick(500), AdvAction::Tick(1_000), AdvAction::Tick(5_000)]);
         }
-        if state.req_ops < 3 {
-            if state.adv.payload() != [1] {
+        if s.req_ops < 3 {
+            if s.adv.payload() != [1] {
                 actions.push(AdvAction::Request(1));
             }
-            if state.adv.payload() != [2] && !state.adv.payload().is_empty() {
+            if s.adv.payload() != [2] && !s.adv.payload().is_empty() {
                 actions.push(AdvAction::Request(2));
             }
-            if state.adv.wanted() {
+            if s.adv.wanted() {
                 actions.push(AdvAction::Release);
             }
         }
         actions.push(AdvAction::Advance);
-        match state.in_flight {
-            Some(InFlight::Register(_)) => {
-                actions.push(AdvAction::RegisterReply { accepted: true });
-                actions.push(AdvAction::RegisterReply { accepted: false });
-                actions.push(AdvAction::RegisterTimeout { bluez_kept_slot: true });
-                actions.push(AdvAction::RegisterTimeout { bluez_kept_slot: false });
-            }
-            Some(InFlight::Unregister(_)) => {
-                actions.push(AdvAction::UnregisterReply { removed: true });
-                actions.push(AdvAction::UnregisterReply { removed: false });
-            }
+        match s.in_flight {
+            Some(InFlight::Register(_)) => actions.extend([
+                AdvAction::RegisterReply { accepted: true },
+                AdvAction::RegisterReply { accepted: false },
+                AdvAction::RegisterTimeout { bluez_kept_slot: true },
+                AdvAction::RegisterTimeout { bluez_kept_slot: false },
+            ]),
+            Some(InFlight::Unregister(_)) => actions.extend([
+                AdvAction::UnregisterReply { removed: true },
+                AdvAction::UnregisterReply { removed: false },
+            ]),
             None => {}
         }
-        if state.restarts < 1 && state.bluez_has_slot && state.in_flight.is_none() {
+        if s.restarts < 1 && s.bluez_has_slot && s.in_flight.is_none() {
             actions.push(AdvAction::BluezRelease);
         }
-        if state.restarts < 1 && (state.bluez_has_slot || state.in_flight.is_some()) {
+        if s.restarts < 1 && (s.bluez_has_slot || s.in_flight.is_some()) {
             actions.push(AdvAction::BluezRestart);
         }
     }
@@ -163,9 +143,7 @@ impl Model for BluezAdvModel {
                 }
             }
             AdvAction::RegisterReply { accepted } => {
-                let Some(InFlight::Register(id)) = next.in_flight.take() else {
-                    return None;
-                };
+                let Some(InFlight::Register(id)) = next.in_flight.take() else { return None };
                 if accepted {
                     next.bluez_has_slot = true;
                 }
@@ -176,9 +154,7 @@ impl Model for BluezAdvModel {
                 }
             }
             AdvAction::RegisterTimeout { bluez_kept_slot } => {
-                let Some(InFlight::Register(id)) = next.in_flight.take() else {
-                    return None;
-                };
+                let Some(InFlight::Register(id)) = next.in_flight.take() else { return None };
                 if bluez_kept_slot {
                     next.bluez_has_slot = true;
                 }
@@ -189,9 +165,7 @@ impl Model for BluezAdvModel {
                 }
             }
             AdvAction::UnregisterReply { removed } => {
-                let Some(InFlight::Unregister(id)) = next.in_flight.take() else {
-                    return None;
-                };
+                let Some(InFlight::Unregister(id)) = next.in_flight.take() else { return None };
                 if removed {
                     next.bluez_has_slot = false;
                 }
@@ -204,9 +178,7 @@ impl Model for BluezAdvModel {
             }
             AdvAction::BluezRestart => {
                 next.restarts += 1;
-                next.bluez_has_slot = false;
-                next.in_flight = None;
-                next.last_prop_change = None;
+                (next.bluez_has_slot, next.in_flight, next.last_prop_change) = (false, None, None);
                 next.adv.bluez_restarted();
             }
             AdvAction::Tick(ms) => {
@@ -237,30 +209,18 @@ impl Model for BluezAdvModel {
 
 #[test]
 fn production_bluez_advertisement_satisfies_all_invariants() {
-    let checker = BluezAdvModel { bug: Bug::None }.checker().threads(num_cpus()).spawn_bfs().join();
-    checker.assert_properties();
-    eprintln!(
-        "bluez_adv: verified {} unique states ({} total)",
-        checker.unique_state_count(),
-        checker.state_count()
-    );
+    super::verify("bluez_adv", BluezAdvModel { bug: Bug::None });
 }
 
 #[test]
 fn replays_historical_bluez_adv_bugs_and_catches_each_one() {
-    for (bug, prop) in [
-        (Bug::MutateInFlight, "never mutate or overlap in-flight adv call"),
-        (Bug::SkipUpdateSettle, "never withdraw inside 1s update settle window"),
-        (Bug::SkipTimeoutCleanup, "never re-register over an uncleared BlueZ slot"),
-    ] {
-        let checker = BluezAdvModel { bug }.checker().threads(num_cpus()).spawn_bfs().join();
-        let path = checker
-            .discovery(prop)
-            .unwrap_or_else(|| panic!("expected counterexample for {bug:?} on {prop:?}"));
-        eprintln!("bluez_adv negative test {bug:?}: caught in {} steps", path.into_actions().len());
-    }
-}
-
-fn num_cpus() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    super::replay(
+        "bluez_adv",
+        [
+            (Bug::MutateInFlight, "never mutate or overlap in-flight adv call"),
+            (Bug::SkipUpdateSettle, "never withdraw inside 1s update settle window"),
+            (Bug::SkipTimeoutCleanup, "never re-register over an uncleared BlueZ slot"),
+        ]
+        .map(|(b, p)| (b, p, BluezAdvModel { bug: b })),
+    );
 }
