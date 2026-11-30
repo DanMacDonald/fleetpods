@@ -15,6 +15,14 @@ pub(crate) fn open_bus(bus: dbus::channel::BusType) -> Result<Connection, String
     Ok(Connection::from(channel))
 }
 
+pub(crate) fn open_bus_address(address: &str) -> Result<Connection, String> {
+    let mut channel =
+        dbus::channel::Channel::open_private(address).map_err(|err| err.to_string())?;
+    channel.register().map_err(|err| err.to_string())?;
+    channel.set_watch_enabled(true);
+    Ok(Connection::from(channel))
+}
+
 /// Apple's AAP control service. A paired device that advertises it is the accessory.
 pub const CONTROL_SERVICE: &str = "74ec2172-0bad-4d01-8f77-997b2be0722a";
 

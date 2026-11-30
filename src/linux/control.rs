@@ -58,15 +58,8 @@ impl ControlLink {
         Self::default()
     }
 
-    #[cfg(test)]
-    pub(super) fn from_test_fd(fd: OwnedFd) -> Self {
+    pub fn from_open_fd(fd: OwnedFd) -> Self {
         Self { state: LinkState::Open { fd }, serial: 0 }
-    }
-
-    #[cfg(test)]
-    pub(super) fn connecting_for_test(since: Instant) -> Self {
-        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
-        Self { state: LinkState::Connecting { fd: a.into(), since }, serial: 0 }
     }
 
     pub fn connect_expired(&self, now: Instant) -> bool {

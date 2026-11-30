@@ -102,11 +102,6 @@ impl ReopenHold {
         self.owner = OwnerHold::Idle;
     }
 
-    #[cfg(test)]
-    pub(super) fn waiting_for_owner(&self) -> bool {
-        !matches!(self.owner, OwnerHold::Idle)
-    }
-
     pub(super) fn slot_held(&mut self, now: MonoMs) -> bool {
         if self.slot_until.is_some_and(|until| now.0 < until.0) {
             return true;

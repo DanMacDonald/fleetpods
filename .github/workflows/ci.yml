@@ -12,14 +12,14 @@ jobs:
       - name: Install native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libavcodec-dev libavutil-dev libpipewire-0.3-dev libdbus-1-dev libpulse-dev
+          sudo apt-get install -y pkg-config libavcodec-dev libavutil-dev libpipewire-0.3-dev libdbus-1-dev libpulse-dev dbus
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy -p fleetpods --all-targets --features accept -- -D warnings
       - run: cargo clippy -p xtask --all-targets -- -D warnings
-      - run: cargo test -p fleetpods --lib --bins
+      - run: cargo test -p fleetpods --lib --bins --test e2e
       - run: cargo build --release --bins --locked
 
   accept:

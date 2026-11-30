@@ -25,6 +25,7 @@ fn main() -> ExitCode {
     match command.as_str() {
         "test" => accept(&args),
         "test-unit" => unit(&args),
+        "e2e" => e2e(&args),
         "verify" => verify(&args),
         "list" => list(),
         other => {
@@ -42,6 +43,7 @@ Usage: cargo xtask <command>
 
   test [filter...]   Run acceptance scenarios in parallel.
   test-unit          Run the library unit tests.
+  e2e [filter...]    Run real-boundary E2E tests (IPC, D-Bus, seqpacket, status contract).
   verify [filter...] Run formal state-machine verification models.
   list               Show the acceptance scenario ids."
     );
@@ -71,9 +73,26 @@ fn unit(args: &[String]) -> ExitCode {
     status(cargo)
 }
 
+fn e2e(args: &[String]) -> ExitCode {
+    let mut cargo = cargo();
+    cargo.args(["test", "-p", "fleetpods", "--test", "e2e", "--"]);
+    cargo.args(passthrough(args));
+    status(cargo)
+}
+
 fn verify(args: &[String]) -> ExitCode {
     let mut cargo = cargo();
-    cargo.args(["test", "-p", "formal", "--release", "--", "--nocapture"]);
+    cargo.args([
+        "test",
+        "-p",
+        "formal",
+        "--profile",
+        "formal",
+        "--test",
+        "models",
+        "--",
+        "--nocapture",
+    ]);
     cargo.args(passthrough(args));
     status(cargo)
 }

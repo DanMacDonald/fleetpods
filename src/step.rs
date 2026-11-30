@@ -199,10 +199,10 @@ impl Daemon {
                 if self.config.accessory != Some(accessory) {
                     return None;
                 }
-                if self.transport_active != active {
+                if self.selected.transport_active != active {
                     eprintln!("fleetpodsd: AirPods audio transport active={active}");
                 }
-                self.transport_active = active;
+                self.selected.transport_active = active;
                 None
             }
             Input::Volume { accessory, level } => {
@@ -225,9 +225,9 @@ impl Daemon {
                 let adjusted = if on_accessory {
                     Some(now.unix)
                 } else {
-                    self.pods_volume.and_then(|volume| volume.adjusted)
+                    self.selected.pods_volume.and_then(|volume| volume.adjusted)
                 };
-                self.pods_volume = Some(PodsVolume { level, adjusted });
+                self.selected.pods_volume = Some(PodsVolume { level, adjusted });
                 None
             }
             Input::OutputRestarted { id, ok } => {
@@ -299,8 +299,8 @@ impl Daemon {
             }
             Input::Bluez(up) => {
                 if !up {
-                    self.transport_active = false;
-                    self.pods_volume = None;
+                    self.selected.transport_active = false;
+                    self.selected.pods_volume = None;
                 }
                 self.note_acl(up, now.unix);
                 self.note_bluez(up);
@@ -412,8 +412,8 @@ impl Daemon {
                 None
             }
             Input::BluezLost => {
-                self.transport_active = false;
-                self.pods_volume = None;
+                self.selected.transport_active = false;
+                self.selected.pods_volume = None;
                 self.interrupt(InterruptReason::Bluez, now);
                 None
             }

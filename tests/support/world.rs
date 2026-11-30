@@ -56,6 +56,14 @@ struct Host {
     held: Vec<StreamSnap>,
     samples: u64,
     effects: Vec<Effect>,
+    watermark: Option<Vec<u8>>,
+    activity: Option<Vec<u8>>,
+    device_labels: std::collections::HashMap<Address, String>,
+    mic_shown: Option<u32>,
+    paused_players: Vec<String>,
+    resumed_players: Vec<String>,
+    selected_profiles: Vec<String>,
+    listening: bool,
 }
 
 pub struct World {
@@ -149,6 +157,14 @@ impl World {
                 held: Vec::new(),
                 samples: 0,
                 effects: Vec::new(),
+                watermark: None,
+                activity: None,
+                device_labels: std::collections::HashMap::new(),
+                mic_shown: None,
+                paused_players: Vec::new(),
+                resumed_players: Vec::new(),
+                selected_profiles: Vec::new(),
+                listening: false,
             },
         );
     }
@@ -614,28 +630,48 @@ impl World {
                 self.step_host(name, Input::Bluez(false));
                 self.step_host(name, Input::LinkReleased { accessory, generation, ok: true });
             }
-            Effect::SelectProfile { .. }
-            | Effect::RestartOutput { .. }
+            Effect::SelectProfile { profile, .. } => {
+                self.hosts.get_mut(name).expect("host").selected_profiles.push(profile);
+            }
+            Effect::ShowMicrophone { rate, .. } => {
+                self.hosts.get_mut(name).expect("host").mic_shown = Some(rate);
+            }
+            Effect::HideMicrophone => {
+                self.hosts.get_mut(name).expect("host").mic_shown = None;
+            }
+            Effect::PausePlayers(players) => {
+                self.hosts.get_mut(name).expect("host").paused_players.extend(players);
+            }
+            Effect::ResumePlayers(players) => {
+                self.hosts.get_mut(name).expect("host").resumed_players.extend(players);
+            }
+            Effect::Listen => {
+                self.hosts.get_mut(name).expect("host").listening = true;
+            }
+            Effect::StopListen => {
+                self.hosts.get_mut(name).expect("host").listening = false;
+            }
+            Effect::StoreWatermark(bytes) => {
+                self.hosts.get_mut(name).expect("host").watermark = Some(bytes);
+            }
+            Effect::StoreActivity(bytes) => {
+                self.hosts.get_mut(name).expect("host").activity = Some(bytes);
+            }
+            Effect::StoreDevices(labels) => {
+                self.hosts.get_mut(name).expect("host").device_labels = labels;
+            }
+            Effect::RestartOutput { .. }
             | Effect::StartOutput { .. }
             | Effect::ConnectTransport { .. }
             | Effect::ConnectHandsfree { .. }
             | Effect::RemoveDevice { .. }
-            | Effect::ShowMicrophone { .. }
-            | Effect::HideMicrophone
             | Effect::WriteSecret { .. }
             | Effect::SetDefaultSink { .. }
             | Effect::MuteStreams(_)
             | Effect::MoveStreams(_)
-            | Effect::PausePlayers(_)
-            | Effect::ResumePlayers(_)
             | Effect::SuspendOutput { .. }
             | Effect::ReleaseAir
-            | Effect::Listen
-            | Effect::StopListen
             | Effect::FollowLink
-            | Effect::StoreDevices(_)
-            | Effect::StoreWatermark(_)
-            | Effect::StoreActivity(_)
             | Effect::RecheckAudio => {}
         }
     }
@@ -721,6 +757,12 @@ impl World {
         if let Some(fleet) = saved {
             daemon.restore_fleet(fleet);
         }
+        if let Some(watermark) = &previous.watermark {
+            daemon.import_roster_watermark(watermark);
+        }
+        if let Some(activity) = &previous.activity {
+            daemon.restore_activity_preference(activity);
+        }
         if locked {
             daemon.set_keyring_locked(true);
         }
@@ -736,6 +778,14 @@ impl World {
                 held: Vec::new(),
                 samples: 0,
                 effects: Vec::new(),
+                watermark: previous.watermark,
+                activity: previous.activity,
+                device_labels: previous.device_labels,
+                mic_shown: None,
+                paused_players: Vec::new(),
+                resumed_players: Vec::new(),
+                selected_profiles: Vec::new(),
+                listening: false,
             },
         );
     }

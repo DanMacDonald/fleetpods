@@ -62,19 +62,31 @@ struct Known {
 }
 
 pub fn spawn(reports: Sender<Input>) -> Option<Handle> {
+    spawn_with(reports, || crate::linux::bluez::open_bus(dbus::channel::BusType::Session))
+}
+
+pub fn spawn_on_address(address: String, reports: Sender<Input>) -> Option<Handle> {
+    spawn_with(reports, move || crate::linux::bluez::open_bus_address(&address))
+}
+
+fn spawn_with<F>(reports: Sender<Input>, open: F) -> Option<Handle>
+where
+    F: FnOnce() -> Result<Connection, String> + Send + 'static,
+{
     let (jobs_tx, jobs_rx) = mpsc::channel();
     let (wake, thread_wake) = Wake::pair().ok()?;
     let thread = std::thread::Builder::new()
         .name("fleetpods-mpris".into())
-        .spawn(move || run(jobs_rx, reports, thread_wake))
+        .spawn(move || {
+            if let Ok(bus) = open() {
+                run(bus, jobs_rx, reports, thread_wake);
+            }
+        })
         .ok()?;
     Some(Handle { jobs: jobs_tx, wake, thread: Some(thread) })
 }
 
-fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
-    let Ok(bus) = crate::linux::bluez::open_bus(dbus::channel::BusType::Session) else {
-        return;
-    };
+fn run(bus: Connection, jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
     if listen(&bus).is_err() {
         return;
     }
