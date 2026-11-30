@@ -48,25 +48,23 @@ impl Daemon {
                     self.send(from, Letter::Ack { id });
                 }
             }
-            Letter::Ack { id } => {
-                if self.matches_enrolled_peer(from, id) && self.enrollment.mark_delivered(id) {
+            Letter::Ack { id } if self.matches_enrolled_peer(from, id) => {
+                if self.enrollment.mark_delivered(id) {
                     self.send_offer();
                 }
             }
-            Letter::Offer { id, attempt, public } => {
-                if self.matches_enrolled_peer(from, id) && self.enrollment.offer(id, attempt) {
+            Letter::Offer { id, attempt, public } if self.matches_enrolled_peer(from, id) => {
+                if self.enrollment.offer(id, attempt) {
                     self.offer = Some(public);
                 }
             }
-            Letter::Response { id, attempt, public, confirm } => {
-                if self.matches_enrolled_peer(from, id) {
-                    self.on_response(id, attempt, &public, confirm);
-                }
+            Letter::Response { id, attempt, public, confirm }
+                if self.matches_enrolled_peer(from, id) =>
+            {
+                self.on_response(id, attempt, &public, confirm);
             }
-            Letter::Grant { id, confirm, proposal } => {
-                if self.matches_enrolled_peer(from, id) {
-                    self.on_grant(from, id, confirm, proposal);
-                }
+            Letter::Grant { id, confirm, proposal } if self.matches_enrolled_peer(from, id) => {
+                self.on_grant(from, id, confirm, proposal);
             }
             Letter::Saved { id, .. } => {
                 if self.enrollment.current.as_ref().is_some_and(|e| {
@@ -83,15 +81,12 @@ impl Daemon {
                     self.enrollment.note_confirmed(id);
                 }
             }
-            Letter::Done { id } => {
-                if self.matches_enrolled_peer(from, id) {
-                    self.enrollment.note_confirmed(id);
-                }
+            Letter::Done { id } if self.matches_enrolled_peer(from, id) => {
+                self.enrollment.note_confirmed(id);
             }
-            Letter::Cancel { id } => {
-                if !self.matches_enrolled_peer(from, id) || !self.enrollment.phase().active() {
-                    return;
-                }
+            Letter::Cancel { id }
+                if self.matches_enrolled_peer(from, id) && self.enrollment.phase().active() =>
+            {
                 if matches!(
                     self.enrollment.phase(),
                     Phase::Exchanging
@@ -103,16 +98,14 @@ impl Daemon {
                 } else {
                     self.enrollment.cancel(id);
                 }
-                self.commit = None;
-                self.effects.keyring_dirty = false;
+                (self.commit, self.effects.keyring_dirty, self.pake, self.offer) =
+                    (None, false, None, None);
+            }
+            Letter::Rejected { id, attempt } if self.matches_enrolled_peer(from, id) => {
+                self.enrollment.code_rejected(id, attempt);
                 (self.pake, self.offer) = (None, None);
             }
-            Letter::Rejected { id, attempt } => {
-                if self.matches_enrolled_peer(from, id) {
-                    self.enrollment.code_rejected(id, attempt);
-                    (self.pake, self.offer) = (None, None);
-                }
-            }
+            _ => {}
         }
     }
 
@@ -280,7 +273,7 @@ mod tests {
         }
     }
     fn transfer(from: &mut Daemon, to: &mut Daemon, now: Clock) {
-        for letter in from.take_letters() {
+        for letter in std::mem::take(&mut from.outbox) {
             to.deliver(from.local_address.unwrap(), letter.body, now);
         }
     }
@@ -305,7 +298,6 @@ mod tests {
         joiner.answer_submit();
         transfer(&mut joiner, &mut inviter, now);
         assert!(inviter.commit.is_some());
-        // The inviter's write is complete before its grant is sent.
         inviter.persist_enrollment(id).unwrap();
         let Pending::Grant { to, id, confirm, proposal } = inviter.commit.take().unwrap() else {
             panic!("expected grant")
@@ -326,9 +318,7 @@ mod tests {
         assert!(inviter.invite(address(2), "gram", code, id, now));
         assert!(inviter.enrollment.mark_delivered(id));
         inviter.send_offer();
-        inviter.take_letters();
-        // A forged response naming a different attempt must not consume
-        // the one-shot SPAKE state or burn the attempt budget.
+        inviter.outbox.clear();
         inviter.deliver(
             address(2),
             Letter::Response { id, attempt: 99, public: vec![0x42; 32], confirm: [0; 32] },
@@ -344,10 +334,6 @@ mod tests {
         let (mut inviter, _joiner, now) = authenticated_pair(None);
         assert_eq!(inviter.enrollment.phase(), Phase::WaitingDone);
         assert!(inviter.pake.is_some());
-        // A nearby radio captured the joiner's response verbatim (its
-        // public and confirm travel in the plaintext letter) and rebroadcasts
-        // it under a fresh fragment id. It must not consume or clear the
-        // pake the staged grant still seals with.
         inviter.deliver(
             address(2),
             Letter::Response {
@@ -370,9 +356,6 @@ mod tests {
         joiner.set_local_address(Some(address(2)));
         let id = InvitationId::new([5; 16]);
         assert!(joiner.enrollment.receive_invite(address(2), address(1), "xps", id, now.mono));
-        // A bystander who sniffed the invitation id offers its own SPAKE
-        // public. The enrollment is with the inviter, not with whoever
-        // transmits, so this must not create an offer to answer.
         joiner.deliver(address(3), Letter::Offer { id, attempt: 0, public: vec![0x42; 32] }, now);
         assert_eq!(joiner.enrollment.phase(), Phase::WaitingOffer);
         assert!(joiner.offer.is_none());
@@ -388,7 +371,7 @@ mod tests {
         xps.restore_fleet(original.clone());
         assert!(!xps.join_os(address(2), "gram", Clock::new(1, 1)));
         assert_eq!(xps.saved_fleet(), Some(original));
-        assert!(xps.take_letters().is_empty());
+        assert!(xps.outbox.is_empty());
     }
 
     #[test]
