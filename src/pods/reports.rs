@@ -1,19 +1,46 @@
-//! Decoded accessory telemetry, confirmed settings, and the direct roster.
-//! Desired settings live in [`super::prefs`] and are not written here.
-
 use crate::types::{
     Address, Battery, EarBehavior, Evidence, Lid, LidState, Model, MonoMs, NoiseMode,
 };
 
-/// How long a direct report stays fresh for the resolution policy.
 pub const REPORT_TTL_MS: u64 = 120_000;
 const PAIRING_TTL_MS: u64 = 3_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceKind {
+    Inactive,
+    Call,
+    Media,
+    Other(u8),
+}
+
+impl SourceKind {
+    pub const fn from_wire(raw: u8) -> Self {
+        match raw {
+            0 => Self::Inactive,
+            1 => Self::Call,
+            2 => Self::Media,
+            other => Self::Other(other),
+        }
+    }
+
+    pub const fn wire(self) -> u8 {
+        match self {
+            Self::Inactive => 0,
+            Self::Call => 1,
+            Self::Media => 2,
+            Self::Other(raw) => raw,
+        }
+    }
+
+    pub const fn is_playing(self) -> bool {
+        !matches!(self, Self::Inactive)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceReport {
     pub local: bool,
-    /// `0` is not a playing source. `1` and `2` are.
-    pub kind: u8,
+    pub kind: SourceKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +50,6 @@ pub struct Pod {
     pub in_case: Option<bool>,
 }
 
-/// Placement can be learned from public advertisements without battery keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placement {
     pub in_ear: Option<bool>,
@@ -32,9 +58,7 @@ pub struct Placement {
 
 #[derive(Clone, Copy, Debug)]
 enum HeadWear {
-    /// BLE confirms aggregate wear, not how many cups are worn.
     Advertised(bool),
-    /// Control reports stand until link loss and preserve both cup readings.
     Control { primary: Option<bool>, secondary: Option<bool> },
 }
 
@@ -43,7 +67,6 @@ pub struct Accessory {
     pub name: String,
     pub model: Model,
     pub sku: String,
-    /// `Some(true)` means the accessory named this laptop.
     pub ownership: Evidence<bool>,
     pub source: Evidence<SourceReport>,
     pub remote_address: Evidence<Address>,
@@ -53,7 +76,6 @@ pub struct Accessory {
     pub right_placement: Evidence<Placement>,
     pub case_battery: Evidence<Battery>,
     pub headset: Evidence<Battery>,
-    /// Head wear and its source, separate from earbud placement and battery.
     head_worn: Evidence<HeadWear>,
     pub lid: Lid,
     pub noise: Evidence<NoiseMode>,
@@ -62,14 +84,9 @@ pub struct Accessory {
     pub one_bud: Evidence<bool>,
     pub ear: Evidence<EarBehavior>,
     pub ear_reported: bool,
-    /// When a proximity advertisement for this accessory was last accepted.
     pub advertised_at: Option<MonoMs>,
-    /// Last verified pairing-mode advertisement; expires quickly if broadcasts stop.
     pub pairing_at: Option<MonoMs>,
-    /// Connection byte from that advertisement. Absent until one is accepted.
     pub ble_connection: Option<u8>,
-    /// BlueZ currently has this accessory connected (platform-reported,
-    /// only tracked for accessories other than the selected pair).
     pub bluez_connected: bool,
 }
 
@@ -109,7 +126,6 @@ impl Accessory {
         self.model = Model::from_sku(sku);
     }
 
-    /// Retire link-owned evidence on disconnect or selection change. Battery and lid stay.
     pub fn drop_control_reports(&mut self) {
         self.ownership = Evidence::Unknown;
         self.source = Evidence::Unknown;
@@ -127,16 +143,14 @@ impl Accessory {
     }
 
     pub fn note_source(&mut self, local: bool, kind: u8, at: MonoMs) {
-        self.source = Evidence::fresh(SourceReport { local, kind }, at);
+        self.source =
+            Evidence::fresh(SourceReport { local, kind: SourceKind::from_wire(kind) }, at);
     }
 
     pub fn note_remote_address(&mut self, address: Address, at: MonoMs) {
         self.remote_address = Evidence::fresh(address, at);
     }
 
-    /// A battery report says nothing about the ears, so it keeps the last ear reading. Without that,
-    /// a new link's first battery report drew the buds leaving the ears. A case reading is not kept:
-    /// an old docked report must not make a fresh link look stowed.
     pub fn note_pod(&mut self, right: bool, mut pod: Pod, at: MonoMs) {
         let placement = if right { &self.right_placement } else { &self.left_placement };
         pod.in_ear = pod.in_ear.or(placement.known().and_then(|placement| placement.in_ear));
@@ -196,8 +210,6 @@ impl Accessory {
         match self.head_worn.as_fresh()? {
             HeadWear::Advertised(worn) => Some((Some(*worn), Some(*worn))),
             HeadWear::Control { primary, secondary } => {
-                // Only Max 2 has verified independent cup reports. Older and
-                // unidentified headsets retain their primary-only wear policy.
                 let secondary = if self.model == Model::AirPodsMax2 { secondary } else { primary };
                 Some((*primary, *secondary))
             }
@@ -208,8 +220,6 @@ impl Accessory {
         matches!(self.head_worn.as_fresh(), Some(HeadWear::Control { .. }))
     }
 
-    /// Inputs for the existing two-part pause policy. Aggregate BLE wear cannot
-    /// distinguish one-cup removal; only control reports supply that detail.
     pub fn wear_state(&self) -> (Option<bool>, Option<bool>) {
         if let Some(wear) = self.head_wear_state() {
             return wear;
@@ -221,8 +231,6 @@ impl Accessory {
         (ear(&self.left_placement), ear(&self.right_placement))
     }
 
-    /// At least one bud/cup is worn. Missing or stale evidence stays unknown;
-    /// a headset never invents earbud placement.
     pub fn wearing(&self) -> Option<bool> {
         let (primary, secondary) = self.wear_state();
         any_worn(primary, secondary)
@@ -232,23 +240,18 @@ impl Accessory {
         self.lid.observe(state, at);
     }
 
-    /// Availability for connection admission and its status projection. An
-    /// open bud case permits a control connection, but not speaker muting.
     pub fn connection_available(&self, now: MonoMs) -> bool {
         !self.stowed()
             && ((!self.model.is_headset() && self.lid.latest.as_fresh() == Some(&LidState::Open))
                 || self.playback_available(now))
     }
 
-    /// Evidence that disconnected pods can play now. Case advertisements and
-    /// old placement reports do not justify silencing the laptop's speakers.
     pub fn playback_available(&self, now: MonoMs) -> bool {
         let recent = |at| now.saturating_since(at) <= 10_000;
         if self.model == Model::AirPodsMax2 {
             return self.head_worn.at().is_some_and(recent) && self.head_worn() == Some(true);
         }
         if self.model.is_headset() {
-            // Older Max wear layouts remain unverified here.
             return self.advertised_at.is_some_and(recent);
         }
         [&self.left_placement, &self.right_placement].into_iter().any(|pod| {
@@ -259,11 +262,6 @@ impl Accessory {
         })
     }
 
-    /// Placement gates playback even if Bluetooth stays connected: pods
-    /// that report being off the head or out of both ears, as when they lie
-    /// on a desk, never take it. Max 2 must positively report a worn cup: an
-    /// incomplete off-head report must not let a browser seek take audio
-    /// back from the speakers. Buds with no ear report stay available.
     pub fn playback_blocked(&self) -> bool {
         self.stowed()
             || self.both_docked()
@@ -274,8 +272,6 @@ impl Accessory {
             }
     }
 
-    /// A closed case stops advertising. Keep the connection hold until a newer
-    /// lid or placement report contradicts it, without calling old telemetry fresh.
     pub fn stowed(&self) -> bool {
         let docked = |pod: &Evidence<Placement>| {
             pod.known().is_some_and(|pod| pod.in_case == Some(true) && pod.in_ear != Some(true))
@@ -286,8 +282,6 @@ impl Accessory {
             && docked(&self.right_placement)
     }
 
-    /// Fresh placement reports rule out playback through docked buds even
-    /// while the case is open and the last audio-source report remains active.
     pub fn both_docked(&self) -> bool {
         let docked = |pod: &Evidence<Placement>| {
             pod.as_fresh().is_some_and(|pod| pod.in_case == Some(true) && pod.in_ear != Some(true))
@@ -328,9 +322,6 @@ impl Accessory {
         self.ear = Evidence::fresh(behavior, at);
     }
 
-    /// Advertisements repeat while the pods are nearby, so their readings age out. The control
-    /// link reports a fact only when it changes and its owner reports are dropped with the link,
-    /// so while `linked` its readings stand until the next report. The lid is advertised only.
     pub fn expire(&mut self, now: MonoMs, linked: bool) {
         self.lid.latest = std::mem::take(&mut self.lid.latest).expire(now, REPORT_TTL_MS);
         if self.pairing_at.is_some_and(|at| now.saturating_since(at) >= PAIRING_TTL_MS) {

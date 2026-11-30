@@ -1,8 +1,3 @@
-//! The remembered fleet device allowed to reconnect automatically.
-//! Activity is independent of the AirPods connection and never expires just
-//! because its owner sleeps. Peers gossip the same winning record; a refresh
-//! does not manufacture new activity. The record is scoped to a fleet/accessory.
-
 use super::crypto::{open_fleet, seal_fleet};
 use super::presence::{FleetKeys, SKEW_MS};
 use crate::types::{Address, MonoMs, UnixMs};
@@ -24,8 +19,6 @@ pub struct Record {
 
 pub struct Offer {
     pub frame: Vec<u8>,
-    /// A new preference must reach peers even while this host connects.
-    /// Renewing the same record's envelope is routine traffic.
     pub changed: bool,
 }
 
@@ -44,8 +37,6 @@ impl Preference {
     }
 
     pub fn note_local(&mut self, fleet: [u8; 16], accessory: Address, owner: Address, now: UnixMs) {
-        // A just-heard event can have the same millisecond or a slightly fast
-        // clock. Real subsequent input must win, without refreshing on a tick.
         let previous = self.record(fleet, accessory).map(|r| r.at.0).unwrap_or(0);
         let at = UnixMs(now.0.max(previous.saturating_add(1)));
         self.merge(Record { fleet, accessory, owner, at });
@@ -68,8 +59,6 @@ impl Preference {
         *self = Self { dirty: true, ..Self::default() };
     }
 
-    /// Startup restores the record before BlueZ identifies the paired device.
-    /// Retain that record when the first matching discovery arrives.
     pub fn select_accessory(&mut self, accessory: Option<Address>) {
         if accessory.is_none() || self.record.is_some_and(|r| Some(r.accessory) != accessory) {
             self.clear();
@@ -78,7 +67,6 @@ impl Preference {
         self.attempted = None;
     }
 
-    /// Availability is evidence; it does not itself change the preference.
     pub fn observe_availability(&mut self, available: bool, now: MonoMs) {
         if available {
             self.available_since.get_or_insert(now);
@@ -99,8 +87,6 @@ impl Preference {
         true
     }
 
-    /// One bounded advertisement slot. Legacy presence/roster frames continue
-    /// unchanged; old daemons ignore version 9 instead of losing discovery.
     pub fn offer(
         &mut self,
         record: Record,
@@ -124,8 +110,6 @@ impl Preference {
         Some(Offer { frame, changed })
     }
 
-    /// Authenticate the envelope and validate both its relay and named owner.
-    /// Old/replayed records cannot replace a newer winner, even after restart.
     pub fn hear(
         &mut self,
         bytes: &[u8],

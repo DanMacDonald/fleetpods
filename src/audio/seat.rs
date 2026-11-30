@@ -1,9 +1,3 @@
-//! Who holds audio: the seat. Claim, yield, failure, and the interpretation
-//! of playback all live here. Direct reports, fleet reports, and local
-//! playback stay where they were recorded; this module reads them through
-//! [`Inputs`] and does not write them back. Callers apply the returned
-//! [`Intent`] to routing, the audio route, and the player yield exactly once.
-
 use crate::fleet::roster::RosterReport;
 use crate::pods::reports::SourceReport;
 use crate::types::{Address, Clock, Evidence, MonoMs, UnixMs};
@@ -11,14 +5,8 @@ use crate::types::{Address, Clock, Evidence, MonoMs, UnixMs};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Holder {
     Unknown,
-    Local {
-        playing: bool,
-    },
-    /// `address` is absent when something remote is playing and nobody named it.
-    Remote {
-        address: Option<Address>,
-        playing: bool,
-    },
+    Local { playing: bool },
+    Remote { address: Option<Address>, playing: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,17 +22,13 @@ pub struct Resolved {
     pub source: Source,
 }
 
-/// What the caller must do to routing, the audio route, and the player
-/// yield because the seat changed. The seat decides; the caller applies
-/// this once.
+#[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
     Claim,
     Release,
 }
 
-/// One reading of every fact `resolve` interprets. Callers build this;
-/// they do not patch the result afterwards.
 pub struct Inputs<'a> {
     pub ownership: &'a Evidence<bool>,
     pub source_report: &'a Evidence<SourceReport>,
@@ -53,21 +37,22 @@ pub struct Inputs<'a> {
     pub local_address: Option<Address>,
     pub local_playing: bool,
     pub routed_here: bool,
-    /// Playback observed on this machine, when a player reported it.
     pub observed_local: Option<bool>,
-    /// Confirmed docking or off-head wear silences any playing reading.
     pub playback_blocked: bool,
 }
 
-/// How long an explicit user switch outranks a remote resumption.
 pub const USER_WINDOW_MS: u64 = 30_000;
 
-/// The seat record. Claim and step-back are its writers, together with
-/// failure and reconnect notes. Status reads it through the accessors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeatState {
+    Neutral,
+    Held,
+    Yielded,
+}
+
 #[derive(Clone, Debug)]
 pub struct Seat {
-    held: bool,
-    yielded: bool,
+    state: SeatState,
     failure: &'static str,
     updated: Option<UnixMs>,
     ownership_at_claim: Option<MonoMs>,
@@ -77,8 +62,7 @@ pub struct Seat {
 impl Seat {
     pub fn new() -> Self {
         Self {
-            held: false,
-            yielded: false,
+            state: SeatState::Neutral,
             failure: "",
             updated: None,
             ownership_at_claim: None,
@@ -87,11 +71,11 @@ impl Seat {
     }
 
     pub fn held(&self) -> bool {
-        self.held
+        self.state == SeatState::Held
     }
 
     pub fn yielded(&self) -> bool {
-        self.yielded
+        self.state == SeatState::Yielded
     }
 
     pub fn failure(&self) -> &'static str {
@@ -103,15 +87,12 @@ impl Seat {
     }
 
     pub fn claim(&mut self, now: Clock) -> Intent {
-        self.held = true;
-        self.yielded = false;
+        self.state = SeatState::Held;
         self.failure = "";
         self.updated = Some(now.unix);
         Intent::Claim
     }
 
-    /// An explicit user switch. Inside [`USER_WINDOW_MS`] a remote
-    /// resumption does not reverse this claim.
     pub fn claim_user(&mut self, now: Clock) -> Intent {
         self.user_claimed_at = Some(now.mono);
         self.claim(now)
@@ -121,15 +102,12 @@ impl Seat {
         self.user_claimed_at.is_some_and(|at| now.saturating_since(at) < USER_WINDOW_MS)
     }
 
-    /// Record a play that asked for the link. A remote report already
-    /// stored at this point is older intent, even at the same millisecond.
     pub fn note_claim(&mut self, ownership_at: Option<MonoMs>) {
         self.ownership_at_claim = ownership_at;
     }
 
     pub fn step_back(&mut self, now: Clock) -> Intent {
-        self.held = false;
-        self.yielded = true;
+        self.state = SeatState::Yielded;
         self.failure = "";
         self.updated = Some(now.unix);
         self.user_claimed_at = None;
@@ -152,14 +130,12 @@ impl Seat {
         self.updated = Some(now.unix);
     }
 
-    /// A local ownership report arrived; this machine is no longer yielded.
     pub fn mark_local_owned(&mut self) {
-        self.yielded = false;
+        if self.state == SeatState::Yielded {
+            self.state = SeatState::Neutral;
+        }
     }
 
-    /// Request local confirmation when this machine is playing and no
-    /// newer remote report has arrived. A remote report that shows up
-    /// after the claim wins.
     pub fn wants_local_confirm(
         &self,
         want: bool,
@@ -171,8 +147,6 @@ impl Seat {
         if !want || audio_yielded {
             return false;
         }
-        // An explicit switch confirms even when local playback was paused
-        // by an earlier yield; an automatic claim still needs a player.
         if !local_playing && !self.user_intent_fresh(now) {
             return false;
         }
@@ -184,9 +158,6 @@ impl Seat {
         }
     }
 
-    /// Interpret who holds audio, including observed playback and the
-    /// confirmed removal. `observed_remote` is looked up only when the
-    /// resolved holder names a peer.
     pub fn resolve(
         &self,
         inputs: Inputs<'_>,
@@ -241,29 +212,24 @@ pub fn resolve(
 ) -> Resolved {
     if let Some(mut holder) = from_direct(ownership, source_report, remote) {
         if let Holder::Local { playing } = &mut holder {
-            // Kind above zero is the report the roster sends as not idle. The other
-            // laptops draw that as playing. A desktop player can still light an
-            // idle owner once the sink is routed here, and it does not erase the
-            // pod report when no player is visible.
             *playing = *playing || (local_playing && routed_here);
         }
         return Resolved { holder, source: Source::Direct };
     }
-    if let Some(report) = fleet.filter(|report| !report.pending) {
+    if let Some(report) = fleet.filter(|report| !report.flag.is_pending()) {
         let holder = match report.audio_source {
-            Some(address) if Some(address) == local_address => {
-                Holder::Local { playing: !report.audio_idle || (local_playing && routed_here) }
+            Some(address) if Some(address) == local_address => Holder::Local {
+                playing: !report.flag.is_audio_idle() || (local_playing && routed_here),
+            },
+            Some(address) => {
+                Holder::Remote { address: Some(address), playing: !report.flag.is_audio_idle() }
             }
-            Some(address) => Holder::Remote { address: Some(address), playing: !report.audio_idle },
             None => Holder::Unknown,
         };
         if !matches!(holder, Holder::Unknown) {
             return Resolved { holder, source: Source::Fleet };
         }
     }
-    // Source notifications describe changes, not a heartbeat. Keep the last
-    // reported holder until the control session ends (drop_control_reports clears these
-    // reports), but do not turn its old source category into live playback.
     if let Some(mut holder) = from_last_report(ownership, source_report, remote) {
         if let Holder::Local { playing } = &mut holder {
             *playing = local_playing && routed_here;
@@ -280,7 +246,7 @@ fn from_last_report(
 ) -> Option<Holder> {
     let local = source_report
         .known()
-        .filter(|source| source.kind > 0)
+        .filter(|source| source.kind.is_playing())
         .filter(|_| match (source_report.at(), ownership.at()) {
             (Some(source), Some(owner)) => source > owner,
             (Some(_), None) => true,
@@ -301,7 +267,7 @@ fn from_direct(
     remote: &Evidence<Address>,
 ) -> Option<Holder> {
     if let Evidence::Fresh { value, at } = source_report {
-        if value.kind > 0 && source_takes_precedence(*at, value.local, ownership) {
+        if value.kind.is_playing() && source_takes_precedence(*at, value.local, ownership) {
             return Some(holder(value.local, true, remote));
         }
     }
@@ -316,8 +282,6 @@ fn from_direct(
 
 fn source_takes_precedence(source_at: MonoMs, local: bool, ownership: &Evidence<bool>) -> bool {
     match ownership {
-        // Source and ownership notifications can share a clock tick. A
-        // contradictory source must not override the confirmed owner then.
         Evidence::Fresh { at, value } => source_at > *at || (source_at == *at && local == *value),
         _ => true,
     }
@@ -334,8 +298,9 @@ fn holder(local: bool, playing: bool, remote: &Evidence<Address>) -> Holder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::roster::RosterReport;
-    use crate::pods::reports::SourceReport;
+    use crate::fleet::roster::{ReportOrigin, RosterReport};
+    use crate::fleet::roster_air::RosterFlag;
+    use crate::pods::reports::{SourceKind, SourceReport};
     use crate::types::{HostId, SessionId, UnixMs};
 
     fn fleet(source: Option<Address>, idle: bool) -> RosterReport {
@@ -349,10 +314,8 @@ mod tests {
             sent: UnixMs(10),
             peers: vec![Address::parse("11:11:11:11:11:11").unwrap()],
             audio_source: source,
-            pending: false,
-            audio_idle: idle,
-            intent: false,
-            wire_session: None,
+            flag: if idle { RosterFlag::AudioIdle } else { RosterFlag::Plain },
+            origin: ReportOrigin::InProcess,
             last_use: UnixMs(0),
         }
     }
@@ -362,7 +325,7 @@ mod tests {
         let remote = Address::parse("22:22:22:22:22:22").unwrap();
         let resolved = resolve(
             &Evidence::fresh(false, MonoMs(10)),
-            &Evidence::fresh(SourceReport { local: false, kind: 2 }, MonoMs(20)),
+            &Evidence::fresh(SourceReport { local: false, kind: SourceKind::Media }, MonoMs(20)),
             &Evidence::fresh(remote, MonoMs(20)),
             Some(&fleet(Some(Address::parse("11:11:11:11:11:11").unwrap()), false)),
             None,
@@ -399,7 +362,7 @@ mod tests {
                 } else {
                     Evidence::fresh(local, MonoMs(10))
                 };
-                let report = SourceReport { local: !local, kind: 2 };
+                let report = SourceReport { local: !local, kind: SourceKind::Media };
                 let source = if stale {
                     Evidence::Stale { value: report, at: MonoMs(10) }
                 } else {
@@ -430,7 +393,7 @@ mod tests {
     fn a_local_source_stays_playing_without_a_desktop_player() {
         let resolved = resolve(
             &Evidence::fresh(true, MonoMs(10)),
-            &Evidence::fresh(SourceReport { local: true, kind: 2 }, MonoMs(20)),
+            &Evidence::fresh(SourceReport { local: true, kind: SourceKind::Media }, MonoMs(20)),
             &Evidence::Unknown,
             None,
             None,
@@ -467,8 +430,10 @@ mod tests {
     #[test]
     fn remembered_remote_ownership_does_not_invent_current_playback() {
         let peer = Address::parse("22:22:22:22:22:22").unwrap();
-        let source =
-            Evidence::Stale { value: SourceReport { local: false, kind: 2 }, at: MonoMs(20) };
+        let source = Evidence::Stale {
+            value: SourceReport { local: false, kind: SourceKind::Media },
+            at: MonoMs(20),
+        };
         let resolved = resolve(
             &Evidence::Unknown,
             &source,
@@ -495,7 +460,7 @@ mod tests {
     fn a_playing_remote_may_have_no_address() {
         let resolved = resolve(
             &Evidence::Unknown,
-            &Evidence::fresh(SourceReport { local: false, kind: 1 }, MonoMs(5)),
+            &Evidence::fresh(SourceReport { local: false, kind: SourceKind::Call }, MonoMs(5)),
             &Evidence::Unknown,
             None,
             None,
@@ -520,18 +485,17 @@ mod tests {
     #[test]
     fn user_intent_expires_at_the_window_edge() {
         let mut seat = Seat::new();
-        seat.claim_user(crate::types::Clock::new(1_000, 1_000));
+        assert_eq!(seat.claim_user(crate::types::Clock::new(1_000, 1_000)), Intent::Claim);
         assert!(seat.user_intent_fresh(MonoMs(1_000 + USER_WINDOW_MS - 1)));
         assert!(!seat.user_intent_fresh(MonoMs(1_000 + USER_WINDOW_MS)));
-        // Stepping back consumes the intent at once.
-        seat.step_back(crate::types::Clock::new(2_000, 2_000));
+        assert_eq!(seat.step_back(crate::types::Clock::new(2_000, 2_000)), Intent::Release);
         assert!(!seat.user_intent_fresh(MonoMs(2_000)));
     }
 
     #[test]
     fn a_user_switch_confirms_without_a_local_player() {
         let mut seat = Seat::new();
-        seat.claim_user(crate::types::Clock::new(1_000, 1_000));
+        assert_eq!(seat.claim_user(crate::types::Clock::new(1_000, 1_000)), Intent::Claim);
         let ownership = Evidence::Unknown;
         assert!(seat.wants_local_confirm(true, false, false, &ownership, MonoMs(2_000)));
         // An automatic claim without a player still does not confirm.

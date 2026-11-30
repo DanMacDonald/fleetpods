@@ -1,8 +1,3 @@
-//! Accessory setup once the control socket is open.
-//!
-//! The socket is asked for a handshake, then features, then notifications.
-//! Readiness is battery plus ear placement. Unknown packets are ignored.
-
 use super::observe::Observation;
 use crate::types::{Address, MonoMs, NoiseMode};
 
@@ -17,7 +12,6 @@ const FEATURES: &[u8] =
     &[0x04, 0x00, 0x04, 0x00, 0x4d, 0x00, 0xd7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
 const NOTIFICATIONS: &[u8] = &[0x04, 0x00, 0x04, 0x00, 0x0f, 0x00, 0xff, 0xff, 0xff, 0xff];
 
-/// What the daemon just wrote on the control socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outgoing {
     Handshake,
@@ -25,7 +19,6 @@ pub enum Outgoing {
     Notifications,
 }
 
-/// The packet the daemon writes after a reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FollowUp {
     Features,
@@ -53,13 +46,11 @@ pub fn classify_outgoing(bytes: &[u8]) -> Option<Outgoing> {
     }
 }
 
-/// Ask the accessory for its identity-resolving and advertisement keys.
 pub fn request_keys() -> &'static [u8] {
     &[0x04, 0x00, 0x04, 0x00, 0x30, 0x00, 0x05, 0x00]
 }
 
-/// A control write. `value` 1 is on, 2 is off, except noise mode which uses 1–4.
-pub fn setting(id: u8, value: u8) -> Vec<u8> {
+fn setting(id: u8, value: u8) -> Vec<u8> {
     vec![0x04, 0x00, 0x04, 0x00, 0x09, 0x00, id, value, 0x00, 0x00, 0x00]
 }
 
@@ -77,7 +68,6 @@ pub fn conversation(enabled: bool) -> Vec<u8> {
     setting(0x28, if enabled { 0x01 } else { 0x02 })
 }
 
-/// Audio ownership uses 0 for release, unlike the on/off settings.
 pub fn ownership(claim: bool) -> Vec<u8> {
     setting(0x06, u8::from(claim))
 }
@@ -126,8 +116,6 @@ pub fn peer_reconnect(packet: &[u8]) -> Option<crate::types::Address> {
     crate::types::Address::new([packet[11], packet[10], packet[9], packet[8], packet[7], packet[6]])
 }
 
-/// Ask the accessory to relay a reconnect to one fleet peer, then let an Apple device take the slot.
-/// The two addresses must differ. The peer is the envelope target. This host is named inside the body.
 pub fn reconnect_request(
     peer: crate::types::Address,
     local: crate::types::Address,
@@ -241,8 +229,6 @@ impl Setup {
             Phase::Handshake => Stage::Handshake,
             Phase::Features => Stage::Features,
             Phase::Notifications => Stage::Notifications,
-            // Readiness is committed after the caller applies this packet's
-            // reports. Until then the notification budget still covers setup.
             Phase::Live => Stage::Notifications,
         }
     }
@@ -272,9 +258,6 @@ impl Setup {
         HANDSHAKE
     }
 
-    /// A setup reply advances the handshake. Anything else is a report, parsed
-    /// the same way before and after the link is ready. `setup_time` is absent
-    /// when no attempt may advance; reports still reach the caller.
     pub fn observe(
         &mut self,
         packet: &[u8],
@@ -288,9 +271,6 @@ impl Setup {
         if let Some(report) = parse_report(packet) {
             self.note_report(report, local, &mut events);
         }
-        // Pods playing for another computer report battery and who is
-        // connected at once, but may hold ears until something changes. That
-        // would stall a takeover here until the setup times out.
         if self.saw_battery
             && (self.saw_ears || self.saw_roster)
             && self.phase == Phase::Notifications
@@ -403,12 +383,6 @@ impl Setup {
                 .push(Observation::HeadWear { primary: worn(primary), secondary: worn(secondary) });
             return;
         }
-        // The report lists the pods by role, and the order comes from the last
-        // battery report. Taking a pod out or docking it can hand the primary
-        // role to the other pod before a battery report says so. Read with the
-        // old order, both pods would appear to move at once (XPS, 2026-10-19:
-        // left in ear / right out, then left in case / right in ear, 0.27 s
-        // apart). When the reversed order moves fewer pods, the roles swapped.
         if let Some(secondary_bud) = self.secondary {
             let moved = |bud, byte| {
                 let place = place_of(byte);
@@ -463,33 +437,16 @@ impl Default for Setup {
     }
 }
 
-/// One accessory report. Independent of the handshake phase.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Report {
     Battery(Vec<Cell>),
-    Ears {
-        primary: u8,
-        secondary: u8,
-    },
+    Ears { primary: u8, secondary: u8 },
     Ownership(bool),
-    Source {
-        address: Address,
-        kind: u8,
-    },
+    Source { address: Address, kind: u8 },
     Noise(NoiseMode),
-    Identity {
-        name: String,
-        model: String,
-    },
-    Keys {
-        irk: [u8; 16],
-        encryption: [u8; 16],
-    },
-    /// Connected addresses from a TiPi device list, in packet order.
-    PodPeers {
-        peers: Vec<Address>,
-        owner: Option<Address>,
-    },
+    Identity { name: String, model: String },
+    Keys { irk: [u8; 16], encryption: [u8; 16] },
+    PodPeers { peers: Vec<Address>, owner: Option<Address> },
 }
 
 pub fn parse_report(packet: &[u8]) -> Option<Report> {
@@ -520,10 +477,6 @@ pub fn parse_report(packet: &[u8]) -> Option<Report> {
     None
 }
 
-/// Connected devices in a TiPi list (`04 00 04 00 2e 00`).
-///
-/// A malformed list is `None`, so a bad packet does not wipe a good one.
-/// The status byte beside each address is `2` while that device is connected.
 pub fn connected_peers(packet: &[u8]) -> Option<Vec<Address>> {
     connected_roster(packet).map(|(peers, _)| peers)
 }

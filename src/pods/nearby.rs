@@ -1,7 +1,3 @@
-//! Unpaired setup candidates. Names label records, but only the advertiser's
-//! address identifies one. Equal names/models and stronger RSSI never merge them.
-//! A rotating private address cannot be resolved before we have pairing keys.
-
 use super::{air, reports::Accessory};
 use crate::types::{Address, LidState, Model, MonoMs};
 use serde_json::{json, Value};
@@ -34,7 +30,6 @@ impl Candidate {
 pub struct Nearby {
     candidates: Vec<Candidate>,
     selected: Option<Address>,
-    /// Keep setup focused only while pairing advertisements are still fresh.
     focused_at: Option<MonoMs>,
 }
 
@@ -77,7 +72,6 @@ impl Nearby {
         if pairing.is_some() {
             candidate.report.note_advertisement(now, 255);
             candidate.report.pairing_at = Some(now);
-            // The alternate payload does not contain normal lid/placement fields.
         } else if let Some(frame) = frame {
             candidate.report.note_advertisement(now, frame.connection);
             if let Some(worn) = frame.head_worn {
@@ -129,7 +123,6 @@ impl Nearby {
     }
 
     pub fn metadata(&mut self, address: Address, name: &str, rssi: Option<i16>, now: MonoMs) {
-        // Metadata alone cannot create a candidate or refresh its advertisement age.
         if let Some(candidate) =
             self.candidates.iter_mut().find(|candidate| candidate.address == address)
         {
@@ -150,7 +143,6 @@ impl Nearby {
         self.prefer_signal(now);
     }
 
-    /// Expiry must advance selection even if no new advertisement arrives.
     pub fn refresh(&mut self, now: MonoMs) -> bool {
         let previous = self.selected;
         self.prefer_signal(now);
@@ -172,8 +164,6 @@ impl Nearby {
         };
         let have_open_case = self.candidates.iter().any(|candidate| candidate.open_and_docked(now));
         let eligible = |candidate: &&Candidate| {
-            // Pairing envelopes have no placement fields. Once they stop, their
-            // old RSSI must not beat a normal report with actual lid evidence.
             (candidate.report.ear_reported || candidate.report.model.is_headset())
                 && (!have_open_case || candidate.open_and_docked(now))
         };
@@ -190,14 +180,12 @@ impl Nearby {
             .find(|candidate| Some(candidate.address) == self.selected)
             .map(|candidate| signal(candidate).unwrap_or(f64::NEG_INFINITY));
         if let Some((address, strength)) = best {
-            // RSSI chooses guidance only. A clear margin prevents instruction flicker.
             if current.is_none_or(|current| strength > current && strength >= current + 8.0) {
                 self.selected = Some(address);
             }
         }
     }
 
-    /// Bluetooth selection is authoritative, including when it differs from focus.
     pub fn report_for_pairing(&self, address: Address, now: MonoMs) -> Option<Accessory> {
         if self.candidates.is_empty() {
             return None;

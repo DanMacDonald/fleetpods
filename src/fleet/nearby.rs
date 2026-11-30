@@ -1,12 +1,5 @@
-//! Nearby hosts seen on public discovery. Membership is a different fact:
-//! a sighting never becomes a fleet member here.
-//!
-//! A record keeps the unix time from the announcement. That clock ages the
-//! host, including across suspend. Sixty-four peers is the cap.
-
 use crate::types::{Address, HostId, UnixMs};
 
-/// How long an announcement stays nearby. The same bound rejects a stale frame.
 pub const FRESH_MS: u64 = 30_000;
 const MAX_HOSTS: usize = 64;
 
@@ -15,15 +8,10 @@ pub struct Nearby {
     pub host: HostId,
     pub address: Address,
     pub name: String,
-    /// Timestamp on the latest accepted announcement. Replay order uses this.
     pub sent: UnixMs,
-    /// Expiry clock. A sealed frame may carry an older timestamp than the
-    /// public one it replaces, and that does not shorten the host's life.
     pub fresh: UnixMs,
-    /// Sealed with the fleet key. A later public frame does not replace it.
     pub authenticated: bool,
     pub session: Option<[u8; 16]>,
-    /// An unauthenticated UI hint, never authority to replace a key.
     pub enrolled: Option<bool>,
 }
 
@@ -36,9 +24,6 @@ impl Discovery {
         Self { hosts: Vec::new() }
     }
 
-    /// A rotating address updates the existing host. An older timestamp of the
-    /// same kind does not. A public frame does not replace a sealed one.
-    /// Returns whether the list changed.
     pub fn observe(
         &mut self,
         host: HostId,
@@ -95,8 +80,6 @@ impl Discovery {
         }
     }
 
-    /// A public arrival takes an unauthenticated slot. It does not remove a
-    /// sealed host. A sealed arrival may, once no public slot is left.
     fn make_room(&mut self, sent: UnixMs, authenticated: bool) -> bool {
         let unauthenticated = self
             .hosts
@@ -135,10 +118,6 @@ impl Discovery {
         self.hosts.retain(|host| host.fresh.0.saturating_add(FRESH_MS) >= now.0);
     }
 
-    /// Authenticated traffic from an already discovered session is also proof
-    /// of presence. Use its signed timestamp, never receipt time: replaying a
-    /// packet cannot extend the sender's lifetime beyond the original window.
-    /// This cannot introduce a host, promote public discovery, or change sessions.
     pub fn refresh_session(&mut self, address: Address, session: [u8; 16], sent: UnixMs) -> bool {
         let Some(host) = self.hosts.iter_mut().find(|host| {
             host.address == address && host.authenticated && host.session == Some(session)

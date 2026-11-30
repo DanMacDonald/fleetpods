@@ -1,18 +1,11 @@
-//! Capture demand for the verified high-resolution microphone.
-//! A linked, unmuted hidden source is demand. Playback profile selection stays
-//! in [`super::play`]. This module does not switch the accessory to a headset
-//! profile, and it does not store PCM.
-
 use crate::types::{Model, MonoMs};
 
 pub const MAX_QUEUE_SAMPLES: u32 = 65_536;
 pub const PRIME_MS: u32 = 200;
 pub const RESTART_BUDGET: u8 = 2;
-/// No decoded audio for this long is a stall. Two restarts, then the recorder reopens.
 pub const STALL_MS: u64 = 2_000;
 /// Hidden PipeWire source. WirePlumber sends the AirPods input here instead of opening a headset profile.
 pub const SOURCE_NAME: &str = "fleetpods.hires-microphone";
-/// Linear gain on decoded microphone samples. Peaks are held at full scale.
 pub const MIC_GAIN: f32 = 2.5;
 
 pub fn amplify(samples: &mut [f32]) {
@@ -25,7 +18,6 @@ const AUDIO_PREFIX: [u8; 8] = [0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x01, 0x00];
 const AUDIO_HEADER: usize = 22;
 const FRAME_HEADER: usize = 5;
 
-/// Ask the accessory to send microphone audio on the control link.
 pub fn start_command() -> Vec<u8> {
     vec![
         0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x01, 0x82, 0x00, 0x00,
@@ -33,7 +25,6 @@ pub fn start_command() -> Vec<u8> {
     ]
 }
 
-/// Ask the accessory to stop that audio.
 pub fn stop_command() -> Vec<u8> {
     vec![0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x01]
 }
@@ -41,9 +32,7 @@ pub fn stop_command() -> Vec<u8> {
 /// One `0x58` audio packet. The AAC bytes are not kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioRead {
-    /// Not a microphone audio packet.
     Other,
-    /// The prefix matched and the frame list was cut short.
     Malformed,
     Frames(u32),
 }
@@ -72,7 +61,6 @@ pub fn read_audio(packet: &[u8]) -> AudioRead {
     AudioRead::Frames(frames)
 }
 
-/// The AAC access units inside one audio packet. `None` means this is not microphone audio.
 pub fn audio_units(packet: &[u8]) -> Option<Result<Vec<&[u8]>, ()>> {
     if packet.len() < AUDIO_PREFIX.len() || !packet.starts_with(&AUDIO_PREFIX) {
         return None;
@@ -112,9 +100,6 @@ impl Format {
     }
 }
 
-/// SKUs enabled for AACP microphone capture. Keep untested older Max models
-/// on the stock input; a shared family name is not evidence of codec support.
-/// See docs/support.md for hardware validation of this format.
 pub fn format_for_sku(sku: &str) -> Option<Format> {
     let model = match sku {
         "A3063" | "A3064" | "A3065" => Model::AirPodsPro3,
@@ -133,11 +118,9 @@ pub fn format_for_sku(sku: &str) -> Option<Format> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
-    /// Control is down, so the source is not offered.
     Down,
     Idle,
     Capturing,
-    /// Two automatic restarts were spent. The recorder has to reopen the source.
     NeedsReopen,
 }
 
@@ -220,8 +203,6 @@ impl Microphone {
         }
     }
 
-    /// `live` means a recorder is linked to the hidden source and that source is not muted.
-    /// Leaving the source clears a spent restart budget, so the recorder can open it again.
     pub fn note_live(&mut self, live: bool) -> Motion {
         if self.phase == Phase::Down {
             return Motion::None;
@@ -241,7 +222,6 @@ impl Microphone {
         Motion::Start
     }
 
-    /// A stalled capture may restart twice. The third stall waits for a new client.
     pub fn stalled(&mut self) -> Phase {
         if self.phase != Phase::Capturing {
             return self.phase;
@@ -264,7 +244,6 @@ impl Microphone {
         Some(now.saturating_since(from))
     }
 
-    /// Count one well-formed audio packet. The bytes are dropped by the caller.
     pub fn note_frames(&mut self, frames: u32, now: MonoMs) {
         if let Some(previous) = self.last_packet {
             let gap = now.saturating_since(previous);

@@ -1,9 +1,3 @@
-//! The fleet record in the Secret Service.
-//!
-//! Lookup attributes live in [`crate::fleet::wire`]. The secret is compact JSON:
-//! `id` is 32 hex characters, `key` is standard base64, `members` are address
-//! and label. A missing item is not a locked keyring.
-
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -18,8 +12,6 @@ use crate::types::{Address, FleetId};
 const ITEM: &str = "fleet-v1";
 pub const IRK_ITEM: &str = "magic-acc-irk";
 pub const ENC_ITEM: &str = "magic-acc-enc-key";
-/// All accessories' keys in one item: address -> {irk, enc}, base64 values.
-/// The legacy single-accessory items above are read once for migration.
 pub const KEYS_ITEM: &str = "magic-acc-keys-v2";
 
 pub enum Load {
@@ -117,7 +109,25 @@ pub fn load() -> Result<Load, String> {
     }
 }
 
-pub fn store(fleet: &Fleet) -> Result<(), String> {
+pub(crate) struct KeyringCleared(());
+
+pub(crate) struct KeyringStoredFleet(());
+
+#[cfg(test)]
+impl KeyringCleared {
+    pub(crate) fn for_test() -> Self {
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl KeyringStoredFleet {
+    pub(crate) fn for_test() -> Self {
+        Self(())
+    }
+}
+
+pub(super) fn store(fleet: &Fleet) -> Result<KeyringStoredFleet, String> {
     let bus = Connection::new_session().map_err(|err| err.to_string())?;
     let session = open_session(&bus)?;
     let collection = bus.with_proxy(
@@ -136,12 +146,10 @@ pub fn store(fleet: &Fleet) -> Result<(), String> {
     if item.as_str() == Some("/") && prompt.as_str() != Some("/") {
         return Err("keyring is locked".into());
     }
-    Ok(())
+    Ok(KeyringStoredFleet(()))
 }
 
-/// Delete only the fleet record, without opening a secret session or reading
-/// any secret. The caller must serialize this with all enrollment writes.
-pub fn clear_fleet() -> Result<(), String> {
+pub(super) fn clear_fleet() -> Result<KeyringCleared, String> {
     let bus = Connection::new_session().map_err(|err| err.to_string())?;
     let (unlocked, locked) = search(&bus, ITEM)?;
     if !locked.is_empty() {
@@ -160,7 +168,7 @@ pub fn clear_fleet() -> Result<(), String> {
     if !unlocked.is_empty() || !locked.is_empty() {
         return Err("fleet keyring item still exists; retry the reset".into());
     }
-    Ok(())
+    Ok(KeyringCleared(()))
 }
 
 fn open_session(bus: &Connection) -> Result<Path<'static>, String> {
@@ -187,7 +195,7 @@ pub fn load_secret(name: &str) -> Result<Option<Vec<u8>>, String> {
     Ok(if secret.is_empty() { None } else { Some(secret) })
 }
 
-pub fn store_secret(name: &str, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn store_secret(name: &str, bytes: &[u8]) -> Result<(), String> {
     let bus = Connection::new_session().map_err(|err| err.to_string())?;
     let session = open_session(&bus)?;
     let collection = bus.with_proxy(

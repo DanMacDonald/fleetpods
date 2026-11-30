@@ -1,26 +1,19 @@
-//! Local playback operations. This is the composition seam between setup,
-//! seat intent, player state and the stream router. Event handlers call these
-//! operations; they do not coordinate recovery flags or deferred resumes.
 use super::*;
+use crate::audio::health::SinkState;
+use crate::audio::seat::Intent as SeatIntent;
+use crate::pods::link::InterruptReason;
 use crate::pods::setup;
 use crate::retry::{Delay, Limit, Policy, Requests, State as TaskState, Task};
 use crate::step::Effect;
 
-/// A local play waiting to become, or having become, a pods claim.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum PlaybackClaim {
     #[default]
     Idle,
-    /// Pressed without evidence the pods can play; waits for pods or a
-    /// link so the speakers are not held for a takeover that may never
-    /// happen.
     Deferred(MonoMs),
-    /// Applied to the router and the seat; the grant is still due.
     Active,
 }
 
-/// Why an ownership claim is being written. Callers keep their own gates;
-/// `emit_ownership_claim` is the only writer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClaimReason {
     Playback,
@@ -31,45 +24,20 @@ pub(crate) enum ClaimReason {
 
 #[derive(Default)]
 pub(super) struct Session {
-    /// The pods reset this laptop's link mid-playback with no fleet laptop
-    /// taking over: an Apple device reconnecting as the buds go back in.
-    /// The players stay paused until this laptop is back alongside it.
     rejoin: Option<Rejoin>,
     rejoined_at: Option<MonoMs>,
     background_requested: bool,
-    /// The one representation of a pending playback claim: deferred
-    /// claims wait for pods or a link without holding speaker playback;
-    /// an active claim has been applied to the router and the seat.
     claim: PlaybackClaim,
-    /// A manual output choice overrides automatic playback claims until the
-    /// user selects the pods again or explicitly requests a connection/takeover.
     pub(super) manual_output: bool,
-    /// Taking the pods off moved the output to the speakers; putting them
-    /// back on takes it back even with nothing playing.
     pub(super) moved_off_ear: bool,
-    /// When this laptop last sent a claim on the control link.
     claim_sent_at: Option<MonoMs>,
-    /// A remote report arrived just after a claim or during setup settle;
-    /// it ends the claim at the deadline unless the pods grant it first.
     yield_pending: bool,
-    /// When a claim was sent as a new link became ready.
     setup_claim_at: Option<MonoMs>,
-    /// When this laptop last yielded to a remote report. A player that
-    /// comes back within the rebound window is re-paused, not treated as
-    /// a new takeover claim, unless desktop input marks it as a press.
     yield_pause_at: Option<MonoMs>,
-    /// When the shell last reported physical desktop input. A play that
-    /// follows fresh input is a press, not a rebound.
     last_input_at: Option<MonoMs>,
-    /// Deadline for a speculative step-back on a fleet intent report.
-    /// Players paused for it resume if no claim becomes a grant in time.
     pub(super) intent_until: Option<MonoMs>,
-    /// Players paused by that speculative step-back.
     intent_paused: Vec<String>,
-    /// Players the last yield paused. Only these can be stem-toggled
-    /// back by the pods; a player that starts fresh is a local press.
     yield_paused: Vec<String>,
-    /// When the control link last became ready.
     link_ready_at: Option<MonoMs>,
 
     resume_output_on_grant: bool,
@@ -79,29 +47,16 @@ pub(super) struct Session {
     resume_players: Vec<String>,
     resumed_players: Vec<(String, MonoMs)>,
     release_output_until: Option<MonoMs>,
-    /// When actively playing local audio last lost ownership.
     ownership_loss_at: Option<MonoMs>,
-    /// A stem-toggled outside session can insist for a few seconds.
-    /// Its started reports get bounded ownership contests.
     stem_loss_at: Option<MonoMs>,
     stem_peer: Option<Address>,
     stem_claims_sent: u8,
-    /// Player that paused while this laptop owned the pods, and when.
-    /// A fleet peer's stem blip can ask for it back.
     stem_paused: Option<(String, MonoMs)>,
-    /// Deadline at which a peer blip becomes a resume of `stem_paused`.
     stem_resume_at: Option<MonoMs>,
-    /// The shell's latest idle-monitor report: whether the desk is idle,
-    /// and since when. None until the shell reports.
     desk: Option<(bool, MonoMs)>,
-    /// A player that started while the desk was idle and the pods were
-    /// off the body, and when. The pods' own button most likely toggled
-    /// it; it is paused unless desk input turns up within the grace.
     unworn_play: Option<(String, MonoMs)>,
 }
 
-/// One admission, identity and cancellation owner for takeover, watchdog and
-/// manual repairs. The router executes the same park/reset/relink/Start sequence.
 struct OutputRecovery {
     task: Task,
     requests: Requests,
@@ -116,7 +71,6 @@ impl Default for OutputRecovery {
             task: Task::new(Policy {
                 delay: Delay::Fixed(0),
                 limit: Limit::Attempts(3),
-                // The router bounds park/reset/relink/Start itself.
                 request_timeout_ms: None,
                 confirmation_timeout_ms: Some(2_500),
             }),
@@ -142,14 +96,10 @@ impl OutputRecovery {
         self.repair_requested = true;
     }
 
-    // Startup and its bounded retries own recovery through completion. The
-    // steady-playback watchdog must not launch a second reset alongside them,
-    // or replenish their budget once exhausted.
     fn watchdog_allowed(&self) -> bool {
         matches!(self.task.state(), TaskState::Idle | TaskState::Succeeded { .. })
     }
 
-    /// Start completion begins verification, not proof of audible playback.
     fn started(&mut self, serial: u64, now: MonoMs) {
         if let TaskState::Running { id, .. } = self.task.state() {
             if id.serial == serial {
@@ -159,15 +109,11 @@ impl OutputRecovery {
         }
     }
 
-    /// True when verification calls for another rebuild. An early transport
-    /// blip is insufficient; sink and transport must both run at the deadline.
     fn retry_due(&mut self, granted: bool, streaming: bool, playing: bool, now: MonoMs) -> bool {
         let checking =
             matches!(self.task.state(), TaskState::Confirming { until, .. } if now >= until);
         let retry = matches!(self.task.state(), TaskState::Backoff { .. });
         if !granted || (checking && !streaming && !playing) {
-            // A paused player cannot prove playback. Discard the check rather
-            // than leave a retry waiting for their next Play.
             self.cancel();
         } else if (checking || retry) && streaming {
             self.task.observed_success();
@@ -177,11 +123,6 @@ impl OutputRecovery {
         matches!(self.task.state(), TaskState::Backoff { .. }) && playing
     }
 
-    /// Admit one output attempt, sharing identity and budget across all triggers.
-    /// A direct attempt
-    /// starts its confirmation deadline at once (the router only starts
-    /// the existing node); a rebuild attempt confirms only after its
-    /// start lands. Silence at the deadline retries as a rebuild.
     fn begin(
         &mut self,
         requested: bool,
@@ -224,61 +165,25 @@ impl OutputRecovery {
         began
     }
 }
-/// A player that pauses this soon after a rebuilt output came back paused
-/// because its stream was moved, not because the user asked.
 const REBUILD_PAUSE_MS: u64 = 500;
-/// How long after losing the pods this laptop may still release its idle
-/// AirPods output early, so the pods start the new owner's audio sooner.
 const RELEASE_OUTPUT_MS: u64 = 3_000;
-/// After a claim sent as a new link becomes ready (or just after, by a play
-/// that waited for it), the rest of the pods' opening reports still
-/// describe who played before it. A remote owner in
-/// them is not a takeover. The pods answer a claim well within this.
 const SETUP_CLAIM_SETTLE_MS: u64 = 1_500;
-/// The pods can send one more report naming the previous owner just before
-/// they grant a claim (2026-10-19: 1 ms apart). A remote report this soon
-/// after a claim waits this long for the grant before it ends the claim.
 const CLAIM_ANSWER_MS: u64 = 300;
-/// A browser whose output device just changed can resume by itself within
-/// seconds of being paused for a yield. A replay inside this window is a
-/// rebound; pressing play again is intent.
 const REBOUND_WINDOW_MS: u64 = 10_000;
-/// The shell reports desktop input as the user reaches for a key, so a
-/// play this soon after input is a press (the space bar needs no mouse),
-/// however fresh the yield it follows. Brave's own rebound has no input
-/// anywhere near it.
 const INPUT_INTENT_MS: u64 = 15_000;
-/// How long a speculative step-back on fleet intent waits for the claim to
-/// become a grant before local playback resumes. A slow cold connection
-/// (link plus profile) took about 8 s on 2026-11-02.
 const INTENT_HOLD_MS: u64 = 12_000;
-/// How long a deferred claim keeps airing intent while it waits for the
-/// pods or the link. An actively connecting claim is already covered by
-/// the router's want; this bounds the waiting case so a peer that never
-/// becomes available does not hold the owner's playback hostage.
 const INTENT_AIR_MS: u64 = 15_000;
-/// The outside host's toggled session can insist for a few seconds;
-/// answer its started reports with bounded ownership contests.
 const STEM_CONTEST_WINDOW_MS: u64 = 5_000;
 const STEM_CONTEST_MAX_CLAIMS: u8 = 3;
-/// Wait after a fleet peer's started report before treating it as a stem
-/// blip: a genuine takeover claims ownership well inside this beat, while
-/// a stem toggle delivered to the peer is re-paused almost immediately.
 const STEM_RESUME_DELAY_MS: u64 = 600;
-/// How long a play that started at an idle desk waits for the shell's
-/// input report before it is blamed on the off-body pods. A click or key
-/// press wakes the desk before the browser reports Playing, and the
-/// report reaches the daemon within a few hundred milliseconds.
 const UNWORN_PLAY_GRACE_MS: u64 = 800;
 
-/// Why an opening attempt must be retired.
 enum ConnectionHold {
     Pairing,
     Stowed,
     Superseded,
 }
 
-/// Release behavior is explicit: only a handoff pauses players.
 enum Release {
     Handoff,
     Speakers,
@@ -286,11 +191,14 @@ enum Release {
     AwaitAvailability,
 }
 
+enum RejoinPhase {
+    Waiting { at: MonoMs },
+    Opened { until: MonoMs },
+}
+
 struct Rejoin {
-    /// When to open the link; once opened, when to stop waiting for it.
-    at: MonoMs,
+    phase: RejoinPhase,
     players: Vec<String>,
-    opened: bool,
 }
 
 const RESUMED_ECHO_TTL_MS: u64 = 5_000;
@@ -373,20 +281,12 @@ impl Session {
 }
 
 impl Daemon {
-    /// The single advancement order after an input has been applied. No caller
-    /// schedules the session's timers, rejoin, ownership or routing separately.
     pub(crate) fn advance_session(&mut self, now: Clock, tick: bool) -> Vec<Effect> {
         if tick {
             self.tick_session(now);
         }
-        // A terminal background attempt does not create another connection
-        // request. This applies equally to a callback failure and a timeout.
         if self.connection.stage() == Stage::Failed {
             self.session.background_requested = false;
-            // An admitted route cannot time out, and while it is connecting
-            // it is itself the intent that reopens a failed link. It ends
-            // with the link it was admitted for; unreachable pods must not
-            // be dialled forever.
             if matches!(self.routing.phase(), Phase::Connecting | Phase::WaitingCompletion) {
                 eprintln!("fleetpodsd: admitted AirPods request ended: the connection failed");
                 self.routing.restart();
@@ -403,8 +303,6 @@ impl Daemon {
         self.follow_removal(now);
         self.route_owned_playback(false, now);
         self.pause_unworn_play(now);
-        // Fleet admission expiry can change connection intent. Collect it
-        // before the final route/setup decision, then publish the final state.
         let mut effects = self.collect_background_effects(now);
         self.expire_intent_hold(now, &mut effects);
         self.fire_stem_resume(now, &mut effects);
@@ -509,9 +407,6 @@ impl Daemon {
         );
     }
 
-    /// The ready link is about to drop. Read before the drop clears the pods'
-    /// list: a fleet laptop in it is a handoff, and a playing phone or Mac
-    /// keeps what it took.
     fn evicted_while_playing(&self, now: Clock) -> bool {
         let fleet_laptop = self
             .pod_peers
@@ -523,7 +418,7 @@ impl Daemon {
             && !self.routing.phase().busy()
             && !self.connection.apple_reconnect()
             && !self.radio_quiet()
-            && self.connection.reason() != "disconnect"
+            && self.connection.interrupt_reason() != Some(InterruptReason::Disconnect)
             && self.preferred_connection_allowed()
             && !self.outside_device_playing(now)
             && self
@@ -532,33 +427,36 @@ impl Daemon {
                 .is_none_or(|at| now.mono.saturating_since(at) >= REJOIN_WINDOW_MS)
     }
 
-    /// Keep the players this drop paused and rejoin once the newcomer settles.
     fn plan_rejoin(&mut self, players: Vec<String>, now: MonoMs) {
         eprintln!("fleetpodsd: the pods dropped this laptop mid-playback; rejoining in {REJOIN_DELAY_MS} ms");
         self.session.rejoined_at = Some(now);
-        self.session.rejoin =
-            Some(Rejoin { at: now.saturating_add(REJOIN_DELAY_MS), players, opened: false });
+        self.session.rejoin = Some(Rejoin {
+            phase: RejoinPhase::Waiting { at: now.saturating_add(REJOIN_DELAY_MS) },
+            players,
+        });
     }
 
-    /// Open the link alongside the device that took this laptop's place.
-    /// The claim and the resume wait for control readiness.
     fn advance_rejoin(&mut self, now: Clock) {
         let Some(rejoin) = &self.session.rejoin else {
             return;
         };
-        if now.mono.0 < rejoin.at.0 {
-            return;
-        }
-        if rejoin.opened {
-            eprintln!("fleetpodsd: rejoin gave up; the AirPods link did not come back");
-            self.session.rejoin = None;
-            return;
+        match rejoin.phase {
+            RejoinPhase::Waiting { at } if now.mono.0 < at.0 => return,
+            RejoinPhase::Opened { until } if now.mono.0 < until.0 => return,
+            RejoinPhase::Opened { .. } => {
+                eprintln!("fleetpodsd: rejoin gave up; the AirPods link did not come back");
+                self.session.rejoin = None;
+                return;
+            }
+            RejoinPhase::Waiting { .. } => {}
         }
         let cancel = if self.output.wants_output() {
             Some("a newer play took over")
         } else if self.routing.phase().busy() || self.connection.apple_reconnect() {
             Some("routing in progress")
-        } else if self.radio_quiet() || self.connection.reason() == "disconnect" {
+        } else if self.radio_quiet()
+            || self.connection.interrupt_reason() == Some(InterruptReason::Disconnect)
+        {
             Some("link unavailable")
         } else if !self.preferred_connection_allowed() {
             Some("another laptop is preferred")
@@ -575,8 +473,7 @@ impl Daemon {
             return;
         }
         if let Some(rejoin) = &mut self.session.rejoin {
-            rejoin.opened = true;
-            rejoin.at = now.mono.saturating_add(REJOIN_WINDOW_MS);
+            rejoin.phase = RejoinPhase::Opened { until: now.mono.saturating_add(REJOIN_WINDOW_MS) };
         }
         if self.connection.stage() == Stage::Ready {
             self.claim_rejoin(now);
@@ -588,8 +485,6 @@ impl Daemon {
         }
     }
 
-    /// The remembered host alone reacts to availability. A sleeping owner is
-    /// never timed out in favor of a less recently used laptop.
     fn reconnect_preferred(&mut self, now: Clock) {
         let available = self.accessory.connection_available(now.mono);
         self.activity_preference.observe_availability(available, now.mono);
@@ -600,15 +495,12 @@ impl Daemon {
             self.cancel_connection_attempt(ConnectionHold::Superseded);
             self.session.claim = PlaybackClaim::Idle;
             if self.output.wants_output() {
-                // A superseded pending connection must not leave speaker
-                // playback muted while waiting for a link it cannot open.
-                // Release restores the route and does not pause players.
                 self.release_preference(now);
             }
             return;
         }
         if !available
-            || self.connection.reason() == "disconnect"
+            || self.connection.interrupt_reason() == Some(InterruptReason::Disconnect)
             || self.radio_quiet()
             || self.keyring_locked
             || !matches!(self.connection.stage(), Stage::Idle | Stage::Waiting | Stage::Interrupted)
@@ -622,9 +514,6 @@ impl Daemon {
         let (Some(record), Some(local)) = (self.preferred_connector(), self.local_address) else {
             return;
         };
-        // Commit the one wake only when this same evidence will open.
-        // A fresh Pod placement can make the pods available while the
-        // battery slots are still empty; that open has to proceed.
         if self.wake_can_open(now) && self.activity_preference.take_wake(record, local, now.mono) {
             self.connection.prepare();
             self.session.background_requested = true;
@@ -632,9 +521,6 @@ impl Daemon {
         }
     }
 
-    /// The shell's idle monitor: the desk went idle (no input for two
-    /// seconds) or someone touched it again. Reports can arrive out of
-    /// order; an older one never overrides a newer one.
     pub(super) fn desk_idle(&mut self, idle: bool, observed_at: UnixMs, now: Clock) -> Response {
         let Some(age) = now.unix.0.checked_sub(observed_at.0) else {
             return Response::line("ignored");
@@ -652,15 +538,10 @@ impl Daemon {
         }
     }
 
-    /// Nobody has touched the desk since before `at`.
     fn desk_idle_at(&self, at: MonoMs) -> bool {
         self.session.desk.is_some_and(|(idle, since)| idle && since <= at)
     }
 
-    /// A player that starts while the linked pods are off the body and
-    /// nobody is at the desk was started by the pods' own button: a
-    /// crown or stem press toggles play on the host. Those pods must not
-    /// start anything; the check waits out the grace for desk input.
     fn note_unworn_play(&mut self, service: &str, now: Clock) {
         if self.connection.stage() == Stage::Ready
             && self.accessory.wearing() == Some(false)
@@ -702,9 +583,6 @@ impl Daemon {
     }
 
     pub(super) fn activity(&mut self, observed_at: Option<UnixMs>, now: Clock) -> Response {
-        // A shell report keeps the event time across screensaver/process delays.
-        // Bare CLI activity is an explicit request made now. Reject old/future
-        // observations rather than converting them into fresh input.
         let reported = observed_at.is_some();
         let observed_at = observed_at.unwrap_or(now.unix);
         let Some(age) = now.unix.0.checked_sub(observed_at.0) else {
@@ -719,8 +597,6 @@ impl Daemon {
         }
         self.session.last_input_at = Some(input);
         self.note_desk(false, input);
-        // Input that preceded the handoff cannot authorize undoing it, even
-        // if delivery finishes after the handoff.
         if reported && self.session.yield_pause_at.is_some_and(|yielded| input <= yielded) {
             return Response::line("ignored");
         }
@@ -743,34 +619,21 @@ impl Daemon {
                 "ignored"
             });
         }
-        // Connecting this laptop in the background takes one of the pods' two
-        // connections. Input alone must not cost a playing phone or Mac its
-        // connection (gram, 2026-10-19); a play here still takes over.
         if self.outside_device_playing(now) {
             eprintln!("fleetpodsd: activity ignored while a device outside the fleet plays on the AirPods");
             return Response::line("ignored");
         }
-        // The playing device that took this laptop's slot would only take it
-        // back. Play, Connect and a case cycle still reconnect at once.
         if self.hold.outside_playing_blocks_input(now.mono) {
             eprintln!(
                 "fleetpodsd: activity ignored while the playing device that took this laptop's connection holds it"
             );
             return Response::line("ignored");
         }
-        // Input on an established link can claim idle audio immediately. Input
-        // after a slot loss must not evict the device still taking that slot.
-        // Activity honors the timed holds but not idle displacement: fresh
-        // input is exactly what a displaced laptop waits for.
         if self.hold.slot_held(now.mono) {
             eprintln!("fleetpodsd: activity ignored while a yielded slot is held");
             return Response::line("ignored");
         }
-        // Use a connected helper when present; otherwise open only the control link.
         let target = self.activity_target(now);
-        // The reopen hold lets the pair's audio owner land first. A connected
-        // fleet helper means it already has, so input asks that helper for a
-        // seat instead of waiting out the hold.
         if matches!(target, ActivityTarget::One(_)) {
             self.hold.owner_landed();
         } else if self.hold.owner_blocked(now.mono) {
@@ -802,7 +665,7 @@ impl Daemon {
         self.preferred_connection_allowed()
             && self.config.accessory.is_some()
             && !self.radio_quiet()
-            && self.connection.reason() != "disconnect"
+            && self.connection.interrupt_reason() != Some(InterruptReason::Disconnect)
             && self.accessory.connection_available(now)
     }
 
@@ -815,13 +678,11 @@ impl Daemon {
 
     fn begin_background_open(&mut self, now: Clock) {
         self.routing.clear_failure();
-        self.hold.displaced = false;
+        self.hold.clear_displacement();
         self.open_connection(now.mono);
         eprintln!("fleetpodsd: activity opening the background control connection");
     }
 
-    /// Admission is a read-only decision. Applying a hold retires the attempt
-    /// in one place, preserving a live control connection and explicit disconnect.
     fn connection_hold(&self, now: MonoMs) -> Option<ConnectionHold> {
         if self.pairing_elsewhere(now) {
             Some(ConnectionHold::Pairing)
@@ -835,7 +696,9 @@ impl Daemon {
     fn cancel_connection_attempt(&mut self, hold: ConnectionHold) {
         self.session.background_requested = false;
         let requested = self.lifecycle.link_requested(self.connection.generation());
-        if self.connection.reason() != "disconnect" && self.connection.wait_for_request() {
+        if self.connection.interrupt_reason() != Some(InterruptReason::Disconnect)
+            && self.connection.wait_for_request()
+        {
             self.effects.drop_link |= requested || matches!(hold, ConnectionHold::Stowed);
             if !matches!(hold, ConnectionHold::Superseded) {
                 self.drop_reports();
@@ -854,7 +717,6 @@ impl Daemon {
         }
     }
 
-    /// Called after physical observations and before requests/ticks advance.
     pub(super) fn enforce_connection_admission(&mut self, now: MonoMs) -> bool {
         let Some(hold) = self.connection_hold(now) else { return true };
         self.cancel_connection_attempt(hold);
@@ -867,13 +729,10 @@ impl Daemon {
                 self.session.claim = PlaybackClaim::Idle;
             } else if !self.accessory.playback_blocked()
                 && self.preferred_connection_allowed()
-                // Setup can complete with battery and roster reports alone.
-                // That says nothing about whether a docked bud has come out.
                 && self.accessory.playback_available(now.mono)
             {
                 self.session.claim = PlaybackClaim::Idle;
                 self.claim_playback(now);
-                // This play predates the link, so its opening reports do too.
                 if self.output.wants_output()
                     && self.session.link_ready_at.is_some_and(|ready| {
                         now.mono.saturating_since(ready) < SETUP_CLAIM_SETTLE_MS
@@ -897,13 +756,12 @@ impl Daemon {
 
     fn tick_connection(&mut self, now: Clock) {
         if self.enforce_connection_admission(now.mono) && !self.radio_quiet() {
-            // A previously ready, idle connection may have rejoined at the
-            // Bluetooth layer during wake. Restore its control session after
-            // the grace without requiring a playback claim or peer admission.
             let resume_existing = self.preferred_connection_allowed()
                 && self.connection.bluez() == Some(true)
-                && self.connection.stage() == Stage::Interrupted
-                && matches!(self.connection.reason(), "suspend" | "bluez" | "adapter");
+                && self
+                    .connection
+                    .interrupt_reason()
+                    .is_some_and(InterruptReason::is_service_outage);
             self.connection.on_tick(now.mono, self.connection_intended() || resume_existing);
         }
     }
@@ -921,8 +779,6 @@ impl Daemon {
             && !self.accessory.playback_blocked()
             && self.enforce_connection_admission(now.mono)
         {
-            // One delayed operation owns all attempts. The session supplies
-            // permission to connect, never another retry deadline or counter.
             self.session.background_requested = matches!(
                 self.connection.reopen_background(now.mono),
                 crate::pods::link::Claim::Started(_)
@@ -945,8 +801,6 @@ impl Daemon {
         }
     }
 
-    /// Player snapshots and new streams may use directly confirmed local
-    /// ownership. Neither can turn an explicit release into a takeover.
     fn route_owned_playback(&mut self, new_stream: bool, now: Clock) {
         if !self.automatic_playback_allowed() {
             return;
@@ -980,8 +834,6 @@ impl Daemon {
         eprintln!("fleetpodsd: routing playback through already-owned AirPods");
     }
 
-    /// An existing Bluetooth ACL still needs a tracked, retryable control setup.
-    /// Property updates must never reopen an established seat that was lost.
     pub(crate) fn attach_available(&mut self, generation: Generation, now: MonoMs) {
         if !self.preferred_connection_allowed() {
             if generation == self.connection.generation()
@@ -1009,7 +861,6 @@ impl Daemon {
     }
 
     pub(super) fn open_connection(&mut self, now: MonoMs) {
-        // A nearby advertisement is not a local Bluetooth pairing.
         if self.config.accessory.is_none() || !self.enforce_connection_admission(now) {
             return;
         }
@@ -1020,7 +871,6 @@ impl Daemon {
         self.connection.claim_after(now, not_before);
     }
 
-    /// Another laptop asked this one to leave so an Apple device can take the slot.
     pub(crate) fn free_slot(&mut self, peer: Address, now: Clock) {
         if self.local_address == Some(peer) || self.connection.apple_reconnect() {
             return;
@@ -1084,7 +934,7 @@ impl Daemon {
         if self.config.accessory.is_none() {
             return Response::line("error: no paired AirPods address");
         }
-        self.hold.displaced = false;
+        self.hold.clear_displacement();
         self.session.manual_output = false;
         self.routing.claim_audio();
         self.open_connection(now.mono);
@@ -1111,8 +961,6 @@ impl Daemon {
             return;
         }
         let was_ready = self.connection.stage() == Stage::Ready;
-        // A control link can outlive our return to the speakers.
-        // Losing that link must not pause or cancel the speaker play.
         let released_audio = !self.output.wants_output() && self.audio.yielded();
         let evicted = !up && was_ready && self.evicted_while_playing(now);
         self.note_socket(up, generation, now.mono);
@@ -1133,25 +981,24 @@ impl Daemon {
         }
     }
 
-    /// Take the seat. Routing intent, the audio route, and the yield flag move together.
     pub(super) fn claim_seat(&mut self, now: Clock) {
         if !self.automatic_playback_allowed() {
             return;
         }
-        self.seat.claim(now);
-        self.apply_claim();
+        let intent = self.seat.claim(now);
+        self.apply_claim(intent);
         self.output.extend_takeover(now.mono);
     }
 
-    /// Take the seat for an explicit user switch.
     pub(super) fn claim_seat_user(&mut self, now: Clock) {
         self.session.manual_output = false;
-        self.seat.claim_user(now);
-        self.apply_claim();
+        let intent = self.seat.claim_user(now);
+        self.apply_claim(intent);
         self.output.extend_takeover(now.mono);
     }
 
-    fn apply_claim(&mut self) {
+    fn apply_claim(&mut self, intent: SeatIntent) {
+        debug_assert_eq!(intent, SeatIntent::Claim);
         self.session.claim = PlaybackClaim::Active;
         self.session.intent_until = None;
         self.session.intent_paused.clear();
@@ -1166,9 +1013,6 @@ impl Daemon {
         self.audio.clear_yield();
     }
 
-    /// Whether this laptop should air fleet intent: it wants the
-    /// accessory's audio (or a claim is deferred waiting for it) and the
-    /// pods have not granted it.
     pub(crate) fn roster_intent(&self, now: Clock) -> bool {
         let pending = match self.session.claim {
             PlaybackClaim::Active => true,
@@ -1180,12 +1024,6 @@ impl Daemon {
             && !self.accessory.playback_blocked()
     }
 
-    /// A fleet peer announced it intends to claim this accessory. If this
-    /// laptop owns the audio, step back ahead of the claim so the pods are
-    /// free when the peer's connection lands. The step-back is speculative:
-    /// players paused for it resume when the hold expires without a grant.
-    /// Only a fresh, stored roster report reaches this; replays are dropped
-    /// by the roster watermark before they can act twice.
     pub(crate) fn note_fleet_intent(&mut self, reporter: Address, now: Clock) {
         if self.session.intent_until.is_some()
             || self.accessory.ownership.as_fresh() != Some(&true)
@@ -1203,8 +1041,6 @@ impl Daemon {
         self.step_back(now);
     }
 
-    /// Give intent-paused playback back when no grant landed in the hold,
-    /// and forget the hold once the pods granted the peer instead.
     fn expire_intent_hold(&mut self, now: Clock, effects: &mut Vec<Effect>) {
         let Some(until) = self.session.intent_until else {
             return;
@@ -1234,8 +1070,6 @@ impl Daemon {
         self.release_playback(Release::Handoff, now);
     }
 
-    /// End setup, deferred player work and routing intent together. Saved
-    /// stream restoration stays with Router; callers never reset these pieces.
     fn release_playback(&mut self, how: Release, now: Clock) {
         self.lifecycle.reset_audio();
         self.session.retire_player_work();
@@ -1253,16 +1087,18 @@ impl Daemon {
         }
         match how {
             Release::Handoff => {
-                // The router queues quieting ahead of Pause and control writes.
                 self.output.handoff(self.config.accessory, self.last_graph.as_ref(), now.mono);
             }
             Release::Speakers | Release::AwaitAvailability => self.output.return_to_speakers(),
             Release::Preference => self.output.release(),
         }
         match how {
-            Release::AwaitAvailability => return, // Keep local intent for the deferred claim.
-            _ => self.seat.step_back(now),
-        };
+            Release::AwaitAvailability => return,
+            _ => {
+                let intent = self.seat.step_back(now);
+                debug_assert_eq!(intent, SeatIntent::Release);
+            }
+        }
         let players = if matches!(how, Release::Speakers) {
             self.audio.step_aside()
         } else {
@@ -1291,7 +1127,7 @@ impl Daemon {
     pub(super) fn disconnect_session(&mut self, now: Clock) {
         self.session.rejoin = None;
         self.effects.drop_link = true;
-        self.interrupt("disconnect", now);
+        self.interrupt(InterruptReason::Disconnect, now);
     }
 
     pub(super) fn release(&mut self, now: Clock) -> Response {
@@ -1314,8 +1150,6 @@ impl Daemon {
         match self.connection.begin_apple_reconnect(now.mono) {
             Ok(()) => {
                 self.session.background_requested = false;
-                // A release, like step_back: an active claim would keep airing
-                // fleet intent once the Apple device owns the audio.
                 self.session.claim = PlaybackClaim::Idle;
                 self.release_playback(Release::Handoff, now);
                 Response::line("accepted")
@@ -1324,9 +1158,6 @@ impl Daemon {
         }
     }
 
-    /// A play while the pods are docked or a headset is off-head belongs on
-    /// the speakers, as does audio that kept playing through a removal.
-    /// Re-wearing takes them back through the insertion/deferred claim path.
     fn return_to_speakers(&mut self, now: Clock) {
         eprintln!(
             "fleetpodsd: {} cannot take playback (wear={:?}); playing on the speakers",
@@ -1336,10 +1167,6 @@ impl Daemon {
         self.release_playback(Release::Speakers, now);
     }
 
-    /// The output follows wear. Once a full removal has settled, playback
-    /// moves to the speakers and keeps going: what one bud out paused resumes
-    /// there, and what the user paused stays paused. Putting the pods back on
-    /// brings the output back (`follow_insertion`).
     pub(crate) fn follow_removal(&mut self, now: Clock) {
         const REMOVAL_SETTLE_MS: u64 = 1_000;
         let settled = matches!(self.worn, Some((false, since))
@@ -1364,10 +1191,6 @@ impl Daemon {
         self.session.stem_loss_at = None;
         self.session.stem_peer = None;
         self.session.stem_claims_sent = 0;
-        // Play intent belongs to the pair in the user's ears. If a
-        // tracked pair is worn and the selected pair is not, switch to
-        // it first (its wear transition may have been missed, e.g. the
-        // buds went in before the daemon started).
         let candidate = self
             .tracked
             .iter()
@@ -1388,8 +1211,6 @@ impl Daemon {
             self.cancel_connection_attempt(ConnectionHold::Pairing);
             return;
         }
-        // Playback placement requirements override connection readiness.
-        // Claiming here would mute speakers for an accessory the user removed.
         if self.accessory.playback_blocked() {
             self.return_to_speakers(now);
             self.session.claim = PlaybackClaim::Deferred(now.mono);
@@ -1401,29 +1222,16 @@ impl Daemon {
                 || (self.connection.stage() != Stage::Ready
                     && self.connection.bluez() == Some(false)))
         {
-            // A connected but unidentified accessory is not permission to
-            // take speaker playback. Pairing snapshots and player events
-            // share this wait for identity/placement evidence. Absent pods
-            // also wait here instead of probing a link that cannot play.
-            // Keep local intent; the existing deferred claim advances as
-            // soon as availability is confirmed.
             self.session.claim = PlaybackClaim::Deferred(now.mono);
             self.release_playback(Release::AwaitAvailability, now);
 
             return;
         }
         self.session.claim = PlaybackClaim::Idle;
-        // Fleet admission only blocks opening a new link. A ready local link
-        // can route a genuine play immediately, even before admission completes.
         if self.config.accessory.is_none() {
             return;
         }
         if self.routing.phase().busy() && self.connection.stage() != Stage::Ready {
-            // Admission opens the link and the claim goes out once it is
-            // ready. Hold speaker playback for it like any takeover, so the
-            // play does not start on the speakers in the meantime. The hold
-            // lasts until the ownership grant: a pods sink that is already
-            // present (dual-connected) is not ownership.
             self.session.resume_output_on_grant = true;
             self.claim_seat(now);
             self.seat.note_claim(self.accessory.ownership.at());
@@ -1438,13 +1246,11 @@ impl Daemon {
         self.open_connection(now.mono);
         self.seat.note_claim(self.accessory.ownership.at());
 
-        // Reuse the live control link; a new link sends CLAIM once setup is ready.
         if self.connection.stage() == Stage::Ready {
             self.request_playback_ownership(now);
         }
     }
 
-    /// The link report is stale. The playback claim stays until the user releases it.
     pub(super) fn drop_reports(&mut self) {
         self.roster_probe = None;
         self.roster_probe_after = None;
@@ -1470,16 +1276,16 @@ impl Daemon {
         self.pod_peers_at = None;
     }
 
-    pub fn interrupt(&mut self, reason: &'static str, now: Clock) {
+    pub fn interrupt(&mut self, reason: InterruptReason, now: Clock) {
         self.session.background_requested = false;
         self.session.intent_until = None;
         self.session.intent_paused.clear();
         self.connection.interrupt(reason);
         self.drop_reports();
-        if reason == "disconnect" {
+        if reason == InterruptReason::Disconnect {
             self.step_back(now);
         }
-        if matches!(reason, "suspend" | "bluez" | "adapter" | "disconnect") {
+        if reason.resets_fleet_routing() {
             self.routing.restart();
             self.pending_admission = None;
             if self.peers.has_air() {
@@ -1489,9 +1295,13 @@ impl Daemon {
         }
     }
 
-    /// The rejoined link is ready: the players this laptop paused are its claim.
     fn claim_rejoin(&mut self, now: Clock) {
-        if !self.session.rejoin.as_ref().is_some_and(|rejoin| rejoin.opened) {
+        if !self
+            .session
+            .rejoin
+            .as_ref()
+            .is_some_and(|rejoin| matches!(rejoin.phase, RejoinPhase::Opened { .. }))
+        {
             return;
         }
         let Some(Rejoin { players, .. }) = self.session.rejoin.take() else {
@@ -1521,8 +1331,6 @@ impl Daemon {
             control: self.connection.stage(),
             bluetooth: self.connection.bluez(),
             may_open: self.can_open_link(now),
-            // The router owns output intent: no claim means this attempt
-            // may only join in the background, never pursue audio.
             intent: if self.output.wants_output() {
                 crate::pods::lifecycle::Intent::TakeAudio
             } else {
@@ -1541,7 +1349,6 @@ impl Daemon {
     pub(super) fn advance_connection_tasks(&mut self, now: MonoMs) -> Vec<crate::step::Effect> {
         use crate::pods::lifecycle::Action;
         use crate::step::Effect;
-        // Borrow observations from the existing owners; advance the lifecycle gates.
         let mut lifecycle = std::mem::take(&mut self.lifecycle);
         let previous = lifecycle.progress().state;
         let actions = lifecycle.advance(&self.lifecycle_facts(now), now);
@@ -1612,17 +1419,9 @@ impl Daemon {
         }
     }
 
-    /// Request local playback when this machine is playing or has a queued
-    /// resume, and no newer remote report has arrived. A remote report stored
-    /// before the claim is older intent, even within the same millisecond.
-    /// A remote report after the claim wins unless the pods grant the claim
-    /// within [`CLAIM_ANSWER_MS`].
     pub(crate) fn wants_local_confirm(&self, now: MonoMs) -> bool {
         self.seat.wants_local_confirm(
             self.output.wants_output(),
-            // A player paused by FleetPods still supplies playback intent.
-            // Rejoining must claim before our Play reply arrives, otherwise
-            // an opening owner report immediately cancels the resumed media.
             self.audio.local_playing() || !self.session.resume_players.is_empty(),
             self.audio.yielded(),
             &self.accessory.ownership,
@@ -1630,9 +1429,6 @@ impl Daemon {
         )
     }
 
-    /// The one place an ownership claim is written to the control link.
-    /// Callers own their gates; this owns the write and its log line.
-    /// Sending CLAIM is not confirmation of playback.
     pub(crate) fn emit_ownership_claim(&mut self, reason: ClaimReason) {
         match reason {
             ClaimReason::Playback => {
@@ -1649,8 +1445,6 @@ impl Daemon {
         self.effects.control_out.push((self.connection.generation(), setup::ownership(true)));
     }
 
-    /// Ask on the existing control link. Ownership and source remain observations
-    /// from the accessory; sending CLAIM is not confirmation of playback.
     fn request_playback_ownership(&mut self, now: Clock) -> bool {
         if !self.wants_local_confirm(now.mono) {
             return false;
@@ -1671,8 +1465,6 @@ impl Daemon {
         self.session.link_ready_at = Some(now.mono);
         self.output.extend_takeover(now.mono);
         self.claim_rejoin(now);
-        // A play waiting for this link asked before anything the pods
-        // reported during setup, so those reports cannot override it.
         if self.output.wants_output() {
             self.seat.note_claim(self.accessory.ownership.at());
         }
@@ -1699,8 +1491,6 @@ impl Daemon {
             self.session.clear_yield_guard();
         }
         if !local {
-            // The pods end this laptop's A2DP stream, which can leave its
-            // audio node failed. The next grant relinks unless the sink runs.
             self.session.rearm_after_loss = true;
             self.session.stem_paused = None;
             self.session.stem_resume_at = None;
@@ -1720,18 +1510,12 @@ impl Daemon {
         (self.local_address != Some(peer) && !self.membership.contains(peer)).then_some(peer)
     }
 
-    /// Remember an outside takeover from active local playback. Its
-    /// started session is contested below without reclaiming the
-    /// output, which would restart the pods' routing competition.
     fn note_stem_context(&mut self, peer: Address, now: Clock) {
         self.session.stem_loss_at = Some(now.mono);
         self.session.stem_peer = Some(peer);
         self.session.stem_claims_sent = 0;
     }
 
-    /// A stem click aimed at this laptop's active playback is delivered
-    /// to the outside host. Once that session actually starts, answer
-    /// it with ownership only; bounded repeats cover its insistence.
     pub(crate) fn contest_started_outside_playback(
         &mut self,
         peer: Address,
@@ -1777,7 +1561,6 @@ impl Daemon {
         eprintln!("fleetpodsd: media event source=airpods audio_local={local} kind={kind} remote={remote:?} mono_ms={}", now.mono.0);
         self.note_source(local, kind, now.mono);
         if local && kind > 0 {
-            // Audio already reaches the pods from here; nothing to relink.
             self.session.resume_output_on_grant = false;
             self.session.rearm_after_loss = false;
         }
@@ -1791,9 +1574,6 @@ impl Daemon {
     }
 
     fn yield_to_remote_report(&mut self, now: Clock) {
-        // Setup reports describe the seat before acquisition. Once the link is
-        // ready, losing ownership or seeing a remote source ends our claim.
-        // An explicit user switch inside its window is not reversed.
         if self.seat.user_intent_fresh(now.mono) {
             eprintln!("fleetpodsd: holding the seat for an explicit user switch");
             return;
@@ -1841,9 +1621,6 @@ impl Daemon {
         }
     }
     pub(crate) fn observe_audio_graph(&mut self, graph: &crate::audio::route::Graph, now: Clock) {
-        // A different default while both outputs still exist is an output
-        // choice, not a lost Bluetooth sink. Our recovery deliberately parks
-        // playback elsewhere, so it must never be mistaken for a manual switch.
         let selected = graph.sinks.iter().find(|sink| sink.name == graph.default_sink);
         let selected_pods = selected.is_some_and(|sink| {
             self.config.accessory.is_some() && sink.address == self.config.accessory
@@ -1854,7 +1631,6 @@ impl Daemon {
                     && graph.sinks.iter().any(|sink| sink.name == previous.default_sink)
             });
         if changed_between_present_outputs {
-            // The router's own restore after a failed route is not a choice.
             let own = self.output.own_default(&graph.default_sink, now.mono);
             if self.session.manual_output && selected_pods {
                 eprintln!("fleetpodsd: AirPods selected as output; resuming playback claims");
@@ -1881,8 +1657,6 @@ impl Daemon {
                 self.session.rejoin = None;
                 self.activity_at = None;
                 self.idle_claimed = None;
-                // The output picker owns the new route. Release our claim and
-                // pending work without pausing or restoring the previous default.
                 self.release_preference(now);
             }
         }
@@ -1897,10 +1671,6 @@ impl Daemon {
         let has_pods_sink = self.config.accessory.is_some_and(|accessory| {
             graph.sinks.iter().any(|sink| sink.address == Some(accessory))
         });
-        // Unverified uncork edges (such as a silent Ladybird stream) may move
-        // onto an already-present AirPods sink or bounce back to speakers when
-        // off-head, but must not open A2DP (`preparing_paths`) without real
-        // playback observed via MPRIS or `AudibleStreams`.
         let route_stream = started
             && (has_pods_sink || self.audio.local_playing() || self.accessory.playback_blocked());
         self.route_owned_playback(route_stream, now);
@@ -1913,17 +1683,10 @@ impl Daemon {
 
     fn follow_graph(&mut self, graph: &crate::audio::route::Graph, now: Clock) {
         self.last_graph = Some(graph.clone());
-        // A background Bluetooth connection is not a playback claim. Leaving
-        // it as the default lets even an unlabelled notification start A2DP
-        // and interrupt the remote owner without any ownership command.
         if !self.output.wants_output() && matches!(self.resolved(now).holder, Holder::Remote { .. })
         {
             self.output.return_to_speakers();
         }
-        // The takeover hold applies while admission is still opening the
-        // link, not only once it is ready: routing onto a present sink
-        // before the grant lets the pods drop the stream back to the
-        // speakers when the other laptop keeps ownership.
         let waiting_for_grant = self.output.wants_output()
             && (self.session.resume_output_on_grant
                 || (self.connection.stage() != Stage::Ready && self.routing.phase().busy()));
@@ -1951,7 +1714,6 @@ impl Daemon {
             if !ok {
                 self.output_recovery_failed("audio sink restart failed", now);
             } else {
-                // The profile reply precedes stream relinking and Start.
                 self.session.rebuild_pause_until = Some(now.mono.saturating_add(REBUILD_PAUSE_MS));
             }
         }
@@ -1965,8 +1727,6 @@ impl Daemon {
                 self.session.output_recovery.task.state(),
                 TaskState::Confirming { .. }
             ) {
-                // A direct route's start failed: the confirmation deadline
-                // turns the silent transport into a rebuild on its own.
                 eprintln!("fleetpodsd: direct output start failed; awaiting the rebuild check");
             } else {
                 self.output_recovery_failed("audio output start failed", now);
@@ -1990,9 +1750,6 @@ impl Daemon {
                     | Stage::Retrying
             )
         {
-            // The link this claim is waiting for is still on its way: the
-            // speakers keep the stream for now, and the deferred claim
-            // lands the play when the link arrives.
             self.session.claim = PlaybackClaim::Deferred(now.mono);
             self.seat_audio_failure(failure, now);
         } else {
@@ -2039,7 +1796,6 @@ impl Daemon {
         }
         let was_playing = self.audio.player_playing(&service);
         let after_yield = self.audio.yielded();
-        // Our own Play continues the claim already in progress.
         let resumed = playing == Some(true) && self.session.take_resumed(&service, now.mono);
         if self.audio.update_player(&service, playing) && !resumed {
             if self.replay_after_yield(&service, now) {
@@ -2072,13 +1828,6 @@ impl Daemon {
         }
     }
 
-    /// Pausing while this laptop owns the pods (a stem click lands here)
-    /// leaves the roster owner unchanged, yet the pods retarget the next
-    /// stem toggle to another connected host. Refresh ownership with one
-    /// ownership-only claim so the resume toggle stays on this host. A
-    /// later active play elsewhere claims after this and still takes over.
-    /// Also remember the paused player: if the resume toggle lands on a
-    /// fleet peer instead, its blip can ask for this player back.
     fn reassert_ownership_on_pause(&mut self, service: &str, now: Clock) {
         if self.connection.stage() != Stage::Ready
             || !self.output.wants_output()
@@ -2090,11 +1839,6 @@ impl Daemon {
         self.emit_ownership_claim(ClaimReason::OwnershipReassert);
     }
 
-    /// A fleet peer started playing while this laptop owns the pods and
-    /// has a player paused on them. The pods deliver stem toggles to the
-    /// peer regardless of ownership, so its brief started report is most
-    /// likely a resume click meant for this host. Give a genuine takeover
-    /// a short beat to claim ownership, then resume the paused player.
     pub(crate) fn note_peer_stem_relay(&mut self, peer: Address, playing: bool, now: Clock) {
         if !playing
             || !self.membership.contains(peer)
@@ -2111,9 +1855,6 @@ impl Daemon {
         );
     }
 
-    /// Fire a scheduled stem relay if the wait confirmed it: ownership
-    /// held, no fleet intent claim is in flight, the peer stopped again,
-    /// and the paused player is still paused.
     fn fire_stem_resume(&mut self, now: Clock, effects: &mut Vec<Effect>) {
         let Some(at) = self.session.stem_resume_at else {
             return;
@@ -2140,18 +1881,6 @@ impl Daemon {
         self.session.record_resumed(std::slice::from_ref(&player), now.mono);
         effects.push(Effect::ResumePlayers(vec![player]));
     }
-    /// Classify a player reporting Playing after this laptop yielded.
-    /// Two replays are not takeover presses and are re-paused here:
-    ///
-    /// - a stem toggle: the pods toggle every connected laptop's
-    ///   players, so a player this yield paused comes back whenever the
-    ///   active device is paused or resumed from the pods;
-    /// - a self-rebound: within the rebound window, an output-device
-    ///   change looks like an ended interruption and restarts playback
-    ///   while the remote owner is playing.
-    ///
-    /// Desktop input after the yield (a click, or space over the media)
-    /// makes either one a real press that takes over normally.
     fn replay_after_yield(&mut self, service: &str, now: Clock) -> bool {
         let Some(at) = self.session.yield_pause_at else {
             return false;
@@ -2174,9 +1903,6 @@ impl Daemon {
             self.session.clear_yield_guard();
             return false;
         }
-        // An ownership-only report names no peer address, so the resolved
-        // holder cannot carry the peer's playing state; the relayed peer
-        // media report can. Consult it when the holder names nobody.
         let remote_playing = match self.resolved(now).holder {
             crate::audio::seat::Holder::Remote { address: None, playing } => {
                 playing
@@ -2190,11 +1916,6 @@ impl Daemon {
         if !remote_playing {
             return false;
         }
-        // Fresh desktop input after the yield makes this a press, not a
-        // rebound: someone came to this keyboard after the other laptop
-        // took over (the space bar counts; no mouse is needed). Input
-        // from before the yield is just the session that got paused.
-        // The yield is over, so the guard lifts with it.
         if input.is_some() {
             self.session.clear_yield_guard();
             self.session.last_input_at = None;
@@ -2203,9 +1924,6 @@ impl Daemon {
             );
             return false;
         }
-        // The stamp is not spent: a player whose output device keeps
-        // flipping can rebound several times inside the window, and every
-        // replay would restart the claim war. It expires with the window.
         eprintln!(
             "fleetpodsd: player {service:?} replayed right after a yield; treating it as a rebound"
         );
@@ -2213,8 +1931,6 @@ impl Daemon {
         true
     }
     fn settle_playback_reports(&mut self, now: Clock) {
-        // A deferred remote report that was never answered by a grant ends
-        // the claim once both the claim-answer and setup-settle windows close.
         if !self.session.yield_pending {
             return;
         }
@@ -2276,18 +1992,16 @@ impl Daemon {
 
     pub(super) fn output_health_status(&self) -> serde_json::Value {
         serde_json::json!({
-            "state": self.config.accessory.and_then(|a| self.output_health.output(a)).map(|o| o.state),
+            "state": self.config.accessory.and_then(|a| self.output_health.output(a)).map(|o| o.state.raw()),
             "resets": self.session.output_recovery.resets,
             "last_reset_ok": self.session.output_recovery.last_ok,
         })
     }
 
-    /// Final setup/recovery/player work, after admission and intent decisions.
     fn finish_session(&mut self, now: Clock, effects: &mut Vec<Effect>) {
         let accessory = self.config.accessory;
         let players = std::mem::take(&mut self.effects.pause_players);
         if !players.is_empty() {
-            // Pausing is the daemon's own decision; do not undo it.
             self.session.resume_players.clear();
             effects.push(Effect::PausePlayers(players));
         }
@@ -2299,7 +2013,9 @@ impl Daemon {
             if self.output.wants_output() || !self.transport_active || now.mono.0 >= until.0 {
                 self.session.release_output_until = None;
             } else if let Some(idle) = self.output_health.outputs.iter().find(|output| {
-                output.address.is_some() && output.address == accessory && output.state != 0
+                output.address.is_some()
+                    && output.address == accessory
+                    && output.state != SinkState::Running
             }) {
                 // Paused players have left the output. PipeWire would keep
                 // streaming silence to the pods for another second or so.
@@ -2320,9 +2036,6 @@ impl Daemon {
         if let Some(effect) = self.pace_microphone() {
             effects.push(effect);
         }
-        // Ownership loss can damage an existing audio node, not one that has
-        // yet to be created. Opening reports can still name the previous owner.
-        // Do not carry their recovery flags forward onto a fresh output.
         let has_output = self.config.accessory.is_some_and(|address| {
             self.last_graph
                 .as_ref()
@@ -2342,8 +2055,6 @@ impl Daemon {
             now.mono,
         );
         if granted && self.playback_running() {
-            // Neither observation alone proves readiness. The same joint
-            // predicate drives verification and the lifecycle's final gates.
             self.session.rearm_after_loss = false;
             self.session.resume_output_on_grant = false;
         }
@@ -2362,10 +2073,6 @@ impl Daemon {
         let requested =
             self.session.resume_output_on_grant || self.session.rearm_after_loss || repair;
         if granted && (requested || retry) {
-            // A known failed node needs a rebuild now, even if it subsequently
-            // reported suspended. Other outputs get the direct route and a
-            // bounded check of both sink and transport. The router owns either
-            // path; only the rebuild pauses players below.
             let failed_output = self.config.accessory.is_some_and(|a| self.output_health.failed(a));
             let direct = requested && !retry && !failed_output && !repair;
             let began = match (self.config.accessory, self.last_graph.as_ref()) {
@@ -2394,8 +2101,6 @@ impl Daemon {
                     );
                 } else {
                     self.output_health.started(now.mono);
-                    // Stop the media clock while its output is unavailable.
-                    // This pause retains the playback claim, unlike yielding.
                     let players = self.audio.playing_players();
                     self.queue_resume(players.clone());
                     if !players.is_empty() {
@@ -2407,17 +2112,34 @@ impl Daemon {
                 }
             }
         }
-        // Decide routing once, after every intent/recovery change for this input.
-        // Handlers only update intent and observations; none can replace queued work.
         if !self.radio_quiet() {
             if let Some(graph) = self.last_graph.clone() {
                 self.follow_graph(&graph, now);
             }
         }
-        let setup = self.advance_connection_tasks(now.mono);
-        // A new socket must be installed before writes already queued by its
-        // setup callback. The dispatcher does not need this ordering rule.
-        let setup_at = effects
+        struct EffectBatch {
+            quiet: Vec<Effect>,
+            before_link: Vec<Effect>,
+            setup: Vec<Effect>,
+            after_setup: Vec<Effect>,
+        }
+        impl EffectBatch {
+            fn into_vec(self) -> Vec<Effect> {
+                let mut out = Vec::with_capacity(
+                    self.quiet.len()
+                        + self.before_link.len()
+                        + self.setup.len()
+                        + self.after_setup.len(),
+                );
+                out.extend(self.quiet);
+                out.extend(self.before_link);
+                out.extend(self.setup);
+                out.extend(self.after_setup);
+                out
+            }
+        }
+        let mut incoming = std::mem::take(effects);
+        let setup_at = incoming
             .iter()
             .position(|effect| {
                 matches!(
@@ -2425,21 +2147,25 @@ impl Daemon {
                     Effect::OpenLink { .. } | Effect::FollowLink | Effect::WriteControl { .. }
                 )
             })
-            .unwrap_or(effects.len());
-        effects.splice(setup_at..setup_at, setup);
-        // The Router ordered this work; translate it in one place. A quiet
-        // still leads the whole step, before any control write.
+            .unwrap_or(incoming.len());
+        let after_setup = incoming.split_off(setup_at);
+        let mut batch = EffectBatch {
+            quiet: Vec::new(),
+            before_link: incoming,
+            setup: self.advance_connection_tasks(now.mono),
+            after_setup,
+        };
         for work in self.output.take_work(now.mono, self.audio.local_playing()) {
             match work {
                 crate::audio::route::Work::Restore(streams) => {
-                    effects.push(Effect::Restore(streams));
+                    batch.after_setup.push(Effect::Restore(streams));
                 }
                 crate::audio::route::Work::Quiet(streams) => {
-                    effects.insert(0, Effect::MuteStreams(streams));
+                    batch.quiet.push(Effect::MuteStreams(streams));
                 }
                 crate::audio::route::Work::Restart(restart) => {
                     if let Some(accessory) = accessory {
-                        effects.push(Effect::RestartOutput {
+                        batch.after_setup.push(Effect::RestartOutput {
                             id: restart.id,
                             name: restart.name,
                             accessory,
@@ -2448,13 +2174,13 @@ impl Daemon {
                     }
                 }
                 crate::audio::route::Work::Start(start) => {
-                    effects.push(Effect::StartOutput { id: start.id, name: start.name });
+                    batch.after_setup.push(Effect::StartOutput { id: start.id, name: start.name });
                 }
                 crate::audio::route::Work::SetDefault(name) => {
-                    effects.push(Effect::SetDefaultSink { name });
+                    batch.after_setup.push(Effect::SetDefaultSink { name });
                 }
                 crate::audio::route::Work::Move(moves) => {
-                    effects.push(Effect::MoveStreams(moves));
+                    batch.after_setup.push(Effect::MoveStreams(moves));
                 }
             }
         }
@@ -2464,18 +2190,16 @@ impl Daemon {
             && !self.session.yield_pending
             && !self.output.recovering()
         {
-            // A deferred remote report decides before a queued resume can play.
             let players = std::mem::take(&mut self.session.resume_players);
             self.session.record_resumed(&players, now.mono);
-            effects.push(Effect::ResumePlayers(players));
+            batch.after_setup.push(Effect::ResumePlayers(players));
         }
-        // After the retirement above: a resume on the speakers does not wait
-        // for the pods' output, and must still read as ours when it plays.
         let players = std::mem::take(&mut self.effects.resume_players);
         if !players.is_empty() {
             self.session.record_resumed(&players, now.mono);
-            effects.push(Effect::ResumePlayers(players));
+            batch.after_setup.push(Effect::ResumePlayers(players));
         }
+        *effects = batch.into_vec();
     }
 }
 #[cfg(test)]
@@ -2762,7 +2486,7 @@ mod tests {
             index: 7,
             address: Some(addr(3)),
             profile: Some("a2dp-sink".into()),
-            state,
+            state: SinkState::from_raw(state),
             muted: false,
             volume_percent: 100.0,
         }
@@ -3096,14 +2820,11 @@ mod tests {
                 sent: now.unix,
                 peers: if owner_connected { vec![xps] } else { Vec::new() },
                 audio_source: owner_connected.then_some(xps),
-                pending: false,
-                audio_idle: false,
-                intent: false,
-                wire_session: Some([4; 16]),
+                flag: crate::fleet::roster_air::RosterFlag::Plain,
+                origin: crate::fleet::roster::ReportOrigin::Air([4; 16]),
                 last_use: UnixMs(0),
             });
-            // This laptop's link dropped while the XPS owned the pair's audio.
-            daemon.hold.owner_first = true;
+            daemon.hold.wait_for_owner();
             daemon.accessory.left = crate::types::Evidence::fresh(
                 Pod {
                     battery: crate::types::Battery::new(60, false).unwrap(),
@@ -3114,13 +2835,11 @@ mod tests {
             );
             daemon.step(Input::Command(Command::Activity), now);
             if owner_connected {
-                // The owner already landed: ask it for a seat alongside it.
                 assert_eq!(daemon.routing.phase(), Phase::WaitingAdmission);
-                assert!(!daemon.hold.owner_first);
+                assert!(!daemon.hold.waiting_for_owner());
             } else {
-                // The owner is not back yet, so it still gets to land first.
                 assert!(!daemon.routing.phase().busy());
-                assert!(daemon.hold.owner_first);
+                assert!(daemon.hold.waiting_for_owner());
                 assert!(!daemon.session.background_requested);
             }
         }
@@ -4173,7 +3892,7 @@ mod tests {
                 index: 1,
                 address: Some(addr(3)),
                 profile: Some("a2dp-sink".into()),
-                state: 0,
+                state: SinkState::Running,
                 muted: false,
                 volume_percent: 50.0,
             }]),

@@ -1,7 +1,3 @@
-//! One connection sequence. Phase arms work; resource-owned tasks retain pending
-//! attempts across subsequent phases. Link/setup and stream routing retain their retries
-//! and transactions; this owner issues OpenLink and joins their observations.
-
 use crate::audio::route::{Card, Graph};
 use crate::pods::link::Stage;
 pub use crate::retry::RequestId;
@@ -94,7 +90,6 @@ impl Default for Codec {
     }
 }
 
-/// Current device/worker observations, not a second connection policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profiles {
     pub accessory: Address,
@@ -118,14 +113,9 @@ pub struct Facts<'a> {
     pub output_running: bool,
     pub transport_active: bool,
 }
-/// What this connection attempt is allowed to do. Opening the control
-/// link (background join) is not permission to take audio; only a
-/// playback claim carries that intent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
-    /// Open the control link and stop at control-ready.
     JoinInBackground,
-    /// Open the link and pursue audio through routing to streaming.
     TakeAudio,
 }
 

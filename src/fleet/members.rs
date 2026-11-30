@@ -1,6 +1,3 @@
-//! Durable fleet identity. Enrollment proposes a change. This module accepts
-//! or rejects it. Discovery cannot turn a sighting into a member.
-
 use std::fmt;
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -9,7 +6,6 @@ use crate::types::{valid_name, Address, FleetId};
 
 pub const MEMBER_LIMIT: usize = 32;
 
-/// 32-byte fleet group key. Debug and status never print it.
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct GroupKey([u8; 32]);
 
@@ -29,7 +25,6 @@ impl fmt::Debug for GroupKey {
     }
 }
 
-/// Both accessory keys, or neither. A missing half stays missing.
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct AccessoryKeys {
     pub irk: [u8; 16],
@@ -57,11 +52,8 @@ pub struct Proposal {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Store {
-    /// Not loaded yet. Not the same as an empty fleet.
     Unloaded,
-    /// Keyring locked or unreadable. Must not be treated as empty.
     Unavailable,
-    /// Confirmed absence, including a legacy fleet whose member list was empty.
     None,
     Open(Fleet),
 }
@@ -85,8 +77,6 @@ pub enum Reject {
 
 pub struct Membership {
     store: Store,
-    /// Keys per accessory identity address. Each paired set has its own
-    /// IRK/encryption pair; one set's keys must never replace another's.
     accessory_keys: std::collections::BTreeMap<Address, AccessoryKeys>,
 }
 
@@ -111,7 +101,6 @@ impl Membership {
             .is_some_and(|fleet| fleet.members.iter().any(|member| member.address == address))
     }
 
-    /// Update memory only after the caller has saved the reduced member list.
     pub(crate) fn remove(&mut self, address: Address) {
         if let Store::Open(fleet) = &mut self.store {
             fleet.members.retain(|member| member.address != address);
@@ -138,7 +127,6 @@ impl Membership {
         self.accessory_keys.insert(address, keys);
     }
 
-    /// The accessory whose IRK resolves this advertiser, if any.
     pub fn accessory_for_advertiser(
         &self,
         advertiser: Address,
@@ -154,14 +142,12 @@ impl Membership {
         self.store = Store::Unavailable;
     }
 
-    /// The keyring opened after a locked start. Its record can be read again.
     pub fn mark_unlocked(&mut self) {
         if matches!(self.store, Store::Unavailable) {
             self.store = Store::Unloaded;
         }
     }
 
-    /// A confirmed-empty legacy record may be dropped. A read failure may not.
     pub fn mark_confirmed_empty(&mut self) -> bool {
         if matches!(self.store, Store::Unavailable) {
             return false;
@@ -170,7 +156,6 @@ impl Membership {
         true
     }
 
-    /// Validate and merge before touching durable storage.
     pub fn prepare(&self, proposal: Proposal) -> Result<Fleet, Reject> {
         accept(&self.store, proposal)
     }

@@ -1,18 +1,11 @@
-//! Identifiers that must not be substituted for one another.
-//! A host is not an accessory, an operation is not a session, and a
-//! connection generation is not an enrollment attempt.
-
 use std::fmt;
 
-/// Bumped when a connection is superseded. In-flight callbacks carry the old value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Generation(pub u64);
 
-/// Routing or presence session. Restarting the daemon mints a new one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionId(pub u64);
 
-/// Stable host identity. Independent of the current LE address.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HostId([u8; 16]);
 
@@ -32,7 +25,6 @@ impl fmt::Debug for HostId {
     }
 }
 
-/// 16-byte fleet identifier. Hex on the wire is 32 lowercase characters.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FleetId([u8; 16]);
 
@@ -60,7 +52,6 @@ impl fmt::Debug for FleetId {
     }
 }
 
-/// Enrollment invitation. 16 bytes, 32 hex characters on the wire.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InvitationId([u8; 16]);
 

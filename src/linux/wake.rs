@@ -1,7 +1,3 @@
-//! A non-blocking eventfd. A thread blocked in `poll` wakes when another thread
-//! pokes it, so a job does not wait for a timer and a timer is not required to
-//! notice a job.
-
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 

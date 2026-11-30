@@ -1,9 +1,3 @@
-//! Enrollment JSON the previous daemon puts inside a version-1 fragment.
-//!
-//! The fragment header is unchanged. The payload is one compact object with
-//! `type` and `id`, not a `pf1` postcard. Sealed fields use the enrollment
-//! session cipher: a fresh nonce, then ChaCha20-Poly1305.
-
 use serde_json::{json, Value};
 
 use super::crypto::Pake;
@@ -91,8 +85,6 @@ pub fn encode(
     serde_json::to_vec(&value).ok()
 }
 
-/// The sender's name from an invitation or acknowledgement, when present.
-/// Other letters do not carry one this daemon needs.
 pub fn sender_name(payload: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(payload).ok()?;
     let name = value.get("name")?.as_str()?;

@@ -1,6 +1,3 @@
-//! Monotonic instants for decisions. Unix milliseconds for the status file only.
-
-/// Milliseconds from an arbitrary monotonic origin. Not comparable across boots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MonoMs(pub u64);
 
@@ -14,11 +11,9 @@ impl MonoMs {
     }
 }
 
-/// Unix epoch milliseconds, the unit the panel uses for deadlines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UnixMs(pub u64);
 
-/// One reading of both clocks, taken together by the runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Clock {
     pub mono: MonoMs,
@@ -30,7 +25,6 @@ impl Clock {
         Self { mono: MonoMs(mono), unix: UnixMs(unix) }
     }
 
-    /// Convert a monotonic deadline into the unix time the panel counts down.
     pub fn unix_at(self, at: MonoMs) -> UnixMs {
         if at.0 >= self.mono.0 {
             UnixMs(self.unix.0.saturating_add(at.0 - self.mono.0))

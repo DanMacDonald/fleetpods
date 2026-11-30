@@ -1,10 +1,3 @@
-//! PipeWire, through the PulseAudio protocol it speaks.
-//! This thread reports the sink graph and performs sink changes the daemon
-//! already chose. It does not decide who owns playback.
-//!
-//! The Pulse mainloop is polled together with a wake fd. Jobs do not wait on
-//! a sleep, and a snapshot is published only when the picture changes.
-
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::os::raw::{c_ulong, c_void};
@@ -21,7 +14,7 @@ use libpulse_binding::mainloop::standard::Mainloop;
 use libpulse_binding::operation::Operation;
 use libpulse_binding::volume::{Volume, VolumeLinear};
 
-use crate::audio::health::Output;
+use crate::audio::health::{Output, SinkState};
 use crate::audio::play::{AudibleStream, StreamSnap};
 use crate::audio::route::{Card, Graph, LiveStream, Sink, StreamTarget};
 use crate::linux::wake::Wake;
@@ -30,36 +23,15 @@ use crate::step::Input;
 use crate::types::{Address, Generation, MonoMs};
 
 pub enum Op {
-    StartOutput {
-        id: u64,
-        name: String,
-    },
+    StartOutput { id: u64, name: String },
     Mute(StreamTarget),
     Default(String),
-    Move {
-        sink: String,
-        stream: StreamTarget,
-    },
+    Move { sink: String, stream: StreamTarget },
     Restore(StreamSnap),
-    /// Suspend this sink and let it resume, so an idle output stops now.
     Suspend(String),
-    /// Make this capture node the default source.
     DefaultSource(String),
-    /// Select this codec profile on the card the audio server named.
-    Profile {
-        id: crate::pods::lifecycle::RequestId,
-        card: String,
-        name: String,
-    },
-    /// Rebuild the card's nodes: profile off, then this profile again, and
-    /// report completion as output restart `restart`.
-    Refresh {
-        card: String,
-        name: String,
-        restart: u64,
-    },
-    /// An MPRIS player paused; drop any cached silence hold on active peak
-    /// monitors so only streams still producing real audio re-confirm.
+    Profile { id: crate::pods::lifecycle::RequestId, card: String, name: String },
+    Refresh { card: String, name: String, restart: u64 },
     RecheckAudio,
 }
 
@@ -109,8 +81,6 @@ struct TemporaryMute {
     release: Option<Task>,
 }
 
-/// The audio worker owns every possibly-applied soft mute until it is released
-/// or a complete stream inventory proves that its node no longer exists.
 struct TemporaryMutes {
     held: HashMap<u64, TemporaryMute>,
     requests: Requests,
@@ -142,8 +112,6 @@ impl TemporaryMutes {
             confirmed: false,
             release: None,
         });
-        // A new hold cancels pending cleanup. Record ownership before either
-        // pw-cli can apply the command: failed confirmation is not failed mute.
         held.release = None;
         held.confirmed |= set(object_id, true);
     }
@@ -189,8 +157,6 @@ impl TemporaryMutes {
     ) {
         self.held.retain(|&generation, held| {
             let Some(release) = &mut held.release else { return true };
-            // Never address a recycled node, or act while the Pulse connection
-            // has no current inventory. A later observation resumes cleanup.
             if !cached.values().any(|stream| {
                 stream.generation == generation && stream.object_id == Some(held.object_id)
             }) {
@@ -482,7 +448,6 @@ struct MeterEntry {
     stream: Option<PeakStream>,
 }
 
-/// Owns all PipeWire peak monitors and publishes changes to the audible set.
 struct StreamMeters {
     primed: bool,
     meters: HashMap<StreamTarget, MeterEntry>,
@@ -626,9 +591,6 @@ struct SinkLevel {
     volume_percent: Vec<f64>,
 }
 
-/// Observe server state independently of the policy graph and its soft-mute
-/// overlay. A volume notification tells us what changed, not which gesture or
-/// application caused it. Journal timestamps provide ordering with commands.
 #[derive(Default)]
 struct MediaTrace {
     levels: HashMap<String, SinkLevel>,
@@ -652,7 +614,6 @@ impl MediaTrace {
             let key = (stream.id, stream.generation);
             let previous = self.streams.get(&key);
             if previous != Some(stream) {
-                // LiveStream contains routing/control fields, no media titles or URLs.
                 eprintln!("fleetpodsd: media stream source=pulse previous={previous:?} observed={stream:?}");
             }
             streams.insert(key, stream.clone());
@@ -684,7 +645,7 @@ struct RawSink {
     name: String,
     address: Option<Address>,
     profile: Option<String>,
-    state: i32,
+    state: SinkState,
     level: SinkLevel,
 }
 
@@ -695,35 +656,68 @@ struct RawCard {
     active: Option<String>,
 }
 
+enum Fetch<T> {
+    Pending(T),
+    Done(T),
+    Failed,
+}
+
+impl<T> Fetch<T> {
+    fn pending(value: T) -> Self {
+        Self::Pending(value)
+    }
+
+    fn finished(&self) -> bool {
+        !matches!(self, Self::Pending(_))
+    }
+
+    fn as_done(&self) -> Option<&T> {
+        match self {
+            Self::Done(value) => Some(value),
+            Self::Pending(_) | Self::Failed => None,
+        }
+    }
+
+    fn complete(&mut self) {
+        if let Self::Pending(value) = std::mem::replace(self, Self::Failed) {
+            *self = Self::Done(value);
+        }
+    }
+
+    fn fail(&mut self) {
+        *self = Self::Failed;
+    }
+
+    fn mut_pending(&mut self) -> Option<&mut T> {
+        match self {
+            Self::Pending(value) => Some(value),
+            Self::Done(_) | Self::Failed => None,
+        }
+    }
+}
+
 struct Picture {
-    default_sink: String,
-    sinks: Vec<RawSink>,
-    streams: Vec<RawStream>,
-    cards: Vec<RawCard>,
-    sinks_done: bool,
-    streams_done: bool,
-    streams_valid: bool,
-    server_done: bool,
-    cards_done: bool,
+    default_sink: Fetch<String>,
+    sinks: Fetch<Vec<RawSink>>,
+    streams: Fetch<Vec<RawStream>>,
+    cards: Fetch<Vec<RawCard>>,
 }
 
 impl Picture {
     fn fresh() -> Self {
         Self {
-            default_sink: String::new(),
-            sinks: Vec::new(),
-            streams: Vec::new(),
-            cards: Vec::new(),
-            sinks_done: false,
-            streams_done: false,
-            streams_valid: true,
-            server_done: false,
-            cards_done: false,
+            default_sink: Fetch::pending(String::new()),
+            sinks: Fetch::pending(Vec::new()),
+            streams: Fetch::pending(Vec::new()),
+            cards: Fetch::pending(Vec::new()),
         }
     }
 
     fn ready(&self) -> bool {
-        self.sinks_done && self.streams_done && self.server_done && self.cards_done
+        self.sinks.finished()
+            && self.streams.finished()
+            && self.default_sink.finished()
+            && self.cards.finished()
     }
 }
 
@@ -776,12 +770,13 @@ impl Query {
                 return;
             };
             match item {
-                ListResult::Item(info) => picture.streams.push(raw_stream(info)),
-                ListResult::End => picture.streams_done = true,
-                ListResult::Error => {
-                    picture.streams_done = true;
-                    picture.streams_valid = false;
+                ListResult::Item(info) => {
+                    if let Some(list) = picture.streams.mut_pending() {
+                        list.push(raw_stream(info));
+                    }
                 }
+                ListResult::End => picture.streams.complete(),
+                ListResult::Error => picture.streams.fail(),
             }
         });
         let card_op = context.introspect().get_card_info_list(move |item| {
@@ -791,35 +786,40 @@ impl Query {
             match item {
                 ListResult::Item(info) => {
                     if let Some(name) = info.name.as_deref() {
-                        picture.cards.push(RawCard {
-                            name: name.to_string(),
-                            address: info
-                                .proplist
-                                .get_str("api.bluez5.address")
-                                .as_deref()
-                                .and_then(Address::parse),
-                            profiles: info
-                                .profiles
-                                .iter()
-                                .filter(|profile| profile.available)
-                                .filter_map(|profile| profile.name.as_deref().map(str::to_string))
-                                .collect(),
-                            active: info
-                                .active_profile
-                                .as_ref()
-                                .and_then(|profile| profile.name.as_deref().map(str::to_string)),
-                        });
+                        if let Some(list) = picture.cards.mut_pending() {
+                            list.push(RawCard {
+                                name: name.to_string(),
+                                address: info
+                                    .proplist
+                                    .get_str("api.bluez5.address")
+                                    .as_deref()
+                                    .and_then(Address::parse),
+                                profiles: info
+                                    .profiles
+                                    .iter()
+                                    .filter(|profile| profile.available)
+                                    .filter_map(|profile| {
+                                        profile.name.as_deref().map(str::to_string)
+                                    })
+                                    .collect(),
+                                active: info.active_profile.as_ref().and_then(|profile| {
+                                    profile.name.as_deref().map(str::to_string)
+                                }),
+                            });
+                        }
                     }
                 }
-                ListResult::End | ListResult::Error => picture.cards_done = true,
+                ListResult::End | ListResult::Error => picture.cards.complete(),
             }
         });
         let server_op = context.introspect().get_server_info(move |info| {
             if let Ok(mut picture) = server.lock() {
                 if let Some(name) = info.default_sink_name.as_deref() {
-                    picture.default_sink = name.to_string();
+                    if let Some(slot) = picture.default_sink.mut_pending() {
+                        *slot = name.to_string();
+                    }
                 }
-                picture.server_done = true;
+                picture.default_sink.complete();
             }
         });
         Self { picture, _sinks: sink_op, _streams: stream_op, _server: server_op, _cards: card_op }
@@ -831,22 +831,20 @@ impl Query {
 
     fn finish(self) -> Option<Sample> {
         let picture = self.picture.lock().ok()?;
-        if !picture.ready() || !picture.streams_valid {
-            return None;
-        }
+        let raw_sinks = picture.sinks.as_done()?;
+        let raw_streams = picture.streams.as_done()?;
+        let default_sink = picture.default_sink.as_done()?.clone();
+        let raw_cards = picture.cards.as_done()?;
         let names: HashMap<u32, String> =
-            picture.sinks.iter().map(|sink| (sink.index, sink.name.clone())).collect();
+            raw_sinks.iter().map(|sink| (sink.index, sink.name.clone())).collect();
         let mut cache = HashMap::new();
-        let streams = picture
-            .streams
+        let streams = raw_streams
             .iter()
             .filter_map(|stream| {
                 cache.insert(
                     stream.id,
                     StreamIdentity { generation: stream.generation, object_id: stream.object_id },
                 );
-                // An output rebuild can hide the sink while the muted stream
-                // still exists. Keep its identity available for cleanup.
                 let sink = names.get(&stream.sink_index)?.clone();
                 Some(LiveStream {
                     id: stream.id,
@@ -862,8 +860,7 @@ impl Query {
                 })
             })
             .collect();
-        let sinks = picture
-            .sinks
+        let sinks = raw_sinks
             .iter()
             .map(|sink| Sink {
                 name: sink.name.clone(),
@@ -871,8 +868,7 @@ impl Query {
                 profile: sink.profile.clone(),
             })
             .collect();
-        let cards = picture
-            .cards
+        let cards = raw_cards
             .iter()
             .map(|card| Card {
                 name: card.name.clone(),
@@ -882,9 +878,8 @@ impl Query {
             })
             .collect();
         Some(Sample {
-            graph: Graph { default_sink: picture.default_sink.clone(), sinks, streams, cards },
-            outputs: picture
-                .sinks
+            graph: Graph { default_sink, sinks, streams, cards },
+            outputs: raw_sinks
                 .iter()
                 .map(|sink| Output {
                     name: sink.name.clone(),
@@ -897,11 +892,7 @@ impl Query {
                 })
                 .collect(),
             cache,
-            levels: picture
-                .sinks
-                .iter()
-                .map(|sink| (sink.name.clone(), sink.level.clone()))
-                .collect(),
+            levels: raw_sinks.iter().map(|sink| (sink.name.clone(), sink.level.clone())).collect(),
         })
     }
 }
@@ -1025,7 +1016,7 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
                     for output in &sample.outputs {
                         if output.address.is_some() && !last_outputs.contains(output) {
                             eprintln!(
-                                "fleetpodsd: audio output state sink={:?} raw_state={}",
+                                "fleetpodsd: audio output state sink={:?} state={:?}",
                                 output.name, output.state
                             );
                         }
@@ -1108,7 +1099,6 @@ extern "C" fn poll_with_wake(
         fds.extend_from_slice(unsafe { std::slice::from_raw_parts(ufds, count) });
     }
     fds.push(libc::pollfd { fd: wake, events: libc::POLLIN, revents: 0 });
-    // Refresh health once a second even if subscriptions miss a state change.
     let timeout = if timeout < 0 { 1_000 } else { timeout.min(1_000) };
     let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
     if !ufds.is_null() && count > 0 {
@@ -1493,7 +1483,7 @@ impl SinkList {
         if op.is_null() {
             drop(unsafe { Box::from_raw(watch) });
             if let Ok(mut picture) = picture.lock() {
-                picture.sinks_done = true;
+                picture.sinks.complete();
             }
             return None;
         }
@@ -1510,13 +1500,15 @@ extern "C" fn on_sink(
     let watch = unsafe { &*userdata.cast::<SinkWatch>() };
     if eol != 0 {
         if let Ok(mut picture) = watch.picture.lock() {
-            picture.sinks_done = true;
+            picture.sinks.complete();
         }
         return;
     }
     if let Some(sink) = read_sink(info) {
         if let Ok(mut picture) = watch.picture.lock() {
-            picture.sinks.push(sink);
+            if let Some(list) = picture.sinks.mut_pending() {
+                list.push(sink);
+            }
         }
     }
 }
@@ -1525,14 +1517,15 @@ fn read_sink(info: *const libpulse_sys::pa_sink_info) -> Option<RawSink> {
     if info.is_null() {
         return None;
     }
-    // Read the ABI bytes as an integer, never construct a Rust SinkState enum:
-    // PipeWire's -2 and -3 values are not valid enum variants.
-    let state = unsafe {
+    const {
+        assert!(std::mem::size_of::<libpulse_sys::pa_sink_state_t>() == std::mem::size_of::<i32>());
+    }
+    let state = SinkState::from_raw(unsafe {
         info.cast::<u8>()
             .add(std::mem::offset_of!(libpulse_sys::pa_sink_info, state))
             .cast::<i32>()
             .read_unaligned()
-    };
+    });
     let name = unsafe { (*info).name };
     if name.is_null() {
         return None;
@@ -1740,7 +1733,7 @@ mod tests {
             );
             state.write(-3);
             let sink = read_sink(ptr).expect("unlinked sink");
-            assert_eq!(sink.state, -3);
+            assert_eq!(sink.state, SinkState::Unlinked);
             assert_eq!(sink.index, 7);
             assert_eq!(sink.name, "bluez_output.CC_22_FE_54_DF_C7.1");
             assert!(sink.address.is_none());
@@ -1748,9 +1741,9 @@ mod tests {
             state.write(-2);
             let init = read_sink(ptr).expect("init sink");
             assert_eq!(init.name, sink.name);
-            assert_eq!(init.state, -2);
+            assert_eq!(init.state, SinkState::Init);
             state.write(99);
-            assert_eq!(read_sink(ptr).unwrap().state, 99);
+            assert_eq!(read_sink(ptr).unwrap().state, SinkState::Other(99));
         }
     }
 

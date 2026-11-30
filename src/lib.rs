@@ -1,9 +1,3 @@
-//! FleetPods keeps one paired AirPods accessory moving between the user's computers.
-//!
-//! `fleetpodsd` is the process. This library is the decision core it calls.
-//! Each fact has one module that changes it. Status JSON is a projection of
-//! those modules and is never read back into a decision.
-
 pub mod audio;
 pub mod daemon;
 mod devices;

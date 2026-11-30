@@ -1,10 +1,3 @@
-//! Composition root. [`crate::step::Input`] is the platform path. Each input
-//! reaches one module, then [`Daemon::step`] returns the effects that input caused.
-//!
-//! A keyring write is not success until [`Daemon::persist_enrollment`] is called
-//! with the result of that write. The in-memory store is the record of what was
-//! persisted, not a substitute for the keyring.
-
 use serde_json::Value;
 
 use crate::audio::mic::Microphone;
@@ -92,11 +85,28 @@ pub(crate) struct PendingEffects {
 mod reopen;
 mod session;
 
-/// The accessory's absolute volume (0..=127) and when it was last changed on
-/// the accessory itself rather than through this laptop's output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AvrcpVolume(u8);
+
+impl AvrcpVolume {
+    pub(crate) const MAX: u8 = 127;
+
+    pub(crate) const fn new(raw: u8) -> Self {
+        Self(if raw > Self::MAX { Self::MAX } else { raw })
+    }
+
+    pub(crate) const fn raw(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) const fn percent(self) -> u32 {
+        (self.0 as u32 * 100 + 63) / Self::MAX as u32
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PodsVolume {
-    pub(crate) level: u8,
+    pub(crate) level: AvrcpVolume,
     pub(crate) adjusted: Option<crate::types::UnixMs>,
 }
 
@@ -259,9 +269,7 @@ struct PlannedRoster {
     accessory: Address,
     peers: Vec<Address>,
     audio_source: Option<Address>,
-    pending: bool,
-    audio_idle: bool,
-    intent: bool,
+    flag: crate::fleet::roster_air::RosterFlag,
     air: crate::fleet::roster_air::Snapshot,
 }
 
@@ -480,7 +488,7 @@ impl Daemon {
 
     fn reset_selected_accessory(&mut self) {
         self.drop_reports();
-        self.connection.interrupt("switch");
+        self.connection.interrupt(crate::pods::link::InterruptReason::Switch);
         self.connection.wait_for_request();
         self.connection.note_bluez(false);
         self.session.reset_accessory();
@@ -614,7 +622,7 @@ impl Daemon {
             .pods_volume
             .map(|volume| {
                 serde_json::json!({
-                    "percent": (u32::from(volume.level) * 100 + 63) / 127,
+                    "percent": volume.level.percent(),
                     "adjusted_ms": volume.adjusted.map_or(0, |at| at.0),
                 })
             })
@@ -823,18 +831,17 @@ impl Daemon {
     /// The pods ended the link while this laptop and one Apple device were the pair.
     /// A fleet laptop in that pair is a handoff, not a playback wait.
     fn consider_apple_displacement(&mut self, now: MonoMs) {
-        if self.hold.displaced || self.seat.held() || self.routing.phase().busy() {
+        if self.hold.is_displaced() || self.seat.held() || self.routing.phase().busy() {
             return;
         }
         let Some(other) = self.pod_pair_other() else {
             return;
         };
         if !self.membership.contains(other) {
-            self.hold.displaced = true;
-            // The device's own media report, still held until the reports drop.
             let playing = self.peer_playback.get(&other).is_some_and(|(playing, _)| *playing);
-            self.hold.outside_playing_until =
-                playing.then(|| now.saturating_add(reopen::OUTSIDE_PLAYING_HOLD_MS));
+            self.hold.mark_displaced(
+                playing.then(|| now.saturating_add(reopen::OUTSIDE_PLAYING_HOLD_MS)),
+            );
         }
     }
 
@@ -863,7 +870,11 @@ impl Daemon {
     /// A controller or bluetoothd came back. Reconnect when this link was up.
     /// Otherwise let the thread attach a socket that is already connected.
     pub(crate) fn note_link_returned(&mut self, at: MonoMs) {
-        if self.radio_quiet() || self.connection.reason() == "link_lost" || self.wake_link(at) {
+        if self.radio_quiet()
+            || self.connection.interrupt_reason()
+                == Some(crate::pods::link::InterruptReason::LinkLost)
+            || self.wake_link(at)
+        {
             return;
         }
         self.effects.follow_link = true;
@@ -1042,13 +1053,12 @@ impl Daemon {
             return;
         };
         let mark = self.presence_plan(address, now.mono);
-        let Some(private) =
-            self.presence_air.due(&mark, now.mono, crate::fleet::presence::REFRESH_MS)
+        let Some(due) = self.presence_air.due(&mark, now.mono, crate::fleet::presence::REFRESH_MS)
         else {
             return;
         };
-        let frame = match self.membership.fleet() {
-            Some(fleet) if private => {
+        let frame = match (self.membership.fleet(), due) {
+            (Some(fleet), crate::fleet::airtime::PresenceDue::Sealed) => {
                 let keys = crate::fleet::presence::FleetKeys {
                     id: fleet.id.bytes(),
                     key: *fleet.key.as_bytes(),
@@ -1117,9 +1127,7 @@ impl Daemon {
             accessory: snapshot.accessory,
             peers: snapshot.peers.clone(),
             audio_source: snapshot.audio_source,
-            pending: snapshot.pending,
-            audio_idle: snapshot.audio_idle,
-            intent: snapshot.intent,
+            flag: snapshot.flag,
         };
         let assessment =
             self.roster_air.assess(&mark, now.mono, crate::fleet::presence::REFRESH_MS);
@@ -1149,7 +1157,7 @@ impl Daemon {
                 }
                 if changed && self.roster_air.has_mark() {
                     self.roster_change_queued = Some(now.mono);
-                    if snapshot.intent {
+                    if snapshot.flag.is_intent() {
                         self.outbound.offer_roster_intent(frame);
                     } else {
                         self.outbound.offer_roster_change(frame);
@@ -1186,19 +1194,20 @@ impl Daemon {
             }
         }
         let last_use = UnixMs(self.local_use.unwrap_or(UnixMs(0)).0.min(now.unix.0));
-        // Intent airs while this laptop wants the accessory's audio and the
-        // pods have not granted it: the current owner may step back before
-        // the claim itself can arrive on a control link.
-        let intent = self.roster_intent(now) && audio_source != Some(reporter);
+        let flag = if self.roster_intent(now) && audio_source != Some(reporter) {
+            crate::fleet::roster_air::RosterFlag::Intent
+        } else if audio_idle {
+            crate::fleet::roster_air::RosterFlag::AudioIdle
+        } else {
+            crate::fleet::roster_air::RosterFlag::Plain
+        };
         Some(PlannedRoster {
             fleet,
             session,
             accessory,
             peers: peers.clone(),
             audio_source,
-            pending: false,
-            audio_idle,
-            intent,
+            flag,
             air: crate::fleet::roster_air::Snapshot {
                 reporter,
                 session,
@@ -1208,9 +1217,7 @@ impl Daemon {
                 peers,
                 audio_source,
                 last_use,
-                pending: false,
-                audio_idle,
-                intent,
+                flag,
             },
         })
     }
@@ -1257,10 +1264,8 @@ impl Daemon {
                 sent: snapshot.sent,
                 peers: snapshot.peers,
                 audio_source: snapshot.audio_source,
-                pending: snapshot.pending,
-                audio_idle: snapshot.audio_idle,
-                intent: snapshot.intent,
-                wire_session: Some(snapshot.session),
+                flag: snapshot.flag,
+                origin: crate::fleet::roster::ReportOrigin::Air(snapshot.session),
                 last_use: snapshot.last_use,
             },
             self.config.accessory,
@@ -1270,7 +1275,7 @@ impl Daemon {
                 "fleetpodsd: accepted fleet roster reporter={} age_ms={} pending={} peers={remembered:?}",
                 snapshot.reporter,
                 now.unix.0.saturating_sub(snapshot.sent.0),
-                snapshot.pending
+                snapshot.flag.is_pending()
             );
             // Empty is an explicit disconnection, not a missing update. Keeping
             // the last nonempty list resurrects its laptop on our next setup.
@@ -1287,11 +1292,13 @@ impl Daemon {
             if !remembered.contains(&snapshot.reporter) {
                 self.peers_seated.retain(|peer| *peer != snapshot.reporter);
             }
-            self.probe_roster_conflict(snapshot.reporter, &remembered, snapshot.pending, now);
-            // Only a stored report acts: the ingest watermark has already
-            // dropped verbatim replays and stale sessions, so an intent
-            // frame cannot step this laptop back twice.
-            if snapshot.intent {
+            self.probe_roster_conflict(
+                snapshot.reporter,
+                &remembered,
+                snapshot.flag.is_pending(),
+                now,
+            );
+            if snapshot.flag.is_intent() {
                 self.note_fleet_intent(snapshot.reporter, now);
             }
         }
@@ -1616,8 +1623,10 @@ impl Daemon {
             .config
             .accessory
             .and_then(|a| self.peers.fresh(now, a))
-            .filter(|r| !r.pending && r.reporter_address == peer && r.audio_source == Some(peer))
-            .map(|r| (!r.audio_idle, r.at));
+            .filter(|r| {
+                !r.flag.is_pending() && r.reporter_address == peer && r.audio_source == Some(peer)
+            })
+            .map(|r| (!r.flag.is_audio_idle(), r.at));
         [relay, roster]
             .into_iter()
             .flatten()
@@ -2392,8 +2401,11 @@ impl Daemon {
         Ok(Some(fleet))
     }
 
-    /// The reduced membership is already durable. Keep direct AirPods observations.
-    pub(crate) fn remove_fleet_member(&mut self, peer: Address) {
+    pub(crate) fn remove_fleet_member(
+        &mut self,
+        peer: Address,
+        _stored: crate::linux::keyring::KeyringStoredFleet,
+    ) {
         if self.preferred_connector().is_some_and(|r| r.owner == peer) {
             self.activity_preference.clear();
         }
@@ -2452,10 +2464,7 @@ impl Daemon {
         Ok(())
     }
 
-    /// Called only after the serialized keyring worker confirms deletion.
-    /// Forget fleet credentials, exchanges, cached rosters and queued fleet
-    /// traffic. Direct AirPods observations, pairing and local audio survive.
-    pub(crate) fn reset_fleet(&mut self) {
+    pub(crate) fn reset_fleet(&mut self, _cleared: crate::linux::keyring::KeyringCleared) {
         self.membership.mark_unlocked();
         self.membership.mark_confirmed_empty();
         self.keyring_locked = false;
@@ -2520,6 +2529,13 @@ impl Daemon {
         let reporter = self.local_address?;
         let accessory = self.config.accessory?;
         self.roster_seq = self.roster_seq.saturating_add(1);
+        let flag = if self.roster_intent(now) && audio_source != Some(reporter) {
+            crate::fleet::roster_air::RosterFlag::Intent
+        } else if audio_idle {
+            crate::fleet::roster_air::RosterFlag::AudioIdle
+        } else {
+            crate::fleet::roster_air::RosterFlag::Plain
+        };
         Some(RosterReport {
             reporter: host_id(Some(reporter)),
             reporter_address: reporter,
@@ -2530,10 +2546,8 @@ impl Daemon {
             sent: now.unix,
             peers: self.roster_peers(now),
             audio_source,
-            pending: false,
-            audio_idle,
-            intent: self.roster_intent(now),
-            wire_session: None,
+            flag,
+            origin: crate::fleet::roster::ReportOrigin::InProcess,
             last_use: UnixMs(0),
         })
     }
@@ -2553,12 +2567,12 @@ impl Daemon {
         }
         self.accessory.note_lid(state, now);
         self.enforce_connection_admission(now);
-        if !open && self.hold.displaced {
+        if !open && self.hold.is_displaced() {
             let worn = |pod: &crate::types::Evidence<crate::pods::reports::Pod>| {
                 pod.known().is_some_and(|pod| pod.in_ear == Some(true))
             };
             if !worn(&self.accessory.left) && !worn(&self.accessory.right) {
-                self.hold.displaced = false;
+                self.hold.clear_displacement();
             }
         }
         // Availability is evaluated in reconnect_preferred after all evidence
@@ -3141,9 +3155,9 @@ impl Daemon {
             return;
         };
         self.activity_preference.note_local(fleet.id.bytes(), accessory, local, now.unix);
-        if self.connection.reason() == "disconnect" {
-            // Fresh input can replace an explicit disconnect even while stowed;
-            // case telemetry and radio refreshes cannot.
+        if self.connection.interrupt_reason()
+            == Some(crate::pods::link::InterruptReason::Disconnect)
+        {
             self.connection.prepare();
         }
     }
@@ -3261,7 +3275,7 @@ impl Daemon {
             return None;
         }
         let report = self.peers.fresh_from(now, accessory, address)?;
-        if report.pending
+        if report.flag.is_pending()
             || report.audio_source != Some(address)
             || !report.peers.contains(&address)
         {
@@ -3272,14 +3286,12 @@ impl Daemon {
             crate::fleet::pod_state::Identity {
                 reporter: address,
                 accessory,
-                session: report.wire_session?,
+                session: report.origin.air_session()?,
             },
             now,
         )
     }
 
-    /// A phone or Mac (not a fleet laptop) plays on the pods, by this laptop's
-    /// own observation or by the latest fleet report.
     fn outside_device_playing(&self, now: Clock) -> bool {
         let outside = |address: Address| {
             Some(address) != self.local_address && !self.membership.contains(address)
@@ -3292,7 +3304,9 @@ impl Daemon {
         }
         self.config.accessory.and_then(|accessory| self.peers.fresh(now, accessory)).is_some_and(
             |report| {
-                !report.pending && !report.audio_idle && report.audio_source.is_some_and(outside)
+                !report.flag.is_pending()
+                    && !report.flag.is_audio_idle()
+                    && report.audio_source.is_some_and(outside)
             },
         )
     }
@@ -3335,9 +3349,9 @@ impl Daemon {
                 let peer = report.reporter_address;
                 (peer != local
                     && self.membership.contains(peer)
-                    && !report.pending
+                    && !report.flag.is_pending()
                     && report.audio_source == Some(peer)
-                    && report.audio_idle
+                    && report.flag.is_audio_idle()
                     && self.pod_peers.len() == 2
                     && self.pod_peers.contains(&local)
                     && self.pod_peers.contains(&peer)
@@ -3382,8 +3396,9 @@ impl Daemon {
             }
             if self.config.accessory.is_some_and(|accessory| {
                 self.peers.fresh_from(now, accessory, host.address).is_some_and(|report| {
-                    (report.wire_session.is_none() || report.wire_session == host.session)
-                        && !report.pending
+                    let air = report.origin.air_session();
+                    (air.is_none() || air == host.session)
+                        && !report.flag.is_pending()
                         && !report.peers.contains(&host.address)
                 })
             }) {
@@ -3669,7 +3684,7 @@ impl Daemon {
         if self.config.accessory != Some(address) {
             return;
         }
-        self.interrupt("disconnect", now);
+        self.interrupt(crate::pods::link::InterruptReason::Disconnect, now);
         self.reset_selected_accessory();
         self.select_accessory(None);
         self.effects.follow_link = false;
@@ -3830,7 +3845,11 @@ impl Daemon {
     /// transport says a chime or clip has ended. Calls do not use it.
     fn media_ended_here(&self) -> bool {
         !self.transport_active
-            && self.accessory.source.known().is_some_and(|source| source.kind == 2)
+            && self
+                .accessory
+                .source
+                .known()
+                .is_some_and(|source| source.kind == crate::pods::reports::SourceKind::Media)
     }
 
     fn resolved(&self, now: Clock) -> Resolved {
@@ -3883,7 +3902,7 @@ impl Daemon {
             pod_peers: &self.pod_peers,
             pod_peers_known: self.pod_peers_known,
             pod_peers_at: self.pod_peers_at,
-            displaced: self.hold.displaced,
+            displaced: self.hold.is_displaced(),
             apple_labels: &self.apple_labels,
         }
     }
@@ -3961,8 +3980,8 @@ mod tests {
         daemon.held_peers.push(addr(2));
         daemon.held_reporter = Some(addr(2));
         daemon.offer_presence(now);
-        daemon.reset_fleet();
-        daemon.reset_fleet(); // already-empty is a supported reset
+        daemon.reset_fleet(crate::linux::keyring::KeyringCleared::for_test());
+        daemon.reset_fleet(crate::linux::keyring::KeyringCleared::for_test());
         let outcome = daemon.step(Input::KeyringStored, now);
         assert!(daemon.saved_fleet().is_none());
         let status = daemon.status_value(now);
@@ -4502,18 +4521,14 @@ mod tests {
         daemon.step(Input::Proximity { address: rpa(), payload: captured_case(0x39) }, now);
         assert_eq!(daemon.config.accessory, Some(first));
         // A yielded slot and a pending owner-reconnect hold are in force.
-        daemon.hold.slot_until = Some(now.mono.saturating_add(60_000));
-        daemon.hold.owner_first = true;
-        daemon.hold.owner_until = Some(now.mono.saturating_add(60_000));
-        daemon.hold.displaced = true;
-        // Putting the tracked pair in is the switch gesture: the holds were
-        // earned against the previous pair and must not delay this one.
+        daemon.hold.hold_slot(now.mono.saturating_add(60_000));
+        daemon.hold.wait_for_owner();
+        daemon.hold.mark_displaced(None);
         daemon.step(Input::Proximity { address: rpa_for(&second_irk), payload: worn_frame() }, now);
         assert_eq!(daemon.config.accessory, Some(second));
         assert_eq!(daemon.hold.slot_until, None, "the switch supersedes the slot hold");
-        assert!(!daemon.hold.owner_first, "the switch supersedes the reopen hold");
-        assert_eq!(daemon.hold.owner_until, None);
-        assert!(!daemon.hold.displaced, "the displacement belongs to the old accessory");
+        assert!(!daemon.hold.waiting_for_owner(), "the switch supersedes the reopen hold");
+        assert!(!daemon.hold.is_displaced(), "the displacement belongs to the old accessory");
     }
 
     #[test]
@@ -6116,9 +6131,7 @@ mod tests {
                     peers: vec![phone, gram],
                     audio_source: Some(retained),
                     last_use: UnixMs(0),
-                    pending: false,
-                    audio_idle: false,
-                    intent: false,
+                    flag: crate::fleet::roster_air::RosterFlag::Plain,
                 },
                 now,
             );
@@ -6202,9 +6215,7 @@ mod tests {
             peers: listed,
             audio_source: None,
             last_use: UnixMs(0),
-            pending: false,
-            audio_idle: true,
-            intent: false,
+            flag: crate::fleet::roster_air::RosterFlag::AudioIdle,
         };
         let expected = serde_json::json!([xps.display(), gram.display()]);
 
@@ -6278,9 +6289,7 @@ mod tests {
                 peers: vec![gram],
                 audio_source: None,
                 last_use: UnixMs(0),
-                pending: false,
-                audio_idle: true,
-                intent: false,
+                flag: crate::fleet::roster_air::RosterFlag::AudioIdle,
             },
             now,
         );
@@ -6301,9 +6310,7 @@ mod tests {
                 peers: vec![],
                 audio_source: None,
                 last_use: UnixMs(0),
-                pending: false,
-                audio_idle: true,
-                intent: false,
+                flag: crate::fleet::roster_air::RosterFlag::AudioIdle,
             },
             Clock::new(now.mono.0 + 1_000, now.unix.0 + 1_000),
         );
@@ -6400,9 +6407,11 @@ mod tests {
                     peers: vec![addr(1), addr(4)],
                     audio_source: Some(addr(4)),
                     last_use: now.unix,
-                    pending: false,
-                    audio_idle: !phone_playing,
-                    intent: false,
+                    flag: if phone_playing {
+                        crate::fleet::roster_air::RosterFlag::Plain
+                    } else {
+                        crate::fleet::roster_air::RosterFlag::AudioIdle
+                    },
                 },
                 now,
             );
@@ -6428,9 +6437,7 @@ mod tests {
             peers: vec![addr(2), addr(4)],
             audio_source: Some(addr(4)),
             last_use: at.unix,
-            pending: false,
-            audio_idle: false,
-            intent: false,
+            flag: crate::fleet::roster_air::RosterFlag::Plain,
         }
     }
 
@@ -6504,7 +6511,7 @@ mod tests {
             let now = clock();
             let mut report = conflicting_roster(now, 1);
             match variant {
-                0 => report.pending = true,
+                0 => report.flag = crate::fleet::roster_air::RosterFlag::Pending,
                 1 => report.accessory = addr(9),
                 2 => report.reporter = addr(8),
                 3 => report.session = [9; 16],
@@ -6554,9 +6561,7 @@ mod tests {
             peers,
             audio_source: None,
             last_use: UnixMs(0),
-            pending: false,
-            audio_idle: true,
-            intent: false,
+            flag: crate::fleet::roster_air::RosterFlag::AudioIdle,
         };
         daemon.hear_roster(report(1, vec![gram]), now);
         daemon.peers_seated.push(gram);
@@ -6612,10 +6617,8 @@ mod tests {
             sent: now.unix,
             peers: vec![gram, addr(4)],
             audio_source: Some(addr(4)),
-            pending: false,
-            audio_idle: false,
-            intent: false,
-            wire_session: None,
+            flag: crate::fleet::roster_air::RosterFlag::Plain,
+            origin: crate::fleet::roster::ReportOrigin::InProcess,
             last_use: UnixMs(0),
         });
         // An observer off the pods still dates the roster it draws.
@@ -6906,15 +6909,13 @@ mod tests {
                     sent: now.unix,
                     peers: Vec::new(),
                     audio_source: None,
-                    pending: false,
-                    audio_idle: false,
-                    intent: false,
-                    wire_session: Some([4; 16]),
+                    flag: crate::fleet::roster_air::RosterFlag::Plain,
+                    origin: crate::fleet::roster::ReportOrigin::Air([4; 16]),
                     last_use: UnixMs(0),
                 });
             }
             daemon.step_back(now);
-            daemon.hold.displaced = true;
+            daemon.hold.mark_displaced(None);
             daemon.note_pod(
                 false,
                 Pod {
@@ -8287,7 +8288,7 @@ mod tests {
             let generation = daemon.connection.generation();
             daemon.step(Input::ControlSocket { up: false, generation }, now);
             daemon.step(Input::Bluez(false), now);
-            assert!(daemon.hold.displaced);
+            assert!(daemon.hold.is_displaced());
             for delta in [1_000, 5_000, 7_000, 15_000, 30_000, 60_000] {
                 let at = Clock::new(now.mono.0 + delta, now.unix.0 + delta);
                 daemon.accessory.note_head_worn(true, at.mono);
@@ -8304,7 +8305,7 @@ mod tests {
             assert!(!passive.effects.iter().any(|e| matches!(e, Effect::OpenLink { .. })));
             let requested = daemon.step(Input::Command(resume), at);
             assert!(requested.effects.iter().any(|e| matches!(e, Effect::OpenLink { .. })));
-            assert!(!daemon.hold.displaced, "fresh input or Connect can request a new slot");
+            assert!(!daemon.hold.is_displaced(), "fresh input or Connect can request a new slot");
         }
     }
 
@@ -8357,7 +8358,7 @@ mod tests {
             daemon.note_pod_peers(vec![phone, local], now.unix);
             daemon.note_peer_playback(phone, playing, now);
             daemon.note_socket(false, daemon.connection().generation(), now.mono);
-            assert!(daemon.hold.displaced);
+            assert!(daemon.hold.is_displaced());
             let later = settled(now, DISPLACEMENT_HOLD_MS + 60_000);
             let expected = if playing { "ignored\n" } else { "accepted\n" };
             assert_eq!(
@@ -8694,12 +8695,12 @@ mod tests {
         use crate::audio::play::PlayerSeen;
         use crate::pods::observe::Observation;
         use crate::step::{Effect, Input};
-        let output = |state| Output {
+        let output = |state: i32| Output {
             name: "pods".into(),
             index: 7,
             address: Some(addr(3)),
             profile: Some("a2dp-sink".into()),
-            state,
+            state: crate::audio::health::SinkState::from_raw(state),
             muted: false,
             volume_percent: 100.0,
         };
@@ -9573,9 +9574,7 @@ mod tests {
             peers: vec![gram, local],
             audio_source: Some(local),
             last_use: UnixMs(0),
-            pending: false,
-            audio_idle: false,
-            intent: true,
+            flag: crate::fleet::roster_air::RosterFlag::Intent,
         };
         daemon.hear_roster(intent(1, now.unix), now);
         let yielded = daemon.step(Input::Tick, at(10));
@@ -9920,9 +9919,7 @@ mod tests {
                     peers: if peer_on_pods { vec![local, gram] } else { vec![local] },
                     audio_source: Some(local),
                     last_use: UnixMs(0),
-                    pending: false,
-                    audio_idle: false,
-                    intent: true,
+                    flag: crate::fleet::roster_air::RosterFlag::Intent,
                 },
                 intent_at,
             );
@@ -10223,7 +10220,7 @@ mod tests {
             assert_eq!(status["audio_owner"]["playing"], false);
             assert_eq!(status["audio_source_type"], 2, "retain the actual accessory report");
             assert_eq!(daemon.connection.stage(), Stage::Ready);
-            assert!(daemon.audio_roster(now).unwrap().audio_idle);
+            assert!(daemon.audio_roster(now).unwrap().flag.is_audio_idle());
             assert!(daemon.effects.announce_dirty, "tell the fleet when the buds are docked");
             daemon.note_pod(
                 true,
@@ -10232,7 +10229,7 @@ mod tests {
             );
             daemon.note_source(local, 2, now.mono);
             assert_eq!(daemon.status_value(now)["audio_owner"]["playing"], true);
-            assert!(!daemon.audio_roster(now).unwrap().audio_idle);
+            assert!(!daemon.audio_roster(now).unwrap().flag.is_audio_idle());
         }
     }
 
@@ -10904,9 +10901,7 @@ mod tests {
             peers: vec![addr(2)],
             audio_source: Some(addr(2)),
             last_use: now.unix,
-            pending: false,
-            audio_idle: true,
-            intent: false,
+            flag: crate::fleet::roster_air::RosterFlag::AudioIdle,
         };
         let packet = roster_air::advertise(&snapshot, &keys).unwrap();
         let stored = daemon.step(Input::Advertisement(packet.clone()), now);
@@ -10970,10 +10965,8 @@ mod tests {
             sent: now.unix,
             peers: vec![addr(2)],
             audio_source: Some(addr(2)),
-            pending: false,
-            audio_idle: false,
-            intent: false,
-            wire_session: None,
+            flag: crate::fleet::roster_air::RosterFlag::Plain,
+            origin: crate::fleet::roster::ReportOrigin::InProcess,
             last_use: UnixMs(0),
         };
         let frame = postcard::encode_announce(addr(2), "gram", true, Some(&forged));
@@ -11062,9 +11055,7 @@ mod tests {
             peers: vec![addr(4), phone],
             audio_source: Some(phone),
             last_use: UnixMs(now.unix.0 - 1),
-            pending: false,
-            audio_idle: false,
-            intent: false,
+            flag: crate::fleet::roster_air::RosterFlag::Plain,
         };
         listener.step(Input::Advertisement(roster_air::advertise(&learned, &keys).unwrap()), now);
         let learned_status = listener.status_value(now);
@@ -11121,7 +11112,7 @@ mod tests {
         let first = roster_air::read(advertised(&aired.effects), &keys).unwrap();
         assert_eq!(first.peers, vec![addr(1)]);
         assert_eq!(first.audio_source, Some(addr(1)));
-        assert!(!first.audio_idle);
+        assert!(!first.flag.is_audio_idle());
         assert_eq!(first.last_use, now.unix);
 
         let later = Clock::new(6_500, now.unix.0 + 5_500);
@@ -11977,7 +11968,7 @@ mod tests {
             assert_eq!(status["audio_owner"]["holder"], "remote");
             assert_eq!(status["audio_owner"]["playing"], playing);
             assert_eq!(status["audio_source_type"], 2, "raw source report is untouched");
-            assert_eq!(daemon.audio_roster(now).unwrap().audio_idle, !playing);
+            assert_eq!(daemon.audio_roster(now).unwrap().flag.is_audio_idle(), !playing);
             let activity = daemon.step(Input::Command(Command::Activity), now);
             assert_eq!(claims(&activity), usize::from(!playing));
             assert_eq!(daemon.connection.generation(), generation);
@@ -12004,7 +11995,7 @@ mod tests {
         assert_eq!(daemon.status_value(now)["roster_audio_owner"], local.display());
         let roster = daemon.audio_roster(now).unwrap();
         assert_eq!(roster.audio_source, Some(local));
-        assert!(roster.audio_idle);
+        assert!(roster.flag.is_audio_idle());
         assert_eq!(daemon.status_value(now)["audio_owner"]["playing"], false);
         daemon.drop_reports();
         assert!(daemon.peer_playback.is_empty());
@@ -12207,7 +12198,7 @@ mod tests {
         relay[6..12].copy_from_slice(&local.bytes().into_iter().rev().collect::<Vec<_>>());
         gram.step(Input::Accessory { generation, packet: relay }, now);
         assert_eq!(gram.status_value(now)["audio_owner"]["playing"], false);
-        assert!(gram.audio_roster(now).unwrap().audio_idle);
+        assert!(gram.audio_roster(now).unwrap().flag.is_audio_idle());
         // A same-tick ownership notification must supersede the old source.
         gram.step(Input::Observation(crate::pods::observe::Observation::Ownership(true)), now);
         assert_eq!(gram.status_value(now)["audio_owner"]["holder"], "local");
@@ -12241,7 +12232,7 @@ mod tests {
         assert_eq!(daemon.status_value(now)["audio_owner"]["holder"], "local");
         assert_eq!(daemon.status_value(now)["audio_owner"]["playing"], false);
         assert_eq!(daemon.status_value(now)["audio_source_type"], 2);
-        assert!(daemon.audio_roster(now).unwrap().audio_idle);
+        assert!(daemon.audio_roster(now).unwrap().flag.is_audio_idle());
         assert!(paused
             .effects
             .iter()
@@ -12291,9 +12282,11 @@ mod tests {
                         peers: vec![local, peer],
                         audio_source: Some(peer),
                         last_use: UnixMs(0),
-                        pending: scenario == "pending",
-                        audio_idle: scenario != "playing",
-                        intent: false,
+                        flag: match scenario {
+                            "pending" => crate::fleet::roster_air::RosterFlag::Pending,
+                            "playing" => crate::fleet::roster_air::RosterFlag::Plain,
+                            _ => crate::fleet::roster_air::RosterFlag::AudioIdle,
+                        },
                     },
                     now,
                 );
@@ -12935,7 +12928,7 @@ mod tests {
                 roster(&mut owner, &mut follower, now);
                 assert!(follower.fleet_pod_state(now).is_some());
                 if reset {
-                    follower.reset_fleet();
+                    follower.reset_fleet(crate::linux::keyring::KeyringCleared::for_test());
                 } else {
                     follower.select_accessory(Some(addr(9)));
                 }
@@ -13157,7 +13150,7 @@ mod tests {
                 index: 1,
                 address: Some(addr(3)),
                 profile: Some("a2dp-sink".into()),
-                state: 0,
+                state: crate::audio::health::SinkState::Running,
                 muted: false,
                 volume_percent: percent,
             }])

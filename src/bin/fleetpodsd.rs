@@ -1,6 +1,3 @@
-//! Headless FleetPods daemon. BlueZ, the control socket, the keyring, MPRIS,
-//! and PipeWire are watched. A letter is advertised only while it is queued.
-
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -97,12 +94,9 @@ fn main() {
 
 struct Boot {
     started: Instant,
-    /// Wall time minus monotonic time, in whole milliseconds.
     offset: std::cell::Cell<Option<i64>>,
 }
 
-/// A measured offset this close to the held one is read noise or a slow
-/// NTP slew, not sleep or a clock step.
 const OFFSET_TOLERANCE_MS: i64 = 20;
 
 impl Boot {
@@ -110,14 +104,6 @@ impl Boot {
         Self { started: Instant::now(), offset: std::cell::Cell::new(None) }
     }
 
-    /// `Instant` stops while the machine sleeps, so wall time is read fresh
-    /// rather than derived from it. Otherwise every published timestamp and
-    /// every cross-host freshness check would lag by the time spent asleep.
-    /// The two clocks are read separately, so truncating each to
-    /// milliseconds made their difference wobble by 1 ms: every converted
-    /// timestamp in the status changed on every tick, and the status file
-    /// was rewritten about ten times a second. The offset is held instead
-    /// and re-measured only when it really moves.
     fn clock(&self) -> Clock {
         let mono_us = self.started.elapsed().as_micros() as i64;
         let unix_us = SystemTime::now()
@@ -184,9 +170,6 @@ fn publish(path: &Path, body: &str, previous: &mut String) -> io::Result<()> {
     }
     let tmp = path.with_extension("json.tmp");
     let mut file = File::create(&tmp)?;
-    // No fsync: the rename alone keeps readers from seeing a partial file,
-    // and the daemon republishes on start. Syncing every status change
-    // was a disk flush several times a second.
     file.write_all(body.as_bytes())?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     fs::rename(&tmp, path)?;
@@ -194,10 +177,6 @@ fn publish(path: &Path, body: &str, previous: &mut String) -> io::Result<()> {
     Ok(())
 }
 
-/// The socket lives in a per-user runtime directory and is mode 0600, but
-/// peer credentials make the boundary explicit rather than a consequence
-/// of directory permissions: only this user's own processes may command
-/// the daemon (fleet reset, AirPods forget, seat claims).
 fn same_user(stream: &UnixStream) -> bool {
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;

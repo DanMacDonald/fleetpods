@@ -1,6 +1,3 @@
-//! The process loop. Commands and adapter reports enter through `Daemon::step`.
-//! The BlueZ thread sends the same [`Input`] values the acceptance world does.
-
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
@@ -25,46 +22,19 @@ use super::players;
 use super::wake::Wake;
 
 enum Job {
-    Open {
-        generation: Generation,
-    },
-    Write {
-        address: Address,
-        bytes: Vec<u8>,
-    },
-    ConnectTransport {
-        address: Address,
-        id: RequestId,
-    },
-    ConnectHandsfree {
-        address: Address,
-        id: RequestId,
-    },
-    RestartOutput {
-        id: u64,
-        address: Address,
-    },
-    Disconnect {
-        address: Address,
-    },
-    /// Drop the kernel pairing for this accessory.
-    Remove {
-        address: Address,
-    },
-    /// One frame the daemon already chose.
+    Open { generation: Generation },
+    Write { address: Address, bytes: Vec<u8> },
+    ConnectTransport { address: Address, id: RequestId },
+    ConnectHandsfree { address: Address, id: RequestId },
+    RestartOutput { id: u64, address: Address },
+    Disconnect { address: Address },
+    Remove { address: Address },
     Advertise(Vec<u8>),
-    /// Drop the advertisement. Discovery stays up.
     ReleaseAir,
-    /// Keep discovery running.
     Listen,
-    /// Stop discovery.
     StopListen,
-    /// The daemon is not holding the link. Attach if the accessory is already connected.
     Follow,
-    /// The daemon selected a different accessory. Follow it.
-    Select {
-        address: Option<Address>,
-    },
+    Select { address: Option<Address> },
     Stop,
 }
 
@@ -146,8 +116,6 @@ impl Session {
         }
     }
 
-    /// Load the durable roster watermark and sibling activity preference, and
-    /// remember their state directory for subsequent writes.
     pub fn use_roster_file(&mut self, path: &std::path::Path) {
         self.watermark = Some(path.to_path_buf());
         if let Ok(bytes) = std::fs::read(path) {
@@ -167,10 +135,6 @@ impl Session {
         }
         if let Command::Fleet(Ok(crate::panel::ipc::FleetCommand::LeaveInvitation { id })) = command
         {
-            // The user explicitly chose to leave, but the incoming invitation
-            // and its offer must survive the durable local fleet reset. The
-            // daemon decides which invitation may be held aside; this adapter
-            // only runs the deletion between taking and restoring it.
             let save = match self.daemon.take_invitation(id) {
                 Ok(save) => save,
                 Err(error) => return Some(error.into()),
@@ -217,15 +181,12 @@ impl Session {
         if worker.send(SecretJob::ResetFleet(reply)).is_err() {
             return "error: keyring worker unavailable; fleet was not reset\n".into();
         }
-        // The session loop is paused here. The FIFO worker finishes every prior
-        // save/reload before deleting, and no new enrollment write can be queued.
-        // Do not time out and resume using the old key while deletion is in flight.
-        match done.recv() {
-            Ok(Ok(())) => {}
+        let cleared = match done.recv() {
+            Ok(Ok(cleared)) => cleared,
             Ok(Err(err)) => return format!("error: fleet reset failed: {err}\n"),
             Err(_) => return "error: keyring worker stopped during fleet reset\n".into(),
-        }
-        self.daemon.reset_fleet();
+        };
+        self.daemon.reset_fleet(cleared);
         self.keyring_retry_at = None;
         self.radio(Job::ReleaseAir);
         self.drain_prior_keyring_reports(now);
@@ -247,13 +208,12 @@ impl Session {
         if worker.send(SecretJob::ReplaceFleet { fleet, reply }).is_err() {
             return "error: keyring worker unavailable; member was not removed\n".into();
         }
-        // Serialize behind earlier saves. A failed save leaves memory unchanged.
-        match done.recv() {
-            Ok(Ok(())) => {}
+        let stored = match done.recv() {
+            Ok(Ok(stored)) => stored,
             Ok(Err(err)) => return format!("error: fleet member removal failed: {err}\n"),
             Err(_) => return "error: keyring worker stopped during member removal\n".into(),
-        }
-        self.daemon.remove_fleet_member(address);
+        };
+        self.daemon.remove_fleet_member(address, stored);
         self.drain_prior_keyring_reports(now);
         let outcome = self.daemon.step(Input::Tick, now);
         self.perform(&outcome.effects, now);
@@ -264,8 +224,6 @@ impl Session {
     }
 
     fn drain_prior_keyring_reports(&mut self, now: Clock) {
-        // Replies to earlier saves/reloads must not resurrect old membership.
-        // Non-keyring observations remain valid and are processed normally.
         let pending: Vec<_> = self.reports.try_iter().collect();
         for input in pending {
             match input {
@@ -285,7 +243,6 @@ impl Session {
         }
     }
 
-    /// Readable when a report waits for [`Session::poll`].
     pub fn wake_fd(&self) -> Option<std::os::fd::RawFd> {
         self.reports_wake.as_ref().map(Wake::raw)
     }
@@ -304,7 +261,6 @@ impl Session {
         self.retry_locked_keyring(now);
     }
 
-    /// Retry locked or failed startup reads until the keyring can be read.
     fn retry_locked_keyring(&mut self, now: Clock) {
         const RETRY_MS: u64 = 5_000;
         if !self.daemon.keyring_locked() {
@@ -439,8 +395,6 @@ impl Session {
                 self.radio(Job::ConnectHandsfree { address: *accessory, id: *id })
             }
             Effect::RestartOutput { id, accessory, card, .. } => match (card, &self.audio) {
-                // Rebuilding the card's nodes is local and quick; a Bluetooth
-                // profile reconnect is slower and the pods can refuse it.
                 (Some((card, profile)), Some(audio)) => audio.send(vec![pipewire::Op::Refresh {
                     card: card.clone(),
                     name: profile.clone(),
@@ -470,8 +424,6 @@ impl Session {
                 self.secret(SecretJob::Item { name: name.clone(), bytes: bytes.clone() });
             }
             Effect::WriteKeyring(fleet) => self.secret(SecretJob::Fleet(fleet.clone())),
-            // Send is the in-process postcard. Announce is presence, which is not
-            // a version-1 fragment. This thread only writes bytes the daemon chose.
             Effect::Send { .. } | Effect::Announce(_) => {}
             Effect::Advertise(bytes) => self.radio(Job::Advertise(bytes.clone())),
             Effect::ReleaseAir => self.radio(Job::ReleaseAir),
@@ -602,7 +554,6 @@ fn load_accessory_keys(
             }
         }
     }
-    // Legacy single-accessory items belong to the configured accessory.
     let address = configured_accessory()?;
     let irk = keyring::load_secret(keyring::IRK_ITEM).ok().flatten()?;
     let encryption = keyring::load_secret(keyring::ENC_ITEM).ok().flatten()?;
@@ -618,17 +569,16 @@ fn load_accessory_keys(
 }
 
 enum SecretJob {
-    ResetFleet(Sender<Result<(), String>>),
+    ResetFleet(Sender<Result<keyring::KeyringCleared, String>>),
     ReplaceFleet {
         fleet: crate::fleet::members::Fleet,
-        reply: Sender<Result<(), String>>,
+        reply: Sender<Result<keyring::KeyringStoredFleet, String>>,
     },
     Fleet(crate::fleet::members::Fleet),
     Item {
         name: String,
         bytes: Vec<u8>,
     },
-    /// Retry reading the keyring. Nothing is reported while locked or unavailable.
     Reload,
     Stop,
 }
@@ -711,7 +661,7 @@ fn secret_thread(jobs: Receiver<SecretJob>, reports: Sender<Input>) {
             }
             SecretJob::Fleet(fleet) => {
                 let input = match keyring::store(&fleet) {
-                    Ok(()) => Input::KeyringStored,
+                    Ok(_) => Input::KeyringStored,
                     Err(err) => {
                         eprintln!("fleetpodsd: could not store the fleet: {err}");
                         Input::KeyringFailed
@@ -751,9 +701,6 @@ fn worker(jobs: Receiver<Job>, reports: Sender<Input>, configured: Option<Addres
         eprintln!("fleetpodsd: bluetooth signals are unavailable: {err}");
     }
     let mut live = Live::default();
-    // Unique bus names for the services whose signals we act on. A unicast
-    // signal addressed to us bypasses the sender filters in our broadcast
-    // match rules, so senders are checked against these owners instead.
     let mut bluez_owner = bus.name_owner("org.bluez");
     let mut login1_owner = bus.name_owner("org.freedesktop.login1");
     if let Ok(inventory) = bus.inventory() {
@@ -786,57 +733,29 @@ fn worker(jobs: Receiver<Job>, reports: Sender<Input>, configured: Option<Addres
                 let interface =
                     message.interface().map(|value| value.to_string()).unwrap_or_default();
                 let member = message.member().map(|value| value.to_string()).unwrap_or_default();
-                // A reply is trusted only if it answers a call that is
-                // actually outstanding and it comes from the BlueZ owner:
-                // merely bearing a reply-serial header proves nothing, as
-                // any sender can stamp one onto a forged message.
-                // Everything else must come from the service that owns the
-                // interface: signals (a forged unicast PrepareForSleep or
-                // PropertiesChanged must not suspend us or rewrite device
-                // state) and method calls to our advertisement object.
-                let trusted = match message.get_reply_serial() {
-                    Some(serial) => {
-                        bluez_owner.is_some()
-                            && message.sender().map(|sender| sender.to_string()).as_deref()
-                                == bluez_owner.as_deref()
-                            && live.calls.iter().any(|call| call.serial == serial)
-                    }
-                    None => match message.msg_type() {
-                        dbus::message::MessageType::Signal => bluez::sender_allowed(
-                            message.sender().map(|sender| sender.to_string()).as_deref(),
-                            &interface,
-                            bluez_owner.as_deref(),
-                            login1_owner.as_deref(),
-                        ),
-                        dbus::message::MessageType::MethodCall => {
-                            bluez_owner.is_some()
-                                && message.sender().map(|sender| sender.to_string()).as_deref()
-                                    == bluez_owner.as_deref()
-                        }
-                        _ => false,
-                    },
-                };
-                if !trusted {
+                let Some(verified) = bluez::VerifiedMessage::verify(
+                    message,
+                    bluez_owner.as_deref(),
+                    login1_owner.as_deref(),
+                    |serial| live.calls.iter().any(|call| call.serial == serial),
+                ) else {
                     eprintln!(
                         "fleetpodsd: ignored bus message from untrusted sender (interface={interface} member={member})"
                     );
                     continue;
-                }
-                // A trusted NameOwnerChanged may mean BlueZ or logind
-                // restarted under a new unique name; refresh both owners.
+                };
                 if interface == "org.freedesktop.DBus" && member == "NameOwnerChanged" {
                     bluez_owner = bus.name_owner("org.bluez");
                     login1_owner = bus.name_owner("org.freedesktop.login1");
                 }
-                if serve_advertisement(&bus, &mut live, &message) {
+                if serve_advertisement(&bus, &mut live, verified.message()) {
                     continue;
                 }
-                if let Some(notice) = bluez::interpret(message) {
+                if let Some(notice) = bluez::interpret(verified) {
                     on_notice(&bus, &reports, configured, &mut live, notice);
                 }
             }
         }
-        // Jobs and BlueZ notices may replace the socket after poll returns.
         if socket_ready && polled_socket == live.link.identity() {
             on_socket(&reports, &mut live);
         } else if socket_ready {
@@ -871,25 +790,11 @@ struct Live {
     socket_for: Option<Generation>,
     calls: Vec<PendingCall>,
     adapter_path: Option<String>,
-    /// A service interruption is in progress. Do not open the control socket until the daemon asks.
     defer_attach: bool,
-    /// bluetoothd lost its inventory. Its bus name can return before the
-    /// selected device, so absence is not unpairing until that device has
-    /// been reported again (or explicitly removed).
     restoring_bluez: bool,
-    /// `BluezBack` waits for inventory from the restarted bluetoothd.
     bluez_back_pending: bool,
-    /// Deduplicated observations; scheduling lives in pods::lifecycle.
     reported_profiles: Option<Profiles>,
-    // Link state is split on purpose across the thread seam: this
-    // watcher owns the D-Bus connection and the socket fds, while the
-    // daemon owns link stage and policy. The generation originates in
-    // the daemon's Connection; the watcher only echoes it as a tag on
-    // socket events so stale readiness is discarded, and `defer_attach`
-    // above is the watcher's rate-limiter so `AttachAvailable` is
-    // emitted once per ACL rather than on every notice.
     air: Air,
-    /// Other paired AirPods already reported to the daemon, by name.
     known_reported: HashMap<Address, (String, bool)>,
 }
 
@@ -920,7 +825,6 @@ impl Default for Live {
     }
 }
 
-/// Report the facts needed by the lifecycle, including worker contention.
 fn report_profiles(reports: &Sender<Input>, live: &mut Live) {
     let Some(address) = live.accessory else {
         live.reported_profiles = None;
@@ -951,8 +855,6 @@ fn profile_busy(live: &Live, include_handsfree: bool) -> bool {
     })
 }
 
-/// Execute a domain decision. Reject stale or contending jobs with a result;
-/// never silently leave a lifecycle task running after declining its request.
 fn connect_profile(
     bus: &Bus,
     reports: &Sender<Input>,
@@ -993,16 +895,11 @@ fn connect_profile(
     }
 }
 
-/// How often a scan believed to be running is confirmed with BlueZ.
 const SCAN_CHECK: Duration = Duration::from_secs(30);
-/// How long a withdrawal waits after the last payload change. BlueZ answers
-/// the refreshes a change starts within milliseconds.
 const UPDATE_SETTLE: Duration = Duration::from_secs(1);
-/// Five attempts per advertisement lifetime, waiting 5/10/20/40 seconds.
 const ADVERTISEMENT_POLICY: Policy = Policy {
     delay: Delay::Staged(&[5_000, 10_000, 20_000, 40_000]),
     limit: Limit::Attempts(5),
-    // PendingCall owns the bounded D-Bus timeout and reports it as failure.
     request_timeout_ms: None,
     confirmation_timeout_ms: None,
 };
@@ -1013,33 +910,22 @@ enum AdvertisementAction {
 
 struct Air {
     current: Vec<u8>,
-    /// True only after RegisterAdvertisement has succeeded.
     registered: bool,
-    /// The payload changed while a registration was unanswered.
     update_after_registration: bool,
-    /// When the payload was last sent to BlueZ as a property change.
     updated_at: Option<Instant>,
     wanted: bool,
-    /// The daemon asked discovery to stay up.
     want_scan: bool,
     scanned: bool,
-    /// When BlueZ last confirmed, or was last asked, that discovery is running.
     scan_checked_at: Option<Instant>,
     scan_retry_at: Option<Instant>,
-    /// Yield our scan while the user pairs through the Bluetooth panel.
     pairing_until: Option<Instant>,
     pairing_prepare_at: Option<Instant>,
-    /// Connected, unbonded classic-audio devices on this adapter, by the
-    /// last time BlueZ reported them. Their connection is a pairing or
-    /// profile-connect window owned by another client.
     foreign_pairing: HashSet<Address>,
     foreign_pairing_until: Option<Instant>,
     advertisement: Task,
-    /// A release stays pending until BlueZ confirms removal, even after failure.
     removal: Option<Task>,
     requests: Requests,
     clock_origin: Instant,
-    /// The filter BlueZ acknowledged, never just the one we submitted.
     scan_transport: Option<&'static str>,
 }
 
@@ -1074,9 +960,6 @@ impl Air {
             || self.foreign_pairing_until.is_some_and(|until| now < until)
     }
 
-    /// BlueZ state for one non-configured device, from the platform's
-    /// device inventory. A connected unbonded classic-audio device means
-    /// another client owns a pair/connect handshake on this adapter.
     fn observe_foreign_pairing(
         &mut self,
         address: Address,
@@ -1096,8 +979,6 @@ impl Air {
             return;
         }
         if self.foreign_pairing.remove(&address) && self.foreign_pairing.is_empty() {
-            // The attempt ended without a bond; keep a short quiet tail
-            // so a retry is not chased by a scan restart.
             self.foreign_pairing_until = Some(now + Duration::from_secs(10));
         }
     }
@@ -1114,10 +995,6 @@ impl Air {
         self.wanted = true;
     }
 
-    /// BlueZ starts a controller refresh for every property change. The
-    /// worker keeps one advertisement operation in flight: BlueZ reads the
-    /// current payload when it registers, so a change waits for the answer,
-    /// and a withdrawal waits for changes to settle.
     fn can_update_advertisement(&self, calls: &[PendingCall]) -> bool {
         self.registered
             && !calls.iter().any(|call| {
@@ -1129,7 +1006,6 @@ impl Air {
         self.updated_at = Some(now);
     }
 
-    /// When the refreshes BlueZ started for the last change have answered.
     fn updates_settle_at(&self, now: Instant) -> Option<Instant> {
         self.updated_at.map(|at| at + UPDATE_SETTLE).filter(|until| now < *until)
     }
@@ -1140,8 +1016,6 @@ impl Air {
         self.advertisement.reset();
     }
 
-    /// Decide and reserve the next operation together. The adapter executes
-    /// it; callers do not repeat intent, pairing or in-flight gates.
     fn advance_advertisement(
         &mut self,
         now: Instant,
@@ -1150,9 +1024,6 @@ impl Air {
         if calls.iter().any(|call| matches!(call.kind, CallKind::Unadvertise { .. })) {
             return None;
         }
-        // Nor is an unanswered registration withdrawn. Its reply retires it
-        // if it is no longer wanted; an unanswered call is retired when it
-        // times out.
         if calls.iter().any(|call| matches!(call.kind, CallKind::Advertise { .. })) {
             return None;
         }
@@ -1178,9 +1049,6 @@ impl Air {
 
     fn advertisement_reply(&mut self, id: RequestId, accepted: bool, now: Instant) {
         let current = self.advertisement.reply(id, accepted, self.monotonic(now));
-        // Even a cancelled request can have reserved the BlueZ slot. Keep
-        // that observation so reconciliation removes it when no longer wanted;
-        // its stale reply cannot complete a newer task or revive intent.
         if accepted {
             self.registered = true;
             if !current {
@@ -1204,8 +1072,6 @@ impl Air {
         self.registered = false;
         self.update_after_registration = false;
         self.removal = None;
-        // Removing a working registration ends that resource lifetime. A
-        // failed attempt retains its budget/backoff through cleanup or pairing.
         if matches!(
             self.advertisement.state(),
             TaskState::Succeeded { .. } | TaskState::Running { .. }
@@ -1240,9 +1106,6 @@ impl Air {
     }
 
     fn observe_pairing(&mut self, paired: bool, payload: Option<&[u8]>, now: Instant) {
-        // A paired host needs ongoing proximity reports to suppress its own
-        // reconnects while another computer is pairing. Only the host doing
-        // first-run setup yields discovery to its Bluetooth panel.
         if !paired && payload.and_then(crate::pods::air::pairing_model).is_some() {
             if !self.pairing_paused(now) {
                 self.pairing_prepare_at = None;
@@ -1253,7 +1116,6 @@ impl Air {
 
     fn pairing_completed(&mut self, now: Instant) {
         if self.pairing_paused(now) {
-            // Let BlueZ finish initial service discovery and profile setup.
             self.pairing_until = Some(now + Duration::from_secs(5));
         }
     }
@@ -1271,8 +1133,6 @@ impl Air {
         now: Instant,
     ) {
         self.scan_transport = if accepted { transport } else { None };
-        // Reuse discovery's retry deadline, including when changing a live
-        // scan's transport. A filter failure does not release its session.
         self.scan_retry_at = (!accepted).then_some(now + Duration::from_secs(1));
     }
 
@@ -1295,12 +1155,9 @@ fn poll_timeout(live: &Live, now: Instant) -> i32 {
         timeout = Some(timeout.map_or(1_000, |current| current.min(1_000)));
     }
     if live.link.connecting() {
-        // Wake at least once a second so a hung connect meets its deadline.
         timeout = Some(timeout.map_or(1_000, |current| current.min(1_000)));
     }
     if live.air.want_scan {
-        // A running scan is rechecked; see verify_scan. A scan that needs
-        // a new session is retried on the one-second poll.
         let scan = if live.air.scanned && live.air.scan_retry_at.is_none() {
             SCAN_CHECK.as_millis() as i32
         } else {
@@ -1355,8 +1212,6 @@ fn handle_job(
         }
         Job::Open { generation } => {
             if live.generation != generation {
-                // A setup retry needs a new AACP session. Repeating the hello
-                // on the old socket receives an already-connected refusal.
                 close_control(live, reports);
             }
             live.defer_attach = false;
@@ -1374,8 +1229,6 @@ fn handle_job(
             if *configured != address {
                 *configured = address;
                 if live.accessory != address {
-                    // Drop the outgoing pair's control socket and forget
-                    // its bond snapshot; sync picks the new device up.
                     close_control(live, reports);
                     live.accessory = None;
                     live.name.clear();
@@ -1509,9 +1362,6 @@ fn begin_open(bus: &Bus, reports: &Sender<Input>, configured: Option<Address>, l
     } else {
         live.paths.insert(device.address, device.path.clone());
     }
-    // A background seat needs AACP only; opening A2DP can fail while the other host plays.
-    // Start the nonblocking socket first. A synchronous Connected property
-    // query can wait on BlueZ, but is not a prerequisite for L2CAP attach.
     if live.link.is_open() {
         announce_socket(live, reports);
     } else if !live.link.connecting() {
@@ -1523,7 +1373,6 @@ fn begin_open(bus: &Bus, reports: &Sender<Input>, configured: Option<Address>, l
     let _ = radio_is_up(bus, live, device.address, &device.path, reports);
 }
 
-/// `Device1.Connected` at this moment. The cached flag lags a connection BlueZ already finished.
 fn radio_is_up(
     bus: &Bus,
     live: &mut Live,
@@ -1581,8 +1430,6 @@ fn expire_calls(reports: &Sender<Input>, live: &mut Live) {
             }
             CallKind::Advertise { id } => {
                 live.air.advertisement_reply(id, false, Instant::now());
-                // The unanswered call may have reserved a slot. Its replacement
-                // must wait for confirmed cleanup, not just a timeout.
                 live.air.retire_advertisement();
             }
             CallKind::Unadvertise { id } => {
@@ -1753,9 +1600,6 @@ fn report_advertisement(
     }
 }
 
-/// BlueZ reports a profile held by the peer's other connection (the pods
-/// keep two) as a generic failure whose message is `br-connection-busy`;
-/// that is a retryable busy, not a failed profile.
 fn profile_reply(result: &CallResult, failed: bool) -> TransportReply {
     match result {
         CallResult::Failed { name, message }
@@ -1802,7 +1646,6 @@ fn on_reply(bus: &Bus, reports: &Sender<Input>, live: &mut Live, serial: u32, re
             }
         }
         CallKind::StartDiscovery => {
-            // A submitted request is not proof that BlueZ actually started scanning.
             let accepted = matches!(&result, CallResult::Done)
                 || matches!(&result, CallResult::Failed { name, .. } if name.ends_with("InProgress"));
             live.air.scan_result(accepted, Instant::now());
@@ -1836,8 +1679,6 @@ fn on_reply(bus: &Bus, reports: &Sender<Input>, live: &mut Live, serial: u32, re
             }
         }
         CallKind::RestartDisconnect { id, address } => {
-            // Reconnect even if the disconnect failed; never leave a transport
-            // deliberately disconnected after an interrupted reset.
             if let Some(err) = failed {
                 eprintln!("fleetpodsd: A2DP reset disconnect: {err}");
             }
@@ -1935,9 +1776,6 @@ fn on_reply(bus: &Bus, reports: &Sender<Input>, live: &mut Live, serial: u32, re
     }
 }
 
-/// Abandon a connect that passed its deadline, exactly like a socket
-/// error: the daemon's retry loop starts the next attempt sooner than
-/// the kernel's page timeout would.
 fn expire_connect(reports: &Sender<Input>, live: &mut Live) {
     if live.link.connect_expired(Instant::now()) {
         eprintln!("fleetpodsd: control socket connect timed out; retrying");
@@ -1967,7 +1805,6 @@ fn on_socket(reports: &Sender<Input>, live: &mut Live) {
 }
 
 fn note_bluez_left(reports: &Sender<Input>, live: &mut Live) {
-    // These registrations belong to the old bluetoothd instance.
     live.restoring_bluez = true;
     live.bluez_back_pending = false;
     live.air.scan_result(false, Instant::now());
@@ -1988,9 +1825,6 @@ fn note_bluez_left(reports: &Sender<Input>, live: &mut Live) {
 }
 
 fn note_bluez_returned(reports: &Sender<Input>, live: &mut Live) {
-    // Registrations and discovery belonged to the old bluetoothd
-    // instance. Resync from the new one's inventory; never answer a
-    // bluetoothd restart by toggling Adapter1.Powered.
     fail_restarted_calls(reports, live);
     live.air.advertisement_removed();
     live.air.advertisement.reset();
@@ -1999,7 +1833,6 @@ fn note_bluez_returned(reports: &Sender<Input>, live: &mut Live) {
     live.air.foreign_pairing.clear();
     live.air.foreign_pairing_until = None;
     live.bluez_back_pending = true;
-    // A direct owner replacement may arrive without a preceding loss notice.
     live.devices.clear();
     live.paths.clear();
     live.adapters.clear();
@@ -2008,8 +1841,6 @@ fn note_bluez_returned(reports: &Sender<Input>, live: &mut Live) {
     eprintln!("fleetpodsd: bluetoothd returned; resyncing inventory");
 }
 
-/// A Powered change on our controller, reported as an observation. The
-/// daemon decides what it means; this thread never writes Powered.
 fn report_adapter_power(reports: &Sender<Input>, live: &mut Live, path: &str, up: bool) {
     if live.adapter_path.as_deref() != Some(path) {
         return;
@@ -2028,14 +1859,10 @@ fn bluez_returned(
     live: &mut Live,
     inventory: Option<bluez::Inventory>,
 ) {
-    // Do not end restoration merely because GetManagedObjects succeeds.
-    // BlueZ may still be loading the saved adapter and device objects.
     if let Some(inventory) = inventory {
         remember_inventory(reports, configured, live, inventory);
         sync(reports, configured, live);
     } else if live.bluez_back_pending {
-        // Inventory is not readable yet; the poll retries the resync
-        // instead of reporting a return that never resynced.
         return;
     }
     live.bluez_back_pending = false;
@@ -2091,8 +1918,6 @@ fn remember_inventory(
 ) {
     live.adapters = inventory.adapters;
     live.devices = inventory.devices;
-    // First-run discovery must not depend on an already paired accessory.
-    // Prefer its adapter when paired; otherwise choose a stable adapter path.
     let selected = bluez::select(&live.devices, configured)
         .and_then(|device| device.adapter.map(|address| (device.adapter_path.clone(), address)))
         .or_else(|| {
@@ -2115,8 +1940,6 @@ fn remember_inventory(
 }
 
 fn report_known_accessories(reports: &Sender<Input>, live: &mut Live) {
-    // Identity survives in the daemon; connection evidence belongs to this
-    // inventory. The selected accessory has its own connection reports.
     live.known_reported.retain(|address, (name, connected)| {
         if live.accessory == Some(*address) {
             return false;
@@ -2158,14 +1981,9 @@ fn sync(reports: &Sender<Input>, configured: Option<Address>, live: &mut Live) {
     observe_foreign_pairing_devices(live, configured, Instant::now());
     report_known_accessories(reports, live);
     if live.accessory.is_some_and(|address| live.devices.iter().any(|d| d.address == address)) {
-        // The device is known again. Its Paired/Bonded values, including an
-        // explicit loss of both, are authoritative even during restoration.
         live.restoring_bluez = false;
     }
     let Some(device) = bluez::select(&live.devices, configured).cloned() else {
-        // Preserve pairing through the outage and the partial inventories
-        // emitted during startup. Unrelated adapter/device notices cannot
-        // decide whether this accessory is still paired.
         if live.restoring_bluez {
             note_connected(live, reports, false);
             return;
@@ -2196,8 +2014,6 @@ fn sync(reports: &Sender<Input>, configured: Option<Address>, live: &mut Live) {
         return;
     }
     if !live.link.is_open() && !live.link.connecting() {
-        // Register the attempt before opening a socket: a reset during attach
-        // must reach the same retry loop as an explicitly requested connection.
         live.defer_attach = true;
         let _ = reports.send(Input::AttachAvailable { generation: live.generation });
     } else if live.link.is_open() {
@@ -2253,10 +2069,6 @@ fn observe_pairing(bus: &Bus, live: &mut Live, payload: Option<&[u8]>) {
     }
 }
 
-/// Feed every non-configured device's bond/connection state into the
-/// pairing window. Only classic-audio devices count: a headset, an
-/// AACP accessory, or an HFP device. This never selects the device,
-/// disconnects it, or opens its control socket.
 fn observe_foreign_pairing_devices(live: &mut Live, configured: Option<Address>, now: Instant) {
     let mut present = std::collections::HashSet::new();
     let devices: Vec<(Address, bool, bool)> = live
@@ -2285,8 +2097,6 @@ fn observe_foreign_pairing_devices(live: &mut Live, configured: Option<Address>,
     }
 }
 
-/// Give another client's pairing/connect handshake the radio: release
-/// only this client's discovery session and its fleet advertisement.
 fn yield_pairing_window(bus: &Bus, live: &mut Live) {
     if live.air.scanned {
         stop_discovery(bus, live);
@@ -2294,7 +2104,6 @@ fn yield_pairing_window(bus: &Bus, live: &mut Live) {
     service_advertisement(bus, live);
 }
 
-/// Execute the advertisement owner's next operation when BlueZ is available.
 fn service_advertisement(bus: &Bus, live: &mut Live) {
     if live.adapter_path.is_none() {
         return;
@@ -2361,8 +2170,6 @@ fn announce_socket(live: &mut Live, reports: &Sender<Input>) {
 }
 
 fn report_sleep(reports: &Sender<Input>, live: &mut Live, sleeping: bool) {
-    // Retire the daemon generation before the locally closed socket reports
-    // down. Otherwise the close looks like lost ownership and clears wake intent.
     let _ = reports.send(if sleeping { Input::Suspend } else { Input::Resume });
     if sleeping {
         live.defer_attach = true;
@@ -2384,8 +2191,6 @@ fn close_control(live: &mut Live, reports: &Sender<Input>) {
 }
 
 fn drop_socket(live: &mut Live, reports: &Sender<Input>) {
-    // A lost seat waits for an explicit Open/Follow job. BlueZ property updates
-    // must not silently attach again and displace another host.
     live.defer_attach = true;
     let open = live.link.fd().is_some();
     live.link.close();
@@ -2424,7 +2229,6 @@ const ADV_MAX_MS: u32 = 150;
 fn release_advertisement(bus: &Bus, live: &mut Live) {
     live.air.release_advertisement();
     service_advertisement(bus, live);
-    // Keep valid properties available until BlueZ finishes removing the object.
 }
 
 fn release_air(bus: &Bus, live: &mut Live) {
@@ -2482,7 +2286,6 @@ fn stop_discovery(bus: &Bus, live: &mut Live) {
     else {
         return;
     };
-    // Stop only this D-Bus client's discovery session. Other scanners keep theirs.
     if let Ok(serial) = bus.submit(message) {
         live.calls.push(PendingCall {
             serial,
@@ -2500,7 +2303,6 @@ fn set_scan_filter(bus: &Bus, live: &mut Live, transport: Option<&'static str>) 
         filter.insert("Transport".into(), dbus::arg::Variant(Box::new(transport.to_string())));
         filter.insert("DuplicateData".into(), dbus::arg::Variant(Box::new(true)));
     }
-    // An empty dictionary removes our filter rather than changing anyone else's.
     if let Ok(message) = dbus::Message::new_method_call(
         "org.bluez",
         path,
@@ -2545,10 +2347,8 @@ fn verify_scan(bus: &Bus, live: &mut Live) {
         Ok(false) => {
             eprintln!("fleetpodsd: Bluetooth discovery stopped without notice; restarting");
             live.air.scan_checked_at = Some(now);
-            // The stop reply clears `scanned`, and ensure_scan starts again.
             stop_discovery(bus, live);
         }
-        // bluetoothd may be restarting; its name change resets the scan.
         Err(_) => live.air.scan_checked_at = Some(now),
     }
 }
@@ -2570,16 +2370,12 @@ fn ensure_scan(bus: &Bus, live: &mut Live) {
         return;
     }
     let Some(path) = live.adapter_path.clone() else { return };
-    // During setup the panel may adopt existing discovery instead of starting
-    // its own session. Include classic Bluetooth so the audio device is found.
     let transport = if live.accessory.is_some() { "le" } else { "auto" };
     if !live.air.scan_due(transport, now) {
         return;
     }
     if live.air.scan_transport != Some(transport) {
         set_scan_filter(bus, live, Some(transport));
-        // Starting before the acknowledgement could silently scan with the
-        // default settings after an adapter restart rejected the filter.
         return;
     }
     if let Ok(message) =
@@ -2627,7 +2423,6 @@ fn register_advertisement(bus: &Bus, live: &mut Live, id: RequestId) {
     }
 }
 
-/// Sends the current payload to BlueZ, if a registered advertisement can take a change now.
 fn update_advertisement(bus: &Bus, live: &mut Live) -> bool {
     if !live.air.can_update_advertisement(&live.calls) {
         return false;
@@ -2823,7 +2618,6 @@ fn configured_accessory() -> Option<Address> {
     Address::parse(text.lines().next()?.trim())
 }
 
-/// Persist the daemon's selection so a restart keeps the active pair.
 fn store_configured_accessory(address: Option<Address>) {
     let Some(path) = accessory_file() else {
         return;
@@ -2960,7 +2754,13 @@ mod fleet_reset_tests {
                 let Ok(SecretJob::ResetFleet(reply)) = worker.recv() else {
                     panic!("expected reset")
                 };
-                reply.send(if saved { Ok(()) } else { Err("keyring locked".into()) }).unwrap();
+                reply
+                    .send(if saved {
+                        Ok(keyring::KeyringCleared::for_test())
+                    } else {
+                        Err("keyring locked".into())
+                    })
+                    .unwrap();
             });
             let reply = session
                 .command(
@@ -3001,7 +2801,13 @@ mod fleet_reset_tests {
                 };
                 // Earlier asynchronous snapshots must not restore the old fleet.
                 tx.send(Input::KeyringStored).unwrap();
-                reply.send(if saved { Ok(()) } else { Err("keyring locked".into()) }).unwrap();
+                reply
+                    .send(if saved {
+                        Ok(keyring::KeyringCleared::for_test())
+                    } else {
+                        Err("keyring locked".into())
+                    })
+                    .unwrap();
             });
             let reply = session
                 .command(
@@ -3061,12 +2867,11 @@ mod fleet_reset_tests {
             let Ok(SecretJob::ResetFleet(reply)) = worker.recv() else {
                 panic!("expected reset after writes")
             };
-            // The memory reset must not be reported as success until this reply.
-            reply.send(Ok(())).unwrap();
+            reply.send(Ok(keyring::KeyringCleared::for_test())).unwrap();
             let Ok(SecretJob::ResetFleet(reply)) = worker.recv() else {
                 panic!("expected repeated reset")
             };
-            reply.send(Ok(())).unwrap();
+            reply.send(Ok(keyring::KeyringCleared::for_test())).unwrap();
         });
         let now = Clock::new(100, 1_700_000_000_000);
         for _ in 0..2 {
@@ -3143,7 +2948,7 @@ mod fleet_reset_tests {
                 panic!("expected reduced fleet after pending write")
             };
             assert_eq!(fleet, saved);
-            reply.send(Ok(())).unwrap();
+            reply.send(Ok(keyring::KeyringStoredFleet::for_test())).unwrap();
         });
         let now = Clock::new(100, 100);
         assert!(session.command(remove_peer(), now).unwrap().starts_with("Removed "));

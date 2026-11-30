@@ -1,5 +1,3 @@
-//! Command client for the FleetPods daemon.
-
 use std::env;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -106,7 +104,6 @@ fn main() {
     if !ipc::cli_waits(&command) {
         return;
     }
-    // Reset waits behind pending keyring writes and confirms durable deletion.
     let timeout = if command == "fleet-reset" || command == "fleet" { 120 } else { 1 };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout)));
     let mut buf = Vec::new();

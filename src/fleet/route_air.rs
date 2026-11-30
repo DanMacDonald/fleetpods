@@ -1,6 +1,3 @@
-//! Sealed routing advertisement. Version 5 carries one admission message.
-//! The retain address is six zero bytes when the sender has not chosen who stays.
-
 use super::crypto::{open_fleet, seal_fleet};
 use super::presence::{FleetKeys, SKEW_MS};
 use super::wire::ROUTE_DOMAIN;

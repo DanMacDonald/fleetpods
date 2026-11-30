@@ -1,10 +1,3 @@
-//! Version-1 fleet advertisement fragments.
-//!
-//! A fragment is version, source, target, an 8-byte message id, part, count,
-//! the first 8 bytes of SHA-256, then at most 112 payload bytes. The checksum
-//! stops two messages mixing. It is not an authentication tag. A finished
-//! payload is the in-process `pf1` frame. Other version bytes are left alone.
-
 use std::collections::{BTreeMap, VecDeque};
 
 use sha2::{Digest, Sha256};
@@ -21,9 +14,6 @@ const EXPIRE_MS: u64 = 10_000;
 
 const AIR_MS: u64 = 500;
 const MAX_LETTERS: usize = 4;
-/// The previous daemon keeps cycling its latest enrollment packet while the
-/// session is active. A letter gets the same lifetime so a peer that misses
-/// one 500 ms fragment still hears the whole packet.
 const REPEAT_MS: u64 = 120_000;
 
 pub fn fragments(frame: &[u8], source: Address, target: Address, id: [u8; 8]) -> Vec<Vec<u8>> {
@@ -64,7 +54,6 @@ impl Default for Assembly {
     }
 }
 
-/// Reassembles a version-1 letter addressed to this host.
 pub struct Inbox {
     pending: BTreeMap<Vec<u8>, Assembly>,
     done: VecDeque<Vec<u8>>,
@@ -75,7 +64,6 @@ impl Inbox {
         Self { pending: BTreeMap::new(), done: VecDeque::new() }
     }
 
-    /// The payload, once every part has arrived and the checksum matches.
     pub fn accept(
         &mut self,
         data: &[u8],
@@ -154,41 +142,52 @@ struct Queued {
     frame: Vec<u8>,
 }
 
-/// Letters waiting for a fragment slot. One public-presence frame may wait
-/// behind them. `due` returns the next advertisement payload, or asks the
-/// radio to stop once the last payload has been up for [`AIR_MS`].
+struct RepeatSlot {
+    parts: Vec<Vec<u8>>,
+    next: usize,
+    until: MonoMs,
+}
+
+struct PresenceSlot {
+    frame: Vec<u8>,
+    urgent: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RosterKind {
+    Routine,
+    Change,
+    Intent,
+}
+
+struct RosterSlot {
+    frame: Vec<u8>,
+    remaining: u8,
+    urgent: bool,
+    kind: RosterKind,
+}
+
+struct RouteSlot {
+    frame: Vec<u8>,
+    urgent: bool,
+    until: MonoMs,
+    slot: u8,
+}
+
 pub struct Schedule {
     waiting: VecDeque<Queued>,
     parts: VecDeque<Vec<Vec<u8>>>,
     part_at: usize,
-    repeat: Option<Vec<Vec<u8>>>,
-    repeat_at: usize,
-    repeat_until: Option<MonoMs>,
+    repeat: Option<RepeatSlot>,
     letter_slot: u8,
-    aired_at: Option<MonoMs>,
-    on_air: bool,
-    presence: Option<Vec<u8>>,
+    on_air: Option<MonoMs>,
+    presence: Option<PresenceSlot>,
     activity: Option<super::activity::Offer>,
     pod_state: Option<Vec<u8>>,
-    presence_urgent: bool,
-    roster: Option<Vec<u8>>,
-    roster_remaining: u8,
-    roster_urgent: bool,
-    /// All three copies of a seat change remain coordination traffic.
-    roster_changed: bool,
-    /// An intent-bearing roster takes the next slot even ahead of route
-    /// traffic: its whole value is arriving before the claim it announces.
-    roster_priority: bool,
-    /// Spare the controller routine announcements while opening a Bluetooth link.
+    roster: Option<RosterSlot>,
     defer_routine: bool,
-    /// After presence, the next free slot belongs to a waiting roster.
     roster_next: bool,
-    route: Option<Vec<u8>>,
-    route_urgent: bool,
-    route_until: Option<MonoMs>,
-    /// Presence, roster, and route each get one slot per rotation. Empty
-    /// announcement slots carry the route, without delaying queued rosters.
-    route_slot: u8,
+    route: Option<RouteSlot>,
 }
 
 impl Schedule {
@@ -198,52 +197,31 @@ impl Schedule {
             parts: VecDeque::new(),
             part_at: 0,
             repeat: None,
-            repeat_at: 0,
-            repeat_until: None,
             letter_slot: 0,
-            aired_at: None,
-            on_air: false,
+            on_air: None,
             presence: None,
             activity: None,
             pod_state: None,
-            presence_urgent: false,
             roster: None,
-            roster_remaining: 0,
-            roster_urgent: false,
-            roster_changed: false,
-            roster_priority: false,
             defer_routine: false,
             roster_next: false,
             route: None,
-            route_urgent: false,
-            route_until: None,
-            route_slot: 0,
         }
     }
 
-    /// Keep the latest presence frame until a free slot airs it. A letter goes first.
     pub fn offer(&mut self, frame: Vec<u8>) {
-        self.presence = Some(frame);
-        self.presence_urgent = false;
+        self.presence = Some(PresenceSlot { frame, urgent: false });
     }
 
-    /// Handoff presence must not wait behind repeated routing packets that
-    /// the receiver cannot yet authenticate. The caller bounds its cadence.
     pub fn offer_handoff_presence(&mut self, frame: Vec<u8>) {
-        self.offer(frame);
-        self.presence_urgent = true;
+        self.presence = Some(PresenceSlot { frame, urgent: true });
     }
 
-    /// Activity has a single replaceable slot, refreshed by its owner module.
     pub fn offer_activity(&mut self, mut offer: super::activity::Offer) {
-        // Refresh the encrypted envelope without losing an unsent change's
-        // priority. Once aired, later refreshes are routine again.
         offer.changed |= self.activity.as_ref().is_some_and(|pending| pending.changed);
         self.activity = Some(offer);
     }
 
-    /// Latest snapshot replaces unsent intermediate changes. Cadence is bounded
-    /// by pod_state::Sharing; control traffic always keeps priority.
     pub fn offer_pod_state(&mut self, frame: Vec<u8>) {
         self.pod_state = Some(frame);
     }
@@ -258,80 +236,53 @@ impl Schedule {
 
     pub fn clear_presence(&mut self) {
         self.presence = None;
-        self.presence_urgent = false;
     }
 
-    /// Keep the latest roster frame. A letter still goes first, then presence
-    /// and roster alternate.
     pub fn offer_roster(&mut self, frame: Vec<u8>) {
-        self.roster = Some(frame);
-        self.roster_remaining = 1;
-        self.roster_urgent = false;
-        self.roster_changed = false;
-        self.roster_priority = false;
+        self.roster =
+            Some(RosterSlot { frame, remaining: 1, urgent: false, kind: RosterKind::Routine });
     }
 
-    /// A seat change takes the next non-pairing slot, then repeats twice in
-    /// ordinary roster slots so a missed BLE advertisement costs less time.
     pub fn offer_roster_change(&mut self, frame: Vec<u8>) {
-        self.roster = Some(frame);
-        self.roster_remaining = 3;
-        self.roster_urgent = true;
-        self.roster_changed = true;
-        self.roster_priority = false;
+        self.roster =
+            Some(RosterSlot { frame, remaining: 3, urgent: true, kind: RosterKind::Change });
     }
 
-    /// A roster announcing intent to claim takes the very next slot,
-    /// ahead of route traffic and any deferral: it is only useful if it
-    /// lands before the claim it precedes.
     pub fn offer_roster_intent(&mut self, frame: Vec<u8>) {
-        self.offer_roster_change(frame);
-        self.roster_priority = true;
+        self.roster =
+            Some(RosterSlot { frame, remaining: 3, urgent: true, kind: RosterKind::Intent });
     }
 
     pub fn clear_roster(&mut self) {
         self.roster = None;
-        self.roster_remaining = 0;
-        self.roster_urgent = false;
-        self.roster_changed = false;
-        self.roster_priority = false;
     }
 
     pub fn has_roster(&self) -> bool {
         self.roster.is_some()
     }
 
-    /// Retain routine snapshots for later, while enrollment, preference and
-    /// handoff coordination keep their slots. Returns whether the mode changed.
-    /// An advertisement already on air finishes its bounded 500 ms slot.
     pub fn defer_routine(&mut self, defer: bool) -> bool {
         let changed = self.defer_routine != defer;
         self.defer_routine = defer;
         changed
     }
 
-    /// Keep a routing packet until it is cleared. A changed packet starts on
-    /// the route slot, so its first airing is that packet. Repeating the
-    /// same bytes leaves the rotation alone.
     pub fn offer_route(&mut self, frame: Vec<u8>, until: MonoMs) {
-        if self.route.as_ref() != Some(&frame) {
-            self.route_slot = 2;
-            self.route_urgent = true;
+        if let Some(existing) = &mut self.route {
+            if existing.frame == frame {
+                existing.until = until;
+                return;
+            }
         }
-        self.route = Some(frame);
-        self.route_until = Some(until);
+        self.route = Some(RouteSlot { frame, urgent: true, until, slot: 2 });
     }
 
     pub fn clear_route(&mut self) {
         self.route = None;
-        self.route_urgent = false;
-        self.route_until = None;
-        self.route_slot = 0;
     }
 
-    /// Confirmation replies keep repeating after the local transaction ends.
     pub fn has_live_route(&self, now: MonoMs) -> bool {
-        self.route.is_some() && self.route_until.is_some_and(|until| now <= until)
+        self.route.as_ref().is_some_and(|route| now <= route.until)
     }
 
     pub fn push(&mut self, to: Address, frame: Vec<u8>) {
@@ -344,7 +295,6 @@ impl Schedule {
         self.waiting.push_back(Queued { to, frame });
     }
 
-    /// Fragment every letter still waiting. A missing id puts that letter back.
     pub fn note_source(&mut self, source: Address, mut ident: impl FnMut() -> Option<[u8; 8]>) {
         let waiting = std::mem::take(&mut self.waiting);
         for letter in waiting {
@@ -354,21 +304,18 @@ impl Schedule {
             };
             let parts = fragments(&letter.frame, source, letter.to, id);
             if !parts.is_empty() {
-                // A newer letter supersedes the packet being repeated.
                 self.repeat = None;
-                self.repeat_until = None;
                 self.parts.push_back(parts);
             }
         }
     }
 
     pub fn due(&mut self, now: MonoMs) -> Duty {
-        if self.route_until.is_some_and(|until| now.0 > until.0) {
+        if self.route.as_ref().is_some_and(|route| now.0 > route.until.0) {
             self.clear_route();
         }
-        if self.repeat_until.is_some_and(|until| now.0 > until.0) {
+        if self.repeat.as_ref().is_some_and(|repeat| now.0 > repeat.until.0) {
             self.repeat = None;
-            self.repeat_until = None;
         }
         if let Some(bytes) = self.take_part(now) {
             return Duty::Publish(Item::Letter(bytes));
@@ -379,9 +326,8 @@ impl Schedule {
         if let Some(item) = self.take_idle(now) {
             return Duty::Publish(item);
         }
-        if self.on_air && self.aired_at.is_some_and(|at| now.saturating_since(at) >= AIR_MS) {
-            self.on_air = false;
-            self.aired_at = None;
+        if self.on_air.is_some_and(|at| now.saturating_since(at) >= AIR_MS) {
+            self.on_air = None;
             return Duty::Release;
         }
         Duty::Hold
@@ -395,7 +341,7 @@ impl Schedule {
         if self.parts.is_empty() {
             return None;
         }
-        if self.aired_at.is_some_and(|at| now.saturating_since(at) < AIR_MS) {
+        if self.on_air.is_some_and(|at| now.saturating_since(at) < AIR_MS) {
             return None;
         }
         let letter = self.parts.front()?;
@@ -407,79 +353,70 @@ impl Schedule {
         let part = letter[self.part_at].clone();
         self.part_at += 1;
         if self.part_at >= letter.len() {
-            // Keep cycling this packet like the previous daemon does. A
-            // newer letter replaces it in `note_source`.
-            self.repeat = self.parts.pop_front();
-            self.repeat_at = 0;
-            self.repeat_until = Some(MonoMs(now.0.saturating_add(REPEAT_MS)));
+            if let Some(parts) = self.parts.pop_front() {
+                self.repeat = Some(RepeatSlot {
+                    parts,
+                    next: 0,
+                    until: MonoMs(now.0.saturating_add(REPEAT_MS)),
+                });
+            }
             self.part_at = 0;
         }
-        self.aired_at = Some(now);
-        self.on_air = true;
+        self.on_air = Some(now);
         Some(part)
     }
 
     fn take_repeat(&mut self, now: MonoMs) -> Option<Item> {
-        if self.aired_at.is_some_and(|at| now.saturating_since(at) < AIR_MS) {
+        if self.on_air.is_some_and(|at| now.saturating_since(at) < AIR_MS) {
             return None;
         }
-        let letter = self.repeat.as_ref()?;
-        if letter.is_empty() {
+        let repeat = self.repeat.as_mut()?;
+        if repeat.parts.is_empty() {
             return None;
         }
-        let part = letter[self.repeat_at % letter.len()].clone();
-        self.repeat_at = (self.repeat_at + 1) % letter.len();
-        self.mark_aired(now);
+        let part = repeat.parts[repeat.next % repeat.parts.len()].clone();
+        repeat.next = (repeat.next + 1) % repeat.parts.len();
+        self.on_air = Some(now);
         Some(Item::Letter(part))
     }
 
     fn take_idle(&mut self, now: MonoMs) -> Option<Item> {
-        if self.aired_at.is_some_and(|at| now.saturating_since(at) < AIR_MS) {
+        if self.on_air.is_some_and(|at| now.saturating_since(at) < AIR_MS) {
             return None;
         }
-        if self.roster_priority {
+        if self.roster.as_ref().is_some_and(|r| r.urgent && r.kind == RosterKind::Intent) {
             return self.take_roster(now);
         }
-        // Start each handshake phase promptly. Re-offering the same packet
-        // does not rearm this priority, so roster/presence slots still run.
-        if self.route_urgent {
-            self.route_urgent = false;
-            self.route_slot = 0;
-            let bytes = self.route.clone()?;
-            self.mark_aired(now);
+        if let Some(route) = self.route.as_mut().filter(|r| r.urgent) {
+            route.urgent = false;
+            route.slot = 0;
+            let bytes = route.frame.clone();
+            self.on_air = Some(now);
             return Some(Item::Route(bytes));
         }
-        if self.roster_urgent {
+        if self.roster.as_ref().is_some_and(|r| r.urgent) {
             return self.take_roster(now);
         }
-        if self.presence_urgent && self.route.is_none() {
+        if self.presence.as_ref().is_some_and(|p| p.urgent) && self.route.is_none() {
             return self.take_presence(now);
         }
-        // One activity frame per refresh, after urgent control traffic. It
-        // cannot fill a repeat queue or replace legacy discovery/roster data.
         if self.activity.as_ref().is_some_and(|offer| offer.changed || !self.defer_routine) {
             let offer = self.activity.take().unwrap();
-            self.mark_aired(now);
+            self.on_air = Some(now);
             return Some(Item::Activity(offer.frame));
         }
         if self.defer_routine && self.route.is_none() {
-            // Preserve the entire seat-change burst and enrollment retries.
-            // Routine presence/roster/telemetry stay queued and can coalesce.
-            if self.roster_changed {
+            if self.roster.as_ref().is_some_and(|r| r.kind != RosterKind::Routine) {
                 return self.take_roster(now);
             }
             return self.take_repeat(now);
         }
-        // A handoff keeps its full rotation; telemetry resumes after its
-        // acknowledgement/retry window, carrying only the latest snapshot.
         if self.route.is_none() {
             if let Some(bytes) = self.pod_state.take() {
-                self.mark_aired(now);
+                self.on_air = Some(now);
                 return Some(Item::PodState(bytes));
             }
         }
-        // Previous-daemon rotation: presence, roster, then the repeated
-        // enrollment packet. Routing still takes the later slots.
         if self.repeat.is_some() && self.route.is_none() {
             let slot = self.letter_slot % 4;
             self.letter_slot = self.letter_slot.wrapping_add(1);
@@ -491,9 +428,10 @@ impl Schedule {
             }
             return self.take_repeat(now);
         }
-        if self.route.is_some() {
-            let slot = self.route_slot % 3;
-            self.route_slot = self.route_slot.wrapping_add(1);
+        if let Some(route) = self.route.as_mut() {
+            let slot = route.slot % 3;
+            route.slot = route.slot.wrapping_add(1);
+            let bytes = route.frame.clone();
             let announcement = match slot {
                 0 => self.take_presence(now),
                 1 => self.take_roster(now),
@@ -502,8 +440,7 @@ impl Schedule {
             if let Some(item) = announcement {
                 return Some(item);
             }
-            let bytes = self.route.clone()?;
-            self.mark_aired(now);
+            self.on_air = Some(now);
             return Some(Item::Route(bytes));
         }
         self.take_announcement(now)
@@ -521,30 +458,23 @@ impl Schedule {
     }
 
     fn take_presence(&mut self, now: MonoMs) -> Option<Item> {
-        let bytes = self.presence.take()?;
-        self.presence_urgent = false;
+        let slot = self.presence.take()?;
         self.roster_next = self.roster.is_some();
-        self.mark_aired(now);
-        Some(Item::Presence(bytes))
+        self.on_air = Some(now);
+        Some(Item::Presence(slot.frame))
     }
 
     fn take_roster(&mut self, now: MonoMs) -> Option<Item> {
-        let bytes = self.roster.as_ref()?.clone();
-        self.roster_remaining = self.roster_remaining.saturating_sub(1);
-        if self.roster_remaining == 0 {
+        let slot = self.roster.as_mut()?;
+        let bytes = slot.frame.clone();
+        slot.remaining = slot.remaining.saturating_sub(1);
+        slot.urgent = false;
+        if slot.remaining == 0 {
             self.roster = None;
-            self.roster_changed = false;
         }
-        self.roster_urgent = false;
-        self.roster_priority = false;
         self.roster_next = false;
-        self.mark_aired(now);
+        self.on_air = Some(now);
         Some(Item::Roster(bytes))
-    }
-
-    fn mark_aired(&mut self, now: MonoMs) {
-        self.aired_at = Some(now);
-        self.on_air = true;
     }
 }
 
@@ -554,7 +484,6 @@ impl Default for Schedule {
     }
 }
 
-/// Which advertisement `due` chose. The caller does not read the bytes to find out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     PodState(Vec<u8>),

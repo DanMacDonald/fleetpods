@@ -1,13 +1,12 @@
-//! Airtime bookkeeping for presence and roster announcements.
-//!
-//! The daemon says what the announcement is; this module remembers what
-//! last aired and decides whether the next one is due, so cadence and
-//! change detection live in one place instead of beside the radio schedule.
-
+use super::roster_air::RosterFlag;
 use crate::types::{Address, FleetId, MonoMs};
 
-/// What the last presence slot actually sealed. A fleet id or session change
-/// reseals on the next free slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresenceDue {
+    Public,
+    Sealed,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct PresenceMark {
     pub address: Address,
@@ -28,19 +27,13 @@ impl PresenceAir {
         Self::default()
     }
 
-    /// Whether a presence announcement is due, and if so whether the sealed
-    /// form should air instead of the public one. Only a host with no fleet
-    /// airs the public form: an enrolled host never broadcasts its address,
-    /// name, or enrollment in cleartext, so unenrolled scanners cannot see
-    /// it. A keyring-locked host has no fleet loaded and airs public with an
-    /// unknown enrollment flag, like an unenrolled host.
-    pub fn due(&self, mark: &PresenceMark, now: MonoMs, refresh_ms: u64) -> Option<bool> {
+    pub fn due(&self, mark: &PresenceMark, now: MonoMs, refresh_ms: u64) -> Option<PresenceDue> {
         let changed = self.mark.as_ref() != Some(mark);
         let aged = self.aired.is_none_or(|at| now.saturating_since(at) >= refresh_ms);
         if !changed && !aged {
             return None;
         }
-        Some(mark.fleet.is_some())
+        Some(if mark.fleet.is_some() { PresenceDue::Sealed } else { PresenceDue::Public })
     }
 
     pub fn note_aired(&mut self, mark: PresenceMark, now: MonoMs) {
@@ -53,7 +46,6 @@ impl PresenceAir {
     }
 }
 
-/// What the last roster slot actually sealed.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RosterMark {
     pub fleet: FleetId,
@@ -61,12 +53,9 @@ pub struct RosterMark {
     pub accessory: Address,
     pub peers: Vec<Address>,
     pub audio_source: Option<Address>,
-    pub pending: bool,
-    pub audio_idle: bool,
-    pub intent: bool,
+    pub flag: RosterFlag,
 }
 
-/// How a planned roster compares to the one that last aired.
 #[derive(Clone, Copy)]
 pub struct Assessment {
     pub changed: bool,

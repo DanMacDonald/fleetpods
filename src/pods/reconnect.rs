@@ -1,26 +1,13 @@
-//! The Apple reconnect cadence.
-//!
-//! Pause local audio, ask seated fleet peers to leave, drop this link, then
-//! rejoin. Connection contains this state machine and applies its link
-//! transitions. The session supplies player/peer facts and performs the
-//! external actions. There is no separate reconnect phase in Connection.
-
 use crate::types::MonoMs;
 
 const PAUSE_WAIT_MS: u64 = 3_000;
 pub(crate) const PEER_LEAVE_MS: u64 = 5_000;
 const DROP_WAIT_MS: u64 = 5_000;
-/// How long the pods sit fully free before this laptop rejoins. In the
-/// reconnect logs, a laptop back within ~3 s of the drop landed with the
-/// iPhone already in the roster only about half the time, while at 5 s or
-/// more it was nearly always there: an Apple device needs a few seconds
-/// to notice the free slot and take it.
 const REJOIN_DELAY_MS: u64 = 5_000;
 const RETURN_WAIT_MS: u64 = 15_000;
 pub(crate) const PEER_STAYED: &str =
     "Omarchy peer did not disconnect; update that peer or disconnect it manually";
 
-/// What the daemon must do after a phase transition.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Advance {
     None,
@@ -31,36 +18,22 @@ pub enum Advance {
     Fail(&'static str),
 }
 
-/// The facts one tick is decided from.
 #[derive(Clone, Copy)]
 pub struct Facts {
     pub quiet: bool,
     pub peers_left: bool,
     pub link_down: bool,
     pub link_ready: bool,
-    /// The link layer is mid-attempt (connecting, handshaking, or between
-    /// its own retries): its deadlines, not the return wait, judge it.
     pub attempting: bool,
 }
 
 enum State {
     Idle,
     Complete,
-    Pausing {
-        until: MonoMs,
-    },
-    /// The other laptops were asked to leave. This link stays up until they do.
-    Awaiting {
-        until: MonoMs,
-    },
-    Dropping {
-        until: MonoMs,
-    },
-    Waiting {
-        rejoin_at: MonoMs,
-        until: MonoMs,
-        sent: bool,
-    },
+    Pausing { until: MonoMs },
+    Awaiting { until: MonoMs },
+    Dropping { until: MonoMs },
+    Waiting { rejoin_at: MonoMs, until: MonoMs, sent: bool },
 }
 
 pub struct Reconnect {
@@ -90,8 +63,6 @@ impl Reconnect {
         )
     }
 
-    /// Readiness ends reconnect intent immediately; the next advance reports
-    /// completion to the playback owner exactly once.
     pub fn connected(&mut self) {
         if self.active() {
             self.state = State::Complete;

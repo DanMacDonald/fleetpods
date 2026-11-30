@@ -1,10 +1,5 @@
-//! The selected accessory and the user's saved preferences.
-//! A preference is not an accessory-confirmed setting.
-
 use crate::types::{Address, EarBehavior, NoiseMode};
 
-/// Desired settings for one pair. Remembered per accessory so switching
-/// pairs restores that pair's own noise/ear/conversation choices.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairPrefs {
     pub ear: EarBehavior,
@@ -40,8 +35,6 @@ pub struct Config {
     pub adaptive: Option<u8>,
     pub conversation: Option<bool>,
     pub one_bud: Option<bool>,
-    /// Saved prefs for non-selected pairs, keyed by accessory address.
-    /// The fields above are always the selected pair's live prefs.
     pub saved_prefs: std::collections::BTreeMap<Address, PairPrefs>,
 }
 
@@ -58,7 +51,6 @@ impl Config {
         }
     }
 
-    /// The live prefs fields as one bundle.
     pub fn live_prefs(&self) -> PairPrefs {
         PairPrefs {
             ear: self.ear,

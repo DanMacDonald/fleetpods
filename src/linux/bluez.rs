@@ -1,9 +1,3 @@
-//! BlueZ over the system bus. One paired accessory, found by address or by
-//! the control service, on whichever adapter owns it.
-//!
-//! This module does not complete the accessory handshake. The packet layout
-//! lives in the GPL daemon and is not copied here.
-
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -24,7 +18,6 @@ pub(crate) fn open_bus(bus: dbus::channel::BusType) -> Result<Connection, String
 /// Apple's AAP control service. A paired device that advertises it is the accessory.
 pub const CONTROL_SERVICE: &str = "74ec2172-0bad-4d01-8f77-997b2be0722a";
 
-/// A2DP sink transport. The codec is a card profile, not a different UUID.
 pub const A2DP_SINK: &str = "0000110b-0000-1000-8000-00805f9b34fb";
 pub const HANDSFREE: &str = "0000111e-0000-1000-8000-00805f9b34fb";
 
@@ -45,21 +38,15 @@ pub struct Device {
     pub services_resolved: bool,
     pub handsfree: bool,
     pub control: bool,
-    /// AirPods Max form factor, from the BlueZ modalias product or the
-    /// device-reported name. Buds do not set this.
     pub headset: bool,
 }
 
 impl Device {
-    /// A stored Bluetooth bond remains usable between connections. Trust alone
-    /// is permission to connect, not evidence of exchanged pairing keys.
     pub fn has_pairing(&self) -> bool {
         self.paired || self.bonded
     }
 }
 
-/// The configured address wins. Otherwise the only paired AirPods, or the
-/// only one of those that is already connected.
 pub fn select(devices: &[Device], configured: Option<Address>) -> Option<&Device> {
     if let Some(want) = configured {
         return devices.iter().find(|device| device.has_pairing() && device.address == want);
@@ -81,7 +68,6 @@ pub fn looks_like_pods(device: &Device) -> bool {
     device.control || device.name.to_ascii_lowercase().contains("airpods")
 }
 
-/// `AA:BB:CC:DD:EE:FF` stored in the order the L2CAP address expects.
 pub fn bdaddr(address: Address) -> [u8; 6] {
     let bytes = address.bytes();
     [bytes[5], bytes[4], bytes[3], bytes[2], bytes[1], bytes[0]]
@@ -142,8 +128,6 @@ impl Bus {
         Ok(value.0)
     }
 
-    /// Allow BlueZ to save a bond during user-initiated pairing. This neither
-    /// makes the adapter discoverable nor calls Device1.Pair.
     pub fn enable_pairing(&self, adapter: &str) -> Result<(), String> {
         use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
         let proxy = self.connection.with_proxy("org.bluez", adapter, Duration::from_secs(2));
@@ -156,7 +140,6 @@ impl Bus {
         Ok(())
     }
 
-    /// Whether the adapter reports any discovery session running right now.
     pub fn discovering(&self, adapter: &str) -> Result<bool, String> {
         use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
         let proxy = self.connection.with_proxy("org.bluez", adapter, Duration::from_secs(2));
@@ -173,7 +156,6 @@ impl Bus {
         call_device(proxy, "ConnectProfile", (A2DP_SINK,))
     }
 
-    /// The unique bus name that currently owns a well-known name, if any.
     pub fn name_owner(&self, name: &str) -> Option<String> {
         let proxy = self.connection.with_proxy(
             "org.freedesktop.DBus",
@@ -189,7 +171,6 @@ impl Bus {
         self.connection.channel().watch().fd
     }
 
-    /// Ask BlueZ to send signals. One blocking round trip, then the poll loop takes over.
     pub fn listen(&self) -> Result<(), String> {
         self.connection
             .add_match_no_cb("type='signal',sender='org.bluez'")
@@ -199,14 +180,12 @@ impl Bus {
                 "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
             )
             .map_err(|err| err.to_string())?;
-        // logind may be absent. Bluetooth signals still matter.
         let _ = self.connection.add_match_no_cb(
             "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
         );
         Ok(())
     }
 
-    /// Read one queued message. Call only when the bus fd is readable.
     pub fn pull(&self) -> Result<(), String> {
         self.connection
             .channel()
@@ -228,7 +207,6 @@ impl Bus {
         Ok(serial)
     }
 
-    /// Ask the adapter to drop its pairing for this device path.
     pub fn remove_device(&self, adapter: &str, device: &str) -> Result<u32, String> {
         let path = dbus::Path::new(device).map_err(|err| err.to_string())?;
         let message =
@@ -237,7 +215,6 @@ impl Bus {
         self.submit(message)
     }
 
-    /// Queue a Device1 call and flush it. The reply arrives later, matched by serial.
     pub fn call(&self, path: &str, method: &str, arg: Option<&str>) -> Result<u32, String> {
         let mut message = Message::new_method_call("org.bluez", path, "org.bluez.Device1", method)?;
         if let Some(arg) = arg {
@@ -251,41 +228,15 @@ impl Bus {
 }
 
 pub enum Notice {
-    Reply {
-        serial: u32,
-        result: CallResult,
-    },
+    Reply { serial: u32, result: CallResult },
     Removed(String),
-    /// A2DP transport `State` of a device: true once audio is streaming.
-    Transport {
-        device: Option<Address>,
-        active: bool,
-    },
-    /// A device's A2DP transport changed its absolute volume (0..=127).
-    Volume {
-        device: Option<Address>,
-        level: u8,
-    },
-    Upsert {
-        device: Device,
-        fleet: Option<Vec<u8>>,
-        apple: Option<Vec<u8>>,
-    },
-    Adapter {
-        path: String,
-        address: Address,
-    },
-    /// `present` is false when bluetoothd left the bus.
-    Name {
-        present: bool,
-    },
-    /// logind `PrepareForSleep`. `true` means the machine is about to sleep.
+    Transport { device: Option<Address>, active: bool },
+    Volume { device: Option<Address>, level: u8 },
+    Upsert { device: Device, fleet: Option<Vec<u8>>, apple: Option<Vec<u8>> },
+    Adapter { path: String, address: Address },
+    Name { present: bool },
     Sleep(bool),
-    /// Adapter1 `Powered`.
-    AdapterPower {
-        path: String,
-        up: bool,
-    },
+    AdapterPower { path: String, up: bool },
     DiscoveryStopped(String),
     Patch(Patch),
 }
@@ -304,7 +255,6 @@ pub struct Patch {
     pub name: Option<String>,
     pub rssi: Option<i16>,
     pub uuids: Option<Vec<String>>,
-    /// Fleet service data, when this change included that UUID.
     pub fleet: Option<Vec<u8>>,
     /// Apple manufacturer payload, when this change included company id `0x004C`.
     pub apple: Option<Vec<u8>>,
@@ -332,7 +282,47 @@ pub fn sender_allowed(
     }
 }
 
-pub fn interpret(mut message: Message) -> Option<Notice> {
+pub struct VerifiedMessage(Message);
+
+impl VerifiedMessage {
+    pub fn verify(
+        message: Message,
+        bluez_owner: Option<&str>,
+        login1_owner: Option<&str>,
+        pending_serial: impl FnOnce(u32) -> bool,
+    ) -> Option<Self> {
+        let sender = message.sender().map(|value| value.to_string());
+        let trusted = match message.get_reply_serial() {
+            Some(serial) => {
+                bluez_owner.is_some() && sender.as_deref() == bluez_owner && pending_serial(serial)
+            }
+            None => match message.msg_type() {
+                MessageType::Signal => {
+                    let interface =
+                        message.interface().map(|value| value.to_string()).unwrap_or_default();
+                    sender_allowed(sender.as_deref(), &interface, bluez_owner, login1_owner)
+                }
+                MessageType::MethodCall => {
+                    bluez_owner.is_some() && sender.as_deref() == bluez_owner
+                }
+                _ => false,
+            },
+        };
+        trusted.then_some(Self(message))
+    }
+
+    pub fn message(&self) -> &Message {
+        &self.0
+    }
+
+    #[cfg(test)]
+    fn unchecked(message: Message) -> Self {
+        Self(message)
+    }
+}
+
+pub fn interpret(verified: VerifiedMessage) -> Option<Notice> {
+    let mut message = verified.0;
     if let Some(serial) = message.get_reply_serial() {
         return Some(Notice::Reply { serial, result: call_result(&mut message) });
     }
@@ -779,7 +769,7 @@ mod tests {
             Message::new_signal(path, "org.freedesktop.DBus.Properties", "PropertiesChanged")
                 .unwrap()
                 .append3("org.bluez.Device1", changed, Vec::<String>::new());
-        let Some(Notice::Patch(patch)) = interpret(message) else {
+        let Some(Notice::Patch(patch)) = interpret(VerifiedMessage::unchecked(message)) else {
             panic!("expected bond change");
         };
         assert_eq!(patch.bonded, Some(true));
@@ -867,7 +857,7 @@ mod tests {
         )
         .unwrap()
         .append3("org.bluez.Device1", changed, Vec::<String>::new());
-        match interpret(message) {
+        match interpret(VerifiedMessage::unchecked(message)) {
             Some(Notice::Patch(patch)) => {
                 assert_eq!(patch.apple.as_deref(), Some(payload.as_slice()));
                 assert_eq!(address_of_path(&patch.path).unwrap().display(), "40:11:22:83:AC:CD");
@@ -896,7 +886,7 @@ mod tests {
         )
         .unwrap()
         .append3("org.bluez.Device1", changed, Vec::<String>::new());
-        match interpret(message) {
+        match interpret(VerifiedMessage::unchecked(message)) {
             Some(Notice::Patch(patch)) => {
                 assert_eq!(patch.fleet.as_deref(), Some(payload.as_slice()));
                 assert!(patch.apple.is_none());
@@ -923,7 +913,7 @@ mod tests {
             Message::new_signal("/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded")
                 .unwrap()
                 .append2(path, interfaces);
-        match interpret(message) {
+        match interpret(VerifiedMessage::unchecked(message)) {
             Some(Notice::Upsert { device, fleet: heard_fleet, apple: heard_apple }) => {
                 assert_eq!(device.address.display(), "40:11:22:83:AC:CD");
                 assert_eq!(heard_fleet, Some(fleet));
@@ -946,7 +936,10 @@ mod tests {
         )
         .unwrap()
         .append1(true);
-        assert!(matches!(interpret(sleeping), Some(Notice::Sleep(true))));
+        assert!(matches!(
+            interpret(VerifiedMessage::unchecked(sleeping)),
+            Some(Notice::Sleep(true))
+        ));
 
         let waking = Message::new_signal(
             "/org/freedesktop/login1",
@@ -955,7 +948,10 @@ mod tests {
         )
         .unwrap()
         .append1(false);
-        assert!(matches!(interpret(waking), Some(Notice::Sleep(false))));
+        assert!(matches!(
+            interpret(VerifiedMessage::unchecked(waking)),
+            Some(Notice::Sleep(false))
+        ));
 
         let mut discovery = HashMap::new();
         discovery.insert("Discovering".to_string(), Variant(false));
@@ -967,7 +963,7 @@ mod tests {
         .unwrap()
         .append3("org.bluez.Adapter1", discovery, Vec::<String>::new());
         assert!(
-            matches!(interpret(stopped), Some(Notice::DiscoveryStopped(path)) if path == "/org/bluez/hci0")
+            matches!(interpret(VerifiedMessage::unchecked(stopped)), Some(Notice::DiscoveryStopped(path)) if path == "/org/bluez/hci0")
         );
 
         let mut changed = HashMap::new();
@@ -979,7 +975,7 @@ mod tests {
         )
         .unwrap()
         .append3("org.bluez.Adapter1", changed, Vec::<String>::new());
-        match interpret(powered) {
+        match interpret(VerifiedMessage::unchecked(powered)) {
             Some(Notice::AdapterPower { path, up: false }) => {
                 assert_eq!(path, "/org/bluez/hci0");
             }

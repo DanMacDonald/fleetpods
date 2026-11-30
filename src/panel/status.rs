@@ -1,9 +1,3 @@
-//! Compatibility JSON. This is a projection of one snapshot. Nothing reads it
-//! back into a decision. Legacy sentinels (`-1`, `false`, omitted batteries) are
-//! applied only here.
-//!
-//! Field sources are listed in `docs/status-fields.md`.
-
 use serde_json::{json, Map, Value};
 
 use crate::audio::mic::Microphone;
@@ -41,12 +35,9 @@ pub struct Snapshot<'a> {
     pub playing: bool,
     pub routed: bool,
     pub resolved: &'a Resolved,
-    /// Fleet members that announced they are seated, besides the heard roster.
     pub seated: &'a [crate::types::Address],
-    /// Last non-empty peer list from the other daemon, and who sent it.
     pub held_peers: &'a [crate::types::Address],
     pub held_reporter: Option<crate::types::Address>,
-    /// Connected devices named by the pods, once a device list has arrived.
     pub pod_peers: &'a [crate::types::Address],
     pub pod_peers_known: bool,
     pub pod_peers_at: Option<crate::types::UnixMs>,
@@ -71,8 +62,6 @@ pub fn project(snapshot: &Snapshot<'_>) -> Value {
 }
 
 fn insert_handoff(status: &mut Map<String, Value>, snapshot: &Snapshot<'_>) {
-    // Connection owns the Apple reconnect, including its cancellation by
-    // Bluetooth service loss; the seat keeps no second flag for it.
     let reconnecting = snapshot.connection.apple_reconnect();
     let active = snapshot.audio_seen
         || snapshot.handoff_yielded
@@ -161,11 +150,8 @@ fn insert_identity(status: &mut Map<String, Value>, snapshot: &Snapshot<'_>) {
 fn insert_link(status: &mut Map<String, Value>, snapshot: &Snapshot<'_>, connected: bool) {
     let connection = snapshot.connection;
     status.insert("connected".into(), json!(connected));
-    // The legacy bool has no unknown. Internal `None` stays `None` and is projected false.
     status.insert("bluez_connected".into(), json!(connection.bluez() == Some(true)));
     status.insert("ear_reported".into(), json!(snapshot.accessory.ear_reported));
-    // Legacy flat field: saved keys exist for at least one known
-    // accessory, so setup can be restored after a forget.
     status.insert("pairing_keys_ready".into(), json!(snapshot.membership.any_accessory_keys()));
     status.insert("bluetooth_paired".into(), json!(snapshot.config.accessory.is_some()));
     status.insert("bluetooth_bonded".into(), json!(snapshot.bluetooth_bonded));
@@ -193,7 +179,6 @@ fn insert_settings(status: &mut Map<String, Value>, snapshot: &Snapshot<'_>) {
     if let Some(level) = accessory.adaptive.known() {
         status.insert("adaptive_noise_level".into(), json!(level));
     }
-    // Confirmed booleans have no unknown on the wire. Off and not-yet-reported both read false.
     status.insert(
         "conversational_awareness".into(),
         json!(accessory.conversation.known() == Some(&true)),
@@ -203,8 +188,6 @@ fn insert_settings(status: &mut Map<String, Value>, snapshot: &Snapshot<'_>) {
     status.insert("ear_detection_behavior".into(), json!(ear.wire()));
 }
 
-/// One entry of the status `accessories[]` array: the same telemetry
-/// shape as the flat legacy fields, for one known accessory.
 pub fn accessory_entry(
     address: crate::types::Address,
     accessory: &Accessory,
@@ -270,7 +253,6 @@ fn pod_value(pod: &Evidence<Pod>, placement: &Evidence<Placement>) -> Option<Val
     if battery.is_none() && placement.is_none() {
         return None;
     }
-    // A placement-only observation is available telemetry, not a battery reading.
     let mut object = battery
         .map(|pod| battery_map(&pod.battery))
         .unwrap_or_else(|| Map::from_iter([("available".into(), json!(true))]));
@@ -326,13 +308,9 @@ fn insert_presence(status: &mut Map<String, Value>, snapshot: &Snapshot<'_>) {
         json!(snapshot.accessory.ble_connection.unwrap_or(255)),
     );
     status.insert("case_confirmed_docked".into(), json!(snapshot.accessory.both_docked()));
-    // Waiting for playback means this laptop was displaced and is holding for a
-    // click or for audio. A prepared link, a closed case, and a failed route are not that.
     status.insert("waiting_for_playback".into(), json!(snapshot.displaced));
 }
 
-/// Project the same availability used for connection admission. Status must
-/// not infer wear from battery, lid or connection flags independently.
 fn published_stage(snapshot: &Snapshot<'_>) -> &'static str {
     let stage = snapshot.connection.stage();
     if stage == Stage::Waiting && snapshot.accessory.connection_available(snapshot.clock.mono) {
@@ -351,7 +329,7 @@ fn insert_ownership(status: &mut Map<String, Value>, snapshot: &Snapshot<'_>, co
     );
     status.insert(
         "audio_source_type".into(),
-        json!(accessory.source.known().map(|source| i64::from(source.kind)).unwrap_or(-1)),
+        json!(accessory.source.known().map(|source| i64::from(source.kind.wire())).unwrap_or(-1)),
     );
     let (holder, playing) = match &snapshot.resolved.holder {
         Holder::Local { playing } => ("local", *playing),
@@ -382,8 +360,6 @@ fn insert_ownership(status: &mut Map<String, Value>, snapshot: &Snapshot<'_>, co
     status
         .insert("source_updated_ms".into(), json!(unix_at(snapshot.clock, accessory.source.at())));
     let pod_list = connected.then(|| pod_broadcast(snapshot)).flatten();
-    // The panel reads a time beside `connected` as the pods' own list. An open socket still in setup has none,
-    // and the helper's roster time would replace the seats it remembers with an empty list.
     let peer_list_at = match &pod_list {
         Some(_) => snapshot.pod_peers_at.map(|at| at.0).unwrap_or(0),
         None if connected => 0,
@@ -415,9 +391,6 @@ fn insert_ownership(status: &mut Map<String, Value>, snapshot: &Snapshot<'_>, co
     } else {
         Vec::new()
     };
-    // A playback announcement can name only the source. Laptops that are still
-    // seated stay on the list, so one of them does not drop into the tray.
-    // The pods' own list already names everyone, so it is not filled in.
     if connected && !snapshot.pod_peers_known {
         for address in snapshot.seated {
             if peers.len() >= 2 {
@@ -432,8 +405,6 @@ fn insert_ownership(status: &mut Map<String, Value>, snapshot: &Snapshot<'_>, co
             }
         }
     }
-    // Admission supersedes the helper's old roster while our socket opens.
-    // A fresh AirPods list may still confirm that the helper really is present.
     if !direct_peers
         && matches!(
             snapshot.routing.phase(),
@@ -483,7 +454,6 @@ fn insert_fleet(status: &mut Map<String, Value>, snapshot: &Snapshot<'_>) {
     if let Some(code) = enrollment.displayed_code() {
         fleet.insert("code".into(), json!(code));
     }
-    // The fleet transport is up only while discovery and the advertisement are both registered.
     fleet.insert("available".into(), json!(false));
     fleet.insert(
         "routing".into(),
@@ -513,8 +483,6 @@ fn insert_fleet(status: &mut Map<String, Value>, snapshot: &Snapshot<'_>) {
     }
 }
 
-/// The pods' connected devices while this laptop is one of at most two.
-/// `None` until a device list arrives. An unusable list is empty.
 fn pod_broadcast(snapshot: &Snapshot<'_>) -> Option<Vec<crate::types::Address>> {
     if !snapshot.pod_peers_known || snapshot.connection.stage() != crate::pods::link::Stage::Ready {
         return None;
@@ -523,8 +491,6 @@ fn pod_broadcast(snapshot: &Snapshot<'_>) -> Option<Vec<crate::types::Address>> 
         return Some(Vec::new());
     };
     if snapshot.pod_peers.contains(&local) && snapshot.pod_peers.len() <= 2 {
-        // As in the daemon's broadcast: a solo list from a simultaneous
-        // connection is completed by the other laptop's fresh roster.
         let report = snapshot.config.accessory.zip(snapshot.held_reporter).and_then(
             |(accessory, reporter)| {
                 snapshot
@@ -564,8 +530,8 @@ fn roster_value(snapshot: &Snapshot<'_>) -> Value {
         "peers": report.peers.iter().map(|address| address.display()).collect::<Vec<_>>(),
         "audio_source": report.audio_source.map(|address| address.display()).unwrap_or_default(),
         "sent_ms": report.sent.0,
-        "pending": report.pending,
-        "audio_idle": report.audio_idle,
+        "pending": report.flag.is_pending(),
+        "audio_idle": report.flag.is_audio_idle(),
     })
 }
 
@@ -575,8 +541,6 @@ fn devices(snapshot: &Snapshot<'_>) -> Vec<Value> {
         for member in &fleet.members {
             let presence =
                 snapshot.discovery.hosts().iter().find(|host| host.address == member.address);
-            // A peer's reset does not erase our saved membership. Its fresh
-            // public announcement can still offer enrollment in the tray.
             let unjoined =
                 presence.is_some_and(|host| !host.authenticated && host.enrolled == Some(false));
             let mut row = json!({
@@ -608,8 +572,6 @@ fn devices(snapshot: &Snapshot<'_>) -> Vec<Value> {
             "discovered": true,
         }));
     }
-    // Saved devices belong in the tray even when they are absent from the
-    // current connection roster. Connected peers remain a separate field.
     for (address, label) in snapshot.apple_labels {
         if Some(*address) == snapshot.local_address || Some(*address) == snapshot.config.accessory {
             continue;
@@ -645,10 +607,6 @@ fn unix_at(clock: Clock, at: Option<crate::types::MonoMs>) -> u64 {
     at.map(|at| clock.unix_at(at).0).unwrap_or(0)
 }
 
-/// Resolution of published advertisement times. AirPods advertise several
-/// times a second; at full resolution every frame rewrote the status file
-/// and woke the panel (about 9 times a second), filling the shell's logs.
-/// Readers judge freshness over 20 s or more.
 const ADVERTISEMENT_RESOLUTION_MS: u64 = 2_000;
 
 fn advertised_unix(clock: Clock, at: Option<crate::types::MonoMs>) -> u64 {
@@ -656,7 +614,6 @@ fn advertised_unix(clock: Clock, at: Option<crate::types::MonoMs>) -> u64 {
     ms - ms % ADVERTISEMENT_RESOLUTION_MS
 }
 
-/// Read the owner's actual states; there is no diagnostic task graph.
 pub fn lifecycle(p: &crate::pods::lifecycle::Progress<'_>) -> Value {
     use crate::pods::lifecycle::Handsfree;
     use crate::retry::State;

@@ -1,11 +1,5 @@
-//! Listening controls and the telemetry values those controls are not.
-//! A saved preference and an accessory-confirmed report use the same enums
-//! and live in different modules: `pods::prefs` and `pods::reports`.
-
 use super::time::MonoMs;
 
-/// Wire values match the panel: 0 off, 1 ANC, 2 transparency, 3 adaptive.
-/// Unknown is the absence of a mode, projected as `-1`, not a variant here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoiseMode {
     Off = 0,
@@ -39,7 +33,6 @@ impl NoiseMode {
     }
 }
 
-/// Wire values match the panel: 0 one bud, 1 both, 2 disabled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EarBehavior {
     PauseOne = 0,
@@ -62,7 +55,6 @@ impl EarBehavior {
     }
 }
 
-/// A reported battery. Level is never used to mean "missing".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Battery {
     level: u8,
@@ -83,8 +75,6 @@ impl Battery {
     }
 }
 
-/// Latest lid observation and the last value that was actually reported.
-/// A missing advertisement does not change either.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lid {
     pub latest: super::Evidence<LidState>,
@@ -116,7 +106,6 @@ impl LidState {
     }
 }
 
-/// Adaptive level is an integer percent, not a boolean.
 pub fn adaptive_level(value: i64) -> Option<u8> {
     u8::try_from(value).ok().filter(|n| *n <= 100)
 }

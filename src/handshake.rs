@@ -1,6 +1,3 @@
-//! Enrollment conversation. `daemon` decides to invite or cancel. This module
-//! turns the letters into one SPAKE2 attempt and one membership commit.
-
 use crate::fleet::crypto::Pake;
 use crate::fleet::letter::Letter;
 use crate::fleet::members::{Member, Proposal, Reject};
@@ -77,7 +74,6 @@ impl Daemon {
                 }
             }
             Letter::Saved { id, .. } => {
-                // The joiner has stored the key and is waiting for commit.
                 if self.enrollment.initiator()
                     && self.matches_enrolled_peer(from, id)
                     && self.enrollment.phase() == crate::fleet::enroll::Phase::WaitingDone
@@ -134,10 +130,6 @@ impl Daemon {
         }
     }
 
-    /// Phase letters only mean anything from the peer this enrollment is
-    /// with. The radio source is self-asserted, so this does not
-    /// authenticate anyone — it keeps a letter for one enrollment (or a
-    /// bystander's stray fragment) from moving another enrollment's phase.
     fn matches_enrolled_peer(&self, from: Address, id: InvitationId) -> bool {
         self.enrollment.id() == Some(id)
             && self.enrollment.peer().map(|(peer, _)| peer) == Some(from)
@@ -166,13 +158,6 @@ impl Daemon {
     }
 
     fn on_response(&mut self, id: InvitationId, attempt: u8, public: &[u8], confirm: [u8; 32]) {
-        // A response for another attempt (stale, duplicated, or forged)
-        // must not touch the live SPAKE state: finish() is one-shot, so
-        // consuming it here would stall the real attempt until the TTL.
-        // The same applies after acceptance: a verbatim replay of the
-        // accepted response arrives in WaitingAck/WaitingDone, and running
-        // it through finish() again would clear the pake the pending grant
-        // still seals with.
         if attempt != self.enrollment.code_attempt()
             || self.enrollment.phase() != crate::fleet::enroll::Phase::Inviting
         {

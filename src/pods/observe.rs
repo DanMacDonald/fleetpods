@@ -1,17 +1,6 @@
-//! One accessory packet, interpreted once.
-//!
-//! A control packet can carry a relayed peer report, a priority
-//! acknowledgement, a peer-reconnect, and a setup report; each used to
-//! be parsed by a different part of the step loop, and the daemon's
-//! tests spoke a second, private vocabulary for the same facts. Here
-//! the packet becomes typed observations in one place. Production
-//! packets and tests both arrive as these observations; nobody
-//! re-parses the packet downstream.
-
 use crate::pods::setup::{FollowUp, Place, Setup};
 use crate::types::{Address, MonoMs, NoiseMode};
 
-/// One fact an accessory packet stated.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Observation {
     Bud { bud: crate::pods::setup::Bud, level: u8, charging: bool, place: Option<Place> },
@@ -30,8 +19,6 @@ pub enum Observation {
     Ready,
 }
 
-/// Interpret one packet against the setup state: the follow-up write
-/// the setup sequence asks for, and every fact the packet stated.
 pub fn translate(
     setup: &mut Setup,
     packet: &[u8],

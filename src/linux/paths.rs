@@ -1,6 +1,3 @@
-//! Socket and status locations for this daemon.
-//! An unsafe runtime directory is an error. There is no `/tmp` fallback.
-
 use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -63,7 +60,6 @@ pub fn validate_runtime(path: &Path, meta: &Metadata) -> Result<(), PathError> {
     if path == Path::new("/tmp") || path.starts_with("/tmp/") {
         return Err(PathError::RuntimeUnsafe);
     }
-    // Group- or world-writable directories would expose the socket.
     if meta.mode() & 0o022 != 0 {
         return Err(PathError::RuntimeUnsafe);
     }

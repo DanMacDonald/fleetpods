@@ -1,10 +1,3 @@
-//! Proximity-pairing advertisements seen while the accessory is not on the control link.
-//!
-//! The manufacturer payload is Apple company id `0x004C`. Address resolution is the
-//! Bluetooth resolvable-private-address check: the stored identity-resolving key is
-//! little-endian, and the security function `e` reads that integer most-significant
-//! octet first. The last 16 bytes open with AES-128 and a zero IV, which is one block.
-
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 
 use crate::types::{Address, LidState, Model};
@@ -14,8 +7,6 @@ const PAIRED: u8 = 0x01;
 const HEADER: usize = 11;
 const BLOCK: usize = 16;
 
-/// Pro 3 broadcasts this envelope repeatedly while its white pairing light flashes.
-/// Its body is not the normal plaintext placement/battery layout.
 pub fn pairing_model(payload: &[u8]) -> Option<Model> {
     if payload.len() != HEADER + BLOCK
         || payload[0] != PROXIMITY
@@ -28,11 +19,9 @@ pub fn pairing_model(payload: &[u8]) -> Option<Model> {
     (model == Model::AirPodsPro3).then_some(model)
 }
 
-/// What one accepted advertisement says. Coarse bud nibbles are not a battery report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
     pub model: Model,
-    /// Aggregate head wear, only for models with a verified BLE layout.
     pub head_worn: Option<bool>,
     pub primary_left: bool,
     pub this_in_case: bool,
@@ -46,7 +35,6 @@ pub struct Frame {
     pub encrypted: [u8; 16],
 }
 
-/// Which parts of a frame may change accessory state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Decision {
     pub adopt_model: bool,
@@ -74,9 +62,6 @@ pub fn parse(payload: &[u8]) -> Option<Frame> {
     }
     let model = Model::from_product(u16::from_be_bytes([payload[3], payload[4]]));
     let status = payload[5];
-    // A3454 uses either earcup bit, not the older Max's bit 5. XPS capture
-    // 2026-11-03: off 0x20/0x21, worn 0x23. A single bit is sufficient;
-    // this does not identify which cup is worn or imply both are worn.
     let head_worn = (model == Model::AirPodsMax2).then_some(status & 0x0a != 0);
     let primary_left = status & 0x20 != 0;
     let flipped = !primary_left;
@@ -111,8 +96,6 @@ pub fn parse(payload: &[u8]) -> Option<Frame> {
     })
 }
 
-/// A stored key resolves this address, or there is no key and the model is known.
-/// Someone else's resolving key never accepts the frame.
 pub fn decide(
     irk_match: bool,
     model_recognized: bool,

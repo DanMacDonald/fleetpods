@@ -1,8 +1,3 @@
-//! AirPods family identity. `model_int` matches the values already stored and published.
-//! Capability flags describe the family. They are not a claim that this daemon has
-//! verified every SKU on hardware.
-
-/// Discriminants are the published `model_int`. Append new models; do not insert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum Model {
@@ -22,7 +17,6 @@ pub enum Model {
 }
 
 impl Model {
-    /// Product id in a proximity-pairing advertisement. An unknown id stays unknown.
     pub fn from_product(id: u16) -> Self {
         match id {
             0x0220 => Self::AirPods1,
@@ -94,12 +88,10 @@ impl Model {
         )
     }
 
-    /// Pro 3 accepts an Off command and ignores it. The panel must not offer the mode.
     pub fn supports_noise_off(self) -> bool {
         self != Self::AirPodsPro3
     }
 
-    /// Unknown fails open so an unmapped model keeps the controls it had.
     pub fn supports_noise_control(self) -> bool {
         !matches!(self, Self::AirPods1 | Self::AirPods2 | Self::AirPods3 | Self::AirPods4)
     }

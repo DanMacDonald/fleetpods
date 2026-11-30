@@ -1,5 +1,3 @@
-//! Browser and player observations. Freshness is decided by `audio::play`.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlayKind {
     Heartbeat,

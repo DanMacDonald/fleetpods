@@ -1,7 +1,3 @@
-//! Authenticated pod telemetry, separate from direct observations and routing.
-//! Only the connected seat owner publishes. Receivers project a fresh report
-//! into panel state; they never publish it again or use it to acquire a seat.
-
 use std::collections::HashMap;
 
 use super::crypto::{open_fleet, seal_fleet};
@@ -64,11 +60,6 @@ impl State {
             && value(self.lid) == value(other.lid)
     }
 
-    /// Disconnected hosts prefer the owner's bud reports. A live control
-    /// session keeps its own unless the owner observed them later: a link
-    /// can go silent for its 20 s supervision timeout when the buds swap
-    /// roles (gram, 2026-10-24 11:19). Lid/case are compared by observation
-    /// time, since a follower may have heard a newer case advertisement.
     fn apply(&self, direct: &mut Accessory, linked: bool, now: Clock) -> Vec<&'static str> {
         let mut used = Vec::new();
         let later = |observed: UnixMs, prior: Option<MonoMs>| {
@@ -86,7 +77,6 @@ impl State {
             let battery = battery.filter(|r| later(r.observed, pod_at));
             let placement = placement.filter(|r| later(r.observed, place_at));
             let slot = if right { &mut direct.right } else { &mut direct.left };
-            // A linked host keeps its own placement flags unless the owner's are newer.
             let held = slot.known().copied().filter(|_| linked);
             if let Some(r) = battery {
                 *slot = Evidence::fresh(
@@ -273,8 +263,6 @@ impl Sharing {
         self.offered = None;
     }
 
-    /// Coalesce changes to at most one slot/second, refresh every three seconds.
-    /// Observation timestamps do not count as changes and are never refreshed here.
     pub fn offer(
         &mut self,
         identity: Identity,
@@ -329,8 +317,6 @@ impl Sharing {
         Some(id.reporter)
     }
 
-    /// A matching fresh roster must independently identify this reporter's
-    /// live control session and seat. A telemetry packet cannot elect itself.
     pub fn current(&self, keys: [u8; 16], identity: Identity, now: Clock) -> Option<&Packet> {
         if self.scope != Some((keys, identity.accessory)) {
             return None;

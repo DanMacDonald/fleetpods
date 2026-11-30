@@ -1,21 +1,16 @@
-//! One input, one clock, a list of effects. Adapters run the effects.
-//! They do not decide when a link opens, who owns playback, or what a letter means.
-
 use crate::audio::play::{AudibleStream, PlayerSeen, Profile, StreamSnap};
 use crate::audio::route::{Graph, Move, StreamTarget};
 use crate::fleet::members::Fleet;
 use crate::fleet::postcard::{self, Postcard};
 use crate::panel::ipc::Command;
-use crate::pods::link::Stage;
+use crate::pods::link::{InterruptReason, Stage};
 use crate::pods::reports::Pod;
 use crate::pods::setup::{self, Place};
 use crate::types::{Address, Battery, Clock, Generation, MonoMs};
 
-use crate::daemon::{host_id, Daemon, PodsVolume};
+use crate::daemon::{host_id, AvrcpVolume, Daemon, PodsVolume};
 
-/// Something the platform observed, or one command from the panel.
 pub enum Input {
-    /// Pulse's raw output states, independent of ownership or PCM content.
     Outputs(Vec<crate::audio::health::Output>),
     OutputRestarted {
         id: u64,
@@ -25,12 +20,10 @@ pub enum Input {
         id: u64,
         ok: bool,
     },
-    /// The accessory's A2DP transport started (`active`) or stopped streaming.
     Transport {
         accessory: Address,
         active: bool,
     },
-    /// The accessory's A2DP transport changed its absolute volume (0..=127).
     Volume {
         accessory: Address,
         level: u8,
@@ -42,110 +35,78 @@ pub enum Input {
     },
     LinkFailed {
         generation: Generation,
-        /// BlueZ was already connecting. This does not spend a retry.
         busy: bool,
     },
-    /// BlueZ completed an explicit Disconnect, rather than only closing AACP.
     LinkReleased {
         accessory: Address,
         generation: Generation,
         ok: bool,
     },
-    /// One packet read from the control socket.
     Accessory {
         generation: Generation,
         packet: Vec<u8>,
     },
-    /// The keyring write returned. Membership is unchanged until this arrives.
     KeyringStored,
     KeyringFailed,
-    /// The keyring was locked at start and has opened. `fleet` is `None` when it holds no fleet.
     KeyringUnlocked {
         fleet: Option<Fleet>,
         keys: Option<std::collections::BTreeMap<Address, crate::fleet::members::AccessoryKeys>>,
     },
-    /// This machine's Bluetooth adapter, from BlueZ rather than a fixed name.
     Controller(Address),
-    /// Another paired AirPods the platform knows about. Not selected;
-    /// the daemon tracks it so the user can select it (and so its keys
-    /// can be harvested on first connection).
     KnownAccessory {
         address: Address,
         name: String,
         connected: bool,
     },
-    /// The radio's selected paired accessory. May establish the initial
-    /// selection, but cannot supersede a newer daemon selection.
     Paired {
         address: Address,
         name: String,
     },
-    /// Whether BlueZ saved Bluetooth pairing keys, independently of an ACL.
     Bonded {
         address: Address,
         saved: bool,
     },
-    /// BlueZ removed the selected device or explicitly cleared its pairing.
     Unpaired {
         address: Address,
     },
-    /// BlueZ reported the ACL. This is not the control socket and not readiness.
     Bluez(bool),
-    /// BlueZ has an ACL that needs a control socket. The daemon owns setup and retries.
     AttachAvailable {
         generation: Generation,
     },
-    /// The L2CAP control socket opened or closed for this generation.
     ControlSocket {
         up: bool,
         generation: Generation,
     },
-    /// BlueZ `InProgress` while a profile operation is still running.
     ProfilePending(bool),
-    /// One typed accessory observation, translated from a control
-    /// packet by `pods::observe` — the same vocabulary production
-    /// packets arrive in.
     Observation(crate::pods::observe::Observation),
     Profiles(Vec<Profile>),
     ActivateAudio,
     Radio(Vec<u8>),
-    /// One fleet service-data advertisement. A finished frame is heard as `Radio`.
     Advertisement(Vec<u8>),
-    /// Apple proximity-pairing manufacturer data, with the advertiser's address.
     Proximity {
         address: Address,
         payload: Vec<u8>,
     },
-    /// Display metadata for an observed advertiser; never an identity proof.
     NearbyMetadata {
         address: Address,
         name: String,
         rssi: Option<i16>,
     },
     KeyringLocked(bool),
-    /// The hidden microphone source. `streaming` is a linked recorder.
-    /// `muted` is that source's own mute.
     Microphone {
         streaming: bool,
         muted: bool,
     },
     Suspend,
-    /// Sleep ended.
     Resume,
-    /// bluetoothd left the system bus.
     BluezLost,
-    /// bluetoothd owns `org.bluez` again.
     BluezBack,
-    /// The controller's Powered property.
     AdapterPower(bool),
-    /// The audio server context died. Held stream serials are no longer meaningful.
     AudioLost,
-    /// The card profile the daemon selected was or was not applied.
     ProfileResult {
         id: crate::pods::lifecycle::RequestId,
         ok: bool,
     },
-    /// How BlueZ answered the A2DP `ConnectProfile` a `ConnectTransport` sent.
     TransportReply {
         id: crate::pods::lifecycle::RequestId,
         reply: TransportReply,
@@ -156,27 +117,20 @@ pub enum Input {
         ok: bool,
     },
     Streams(Vec<StreamSnap>),
-    /// The startup picture of MPRIS players. This does not claim.
     Players(Vec<PlayerSeen>),
-    /// One MPRIS player appeared, changed, or left the bus (`playing` is absent).
     Player {
         service: String,
         playing: Option<bool>,
     },
-    /// Sinks and playback streams from PipeWire.
     Audio(Graph),
-    /// PipeWire playback streams currently producing sustained non-zero audio.
     AudibleStreams(Vec<AudibleStream>),
 }
 
-/// Which pod a battery report belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportReply {
     Connected,
-    /// `InProgress`: BlueZ is still busy with another connection.
     Busy,
     Failed,
-    /// No answer before the call expired.
     TimedOut,
 }
 
@@ -187,117 +141,39 @@ pub enum PodSlot {
     Case,
 }
 
-/// Work the platform must do. The daemon has already decided.
 #[derive(Clone, Debug)]
 pub enum Effect {
-    OpenLink {
-        generation: Generation,
-    },
-    /// The selected accessory changed. The platform follows the new
-    /// selection for its device choice and persists it for restart.
-    SelectAccessory {
-        accessory: Option<Address>,
-    },
-    Send {
-        to: Address,
-        bytes: Vec<u8>,
-    },
-    /// One frame the daemon already chose. The radio only writes it.
+    OpenLink { generation: Generation },
+    SelectAccessory { accessory: Option<Address> },
+    Send { to: Address, bytes: Vec<u8> },
     Advertise(Vec<u8>),
-    /// Stop the advertisement. Discovery stays up.
     ReleaseAir,
-    /// Start discovery. It stays up while this host has a controller address.
     Listen,
-    /// Stop discovery. This host no longer has a controller address.
     StopListen,
-    /// Persist the roster replay watermark. The bytes are not a secret.
     StoreWatermark(Vec<u8>),
-    /// Persist the last-active fleet device independently of roster expiry.
     StoreActivity(Vec<u8>),
-    /// Remember learned Apple peer names across daemon restarts.
     StoreDevices(std::collections::HashMap<Address, String>),
     Announce(Vec<u8>),
     Restore(Vec<StreamSnap>),
     WriteKeyring(Fleet),
-    /// Bytes for the open control socket. The daemon chose them.
-    WriteControl {
-        accessory: Address,
-        generation: Generation,
-        bytes: Vec<u8>,
-    },
-    /// Select this codec profile on the card the audio server reported.
-    SelectProfile {
-        id: crate::pods::lifecycle::RequestId,
-        card: String,
-        profile: String,
-    },
-    /// Connect the A2DP transport. Sent only when that transport is not already up.
-    ConnectTransport {
-        accessory: Address,
-        id: crate::pods::lifecycle::RequestId,
-    },
-    /// Optional signaling after A2DP and service discovery; never selects HFP audio.
-    ConnectHandsfree {
-        accessory: Address,
-        id: crate::pods::lifecycle::RequestId,
-    },
-    /// Rebuild A2DP after detaching muted streams, preserving the control link.
-    /// With the card known, its profile is refreshed (off, then this profile),
-    /// which rebuilds the audio nodes without a Bluetooth reconnect.
-    RestartOutput {
-        id: u64,
-        name: String,
-        accessory: Address,
-        card: Option<(String, String)>,
-    },
-    /// Start the relinked PipeWire node once, after recovery has restored streams.
-    StartOutput {
-        id: u64,
-        name: String,
-    },
-    /// Pause these MPRIS players. The daemon already decided the seat was given away.
+    WriteControl { accessory: Address, generation: Generation, bytes: Vec<u8> },
+    SelectProfile { id: crate::pods::lifecycle::RequestId, card: String, profile: String },
+    ConnectTransport { accessory: Address, id: crate::pods::lifecycle::RequestId },
+    ConnectHandsfree { accessory: Address, id: crate::pods::lifecycle::RequestId },
+    RestartOutput { id: u64, name: String, accessory: Address, card: Option<(String, String)> },
+    StartOutput { id: u64, name: String },
     PausePlayers(Vec<String>),
-    /// Play these MPRIS players again. They paused themselves while the
-    /// AirPods output was rebuilt under them.
     ResumePlayers(Vec<String>),
-    /// Suspend this idle output so its Bluetooth audio stops now.
-    SuspendOutput {
-        name: String,
-    },
-    /// The daemon is not holding the link. Attach the control socket if the accessory is already up.
+    SuspendOutput { name: String },
     FollowLink,
-    /// Publish the microphone source for this accessory. `description` is the name the panel shows.
-    ShowMicrophone {
-        address: Address,
-        rate: u32,
-        description: String,
-    },
-    /// Remove that source.
+    ShowMicrophone { address: Address, rate: u32, description: String },
     HideMicrophone,
-    /// Ask BlueZ to forget this accessory. The pairing goes with it.
-    RemoveDevice {
-        accessory: Address,
-    },
-    /// Drop the BlueZ link for this accessory. The control socket goes with it.
-    Disconnect {
-        accessory: Address,
-    },
-    /// One accessory secret. The name is the keyring item, not a log line.
-    WriteSecret {
-        name: String,
-        bytes: Vec<u8>,
-    },
-    /// Mute these streams before the default output changes.
+    RemoveDevice { accessory: Address },
+    Disconnect { accessory: Address },
+    WriteSecret { name: String, bytes: Vec<u8> },
     MuteStreams(Vec<StreamTarget>),
-    /// Make this sink the default output. The name came from the audio server.
-    SetDefaultSink {
-        name: String,
-    },
-    /// Move these streams onto a sink: the accessory, or the speakers when
-    /// docked pods hand playback back. The serial must still match.
+    SetDefaultSink { name: String },
     MoveStreams(Move),
-    /// An MPRIS player paused; drop any cached PipeWire silence hold so only
-    /// streams still producing real audio re-confirm.
     RecheckAudio,
 }
 
@@ -337,13 +213,14 @@ impl Daemon {
                 // level the output already shows was set on this laptop.
                 // Before the output exists this is the transport's opening
                 // report. Anything else was adjusted on the accessory.
+                let level = AvrcpVolume::new(level);
                 let on_accessory = self
                     .output_health
                     .outputs
                     .iter()
                     .find(|output| output.address == Some(accessory))
                     .is_some_and(|output| {
-                        (output.volume_percent * 1.27).round() != f64::from(level)
+                        (output.volume_percent * 1.27).round() != f64::from(level.raw())
                     });
                 let adjusted = if on_accessory {
                     Some(now.unix)
@@ -385,8 +262,6 @@ impl Daemon {
             Input::Paired { address, .. }
                 if self.config.accessory.is_some_and(|selected| selected != address) =>
             {
-                // Selection belongs to the daemon. A queued report from before
-                // a wear/manual switch must not select the old accessory again.
                 None
             }
             Input::Paired { address, name } => {
@@ -424,9 +299,6 @@ impl Daemon {
             }
             Input::Bluez(up) => {
                 if !up {
-                    // No ACL, no A2DP transport: a disconnected accessory
-                    // cannot still be streaming, whatever the last transport
-                    // report said.
                     self.transport_active = false;
                     self.pods_volume = None;
                 }
@@ -497,8 +369,6 @@ impl Daemon {
                 None
             }
             Input::Advertisement(bytes) => {
-                // A version-1 fragment header carries its sender; keep a
-                // known letter peer nearby while it keeps transmitting.
                 if bytes.first() == Some(&1) && bytes.len() >= 13 {
                     if let Ok(raw) = <[u8; 6]>::try_from(&bytes[1..7]) {
                         if let Some(source) = Address::new(raw) {
@@ -533,7 +403,7 @@ impl Daemon {
             }
             Input::Suspend => {
                 self.suspending = true;
-                self.interrupt("suspend", now);
+                self.interrupt(InterruptReason::Suspend, now);
                 None
             }
             Input::Resume => {
@@ -544,7 +414,7 @@ impl Daemon {
             Input::BluezLost => {
                 self.transport_active = false;
                 self.pods_volume = None;
-                self.interrupt("bluez", now);
+                self.interrupt(InterruptReason::Bluez, now);
                 None
             }
             Input::BluezBack => {
@@ -556,7 +426,7 @@ impl Daemon {
                 if up {
                     self.note_link_returned(now.mono);
                 } else {
-                    self.interrupt("adapter", now);
+                    self.interrupt(InterruptReason::Adapter, now);
                 }
                 None
             }
@@ -640,9 +510,6 @@ impl Daemon {
             self.note_control_response(generation);
             return;
         }
-        // One packet, interpreted once: `pods::observe` reads the peer
-        // relay, the priority acknowledgement, the peer-reconnect, and
-        // the setup report, and states each as a typed observation.
         let (follow, observations) =
             self.connection.observe(packet, generation, self.local_address, now.mono);
         if let Some(follow) = follow {
@@ -696,9 +563,6 @@ impl Daemon {
                 }
             }
             Observation::Keys { irk, encryption } => {
-                // Every link reports its own accessory's keys. Rewriting
-                // unchanged items on each connection only makes the keyring
-                // replace them, so write only what changed.
                 let keys = crate::fleet::members::AccessoryKeys { irk, encryption };
                 if let Some(address) = self.config.accessory {
                     if self.membership.accessory_keys(address) != Some(&keys) {
@@ -781,8 +645,6 @@ impl Daemon {
         self.observe_nearby(host_id(Some(from)), from, name, now.unix, false, None);
     }
 
-    /// Fleet/radio and persistence work. Session advancement determines when
-    /// this runs relative to local playback and final state publication.
     pub(crate) fn collect_background_effects(&mut self, now: Clock) -> Vec<Effect> {
         let mut effects = Vec::new();
         if let Some(labels) = self.take_apple_names() {
@@ -822,9 +684,6 @@ impl Daemon {
             }
         } else {
             self.radio_silenced = false;
-            // Once the ACL is up, audio and control setup can run alongside
-            // ordinary fleet traffic. Before that, leave paging room on the
-            // controller without delaying admission, handoff or discovery.
             let connecting = self.connection.stage() == Stage::Connecting
                 && self.connection.may_open(now.mono)
                 && self.connection.bluez() != Some(true)

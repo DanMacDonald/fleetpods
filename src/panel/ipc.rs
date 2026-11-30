@@ -1,6 +1,3 @@
-//! The socket framing the current panel, CLI, and browser observer already speak.
-//! Simple verbs arrive whole. JSON families are newline terminated and capped at 8 KiB.
-
 use serde_json::Value;
 
 use crate::types::{
@@ -27,17 +24,12 @@ pub enum Command {
     FleetReset,
     Activity,
     ActivityAt(UnixMs),
-    /// The shell's idle monitor: the desk went idle, or woke, at this time.
-    DeskIdle {
-        idle: bool,
-        at: UnixMs,
-    },
+    DeskIdle { idle: bool, at: UnixMs },
     Connect,
     AudioReset,
     Disconnect,
     ReconnectPeer,
     Forget,
-    /// Make this known accessory the selected pair.
     Select(Address),
     Reopen,
     Noise(NoiseMode),
@@ -83,11 +75,6 @@ impl Response {
     }
 }
 
-/// One simple verb the socket speaks: its wire name, whether the CLI blocks
-/// until a reply, and the command it means. The parser and the CLI both read
-/// this table, so a verb is named in exactly one place. The framed families
-/// (`fleet:`, `incoming:`, `playback:`, `adaptive:`, `priority:`) carry a
-/// payload and are parsed separately; of those only `fleet` waits.
 struct Verb {
     wire: &'static str,
     waits: bool,
@@ -127,7 +114,6 @@ const SIMPLE: &[Verb] = &[
     Verb { wire: "solo", waits: false, make: || Command::Solo },
 ];
 
-/// `true` when the existing CLI blocks until a reply.
 pub fn cli_waits(command: &str) -> bool {
     command == "fleet"
         || command.starts_with("select:")
@@ -288,8 +274,6 @@ fn parse_playback(json: &str) -> Result<PlaybackEvent, ()> {
         "snapshot" => PlayKind::Snapshot,
         _ => PlayKind::Heartbeat,
     };
-    // An unknown kind keeps an empty token so `audio::play` answers `invalid_event`
-    // once the timestamp itself is plausible.
     let token = if known {
         object.get("token").and_then(Value::as_str).unwrap_or("").to_string()
     } else {

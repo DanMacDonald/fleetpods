@@ -1,6 +1,3 @@
-//! Six-digit enrollment code. The value is a SPAKE2 password, not a comparison token.
-//! Leading zeroes are significant.
-
 use std::fmt;
 
 use zeroize::Zeroize;
@@ -25,7 +22,6 @@ impl Code {
         Some(Self(out))
     }
 
-    /// `n` is in `0..1_000_000`. `42` is `000042`.
     pub fn from_u32(n: u32) -> Option<Self> {
         if n > 999_999 {
             return None;
@@ -38,7 +34,6 @@ impl Code {
     }
 
     pub fn display(&self) -> String {
-        // Digits were checked in the constructors.
         std::str::from_utf8(&self.0).unwrap_or("000000").to_string()
     }
 }
@@ -49,7 +44,6 @@ impl fmt::Debug for Code {
     }
 }
 
-/// Uniform draw in `0..1_000_000`, rejecting the biased tail of a `u32`.
 pub fn from_os() -> std::io::Result<Code> {
     let span = 1_000_000u32;
     let limit = u32::MAX - (u32::MAX % span);

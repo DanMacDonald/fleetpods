@@ -1,9 +1,5 @@
-//! A Bluetooth device address. Host identity is a [`super::HostId`], not this value.
-//! LE addresses rotate; a host id does not.
-
 use std::fmt;
 
-/// Six-byte Bluetooth address. Display form is uppercase `AA:BB:CC:DD:EE:FF`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Address([u8; 6]);
 
@@ -20,7 +16,6 @@ impl Address {
         self.0
     }
 
-    /// Accept `AA:BB:CC:DD:EE:FF` and `AA-BB-CC-DD-EE-FF`.
     pub fn parse(text: &str) -> Option<Self> {
         let sep = if text.contains(':') {
             ':'
@@ -64,7 +59,6 @@ impl fmt::Display for Address {
     }
 }
 
-/// Peer and device names on the fleet wire: printable, 1 to 80 characters.
 pub fn valid_name(name: &str) -> bool {
     let count = name.chars().count();
     (1..=80).contains(&count) && name.chars().all(|ch| !ch.is_control())

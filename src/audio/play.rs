@@ -1,7 +1,3 @@
-//! Local desktop audio: profile choice, playback observations,
-//! ear-detection pauses, and conversation-awareness volume.
-//! Stream mute/volume holds and their restoration belong to audio::route.
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::audio::route::StreamTarget;
@@ -9,7 +5,6 @@ use crate::types::{EarBehavior, MonoMs, PlayKind, PlaybackEvent, UnixMs};
 
 const TOKEN_LIMIT: usize = 64;
 const EAR_DEBOUNCE_MS: u64 = 400;
-// Headsets have one aggregate report, without the buds' primary-role churn.
 const HEAD_REMOVAL_DEBOUNCE_MS: u64 = 100;
 const OBSERVER_TTL_MS: u64 = 5_000;
 
@@ -50,8 +45,6 @@ pub fn codec_from_description(description: &str) -> Option<String> {
     }
 }
 
-/// Highest ranked stereo profile. A source means a headset profile, which is skipped.
-/// Called on every activation; the previous choice is not sticky.
 pub fn best_playback(candidates: &[Profile]) -> Option<&Profile> {
     let mut best: Option<&Profile> = None;
     let mut best_bitrate = -1;
@@ -78,7 +71,6 @@ pub fn best_playback(candidates: &[Profile]) -> Option<&Profile> {
     best
 }
 
-/// Round half up onto a percentage grid. Stem changes use a step of 5.
 pub fn snap_percent(value: i32, step: i32) -> i32 {
     let step = if step <= 0 { 1 } else { step.min(100) };
     let clamped = value.clamp(0, 100);
@@ -91,7 +83,6 @@ pub struct StreamSnap {
     pub id: u32,
     pub generation: u64,
     pub mute: bool,
-    /// Linear gain. Values above 1.0 are preserved.
     pub volume: f64,
 }
 
@@ -126,14 +117,10 @@ struct Duck {
 
 #[derive(Clone, Debug)]
 struct Ears {
-    /// Unknown until the first reading, which is a baseline and not a change.
     settled: Option<Removal>,
-    /// Placement and its settle deadline; repeated reports do not postpone it.
     pending: Option<(Removal, MonoMs)>,
     paused_by_us: bool,
-    /// The players a removal paused, which reinsertion plays again.
     paused: Vec<String>,
-    /// How many buds were worn before that removal; reinsertion resumes at it.
     resume_at: u8,
 }
 
@@ -158,15 +145,11 @@ pub struct Audio {
     /// connected, so a later silence counts as an explicit local pause even
     /// without an MPRIS player.
     stream_observed: bool,
-    /// Playback reported by a socket command, kept separate from MPRIS.
     socket_playing: bool,
-    /// The startup picture has been seen. Players already playing then do not claim.
     players_primed: bool,
-    /// This host gave the seat away. A player that is still reported playing does not take it back.
     yielded: bool,
 }
 
-/// One MPRIS player the audio server can see right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlayerSeen {
     pub service: String,
@@ -177,8 +160,6 @@ pub struct PlayerSeen {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudibleStream {
     pub target: StreamTarget,
-    /// Already playing at audio-server startup or re-confirmed after an MPRIS
-    /// pause: observe playback without inventing a fresh takeover claim.
     pub initial: bool,
 }
 
@@ -210,8 +191,6 @@ impl Audio {
         }
     }
 
-    /// Drop state tied to the outgoing accessory when switching or unpairing,
-    /// while keeping desktop player and audible-stream observations intact.
     pub fn reset_accessory(&mut self) {
         self.offers.clear();
         self.selected = None;
@@ -228,21 +207,14 @@ impl Audio {
         self.yielded = false;
     }
 
-    /// Stop treating current playback as a claim. Returns the MPRIS players that are playing.
     pub fn yield_playback(&mut self) -> Vec<String> {
-        // Another device has the pods now; putting a bud back must not resume here.
         self.forget_ear_pause();
-        // Non-MPRIS streams cannot be paused remotely, so mark currently audible
-        // streams as yielded so continuing speaker audio neither advertises
-        // local playback nor steals the seat back.
         for active in self.audible_streams.values_mut() {
             *active = false;
         }
         self.step_aside()
     }
 
-    /// Yield to the speakers while the pods are off or docked. The same pods
-    /// come back, so putting them on still resumes what removal paused.
     pub fn step_aside(&mut self) -> Vec<String> {
         let playing = self.playing_players();
         self.yielded = true;
@@ -259,7 +231,6 @@ impl Audio {
             .collect()
     }
 
-    /// A new claim may treat players as playing again. It does not invent a play edge.
     pub fn clear_yield(&mut self) {
         self.yielded = false;
         for active in self.audible_streams.values_mut() {

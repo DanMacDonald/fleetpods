@@ -1,8 +1,3 @@
-//! MPRIS players on the session bus.
-//!
-//! The startup picture is one input. Later changes arrive as signals. This
-//! thread does not run on the session loop and does not touch the radio.
-
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -241,8 +236,6 @@ fn apply(
     let Some(playing) = changed.get("PlaybackStatus").and_then(|value| value.0.as_str()) else {
         return;
     };
-    // Log the reported state before the policy's bool deduplication. Paused and
-    // Stopped both mean !playing there, but are different diagnostic evidence.
     eprintln!(
         "fleetpodsd: media event source=mpris player={:?} playback={playing:?} previous_playing={}",
         known.service, known.playing

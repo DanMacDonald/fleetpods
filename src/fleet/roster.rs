@@ -1,17 +1,10 @@
-//! Authenticated fleet reports. A report stays tied to its reporter, accessory,
-//! and session. It does not overwrite a direct accessory observation.
-
 use std::collections::{BTreeMap, HashMap};
 
+use super::roster_air::RosterFlag;
 use crate::types::{Address, Clock, HostId, MonoMs, SessionId, UnixMs};
 
 pub const DEFAULT_TTL_MS: u64 = 30_000;
 
-/// Complete a pod list that names only this laptop. When two laptops
-/// connect at the same moment, the pods can tell each of them it is alone
-/// and never send a corrected list; the other laptop's fresh roster,
-/// naming only itself, is the missing half. A report naming anyone else
-/// (or no reporter) does not complete the list.
 pub fn complete_solo_list(
     listed: &[Address],
     local: Address,
@@ -25,11 +18,24 @@ pub fn complete_solo_list(
         return listed.to_vec();
     };
     if report.contains(&reporter) && report.iter().all(|peer| *peer == local || *peer == reporter) {
-        // Join order: the reporter was on the pods first unless it already
-        // lists this laptop, in which case both keep its order.
         return if report.contains(&local) { report.to_vec() } else { vec![reporter, local] };
     }
     listed.to_vec()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportOrigin {
+    InProcess,
+    Air([u8; 16]),
+}
+
+impl ReportOrigin {
+    pub const fn air_session(self) -> Option<[u8; 16]> {
+        match self {
+            Self::InProcess => None,
+            Self::Air(session) => Some(session),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,11 +49,8 @@ pub struct RosterReport {
     pub sent: UnixMs,
     pub peers: Vec<Address>,
     pub audio_source: Option<Address>,
-    pub pending: bool,
-    pub audio_idle: bool,
-    pub intent: bool,
-    /// Air session, when this report came from a roster advertisement.
-    pub wire_session: Option<[u8; 16]>,
+    pub flag: RosterFlag,
+    pub origin: ReportOrigin,
     pub last_use: UnixMs,
 }
 
@@ -101,17 +104,12 @@ impl Peers {
         Ingest::Stored
     }
 
-    /// Only the freshest few reports per reporter are ever consulted
-    /// (`fresh` scans from the newest), so older ones are dead weight.
-    /// Without a cap, a fleet insider flooding authenticated rosters at
-    /// radio cadence grows this Vec for the life of the process.
     fn cap_reports(&mut self, reporter: Address) {
         const KEEP_PER_REPORTER: usize = 4;
         let total = self.reports.iter().filter(|r| r.reporter_address == reporter).count();
         if total <= KEEP_PER_REPORTER {
             return;
         }
-        // Reports arrive oldest-first per reporter, so drop from the front.
         let mut drop = total - KEEP_PER_REPORTER;
         self.reports.retain(|report| {
             if drop > 0 && report.reporter_address == reporter {
@@ -122,24 +120,19 @@ impl Peers {
         });
     }
 
-    /// Newest fresh report for this accessory. An air roster expires 15 s after
-    /// its own timestamp. An in-process report uses the monotonic window.
     pub fn fresh(&self, now: Clock, accessory: Address) -> Option<&RosterReport> {
         self.reports.iter().rev().find(|report| {
             if report.accessory != accessory {
                 return false;
             }
-            if report.wire_session.is_some() {
+            if report.origin.air_session().is_some() {
                 super::roster_air::fresh(report.sent, now.unix)
             } else {
-                // A report dated after the receiving clock is not fresh;
-                // otherwise a forged future timestamp never expires.
                 report.at <= now.mono && now.mono.saturating_since(report.at) <= self.ttl_ms
             }
         })
     }
 
-    /// A helper's own current report determines whether it can release a slot.
     pub fn fresh_from(
         &self,
         now: Clock,
@@ -149,7 +142,7 @@ impl Peers {
         self.reports.iter().rev().find(|report| {
             report.accessory == accessory
                 && report.reporter_address == reporter
-                && if report.wire_session.is_some() {
+                && if report.origin.air_session().is_some() {
                     super::roster_air::fresh(report.sent, now.unix)
                 } else {
                     report.at <= now.mono && now.mono.saturating_since(report.at) <= self.ttl_ms
@@ -157,23 +150,18 @@ impl Peers {
         })
     }
 
-    /// Drop in-memory replay state. A restarted daemon still needs a persisted
-    /// watermark before an old packet with a fresh timestamp can be rejected.
     pub fn invalidate(&mut self) {
         self.reports.clear();
         self.high_water.clear();
         self.air_seen.clear();
     }
 
-    /// Retain replay watermarks, but stop trusting this host's cached reports.
     pub(crate) fn forget(&mut self, address: Address) {
         self.reports.retain(|report| report.reporter_address != address);
     }
 
-    /// An advertisement from a member. `sent` is compared across sessions.
-    /// Sequence is compared only inside one session.
     pub fn ingest_air(&mut self, report: RosterReport, configured: Option<Address>) -> Ingest {
-        let Some(session) = report.wire_session else {
+        let Some(session) = report.origin.air_session() else {
             return Ingest::Mismatched;
         };
         if report.seq == 0 || report.sent.0 == 0 {
@@ -287,10 +275,8 @@ mod tests {
             sent: UnixMs(0),
             peers: vec![Address::parse("22:22:22:22:22:22").unwrap()],
             audio_source: None,
-            pending: false,
-            audio_idle: true,
-            intent: false,
-            wire_session: None,
+            flag: RosterFlag::AudioIdle,
+            origin: ReportOrigin::InProcess,
             last_use: UnixMs(0),
         }
     }
@@ -342,7 +328,7 @@ mod tests {
         let mut peers = Peers::new();
         let mut aired = report(1, pods);
         aired.sent = UnixMs(5_000);
-        aired.wire_session = Some([1; 16]);
+        aired.origin = ReportOrigin::Air([1; 16]);
         assert_eq!(peers.ingest_air(aired, Some(pods)), Ingest::Stored);
         assert!(peers.fresh(Clock::new(0, 5_000 + 14_999), pods).is_some());
         assert!(peers.fresh(Clock::new(90_000, 5_000 + 15_000), pods).is_none());

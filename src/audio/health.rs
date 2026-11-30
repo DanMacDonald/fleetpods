@@ -1,10 +1,47 @@
-//! Recover an output that remains idle, suspended or in error during playback.
-//! A running output does not prove that sound reached the listener. Neither
-//! silence nor an idle output alone is evidence for a reset.
-
 use crate::audio::route::Graph;
 use crate::types::{Address, MonoMs};
 use std::collections::HashSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SinkState {
+    Running,
+    Idle,
+    Suspended,
+    Invalid,
+    Init,
+    Unlinked,
+    Other(i32),
+}
+
+impl SinkState {
+    pub const fn from_raw(raw: i32) -> Self {
+        match raw {
+            0 => Self::Running,
+            1 => Self::Idle,
+            2 => Self::Suspended,
+            -1 => Self::Invalid,
+            -2 => Self::Init,
+            -3 => Self::Unlinked,
+            other => Self::Other(other),
+        }
+    }
+
+    pub const fn raw(self) -> i32 {
+        match self {
+            Self::Running => 0,
+            Self::Idle => 1,
+            Self::Suspended => 2,
+            Self::Invalid => -1,
+            Self::Init => -2,
+            Self::Unlinked => -3,
+            Self::Other(other) => other,
+        }
+    }
+
+    pub const fn is_unhealthy(self) -> bool {
+        matches!(self, Self::Unlinked | Self::Init | Self::Invalid | Self::Idle | Self::Suspended)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Output {
@@ -12,10 +49,8 @@ pub struct Output {
     pub index: u32,
     pub address: Option<Address>,
     pub profile: Option<String>,
-    /// Raw Pulse ABI value. PipeWire also reports -2 (init) and -3 (unlinked).
-    pub state: i32,
+    pub state: SinkState,
     pub muted: bool,
-    /// Pulse's slider scale (100 = unity), loudest channel.
     pub volume_percent: f64,
 }
 
@@ -28,14 +63,14 @@ pub struct Health {
 }
 
 impl Health {
-    /// A failed node may subsequently report suspended. Keep that evidence
-    /// until this node runs or disappears; a replacement has its own index.
     pub fn observe(&mut self, outputs: Vec<Output>) {
         self.failed.retain(|(name, index)| {
-            outputs.iter().any(|o| o.name == *name && o.index == *index && o.state != 0)
+            outputs
+                .iter()
+                .any(|o| o.name == *name && o.index == *index && o.state != SinkState::Running)
         });
         for output in &outputs {
-            if output.state == -3 {
+            if output.state == SinkState::Unlinked {
                 self.failed.insert((output.name.clone(), output.index));
             }
         }
@@ -47,7 +82,7 @@ impl Health {
     }
 
     pub fn running(&self, address: Address) -> bool {
-        self.output(address).is_some_and(|o| o.state == 0)
+        self.output(address).is_some_and(|o| o.state == SinkState::Running)
     }
 
     pub fn forget_server(&mut self) {
@@ -72,7 +107,7 @@ impl Health {
     ) -> Option<Output> {
         let bad = address.and_then(|address| self.output(address)).filter(|output| {
             eligible
-                && matches!(output.state, -3..=-1 | 1..=2)
+                && output.state.is_unhealthy()
                 && !output.muted
                 && output.volume_percent > 0.0
                 && graph.is_some_and(|graph| {
@@ -104,7 +139,6 @@ impl Health {
         Some(output)
     }
 
-    /// Commit the cooldown only once the recovery owner admits a rebuild.
     pub fn started(&mut self, now: MonoMs) {
         self.last_reset = Some(now);
         self.suspect = None;
@@ -116,7 +150,7 @@ mod tests {
     use super::*;
     use crate::audio::route::LiveStream;
 
-    fn fixture(state: i32) -> (Health, Address, Graph) {
+    fn fixture(state: SinkState) -> (Health, Address, Graph) {
         let address = Address::parse("CC:22:FE:54:DF:C7").unwrap();
         let health = Health {
             outputs: vec![Output {
@@ -153,18 +187,18 @@ mod tests {
     #[test]
     fn failure_survives_suspension_but_not_running_replacement_or_server_loss() {
         for end in ["running", "replacement", "removed", "server"] {
-            let (mut health, address, _) = fixture(-3);
+            let (mut health, address, _) = fixture(SinkState::Unlinked);
             health.observe(health.outputs.clone());
             assert!(health.failed(address));
             let mut output = health.outputs[0].clone();
-            output.state = 2;
+            output.state = SinkState::Suspended;
             health.observe(vec![output.clone()]);
             assert!(health.failed(address), "suspension does not repair the node");
             assert!(!health.running(address));
             assert!(!health.failed(Address::parse("11:22:33:44:55:66").unwrap()));
             match end {
                 "running" => {
-                    output.state = 0;
+                    output.state = SinkState::Running;
                     health.observe(vec![output]);
                     assert!(health.running(address));
                 }
@@ -181,11 +215,10 @@ mod tests {
 
     #[test]
     fn confirmed_failure_has_a_grace_period_and_rate_limit() {
-        let (mut health, address, graph) = fixture(2);
+        let (mut health, address, graph) = fixture(SinkState::Suspended);
         assert!(health.check(Some(address), Some(&graph), true, MonoMs(0)).is_none());
         assert!(health.check(Some(address), Some(&graph), true, MonoMs(2_999)).is_none());
         assert!(health.check(Some(address), Some(&graph), true, MonoMs(3_000)).is_some());
-        // Merely requesting recovery must not consume the cooldown.
         assert!(health.check(Some(address), Some(&graph), true, MonoMs(3_000)).is_some());
         health.started(MonoMs(3_000));
         assert!(health.check(Some(address), Some(&graph), true, MonoMs(4_000)).is_none());
@@ -196,7 +229,6 @@ mod tests {
         assert!(health.check(Some(address), Some(&graph), true, MonoMs(63_000)).is_some());
         health.started(MonoMs(63_000));
         assert!(health.check(Some(address), Some(&graph), true, MonoMs(64_000)).is_none());
-        // Attempt budgets belong to the recovery task, not this detector.
         assert!(health.check(Some(address), Some(&graph), true, MonoMs(120_000)).is_some());
     }
 
@@ -214,14 +246,14 @@ mod tests {
             "sink_muted",
             "sink_zero",
         ] {
-            let (mut health, address, mut graph) = fixture(2);
+            let (mut health, address, mut graph) = fixture(SinkState::Suspended);
             match condition {
-                "running" => health.outputs[0].state = 0,
+                "running" => health.outputs[0].state = SinkState::Running,
                 "idle" => {
-                    health.outputs[0].state = 1;
+                    health.outputs[0].state = SinkState::Idle;
                     graph.streams[0].corked = true;
                 }
-                "unknown" => health.outputs[0].state = 99,
+                "unknown" => health.outputs[0].state = SinkState::Other(99),
                 "paused" => graph.streams[0].corked = true,
                 "muted" => graph.streams[0].mute = true,
                 "temporarily_muted" => graph.streams[0].temporarily_muted = true,
@@ -243,11 +275,11 @@ mod tests {
 
     #[test]
     fn recovery_and_server_loss_retire_old_observations() {
-        let (mut health, address, graph) = fixture(-3);
+        let (mut health, address, graph) = fixture(SinkState::Unlinked);
         health.check(Some(address), Some(&graph), true, MonoMs(0));
-        health.outputs[0].state = 0;
+        health.outputs[0].state = SinkState::Running;
         assert!(health.check(Some(address), Some(&graph), true, MonoMs(2_000)).is_none());
-        health.outputs[0].state = -3;
+        health.outputs[0].state = SinkState::Unlinked;
         assert!(health.check(Some(address), Some(&graph), true, MonoMs(4_000)).is_none());
         assert!(health.check(Some(address), Some(&graph), true, MonoMs(6_999)).is_none());
         health.forget_server();

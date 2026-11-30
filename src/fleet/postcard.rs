@@ -1,21 +1,9 @@
-//! Bytes on the fleet radio.
-//!
-//! A frame is `pf1\n` plus one JSON object. Garbage, a status document, and a
-//! truncated SPAKE2 fragment all fail the decode and change nothing. This is
-//! the in-process frame the test world forwards. It is not a captured C++
-//! advertisement.
-//!
-//! Only announcements ride this plaintext frame, and they are nearby hints
-//! with no authority. Enrollment letters never do: they travel as `cppmsg`
-//! payloads, where the post-authentication letters are sealed with the
-//! SPAKE2 session. A plaintext letter channel would let any nearby radio
-//! forge `saved`/`commit`/`done`/`grant` from a sniffed invitation id.
-
 use serde_json::{json, Value};
 
 use crate::types::{Address, HostId, MonoMs, SessionId, UnixMs};
 
-use super::roster::RosterReport;
+use super::roster::{ReportOrigin, RosterReport};
+use super::roster_air::RosterFlag;
 
 const PREFIX: &[u8] = b"pf1\n";
 
@@ -74,9 +62,9 @@ fn roster_json(report: &RosterReport) -> Value {
         "sent": report.sent.0,
         "peers": report.peers.iter().map(|peer| peer.display()).collect::<Vec<_>>(),
         "audio_source": report.audio_source.map(|address| address.display()),
-        "pending": report.pending,
-        "audio_idle": report.audio_idle,
-        "intent": report.intent,
+        "pending": report.flag.is_pending(),
+        "audio_idle": report.flag.is_audio_idle(),
+        "intent": report.flag.is_intent(),
     })
 }
 
@@ -89,6 +77,11 @@ fn decode_roster(value: &Value) -> Option<RosterReport> {
         None | Some(Value::Null) => None,
         Some(source) => Some(Address::parse(source.as_str()?)?),
     };
+    let flag = RosterFlag::from_booleans(
+        value.get("pending")?.as_bool()?,
+        value.get("audio_idle")?.as_bool()?,
+        value.get("intent").and_then(|item| item.as_bool()).unwrap_or(false),
+    )?;
     Some(RosterReport {
         reporter: HostId::new(fixed(value.get("reporter")?.as_str()?)?),
         reporter_address: Address::parse(value.get("reporter_address")?.as_str()?)?,
@@ -99,10 +92,8 @@ fn decode_roster(value: &Value) -> Option<RosterReport> {
         sent: UnixMs(value.get("sent")?.as_u64()?),
         peers,
         audio_source,
-        pending: value.get("pending")?.as_bool()?,
-        audio_idle: value.get("audio_idle")?.as_bool()?,
-        intent: value.get("intent").and_then(|item| item.as_bool()).unwrap_or(false),
-        wire_session: None,
+        flag,
+        origin: ReportOrigin::InProcess,
         last_use: UnixMs(value.get("last_use").and_then(|item| item.as_u64()).unwrap_or(0)),
     })
 }
@@ -188,10 +179,8 @@ mod tests {
             sent: UnixMs(1_700_000_000_000),
             peers: vec![gram()],
             audio_source: Some(xps()),
-            pending: false,
-            audio_idle: false,
-            intent: false,
-            wire_session: None,
+            flag: RosterFlag::Plain,
+            origin: ReportOrigin::InProcess,
             last_use: UnixMs(0),
         };
         let card = encode_announce(gram(), "gram", true, Some(&roster));

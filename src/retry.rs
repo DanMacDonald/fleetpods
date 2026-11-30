@@ -1,7 +1,3 @@
-//! A cancellable sequence of attempts. Resource owners decide when launching is
-//! allowed and what observation proves success; this module owns retry timing,
-//! budgets and retirement of asynchronous replies. It never runs platform work.
-
 use crate::types::{Generation, MonoMs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,23 +6,19 @@ pub struct RequestId {
     pub serial: u64,
 }
 
-/// Shared by tasks in one owner; cancellation must not rewind this sequence.
 #[derive(Default)]
 pub struct Requests(u64);
 
 #[derive(Clone, Copy, Debug)]
 pub enum Limit {
     Attempts(u32),
-    /// Required cleanup remains owned until it succeeds or the resource is gone.
     UntilCancelled,
-    /// Measured from the first failed reply, checked on each subsequent failure.
     FailureWindow(u64),
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum Delay {
     Fixed(u64),
-    /// One delay per failed attempt; the final entry repeats.
     Staged(&'static [u64]),
 }
 
@@ -43,10 +35,8 @@ impl Delay {
     }
 }
 
-/// Resource owners classify failure; the task applies the budget and wait.
 pub enum Failure {
     Retry,
-    /// The resource was busy: retire this request but repeat the same attempt.
     Defer(u64),
     Stop,
 }
@@ -55,9 +45,7 @@ pub enum Failure {
 pub struct Policy {
     pub delay: Delay,
     pub limit: Limit,
-    /// None when the platform already reports bounded call timeouts.
     pub request_timeout_ms: Option<u64>,
-    /// Some when a successful reply still needs a resource observation.
     pub confirmation_timeout_ms: Option<u64>,
 }
 
@@ -92,14 +80,12 @@ impl Task {
         (self.attempts, self.policy.limit)
     }
 
-    /// Retire pending replies and retry history. The owner's Requests survives.
     pub fn reset(&mut self) {
         self.state = State::Idle;
         self.attempts = 0;
         self.first_failure = None;
     }
 
-    /// Expire work even while a resource prerequisite prevents another launch.
     pub fn tick(&mut self, now: MonoMs) {
         let until = match self.state {
             State::Running { until, .. } => until,
@@ -111,8 +97,6 @@ impl Task {
         }
     }
 
-    /// Called at the resource's launch point. Repeated calls cannot duplicate
-    /// an attempt or revive an exhausted task.
     pub fn launch(
         &mut self,
         requests: &mut Requests,
@@ -122,8 +106,6 @@ impl Task {
         self.try_launch(requests, generation, now, |_| true)
     }
 
-    /// Admit an attempt only if the resource can start it. A rejected admission
-    /// consumes no budget and keeps the previous state. IDs are never reused.
     pub fn try_launch(
         &mut self,
         requests: &mut Requests,
@@ -158,7 +140,6 @@ impl Task {
         Some(id)
     }
 
-    /// Only the current, unexpired request can acknowledge or fail an attempt.
     pub fn reply(&mut self, id: RequestId, ok: bool, now: MonoMs) -> bool {
         if !ok {
             return self.fail(id, Failure::Retry, now);
@@ -187,8 +168,6 @@ impl Task {
         true
     }
 
-    /// The owner observed the current target actually applied. This can arrive
-    /// before the reply, or after timeout; it does not launch any work.
     pub fn observed_success(&mut self) {
         let id = match self.state {
             State::Running { id, .. } | State::Confirming { id, .. } => Some(id),

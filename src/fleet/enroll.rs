@@ -1,7 +1,3 @@
-//! One enrollment attempt. Transport delivers bytes; this module owns the phase,
-//! the attempt count, and the tentative keys. Membership is unchanged until a
-//! later, explicit commit.
-
 use crate::types::{valid_name, Address, Code, InvitationId, MonoMs};
 
 use super::members::Proposal;
@@ -113,7 +109,6 @@ impl Enrollment {
             .map(|exchange| exchange.expiry)
     }
 
-    /// Shown to the inviter while the code is on screen. Absent after that.
     pub fn displayed_code(&self) -> Option<String> {
         let exchange = self.current.as_ref()?;
         if exchange.initiator && matches!(exchange.phase, Phase::Connecting | Phase::Inviting) {
@@ -154,7 +149,6 @@ impl Enrollment {
         if peer == local || !valid_name(name) {
             return false;
         }
-        // A new explicit invitation replaces an attempt that has not saved keys.
         if self.phase().active() && !self.early() {
             return false;
         }
@@ -173,8 +167,6 @@ impl Enrollment {
         true
     }
 
-    /// The invite advertisement was handed to the controller. Code entry is next,
-    /// not the post-authentication "finishing" phases.
     pub fn mark_delivered(&mut self, id: InvitationId) -> bool {
         let Some(exchange) = self.current.as_mut() else {
             return false;
@@ -194,8 +186,6 @@ impl Enrollment {
         id: InvitationId,
         now: MonoMs,
     ) -> bool {
-        // Two invites crossed. The lower address stays the inviter so the
-        // attempt has one role on each side.
         if self.initiator() && peer.bytes() < local.bytes() && self.early() {
             self.current = None;
         }
@@ -217,8 +207,6 @@ impl Enrollment {
         true
     }
 
-    /// A new offer before the code, or a later offer after a wrong code.
-    /// An offer does not authenticate the peer.
     pub fn offer(&mut self, id: InvitationId, attempt: u8) -> bool {
         let Some(exchange) = self.current.as_mut() else {
             return false;
@@ -240,7 +228,6 @@ impl Enrollment {
         false
     }
 
-    /// Starts a fresh authentication exchange. The code itself is not checked here.
     pub fn submit_code(&mut self, id: InvitationId, code: Code) -> bool {
         let Some(exchange) = self.current.as_mut() else {
             return false;
@@ -254,8 +241,6 @@ impl Enrollment {
         true
     }
 
-    /// Inviter-side rejection of the attempt currently in progress.
-    /// A repeated delivery of that same attempt does not consume another one.
     pub fn auth_rejected(&mut self, id: InvitationId, attempt: u8) -> bool {
         let Some(exchange) = self.current.as_mut() else {
             return false;
@@ -274,7 +259,6 @@ impl Enrollment {
         true
     }
 
-    /// Joiner-side notice that the attempt budget is exhausted.
     pub fn code_rejected(&mut self, id: InvitationId, attempt: u8) -> bool {
         let Some(exchange) = self.current.as_mut() else {
             return false;
@@ -305,7 +289,6 @@ impl Enrollment {
         true
     }
 
-    /// Joiner verified the grant and is about to persist. Not success yet.
     pub fn grant_accepted(&mut self, id: InvitationId, proposal: Proposal) -> bool {
         let Some(exchange) = self.current.as_mut() else {
             return false;

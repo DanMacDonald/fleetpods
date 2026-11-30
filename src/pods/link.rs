@@ -1,6 +1,3 @@
-//! Local Bluetooth and control-socket subtask of `pods::lifecycle`.
-//! This is the only retry loop for the local link. Routing must not start another.
-
 use crate::retry::{Delay, Failure, Limit, Policy, Requests, State as TaskState, Task};
 use crate::types::{Generation, MonoMs};
 
@@ -11,12 +8,9 @@ use super::{
 };
 use crate::types::Address;
 pub const RETRY_LIMIT: u8 = 5;
-/// BlueZ and the controller need a moment after wake or a service return.
 pub const RESUME_GRACE_MS: u64 = 2_000;
-/// Let the pods finish reconnecting their previous host after the case opens.
 pub const CASE_WAKE_GRACE_MS: u64 = 2_000;
 const BACKOFF_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 16_000];
-/// How long to leave a profile connect alone when BlueZ says one is already running.
 const BUSY_WAIT_MS: u64 = 5_000;
 pub(crate) const BACKGROUND_REOPEN_DELAY_MS: u64 = 3_000;
 const BACKGROUND_REOPEN_LIMIT: u8 = 3;
@@ -25,14 +19,11 @@ fn opening_task(limit: u8) -> Task {
     Task::new(Policy {
         delay: Delay::Staged(&BACKOFF_MS),
         limit: Limit::Attempts(u32::from(limit)),
-        // Each explicit protocol stage owns its deadline.
         request_timeout_ms: None,
         confirmation_timeout_ms: None,
     })
 }
 
-/// Control setup/backoff progress, not connection-to-playback readiness.
-/// The overall lifecycle lives in `pods::lifecycle::State`; legacy status uses [`Stage::wire`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Idle,
@@ -63,7 +54,6 @@ impl Stage {
         }
     }
 
-    /// BlueZ connect is in flight. A retry that has not started again is not opening.
     pub fn is_opening(self) -> bool {
         matches!(self, Self::Connecting | Self::Handshake | Self::Features | Self::Notifications)
     }
@@ -71,9 +61,7 @@ impl Stage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailReason {
-    /// BlueZ `InProgress` while a profile operation is still running.
     InProgress,
-    /// BlueZ was already connecting a profile. This wait does not spend an attempt.
     Busy,
     Transport,
     Setup,
@@ -96,24 +84,54 @@ pub enum Claim {
     AlreadyUnderway,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptReason {
+    Disconnect,
+    Suspend,
+    Bluez,
+    Adapter,
+    LinkLost,
+    Switch,
+}
+
+impl InterruptReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disconnect => "disconnect",
+            Self::Suspend => "suspend",
+            Self::Bluez => "bluez",
+            Self::Adapter => "adapter",
+            Self::LinkLost => "link_lost",
+            Self::Switch => "switch",
+        }
+    }
+
+    pub const fn is_resumable(self) -> bool {
+        !matches!(self, Self::Disconnect | Self::LinkLost | Self::Switch)
+    }
+
+    pub const fn is_service_outage(self) -> bool {
+        matches!(self, Self::Suspend | Self::Bluez | Self::Adapter)
+    }
+
+    pub const fn resets_fleet_routing(self) -> bool {
+        matches!(self, Self::Suspend | Self::Bluez | Self::Adapter | Self::Disconnect)
+    }
+}
+
 enum Live {
     Idle,
     Waiting,
-    Setup {
-        failure: Option<FailReason>,
-    },
+    Setup { failure: Option<FailReason> },
     Ready,
-    /// Deliberate socket release is timed by the Apple reconnect cadence.
     Releasing,
-    Interrupted,
+    Interrupted { reason: InterruptReason },
 }
 
 pub struct Connection {
     generation: Generation,
     open_at: MonoMs,
-    /// `None` until BlueZ has reported. That is not the same as "down".
     bluez: Option<bool>,
-    /// `None` until this daemon has observed the control socket.
     socket: Option<bool>,
     live: Live,
     setup: Setup,
@@ -122,11 +140,8 @@ pub struct Connection {
     profile_pending: bool,
     reconnect: super::reconnect::Reconnect,
     peer_reconnect_error: &'static str,
-    interrupt_reason: &'static str,
-    /// Set when an active link was interrupted by something other than the user.
     resumable: bool,
     resume_at: Option<MonoMs>,
-    /// Earliest time a claimed seat may open again after a terminal failure.
     reopen_at: Option<MonoMs>,
 }
 
@@ -144,7 +159,6 @@ impl Connection {
             profile_pending: false,
             reconnect: super::reconnect::Reconnect::new(),
             peer_reconnect_error: "",
-            interrupt_reason: "",
             resumable: false,
             resume_at: None,
             reopen_at: None,
@@ -167,8 +181,6 @@ impl Connection {
         self.reconnect.active()
     }
 
-    /// Only the deliberate release suppresses link failures. Rejoining uses
-    /// the normal bounded setup retries while the transaction remains active.
     pub fn apple_reconnect_releasing(&self) -> bool {
         self.reconnect.releasing()
     }
@@ -189,7 +201,7 @@ impl Connection {
             },
             Live::Ready => Stage::Ready,
             Live::Releasing => Stage::Connecting,
-            Live::Interrupted => Stage::Interrupted,
+            Live::Interrupted { .. } => Stage::Interrupted,
         }
     }
 
@@ -200,15 +212,21 @@ impl Connection {
         }
     }
 
+    pub fn interrupt_reason(&self) -> Option<InterruptReason> {
+        match self.live {
+            Live::Interrupted { reason } => Some(reason),
+            _ => None,
+        }
+    }
+
     pub fn reason(&self) -> &'static str {
         match self.live {
             Live::Setup { failure: Some(reason), .. } => reason.label(),
-            Live::Interrupted => self.interrupt_reason,
+            Live::Interrupted { reason } => reason.as_str(),
             _ => "",
         }
     }
 
-    /// Attempt count and the active operation's limit. Idle/terminal counts stay zero.
     pub fn retry(&self) -> (u8, u8) {
         let (attempts, Limit::Attempts(limit)) = self.task.budget() else {
             unreachable!("link attempts always have a count budget");
@@ -246,7 +264,6 @@ impl Connection {
         self.profile_pending = pending;
     }
 
-    /// Activity prepares a link and does not open one that is already in motion.
     pub fn prepare(&mut self) {
         if self.stage().is_opening()
             || matches!(self.stage(), Stage::Retrying | Stage::Ready | Stage::Waiting)
@@ -271,10 +288,8 @@ impl Connection {
         self.claim_with_budget(now, not_before, RETRY_LIMIT)
     }
 
-    /// One bounded background operation, not an outer loop around link retries.
-    /// The session admits it using availability, preference and user intent.
     pub(crate) fn reopen_background(&mut self, now: MonoMs) -> Claim {
-        if self.reason() == "disconnect" {
+        if self.interrupt_reason() == Some(InterruptReason::Disconnect) {
             return Claim::AlreadyUnderway;
         }
         self.claim_with_budget(
@@ -297,7 +312,6 @@ impl Connection {
         Claim::Started(self.generation)
     }
 
-    /// All fresh, resumed and retried socket attempts enter setup here.
     fn launch(&mut self, generation: Generation, now: MonoMs, not_before: MonoMs) {
         if self.task.launch(&mut self.requests, generation, now).is_none() {
             return;
@@ -308,8 +322,6 @@ impl Connection {
         self.live = Live::Setup { failure: None };
     }
 
-    /// Park until an eligible request, retiring callbacks and retry deadlines.
-    /// An established link may finish its normal shutdown on its own.
     pub fn wait_for_request(&mut self) -> bool {
         if matches!(self.live, Live::Waiting | Live::Ready) {
             return false;
@@ -326,8 +338,6 @@ impl Connection {
         cancel
     }
 
-    /// Start the protocol once for this socket. Duplicate socket notifications
-    /// cannot rewind a handshake or extend its deadline.
     pub(crate) fn begin_setup(
         &mut self,
         generation: Generation,
@@ -336,7 +346,7 @@ impl Connection {
         if generation != self.generation
             || self.socket != Some(true)
             || matches!(self.live, Live::Ready | Live::Releasing)
-            || self.reason() == "disconnect"
+            || self.interrupt_reason() == Some(InterruptReason::Disconnect)
         {
             return None;
         }
@@ -362,9 +372,6 @@ impl Connection {
         if generation != self.generation {
             return (None, Vec::new());
         }
-        // Reports remain useful outside an opening attempt (for example keys
-        // received while the keyring is locked). Only a live attempt may
-        // advance setup or emit its follow-up writes.
         let setup_time = (matches!(self.live, Live::Setup { .. })
             && matches!(self.task.state(), TaskState::Running { .. }))
         .then_some(now);
@@ -388,7 +395,6 @@ impl Connection {
         true
     }
 
-    /// `true` when a ready link was dropped and the caller should clear the seat.
     pub fn note_socket(&mut self, up: bool, generation: Generation) -> bool {
         if generation != self.generation {
             return false;
@@ -405,14 +411,12 @@ impl Connection {
             return false;
         }
         if matches!(self.live, Live::Ready) {
-            self.interrupt("link_lost");
+            self.interrupt(InterruptReason::LinkLost);
             return true;
         }
         false
     }
 
-    /// `intent_valid` is false after the user released the seat. A scheduled
-    /// retry is not a terminal failure, and a terminal failure is not also a retry.
     pub fn setup_failed(
         &mut self,
         generation: Generation,
@@ -442,9 +446,8 @@ impl Connection {
         }
     }
 
-    /// Arm the grace. Returns whether a reconnect is now waiting.
     pub fn arm_resume(&mut self, at: MonoMs) -> bool {
-        if self.resumable && matches!(self.live, Live::Interrupted) {
+        if self.resumable && matches!(self.live, Live::Interrupted { .. }) {
             self.resume_at = Some(at);
         }
         self.resume_at.is_some()
@@ -455,7 +458,7 @@ impl Connection {
             if now >= at {
                 self.resume_at = None;
                 if intent_valid && self.resumable {
-                    if let Live::Interrupted = self.live {
+                    if let Live::Interrupted { .. } = self.live {
                         self.resumable = false;
                         self.task = opening_task(RETRY_LIMIT);
                         self.launch(Generation(self.generation.0 + 1), now, now);
@@ -481,31 +484,30 @@ impl Connection {
         self.launch(Generation(self.generation.0 + 1), now, now);
     }
 
-    pub fn interrupt(&mut self, reason: &'static str) {
-        if matches!(self.live, Live::Interrupted) {
-            if reason == "disconnect" {
+    pub fn interrupt(&mut self, reason: InterruptReason) {
+        if let Live::Interrupted { reason: current } = &mut self.live {
+            if reason == InterruptReason::Disconnect {
                 self.resumable = false;
                 self.resume_at = None;
-                self.interrupt_reason = reason;
+                *current = reason;
             } else if self.resumable {
-                self.interrupt_reason = reason;
+                *current = reason;
             }
             return;
         }
         let active =
             self.stage().is_opening() || matches!(self.stage(), Stage::Ready | Stage::Retrying);
         self.resume_at = None;
-        self.interrupt_reason = reason;
-        if !active && reason != "disconnect" {
+        if !active && reason != InterruptReason::Disconnect {
             self.resumable = false;
             return;
         }
         self.generation = Generation(self.generation.0 + 1);
         self.socket = Some(false);
         self.reconnect.cancel();
-        self.resumable = active && !matches!(reason, "disconnect" | "link_lost");
+        self.resumable = active && reason.is_resumable();
         self.task.reset();
-        self.live = Live::Interrupted;
+        self.live = Live::Interrupted { reason };
     }
 
     pub fn begin_apple_reconnect(&mut self, now: MonoMs) -> Result<(), &'static str> {
@@ -526,13 +528,11 @@ impl Connection {
     fn fail_apple_reconnect(&mut self, message: &'static str) {
         self.reconnect.cancel();
         if self.socket != Some(true) {
-            self.interrupt("link_lost");
+            self.interrupt(InterruptReason::LinkLost);
         }
         self.peer_reconnect_error = message;
     }
 
-    /// The reconnect cadence and the link generation change have one owner.
-    /// Playback supplies only peer/player facts and consumes external actions.
     pub fn advance_reconnect(
         &mut self,
         now: MonoMs,
@@ -742,7 +742,7 @@ mod tests {
             if busy {
                 link.setup_failed(generation, FailReason::Busy, MonoMs(3_000), true);
             }
-            link.interrupt("disconnect");
+            link.interrupt(InterruptReason::Disconnect);
             assert_eq!(link.reopen_background(MonoMs(4_000)), Claim::AlreadyUnderway);
             link.note_socket(true, generation);
             assert!(link.begin_setup(generation, MonoMs(4_000)).is_none());
@@ -912,7 +912,7 @@ mod tests {
             Claim::Started(gen) => gen,
             Claim::AlreadyUnderway => panic!("claim should start"),
         };
-        link.interrupt("bluez_restart");
+        link.interrupt(InterruptReason::Bluez);
         assert_eq!(link.stage(), Stage::Interrupted);
         link.note_socket(true, gen);
         assert_eq!(link.socket_up(), Some(false));
@@ -922,7 +922,7 @@ mod tests {
     #[test]
     fn wake_waits_and_a_user_disconnect_does_not_reconnect() {
         let mut link = Connection::new();
-        link.interrupt("suspend");
+        link.interrupt(InterruptReason::Suspend);
         link.arm_resume(MonoMs(RESUME_GRACE_MS));
         assert_eq!(tick(&mut link, MonoMs(RESUME_GRACE_MS), true), None);
         assert_eq!(link.stage(), Stage::Idle);
@@ -935,7 +935,7 @@ mod tests {
         link.note_bluez(true);
         link.note_socket(true, gen);
         assert!(link.mark_ready(gen));
-        link.interrupt("suspend");
+        link.interrupt(InterruptReason::Suspend);
         link.arm_resume(MonoMs(RESUME_GRACE_MS));
         assert_eq!(tick(&mut link, MonoMs(RESUME_GRACE_MS - 1), true), None);
         let Some(_) = tick(&mut link, MonoMs(RESUME_GRACE_MS), true) else {
@@ -951,7 +951,7 @@ mod tests {
         dropped.note_bluez(true);
         dropped.note_socket(true, gen);
         assert!(dropped.mark_ready(gen));
-        dropped.interrupt("disconnect");
+        dropped.interrupt(InterruptReason::Disconnect);
         dropped.arm_resume(MonoMs(RESUME_GRACE_MS));
         assert_eq!(tick(&mut dropped, MonoMs(RESUME_GRACE_MS), true), None);
         assert_eq!(dropped.stage(), Stage::Interrupted);
@@ -964,9 +964,9 @@ mod tests {
         again.note_bluez(true);
         again.note_socket(true, gen);
         assert!(again.mark_ready(gen));
-        again.interrupt("suspend");
+        again.interrupt(InterruptReason::Suspend);
         assert!(again.arm_resume(MonoMs(RESUME_GRACE_MS)));
-        again.interrupt("bluez");
+        again.interrupt(InterruptReason::Bluez);
         assert_eq!(again.reason(), "bluez");
         let Some(_) = tick(&mut again, MonoMs(RESUME_GRACE_MS), true) else {
             panic!("a later service loss still reconnects");

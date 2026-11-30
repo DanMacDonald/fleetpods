@@ -1,18 +1,18 @@
-//! Unknown, absent, stale, and fresh are different. None of them is `false` or zero.
-
 use super::time::MonoMs;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Evidence<T> {
-    /// This source has not reported the fact.
     #[default]
     Unknown,
-    /// The source reported that the fact does not apply.
     Absent,
-    /// The last report is past its freshness window. The value is retained.
-    Stale { value: T, at: MonoMs },
-    /// The report is inside its freshness window.
-    Fresh { value: T, at: MonoMs },
+    Stale {
+        value: T,
+        at: MonoMs,
+    },
+    Fresh {
+        value: T,
+        at: MonoMs,
+    },
 }
 
 impl<T> Evidence<T> {
@@ -31,7 +31,6 @@ impl<T> Evidence<T> {
         self.fresh_ref()
     }
 
-    /// Fresh or stale. Unknown and absent have no value.
     pub fn known(&self) -> Option<&T> {
         match self {
             Self::Fresh { value, .. } | Self::Stale { value, .. } => Some(value),
@@ -50,7 +49,6 @@ impl<T> Evidence<T> {
         matches!(self, Self::Unknown)
     }
 
-    /// A fresh report older than `ttl` becomes stale. Other variants are unchanged.
     pub fn expire(self, now: MonoMs, ttl_ms: u64) -> Self {
         match self {
             Self::Fresh { value, at } if now.saturating_since(at) > ttl_ms => {

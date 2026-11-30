@@ -1,11 +1,6 @@
-//! Handoff intent and one fleet admission transaction.
-//! A routing retry never opens a second local Bluetooth attempt.
-
 use crate::retry::{Delay, Failure, Limit, Policy, RequestId, Requests, State as TaskState, Task};
 use crate::types::{Address, Generation, MonoMs, SessionId, UnixMs};
 
-/// Peer-busy rebroadcast waits on the shared retry task: a fixed beat,
-/// bounded by the same lifetime the daemon allows a whole route.
 const PEER_BUSY_POLICY: Policy = Policy {
     delay: Delay::Fixed(1_500),
     limit: Limit::FailureWindow(super::route_air::LIFETIME_MS),
@@ -77,9 +72,7 @@ pub enum Start {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admit {
-    /// A free slot. The helper stays connected.
     Beside,
-    /// The helper has to move something before the requester can attach.
     NeedsHandoff,
     Stale,
 }
@@ -238,7 +231,6 @@ impl Routing {
         Start::Sent { tx: self.tx }
     }
 
-    /// A request arrived while this host was idle. The transaction id is the one on the air.
     pub fn accept_request(&mut self, peer: Address, tx: u64) -> bool {
         if self.phase.busy() {
             return false;
@@ -255,7 +247,6 @@ impl Routing {
         true
     }
 
-    /// The helper named who stays and is waiting for the requester to connect.
     pub fn grant(&mut self, tx: u64, retain: Option<Address>) -> bool {
         if tx != self.tx || self.phase != Phase::Admitting {
             return false;
@@ -270,9 +261,6 @@ impl Routing {
         if tx != self.tx || self.phase != Phase::WaitingAdmission {
             return false;
         }
-        // A busy answer fails the current attempt on the shared task;
-        // a repeat while backing off keeps the existing deadline, and a
-        // repeat after it spends a fresh attempt.
         match self.retry.state() {
             TaskState::Running { .. } => {
                 if let Some(id) = self.retry_id {
@@ -344,10 +332,6 @@ impl Routing {
         if tx != self.tx || !self.phase.busy() {
             return false;
         }
-        // An admitted requester is terminal on the admission question: a
-        // delayed or replayed failure for the same transaction must not
-        // rewind a handoff the peer already granted. The helper side keeps
-        // its fail: its own admission prerequisite can still collapse.
         if !self.helper && self.admission == "ok" {
             return false;
         }
@@ -361,7 +345,6 @@ impl Routing {
         true
     }
 
-    /// Audio ownership ask. Independent of whether a fleet transaction is open.
     pub fn claim_audio(&mut self) {
         self.want_seat = true;
         self.intent = Intent::Claim;

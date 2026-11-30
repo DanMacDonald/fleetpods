@@ -1,6 +1,3 @@
-//! SPAKE2 enrollment session. The six-digit code is the password and never
-//! leaves this process. Identity labels come from [`super::wire`].
-
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
@@ -126,8 +123,6 @@ impl Pake {
     }
 }
 
-/// Seal one fleet announcement. The nonce is fresh. Associated data is the
-/// domain plus the fleet id, and that same pair derives the key.
 pub fn seal_fleet(domain: &[u8], id: &[u8; 16], key: &[u8; 32], clear: &[u8]) -> Option<Vec<u8>> {
     let (cipher, context) = fleet_cipher(domain, id, key)?;
     let mut nonce = [0u8; 12];
@@ -140,8 +135,6 @@ pub fn seal_fleet(domain: &[u8], id: &[u8; 16], key: &[u8; 32], clear: &[u8]) ->
     Some(out)
 }
 
-/// Open a frame sealed by [`seal_fleet`]. A wrong key, a wrong fleet, or a
-/// changed byte returns nothing.
 pub fn open_fleet(domain: &[u8], id: &[u8; 16], key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
     if sealed.len() < 28 {
         return None;

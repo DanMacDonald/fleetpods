@@ -1,6 +1,3 @@
-//! Enrollment messages exchanged over the fleet radio.
-//! The six-digit code is not one of them.
-
 use crate::types::{Address, InvitationId};
 
 use super::members::{Member, Proposal};

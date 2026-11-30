@@ -73,9 +73,7 @@ fn a30_roster_and_route_run_both_directions() {
             // A playing phone keeps the pods from desktop activity; an idle one does not.
             audio_source: Some(phone),
             last_use: UnixMs(heard_at.unix.0 - 1),
-            pending: false,
-            audio_idle: true,
-            intent: false,
+            flag: fleetpods::fleet::roster_air::RosterFlag::AudioIdle,
         };
         requester
             .step(Input::Advertisement(roster_air::advertise(&roster, &keys).unwrap()), heard_at);

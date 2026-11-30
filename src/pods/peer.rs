@@ -1,5 +1,3 @@
-//! Peer identity and playback relayed through the paired accessory's control connection.
-
 use crate::types::Address;
 
 const RELAY: [u8; 6] = [4, 0, 4, 0, 0x11, 0];

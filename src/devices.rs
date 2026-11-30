@@ -1,5 +1,3 @@
-//! Names of Apple devices the pods have hosted. The roster only carries addresses.
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +9,6 @@ pub fn load() -> HashMap<Address, String> {
     if let Some(path) = fleet_path() {
         merge(&mut labels, &path, false);
     }
-    // The previous install on this machine already learned these names.
     if let Some(path) = legacy_path() {
         merge(&mut labels, &path, true);
     }
@@ -21,13 +18,10 @@ pub fn load() -> HashMap<Address, String> {
     labels
 }
 
-/// An Omarchy laptop announces itself on the pods as `Omarchy - <host>`.
-/// That is a fleet peer name, never an Apple device name.
 pub fn omarchy_label(label: &str) -> bool {
     label.trim().to_ascii_lowercase().starts_with("omarchy")
 }
 
-/// Family labels carry less identity than a model or a personal device name.
 pub fn generic_label(label: &str) -> bool {
     matches!(
         label.trim().to_ascii_lowercase().as_str(),

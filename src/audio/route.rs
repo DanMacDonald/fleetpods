@@ -1,14 +1,8 @@
-//! Which output to select once this machine has claimed playback.
-//! The audio server reports the graph. This module decides. It does not
-//! open PipeWire.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::audio::play::StreamSnap;
 use crate::types::{Address, MonoMs};
 
-/// A playback sink the audio server currently publishes.
-/// `profile` is the server's own label, such as `a2dp-sink`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sink {
     pub name: String,
@@ -16,8 +10,6 @@ pub struct Sink {
     pub profile: Option<String>,
 }
 
-/// One playback stream. `generation` is the server's object serial, so a
-/// recycled `id` is not the same stream.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveStream {
     pub id: u32,
@@ -27,16 +19,12 @@ pub struct LiveStream {
     /// PipeWire node or application name. The speaker-tuning output is not a playback stream.
     pub node: String,
     pub mute: bool,
-    /// FleetPods owns this temporary hold independently of the user mute.
     pub temporarily_muted: bool,
     pub volume: f64,
     pub corked: bool,
-    /// The application bound this stream to one output and the server will
-    /// not move it (`node.dont-reconnect`, `node.dont-move`).
     pub pinned: bool,
 }
 
-/// A BlueZ card the audio server reported, with the profile names it offered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
     pub name: String,
@@ -45,7 +33,6 @@ pub struct Card {
     pub active: Option<String>,
 }
 
-/// The audio server's picture of outputs and the streams on them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Graph {
     pub default_sink: String,
@@ -54,19 +41,16 @@ pub struct Graph {
     pub cards: Vec<Card>,
 }
 
-/// A stream index plus the serial that makes the index meaningful.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StreamTarget {
     pub id: u32,
     pub generation: u64,
 }
 
-/// Remembered across graphs. Retries use the daemon clock.
 #[derive(Clone, Debug, PartialEq)]
 struct RouteState {
     want: bool,
     from: Option<String>,
-    /// Original mute and volume of streams this claim muted.
     held: Vec<StreamSnap>,
     quieted: BTreeSet<(u32, u64)>,
     quiet_at: Option<MonoMs>,
@@ -76,16 +60,11 @@ struct RouteState {
     takeover_started: Option<MonoMs>,
     missing_since: BTreeMap<(u32, u64), MonoMs>,
     recovery: Recovery,
-    /// The running recovery is a direct route (start only); a rebuild
-    /// supersedes its phases instead of waiting them out.
     direct: bool,
-    /// Released with the pods still connected: move streams off them too.
     returning: bool,
     asked_return: Option<MonoMs>,
 }
 
-/// Exactly one recovery phase owns its request and deadlines. Returning to
-/// Idle retires every phase, including late reset/Start callbacks.
 #[derive(Clone, Debug, Default, PartialEq)]
 enum Recovery {
     #[default]
@@ -161,7 +140,6 @@ impl RouteState {
         self.restore_sent.retain(|key| self.held.iter().any(|s| (s.id, s.generation) == *key));
     }
 
-    /// Rebuilding includes relinking streams and awaiting the node Start reply.
     pub fn recovering(&self) -> bool {
         !matches!(self.recovery, Recovery::Idle)
     }
@@ -170,7 +148,6 @@ impl RouteState {
         self.takeover_started.is_some()
     }
 
-    /// The audio server restarted. Stream serials from it are no longer the same streams.
     pub fn forget_server(&mut self) {
         self.recovery = Recovery::Idle;
         self.direct = false;
@@ -204,10 +181,6 @@ impl RouteState {
         }
     }
 
-    /// Route onto the existing sink and start it once streams settle:
-    /// the direct path after an ownership grant. A sink suspended by the
-    /// previous owner's step-back will not acquire its transport merely
-    /// because a stream landed on it, so the start is not optional.
     pub fn begin_direct(
         &mut self,
         id: u64,
@@ -230,8 +203,6 @@ impl RouteState {
         true
     }
 
-    /// Detach held streams before resetting the sink, then let normal routing
-    /// relink them and restore their original volume and mute state.
     pub fn begin_recovery(
         &mut self,
         id: u64,
@@ -240,8 +211,6 @@ impl RouteState {
         now: MonoMs,
     ) -> bool {
         if self.direct {
-            // A direct route that stayed silent hands its phases over;
-            // the rebuild below owns the recovery from here.
             self.recovery = Recovery::Idle;
             self.direct = false;
         }
@@ -259,9 +228,6 @@ impl RouteState {
             .or_else(|| {
                 graph.sinks.iter().find(|s| s.address.is_none() && follows_seat(&s.name, None))
             })
-            // Built-in outputs are not always named "speaker" (an analog-stereo
-            // sink, for instance). Any local output other than a display will do
-            // to park muted streams briefly.
             .or_else(|| {
                 graph.sinks.iter().find(|s| {
                     let name = s.name.to_ascii_lowercase();
@@ -297,8 +263,6 @@ impl RouteState {
         true
     }
 
-    /// Take over streams muted elsewhere as already quieted, with their
-    /// original state, so routing restores them instead of saving them muted.
     pub fn adopt_quieted(&mut self, streams: Vec<StreamSnap>) {
         for saved in streams {
             if self.quieted.insert((saved.id, saved.generation)) {
@@ -341,7 +305,6 @@ impl Default for RouteState {
     }
 }
 
-/// Move these streams onto `sink`. Each entry carries its serial.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Move {
     pub sink: String,
@@ -361,9 +324,6 @@ struct RouteAction {
     pub failure: Option<&'static str>,
 }
 
-/// One ordered piece of work from planning a graph. The Router emits
-/// these in execution order: quiet, eligible restores, restart/start,
-/// default sink, then moves. The daemon places quiet ahead of player pauses.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Work {
     Quiet(Vec<StreamTarget>),
@@ -374,16 +334,12 @@ pub enum Work {
     Restore(Vec<StreamSnap>),
 }
 
-/// What planning a graph decided, apart from the retained work.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outcome {
     pub routed: bool,
     pub failure: Option<&'static str>,
 }
 
-/// The routing transaction. It owns the route state and the work that
-/// planning produced but the platform has not run yet. A graph goes in;
-/// ordered work comes out through [`Router::take_work`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Router {
     state: RouteState,
@@ -391,7 +347,6 @@ pub struct Router {
     restores: Vec<StreamSnap>,
     handoff: Option<Handoff>,
     handoff_quiet: Vec<StreamTarget>,
-    /// The default output this router last asked for and when.
     asked_sink: Option<(String, MonoMs)>,
     traced: String,
 }
@@ -416,8 +371,6 @@ impl Router {
         }
     }
 
-    /// Say why a wanted route is not complete, once per distinct reason. A
-    /// route that stays incomplete while audio plays leaves no other record.
     pub fn trace_unrouted(&mut self, routed: bool, context: &str) {
         let text = if routed || !self.state.want {
             String::new()
@@ -440,10 +393,6 @@ impl Router {
         }
     }
 
-    /// The default output changed. True when this router asked for that
-    /// output recently, as when a timed-out route puts the speakers back: the
-    /// change is then its own, not a choice made in an output picker. One
-    /// change answers one request.
     pub fn own_default(&mut self, sink: &str, now: MonoMs) -> bool {
         self.asked_sink.take().is_some_and(|(asked, at)| {
             asked == sink && now.saturating_since(at) <= ASKED_SINK_TTL_MS
@@ -453,7 +402,6 @@ impl Router {
     pub fn claim(&mut self) {
         self.state.want = true;
         self.state.returning = false;
-        // Transfer originals before the next graph can snapshot a muted stream.
         if let Some(handoff) = self.handoff.take() {
             self.state.adopt_quieted(handoff.streams);
         }
@@ -464,9 +412,6 @@ impl Router {
         self.state.direct = false;
         self.state.takeover_started = None;
     }
-    /// Give playback back to the speakers while the pods stay connected, as
-    /// when both are docked in an open case. A plain release only restores the
-    /// default; streams this daemon moved keep the pods as their target.
     pub fn return_to_speakers(&mut self) {
         self.state.want = false;
         self.state.returning = true;
@@ -489,14 +434,12 @@ impl Router {
     pub fn holding_takeover(&self) -> bool {
         self.state.holding_takeover()
     }
-    /// The pods are getting closer: restart a running takeover hold from now.
     pub fn extend_takeover(&mut self, now: MonoMs) {
         if let Some(started) = self.state.takeover_started.as_mut() {
             *started = now;
         }
     }
 
-    /// Saved states from an acquisition that muted streams before routing.
     pub fn hold_streams(&mut self, streams: &[StreamSnap]) {
         self.state.adopt_quieted(streams.to_vec());
     }
@@ -506,8 +449,6 @@ impl Router {
         self.state.quieted.clear();
     }
 
-    /// Forget every stream serial and queued effect from the dead server.
-    /// The playback claim survives; old restores must not touch its replacement.
     pub fn forget_server(&mut self) {
         self.state.forget_server();
         self.pending.clear();
@@ -527,8 +468,6 @@ impl Router {
         if !self.state.begin_recovery(id, accessory, graph, now) {
             return false;
         }
-        // A graph earlier in this step may already have queued an unmute.
-        // Recovery owns those originals until the streams are safely relinked.
         self.restores.retain(|saved| {
             !self
                 .state
@@ -539,10 +478,6 @@ impl Router {
         true
     }
 
-    /// Bring the output up for a claim. A direct route starts the
-    /// existing sink once streams settle; a rebuild parks and restarts
-    /// it. The router owns the transition: a rebuild supersedes a
-    /// direct route's phases without the caller coordinating it.
     pub fn begin_output(
         &mut self,
         id: u64,
@@ -565,11 +500,7 @@ impl Router {
         self.state.finish_start(id, ok)
     }
 
-    /// Yield audio without leaking a player's queued tail onto the speakers.
-    /// Capture originals before pause/default-switch effects can execute.
     pub fn handoff(&mut self, accessory: Option<Address>, graph: Option<&Graph>, now: MonoMs) {
-        // Already-held originals take precedence over a graph that observes
-        // our mute. Saving that graph first would restore the stream muted.
         self.restores.extend(std::mem::take(&mut self.state.held));
         self.defer_restores(now);
         self.state.quieted.clear();
@@ -678,8 +609,6 @@ impl Router {
         Outcome { routed: action.routed, failure: action.failure }
     }
 
-    /// Drain one ordered batch after all decisions for this input. Quiet work
-    /// precedes the daemon's pause/control effects; restores precede route moves.
     pub fn take_work(&mut self, now: MonoMs, playing: bool) -> Vec<Work> {
         self.pace_handoff(now, playing);
         let mut work = Vec::new();
@@ -701,30 +630,14 @@ impl Default for Router {
     }
 }
 
-/// How long a handoff-muted stream stays muted after every player reports
-/// Paused. Brave keeps playing audio it had already queued for a while after
-/// it reports Paused, and the XPS speaker filter (EQ and a lookahead limiter)
-/// holds more. Unmuting 150 ms after Paused still let that tail reach the
-/// speakers as a short blip (2026-10-19); 500 ms did not, across rapid
-/// switching.
 const HANDOFF_DRAIN_MS: u64 = 500;
-/// Streams muted at a handoff are unmuted by then even if a player never
-/// reports Paused. A stream with no MPRIS player for the daemon to pause
-/// keeps playing, and is silenced for at most this long. It must exceed
-/// HANDOFF_DRAIN_MS plus the few tens of milliseconds a player takes to
-/// report Paused.
 const HANDOFF_MUTE_MS: u64 = 1_000;
+const _: () = assert!(HANDOFF_MUTE_MS > HANDOFF_DRAIN_MS);
 
 const RETRY_MS: u64 = 1_000;
 const ASKED_SINK_TTL_MS: u64 = 5_000;
-/// How long speaker playback stays muted waiting for the pods. A play that
-/// first needs fleet admission and a new link took 6-8 s on 2026-10-19.
-/// Each step toward the pods restarts it: a new claim, a ready control link,
-/// a connected audio profile. On 2026-10-27 the gram's first connect failed,
-/// and the sink arrived 60 ms after a hold counted from the first play.
 const TAKEOVER_HOLD_MS: u64 = 12_000;
 
-/// Hold speaker playback while ownership or the AirPods output is still pending.
 fn hold_for_takeover(
     mut state: RouteState,
     accessory: Option<Address>,
@@ -773,9 +686,6 @@ fn hold_for_takeover(
     waiting_with(state, quiet, Vec::new())
 }
 
-/// Mute managed streams on the current default, then switch, then move them.
-/// A stream already on some other sink is left there. The same graph planned
-/// again does not repeat a request inside the retry interval.
 fn plan(
     mut state: RouteState,
     accessory: Option<Address>,
@@ -938,8 +848,6 @@ fn plan(
 }
 
 fn moving_is_complete(state: &RouteState, graph: &Graph, sink: &str) -> bool {
-    // A paused browser may close its stream. The default and output can still
-    // be prepared before resuming it; a fresh stream will use this sink.
     streams_to_move(state, graph, sink).is_empty()
 }
 
@@ -960,8 +868,6 @@ fn release(
     state.want = false;
     let on_accessory = accessory_sink.is_some_and(|sink| sink.name == graph.default_sink);
     let speakers = if state.returning {
-        // Preserve an output the user already selected, including USB/HDMI.
-        // A saved route may have disappeared during a long background session.
         graph
             .sinks
             .iter()
@@ -1080,9 +986,6 @@ fn take_arrived(state: &mut RouteState, graph: &Graph, accessory: &str) -> Vec<S
     let mut keep = Vec::new();
     for saved in state.held.drain(..) {
         let Some(live) = find_held(graph, &saved) else {
-            // A move can temporarily remove the stream from a graph snapshot.
-            // Keep its original state through the bounded graph gap.
-            // The serial check still excludes a replacement using the same ID.
             keep.push(saved);
             continue;
         };
@@ -1096,24 +999,17 @@ fn take_arrived(state: &mut RouteState, graph: &Graph, accessory: &str) -> Vec<S
             keep.push(saved);
             continue;
         }
-        // An unmuted snapshot can precede our queued mute, especially when
-        // WirePlumber auto-moves a stream onto a newly created output. Always
-        // send the matching restore before considering that stream settled.
         if !live.temporarily_muted
             && (saved.mute || state.restore_sent.contains(&(saved.id, saved.generation)))
         {
             continue;
         }
-        // Submit release once. The audio worker owns cleanup retries, including
-        // after cancellation; this gate still waits for the hold to be gone.
         if state.restore_sent.insert((saved.id, saved.generation)) {
             restore.push(saved);
         }
         keep.push(saved);
     }
     state.held = keep;
-    // Once a stream is restored, a later route must save it afresh before
-    // muting it again. Remembering only "already quieted" loses that save.
     state.quieted.retain(|&(id, generation)| {
         state.held.iter().any(|saved| saved.id == id && saved.generation == generation)
     });
@@ -1154,7 +1050,6 @@ fn streams_to_move(state: &RouteState, graph: &Graph, accessory: &str) -> Vec<St
     moving
 }
 
-/// The laptop speakers, including a stream that started after the pods were already the default.
 fn follows_seat(sink: &str, from: Option<&str>) -> bool {
     if from.is_some_and(|from| sink == from) {
         return true;
@@ -1163,7 +1058,6 @@ fn follows_seat(sink: &str, from: Option<&str>) -> bool {
     name.contains("speaker") && !name.contains("hdmi") && !name.contains("displayport")
 }
 
-/// A new or resumed playback stream, not the initial graph or a routing echo.
 pub fn playback_started(
     previous: Option<&Graph>,
     graph: &Graph,
@@ -1187,7 +1081,6 @@ pub fn playback_started(
     })
 }
 
-/// Audible playback on the laptop speakers, which putting the pods in moves.
 pub fn playing_on_speakers(graph: &Graph, from: Option<&str>) -> bool {
     graph
         .streams
@@ -1195,14 +1088,10 @@ pub fn playing_on_speakers(graph: &Graph, from: Option<&str>) -> bool {
         .any(|stream| managed(stream) && !fixed(stream) && follows_seat(&stream.sink, from))
 }
 
-/// Park all application streams, including corked and notification streams:
-/// leaving one pinned to the pods can interrupt their remote owner on uncork.
 fn returnable(stream: &LiveStream) -> bool {
     !fixed(stream)
 }
 
-/// The laptop speakers when no claim recorded where playback came from.
-/// A filter on the speakers (the Omarchy tuning) is what the user hears.
 fn speaker_sink(graph: &Graph, accessory: Option<&Sink>) -> Option<String> {
     let mut found: Option<&Sink> = None;
     for sink in &graph.sinks {
@@ -1217,9 +1106,6 @@ fn speaker_sink(graph: &Graph, accessory: Option<&Sink>) -> Option<String> {
     found.map(|sink| sink.name.clone())
 }
 
-/// Not ours to route: a stream the server refuses to move, or the speaker
-/// filter's own output. A pinned stream stays where its application put it,
-/// so it neither starts a claim nor holds a route open waiting to arrive.
 fn fixed(stream: &LiveStream) -> bool {
     stream.pinned || stream.node.contains("omarchy_speaker_tuning")
 }
@@ -1271,13 +1157,10 @@ fn managed_ignoring_soft_mute(stream: &LiveStream) -> bool {
     role != "event" && role != "notification"
 }
 
-/// A stream the user is hearing. Event sounds, notifications, muted streams,
-/// and corked streams are not moved.
 pub fn managed(stream: &LiveStream) -> bool {
     !stream.temporarily_muted && managed_ignoring_soft_mute(stream)
 }
 
-/// Audible playback streams on the accessory's output.
 pub fn audible_on_accessory(graph: &Graph, accessory: Address) -> Vec<StreamSnap> {
     let Some(sink) = sink_for(graph, accessory) else {
         return Vec::new();

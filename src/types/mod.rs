@@ -1,6 +1,3 @@
-//! Shared words: identity, time, and evidence.
-//! These types do not talk to BlueZ, PipeWire, or the keyring.
-
 pub mod address;
 pub mod code;
 pub mod evidence;

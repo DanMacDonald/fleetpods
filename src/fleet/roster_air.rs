@@ -1,11 +1,3 @@
-//! Sealed roster advertisement.
-//!
-//! Version 7 is the plain snapshot. Version 8 adds one flag byte: `1` while a
-//! pair is pending, `2` when the audio source is only the idle owner, `3` while
-//! the reporter intends to claim the accessory and the owner may step back
-//! early. Version 6 is the older snapshot without a last-use time. The seal is
-//! the fleet key.
-
 use super::crypto::{open_fleet, seal_fleet};
 use super::presence::{FleetKeys, SKEW_MS};
 use super::wire::ROSTER_DOMAIN;
@@ -22,6 +14,57 @@ const PENDING: u8 = 1;
 const IDLE: u8 = 2;
 const INTENT: u8 = 3;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RosterFlag {
+    #[default]
+    Plain,
+    Pending,
+    AudioIdle,
+    Intent,
+}
+
+impl RosterFlag {
+    pub const fn from_booleans(pending: bool, audio_idle: bool, intent: bool) -> Option<Self> {
+        match (pending, audio_idle, intent) {
+            (false, false, false) => Some(Self::Plain),
+            (true, false, false) => Some(Self::Pending),
+            (false, true, false) => Some(Self::AudioIdle),
+            (false, false, true) => Some(Self::Intent),
+            _ => None,
+        }
+    }
+
+    pub const fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    pub const fn is_audio_idle(self) -> bool {
+        matches!(self, Self::AudioIdle)
+    }
+
+    pub const fn is_intent(self) -> bool {
+        matches!(self, Self::Intent)
+    }
+
+    const fn wire(self) -> Option<u8> {
+        match self {
+            Self::Plain => None,
+            Self::Pending => Some(PENDING),
+            Self::AudioIdle => Some(IDLE),
+            Self::Intent => Some(INTENT),
+        }
+    }
+
+    const fn from_wire(byte: u8) -> Option<Self> {
+        match byte {
+            PENDING => Some(Self::Pending),
+            IDLE => Some(Self::AudioIdle),
+            INTENT => Some(Self::Intent),
+            _ => None,
+        }
+    }
+}
+
 pub struct Snapshot {
     pub reporter: Address,
     pub session: [u8; 16],
@@ -31,16 +74,13 @@ pub struct Snapshot {
     pub peers: Vec<Address>,
     pub audio_source: Option<Address>,
     pub last_use: UnixMs,
-    pub pending: bool,
-    pub audio_idle: bool,
-    pub intent: bool,
+    pub flag: RosterFlag,
 }
 
 pub fn advertise(snapshot: &Snapshot, keys: &FleetKeys) -> Option<Vec<u8>> {
     let body = encode_body(snapshot)?;
     let sealed = seal_fleet(ROSTER_DOMAIN, &keys.id, &keys.key, &body)?;
-    let version =
-        if snapshot.pending || snapshot.audio_idle || snapshot.intent { FLAGGED } else { VERSION };
+    let version = if snapshot.flag == RosterFlag::Plain { VERSION } else { FLAGGED };
     let mut frame = Vec::with_capacity(1 + sealed.len());
     frame.push(version);
     frame.extend(sealed);
@@ -58,10 +98,7 @@ pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Snapshot> {
     if body.len() != packet.len() - 29 || body.get(44).copied().unwrap_or(3) > 2 {
         return None;
     }
-    let flag = if flagged { body.get(71).copied() } else { None };
-    if flagged && flag != Some(PENDING) && flag != Some(IDLE) && flag != Some(INTENT) {
-        return None;
-    }
+    let flag = if flagged { RosterFlag::from_wire(*body.get(71)?)? } else { RosterFlag::Plain };
     let snapshot = Snapshot {
         reporter: address_at(&body, 0)?,
         session: body.get(6..22)?.try_into().ok()?,
@@ -75,14 +112,11 @@ pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Snapshot> {
         } else {
             UnixMs(u64::from_be_bytes(body.get(63..71)?.try_into().ok()?))
         },
-        pending: flag == Some(PENDING),
-        audio_idle: flag == Some(IDLE),
-        intent: flag == Some(INTENT),
+        flag,
     };
     valid(&snapshot).then_some(snapshot)
 }
 
-/// A roster timestamp that is still inside the advertisement lifetime.
 pub fn fresh(sent: UnixMs, now: UnixMs) -> bool {
     sent.0 != 0
         && sent.0 <= now.0.saturating_add(SKEW_MS)
@@ -111,25 +145,30 @@ fn encode_body(snapshot: &Snapshot) -> Option<Vec<u8>> {
         None => body.extend_from_slice(&[0; 6]),
     }
     body.extend_from_slice(&snapshot.last_use.0.to_be_bytes());
-    if snapshot.pending {
-        body.push(PENDING);
-    } else if snapshot.audio_idle {
-        body.push(IDLE);
-    } else if snapshot.intent {
-        body.push(INTENT);
+    if let Some(byte) = snapshot.flag.wire() {
+        body.push(byte);
     }
     Some(body)
 }
 
 fn valid(snapshot: &Snapshot) -> bool {
-    if snapshot.pending && (snapshot.peers.len() != 2 || snapshot.audio_source.is_some()) {
-        return false;
-    }
-    if snapshot.audio_idle && (snapshot.pending || snapshot.audio_source.is_none()) {
-        return false;
-    }
-    if snapshot.intent && (snapshot.pending || snapshot.audio_source == Some(snapshot.reporter)) {
-        return false;
+    match snapshot.flag {
+        RosterFlag::Plain => {}
+        RosterFlag::Pending => {
+            if snapshot.peers.len() != 2 || snapshot.audio_source.is_some() {
+                return false;
+            }
+        }
+        RosterFlag::AudioIdle => {
+            if snapshot.audio_source.is_none() {
+                return false;
+            }
+        }
+        RosterFlag::Intent => {
+            if snapshot.audio_source == Some(snapshot.reporter) {
+                return false;
+            }
+        }
     }
     if snapshot.reporter == snapshot.accessory || snapshot.sequence == 0 || snapshot.sent.0 == 0 {
         return false;
@@ -188,7 +227,8 @@ mod tests {
         Address::new([byte, 0, 0, 0, 0, 1]).unwrap()
     }
 
-    fn sample(pending: bool, idle: bool) -> Snapshot {
+    fn sample(flag: RosterFlag) -> Snapshot {
+        let pending = flag.is_pending();
         Snapshot {
             reporter: addr(1),
             session: [9; 16],
@@ -198,9 +238,7 @@ mod tests {
             peers: if pending { vec![addr(1), addr(2)] } else { vec![addr(1)] },
             audio_source: if pending { None } else { Some(addr(1)) },
             last_use: UnixMs(1_700_000_000_000),
-            pending,
-            audio_idle: idle && !pending,
-            intent: false,
+            flag,
         }
     }
 
@@ -208,39 +246,37 @@ mod tests {
     fn a_roster_round_trips_and_the_wrong_key_or_a_changed_byte_does_not() {
         let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
         let other = FleetKeys { id: [3; 16], key: [0x22; 32] };
-        let frame = advertise(&sample(false, true), &keys).unwrap();
+        let frame = advertise(&sample(RosterFlag::AudioIdle), &keys).unwrap();
         assert_eq!(frame[0], FLAGGED);
         assert_eq!(frame.len(), WITH_FLAG);
         let got = read(&frame, &keys).unwrap();
         assert_eq!(got.reporter, addr(1));
         assert_eq!(got.sequence, 4);
-        assert!(got.audio_idle);
-        assert!(!got.pending);
+        assert_eq!(got.flag, RosterFlag::AudioIdle);
         assert!(read(&frame, &other).is_none());
         let mut bad = frame.clone();
         let last = bad.len() - 1;
         bad[last] ^= 1;
         assert!(read(&bad, &keys).is_none());
 
-        let pending = advertise(&sample(true, false), &keys).unwrap();
+        let pending = advertise(&sample(RosterFlag::Pending), &keys).unwrap();
         assert_eq!(pending[0], FLAGGED);
         let got = read(&pending, &keys).unwrap();
-        assert!(got.pending);
+        assert_eq!(got.flag, RosterFlag::Pending);
         assert_eq!(got.peers.len(), 2);
     }
 
     #[test]
     fn an_intent_roster_round_trips_and_the_source_cannot_claim_intent() {
         let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
-        let mut snap = sample(false, false);
+        let mut snap = sample(RosterFlag::Plain);
         snap.peers = vec![addr(1), addr(2)];
         snap.audio_source = Some(addr(2));
-        snap.intent = true;
+        snap.flag = RosterFlag::Intent;
         let frame = advertise(&snap, &keys).unwrap();
         assert_eq!(frame[0], FLAGGED);
         let got = read(&frame, &keys).unwrap();
-        assert!(got.intent);
-        assert!(!got.pending && !got.audio_idle);
+        assert_eq!(got.flag, RosterFlag::Intent);
 
         snap.audio_source = Some(addr(1));
         assert!(advertise(&snap, &keys).is_none());
@@ -249,9 +285,8 @@ mod tests {
     #[test]
     fn an_unflagged_roster_is_version_7_and_a_lie_does_not_encode() {
         let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
-        let mut plain = sample(false, false);
+        let mut plain = sample(RosterFlag::Plain);
         plain.audio_source = None;
-        plain.audio_idle = false;
         let frame = advertise(&plain, &keys).unwrap();
         assert_eq!(frame[0], VERSION);
         assert_eq!(frame.len(), PLAIN);

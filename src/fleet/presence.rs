@@ -1,10 +1,3 @@
-//! Fleet presence.
-//!
-//! Version 2 is public: a big-endian unix timestamp, the sender address, and a
-//! UTF-8 name of at most 64 bytes. Versions 3 and 4 wrap that body, and version
-//! 4 also carries a 16-byte routing session before the name. The seal is the
-//! shared fleet key.
-
 use zeroize::Zeroize;
 
 use super::crypto::{open_fleet, seal_fleet};
@@ -13,7 +6,6 @@ use super::wire::PRESENCE_DOMAIN;
 use crate::types::{valid_name, Address, UnixMs};
 
 pub const VERSION: u8 = 2;
-/// Public setup hint; no fleet identity or key is exposed.
 pub const SETUP: u8 = 5;
 pub const SEALED: u8 = 3;
 pub const SEALED_SESSION: u8 = 4;
@@ -43,7 +35,6 @@ pub struct Sight {
     pub enrolled: Option<bool>,
 }
 
-/// One public presence frame, or nothing when the name cannot be sent.
 pub fn advertise(address: Address, name: &str, sent: UnixMs) -> Option<Vec<u8>> {
     let body = clear_body(address, name, sent, None)?;
     let mut frame = Vec::with_capacity(1 + body.len());
@@ -73,7 +64,6 @@ pub fn is_public(data: &[u8]) -> bool {
     matches!(data.first(), Some(&VERSION) | Some(&SETUP))
 }
 
-/// Version 3, or version 4 when `session` is present. Nothing without a fleet key.
 pub fn advertise_sealed(
     address: Address,
     name: &str,
@@ -89,7 +79,6 @@ pub fn advertise_sealed(
     (frame.len() <= MAX_ADVERTISEMENT).then_some(frame)
 }
 
-/// A fresh announcement from someone else. Sealed versions open only with `keys`.
 pub fn observe(
     data: &[u8],
     local: Option<Address>,
