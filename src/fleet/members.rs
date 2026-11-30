@@ -196,97 +196,61 @@ mod tests {
     fn addr(n: u8) -> Address {
         Address::new([n, 1, 2, 3, 4, 5]).unwrap()
     }
-
+    fn member(n: u8, label: &str) -> Member {
+        Member { address: addr(n), label: label.into() }
+    }
     fn proposal(id: u8, key: u8, members: Vec<Member>) -> Proposal {
         Proposal { id: FleetId::new([id; 16]), key: GroupKey::new([key; 32]), members }
     }
 
     #[test]
-    fn unavailable_is_not_empty_and_a_foreign_fleet_does_not_overwrite() {
-        let mut membership = Membership::new();
-        membership.mark_unavailable();
-        let first = proposal(1, 9, vec![Member { address: addr(1), label: "gram".into() }]);
-        assert_eq!(membership.apply(first).err(), Some(Reject::Unavailable));
-        assert!(matches!(membership.store(), Store::Unavailable));
-
-        assert!(!membership.mark_confirmed_empty());
-        assert!(matches!(membership.store(), Store::Unavailable));
+    fn fleet_isolation_key_check_member_cap_and_redaction() {
+        let mut m = Membership::new();
+        m.mark_unavailable();
+        assert_eq!(
+            m.apply(proposal(1, 9, vec![member(1, "gram")])).err(),
+            Some(Reject::Unavailable)
+        );
+        assert!(!m.mark_confirmed_empty() && matches!(m.store(), Store::Unavailable));
 
         let mut open = Membership::new();
-        open.apply(proposal(
-            1,
-            9,
-            vec![
-                Member { address: addr(1), label: "gram".into() },
-                Member { address: addr(2), label: "xps".into() },
-            ],
-        ))
-        .unwrap();
-        let err =
-            open.apply(proposal(2, 9, vec![Member { address: addr(3), label: "other".into() }]));
-        assert_eq!(err.err(), Some(Reject::ForeignFleet));
-        match open.store() {
-            Store::Open(fleet) => assert_eq!(fleet.members.len(), 2),
-            other => panic!("fleet replaced: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn the_same_fleet_merges_once_and_a_different_key_does_not() {
-        let mut membership = Membership::new();
-        let members = vec![
-            Member { address: addr(1), label: "gram".into() },
-            Member { address: addr(2), label: "xps".into() },
-        ];
-        membership.apply(proposal(1, 9, members.clone())).unwrap();
-        membership.apply(proposal(1, 9, members)).unwrap();
-        match membership.store() {
-            Store::Open(fleet) => assert_eq!(fleet.members.len(), 2),
-            other => panic!("{other:?}"),
-        }
-        let err = membership.apply(proposal(
-            1,
-            8,
-            vec![Member { address: addr(2), label: "xps".into() }],
-        ));
-        assert_eq!(err.err(), Some(Reject::KeyMismatch));
-    }
-
-    #[test]
-    fn the_member_cap_is_enforced() {
-        let mut members = Vec::new();
-        for n in 1..=33 {
-            members.push(Member { address: addr(n), label: format!("m{n}") });
-        }
-        let mut membership = Membership::new();
-        assert_eq!(membership.apply(proposal(1, 1, members)).err(), Some(Reject::Oversized));
-    }
-
-    #[test]
-    fn accessory_keys_are_kept_per_accessory() {
-        let mut membership = Membership::new();
-        let first = AccessoryKeys { irk: [1; 16], encryption: [2; 16] };
-        let second = AccessoryKeys { irk: [3; 16], encryption: [4; 16] };
-        membership.set_accessory_keys(addr(1), first.clone());
-        membership.set_accessory_keys(addr(2), second.clone());
-        assert_eq!(membership.accessory_keys(addr(1)), Some(&first));
-        assert_eq!(membership.accessory_keys(addr(2)), Some(&second));
-        assert!(membership.accessory_keys_ready(addr(2)));
-        assert!(!membership.accessory_keys_ready(addr(3)));
-        // Replacing one set leaves the other untouched.
-        let rotated = AccessoryKeys { irk: [9; 16], encryption: [9; 16] };
-        membership.set_accessory_keys(addr(1), rotated.clone());
-        assert_eq!(membership.accessory_keys(addr(1)), Some(&rotated));
-        assert_eq!(membership.accessory_keys(addr(2)), Some(&second));
+        let pair = vec![member(1, "gram"), member(2, "xps")];
+        open.apply(proposal(1, 9, pair.clone())).unwrap();
+        open.apply(proposal(1, 9, pair)).unwrap();
+        assert_eq!(open.fleet().unwrap().members.len(), 2);
         assert_eq!(
-            membership.accessory_for_advertiser(addr(7), |irk, _| *irk == [3; 16]),
-            Some(addr(2))
+            open.apply(proposal(2, 9, vec![member(3, "other")])).err(),
+            Some(Reject::ForeignFleet)
         );
+        assert_eq!(
+            open.apply(proposal(1, 8, vec![member(2, "xps")])).err(),
+            Some(Reject::KeyMismatch)
+        );
+
+        let too_many = (1..=33).map(|n| member(n, &format!("m{n}"))).collect();
+        assert_eq!(
+            Membership::new().apply(proposal(1, 1, too_many)).err(),
+            Some(Reject::Oversized)
+        );
+        assert!(!format!("{:?}", GroupKey::new([0xab; 32])).contains("ab"));
     }
 
     #[test]
-    fn debug_does_not_include_key_bytes() {
-        let key = GroupKey::new([0xab; 32]);
-        assert!(!format!("{key:?}").contains("ab"));
+    fn accessory_keys_are_isolated_per_accessory() {
+        let mut m = Membership::new();
+        let (k1, k2) = (
+            AccessoryKeys { irk: [1; 16], encryption: [2; 16] },
+            AccessoryKeys { irk: [3; 16], encryption: [4; 16] },
+        );
+        m.set_accessory_keys(addr(1), k1);
+        m.set_accessory_keys(addr(2), k2.clone());
+        let rotated = AccessoryKeys { irk: [9; 16], encryption: [9; 16] };
+        m.set_accessory_keys(addr(1), rotated.clone());
+        assert_eq!(
+            (m.accessory_keys(addr(1)), m.accessory_keys(addr(2))),
+            (Some(&rotated), Some(&k2))
+        );
+        assert!(m.accessory_keys_ready(addr(2)) && !m.accessory_keys_ready(addr(3)));
+        assert_eq!(m.accessory_for_advertiser(addr(7), |irk, _| *irk == [3; 16]), Some(addr(2)));
     }
 }

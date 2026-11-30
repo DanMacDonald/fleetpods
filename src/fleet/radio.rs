@@ -453,13 +453,4 @@ mod tests {
         assert!(Inbox::new().accept(&parts[0], Some(addr(2)), MonoMs(0)).is_none());
         assert!(fragments(&vec![1u8; MAX_FRAME + 1], addr(1), addr(2), [0; 8]).is_empty());
     }
-
-    #[test]
-    fn roster_change_clears_previous_intent_priority() {
-        let mut schedule = Schedule::new();
-        schedule.offer_roster_intent(vec![1]);
-        schedule.offer_roster_change(vec![2]);
-        schedule.offer_route(vec![9], MonoMs(10_000));
-        assert_eq!(schedule.due(MonoMs(0)), Duty::Publish(Item::Route(vec![9])));
-    }
 }

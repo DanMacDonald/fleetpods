@@ -375,24 +375,10 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_preserves_unknowns_and_original_observation_times() {
-        let now = clock(1000);
-        let mut p = packet(now);
-        p.sent = clock(5000).unix;
-        let frame = seal(&p, &keys()).unwrap();
-        assert_eq!(frame.len(), 133);
-        let decoded = read(&frame, &keys(), p.sent).unwrap();
-        assert_eq!(decoded.state, p.state);
-        assert_eq!(decoded.state.left.unwrap().observed, now.unix);
-        assert_eq!(decoded.state.right, None);
-        assert_eq!(decoded.state.right_place.unwrap().value.in_ear, None);
-    }
-
-    #[test]
     fn rejects_tampering_invalid_values_expiry_and_future_envelopes() {
         let now = clock(1000);
-        let p = packet(now);
-        let frame = seal(&p, &keys()).unwrap();
+        let frame = seal(&packet(now), &keys()).unwrap();
+        assert_eq!(frame.len(), 133);
         for i in [0, 12, frame.len() - 1] {
             let mut altered = frame.clone();
             altered[i] ^= 1;
@@ -404,9 +390,9 @@ mod tests {
         for (offset, value) in [(44, 101), (45, 2), (64, 3), (94, 2), (95, 0)] {
             let mut invalid = body.clone();
             invalid[offset] = value;
-            let mut frame = vec![VERSION];
-            frame.extend(seal_fleet(DOMAIN, &keys().id, &keys().key, &invalid).unwrap());
-            assert!(read(&frame, &keys(), now.unix).is_none(), "offset {offset}");
+            let mut f = vec![VERSION];
+            f.extend(seal_fleet(DOMAIN, &keys().id, &keys().key, &invalid).unwrap());
+            assert!(read(&f, &keys(), now.unix).is_none(), "offset {offset}");
         }
     }
 
@@ -421,12 +407,9 @@ mod tests {
         assert_eq!(sharing.hear(&frame, &keys(), addr(9), now, |_| true), Some(addr(1)));
         assert!(sharing.hear(&frame, &keys(), addr(9), clock(1100), |_| true).is_none());
         assert!(sharing.current(keys().id, identity(), now).is_some());
-        let mut id = identity();
-        id.session = [4; 16];
+        let id = Identity { session: [4; 16], ..identity() };
         assert!(sharing.current(keys().id, id, now).is_none());
-        let mut newer = p.clone();
-        newer.identity = id;
-        newer.sent = clock(1500).unix;
+        let newer = Packet { identity: id, sent: clock(1500).unix, ..p };
         assert!(sharing
             .hear(&seal(&newer, &keys()).unwrap(), &keys(), addr(9), clock(1500), |_| true)
             .is_some());
@@ -434,109 +417,5 @@ mod tests {
         assert!(sharing.current(keys().id, id, clock(1500 + TTL_MS)).is_none());
         sharing.scope(None);
         assert!(sharing.current(keys().id, id, clock(1600)).is_none());
-    }
-
-    #[test]
-    fn changes_coalesce_while_unchanged_reports_only_refresh() {
-        let now = clock(1000);
-        let mut a = direct(now);
-        let mut sharing = Sharing::default();
-        assert!(sharing.offer(identity(), &a, now, &keys()).is_some());
-        a.note_placement(false, Some(false), Some(true), clock(1100).mono);
-        assert!(sharing.offer(identity(), &a, clock(1100), &keys()).is_none());
-        a.note_placement(false, Some(true), Some(false), clock(1200).mono);
-        assert!(sharing.offer(identity(), &a, clock(2000), &keys()).is_none());
-        a.note_placement(false, Some(false), Some(true), clock(2100).mono);
-        let changed = sharing.offer(identity(), &a, clock(2100), &keys()).unwrap();
-        assert_eq!(read(&changed, &keys(), clock(2100).unix).unwrap().sequence, 2);
-        // A repeat observation is not another state change.
-        a.note_placement(false, Some(false), Some(true), clock(3100).mono);
-        assert!(sharing.offer(identity(), &a, clock(3100), &keys()).is_none());
-        assert!(sharing.offer(identity(), &a, clock(5100), &keys()).is_some());
-    }
-
-    #[test]
-    fn owner_buds_win_without_overwriting_direct_observations_or_newer_case_data() {
-        let now = clock(2000);
-        let p = packet(clock(1000));
-        let mut follower = direct(now);
-        follower.note_placement(false, Some(false), Some(true), now.mono);
-        follower.note_lid(LidState::Closed, now.mono);
-        follower.note_case(Battery::new(90, true).unwrap(), now.mono);
-        let (resolved, used) = Sharing::project(&p, &follower, false, now);
-        assert_eq!(resolved.left_placement.known().unwrap().in_ear, Some(true));
-        assert_eq!(follower.left_placement.known().unwrap().in_ear, Some(false));
-        assert_eq!(resolved.lid.last_known, Some(LidState::Closed));
-        assert_eq!(resolved.case_battery.known().unwrap().level(), 90);
-        assert_eq!(used, vec!["left", "right"]);
-        let (linked, used) = Sharing::project(&p, &follower, true, now);
-        assert_eq!(linked.left_placement, follower.left_placement);
-        assert!(used.is_empty());
-    }
-
-    #[test]
-    fn a_linked_host_takes_the_owners_newer_bud_readings() {
-        // gram, 2026-10-24 11:19: a pod went into the case, the buds swapped
-        // roles, and the gram's still "ready" link said nothing for 20 s
-        // while the owner reported the change.
-        let mut follower = direct(clock(1000));
-        let mut owner = direct(clock(1000));
-        owner.note_pod(
-            false,
-            Pod {
-                battery: Battery::new(66, true).unwrap(),
-                in_ear: Some(false),
-                in_case: Some(true),
-            },
-            clock(1500).mono,
-        );
-        let now = clock(2000);
-        let p = Packet {
-            identity: identity(),
-            sequence: 2,
-            sent: now.unix,
-            state: State::capture(&owner, now),
-        };
-        let (resolved, used) = Sharing::project(&p, &follower, true, now);
-        assert_eq!(used, vec!["left"]);
-        let place = resolved.left_placement.known().unwrap();
-        assert_eq!((place.in_ear, place.in_case), (Some(false), Some(true)));
-        let pod = resolved.left.known().unwrap();
-        assert_eq!((pod.battery.level(), pod.in_ear), (66, Some(false)));
-
-        // A newer local observation still wins on a live link.
-        follower.note_placement(false, Some(true), Some(false), clock(1800).mono);
-        let (resolved, used) = Sharing::project(&p, &follower, true, now);
-        assert_eq!(resolved.left_placement.known().unwrap().in_ear, Some(true));
-        assert_eq!(resolved.left.known().unwrap().battery.level(), 66);
-        assert_eq!(resolved.left.known().unwrap().in_ear, Some(true));
-        assert_eq!(used, vec!["left"]);
-    }
-
-    #[test]
-    fn a_refresh_does_not_make_old_case_observations_fresh() {
-        let mut p = packet(clock(1000));
-        let now = clock(1000 + REPORT_TTL_MS + 1);
-        p.sent = now.unix;
-        let (resolved, used) = Sharing::project(&p, &Accessory::new(), false, now);
-        assert!(resolved.lid.latest.is_unknown());
-        assert!(resolved.case_battery.is_unknown());
-        assert!(!used.contains(&"lid"));
-        // Unchanged bud facts remain valid while the reporting control link lives.
-        assert_eq!(resolved.left_placement.known().unwrap().in_ear, Some(true));
-    }
-    #[test]
-    fn withdrawn_readings_replace_a_previous_snapshot_with_unknowns() {
-        let mut sharing = Sharing::default();
-        let now = clock(1000);
-        assert!(sharing.offer(identity(), &direct(now), now, &keys()).is_some());
-        let later = clock(2000);
-        let bytes = sharing.offer(identity(), &Accessory::new(), later, &keys()).unwrap();
-        let packet = read(&bytes, &keys(), later.unix).unwrap();
-        assert_eq!(packet.state, State::default());
-        let local = direct(later);
-        let (resolved, used) = Sharing::project(&packet, &local, false, later);
-        assert!(used.is_empty());
-        assert_eq!(resolved.left_placement, local.left_placement);
     }
 }

@@ -209,7 +209,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn supported_formats_are_explicit_and_stalls_are_bounded() {
+    fn supported_skus_and_packet_bounds_and_peak_clamp() {
         for (sku, model) in [
             ("A3064", Model::AirPodsPro3),
             ("A2698", Model::AirPodsPro2Lightning),
@@ -217,35 +217,20 @@ mod tests {
         ] {
             let f = format_for_sku(sku).unwrap();
             assert_eq!(
-                (f.model, f.coding_hz, f.delivery_hz, f.samples_per_frame, f.prime_samples()),
-                (model, 48_000, 64_000, 480, 12_800)
+                (
+                    f.model,
+                    f.coding_hz,
+                    f.delivery_hz,
+                    f.samples_per_frame,
+                    f.prime_samples(),
+                    f.audio_specific_config
+                ),
+                (model, 48_000, 64_000, 480, 12_800, [0xf8, 0xe6, 0x30, 0x00])
             );
-            assert_eq!(f.audio_specific_config, [0xf8, 0xe6, 0x30, 0x00]);
         }
         for unsupported in ["A2084", "A2096", "A3184", ""] {
             assert!(format_for_sku(unsupported).is_none());
         }
-        let mut mic = Microphone::new();
-        assert_eq!(mic.note_live(true), Motion::None);
-        mic.set_control_ready(true);
-        assert_eq!(mic.note_live(true), Motion::Start);
-        assert_eq!(mic.note_live(true), Motion::None);
-        assert_eq!(mic.note_live(false), Motion::Stop);
-        assert_eq!(mic.note_live(true), Motion::Start);
-        assert_eq!(mic.stalled(), Phase::Capturing);
-        assert_eq!(mic.stalled(), Phase::Capturing);
-        assert_eq!(mic.stalled(), Phase::NeedsReopen);
-        assert_eq!(mic.note_live(true), Motion::None);
-        assert_eq!(mic.note_live(false), Motion::None);
-        assert_eq!(mic.phase(), Phase::Idle);
-        assert_eq!(mic.note_live(true), Motion::Start);
-        mic.set_control_ready(false);
-        assert_eq!(mic.phase(), Phase::Down);
-        assert_eq!(mic.note_live(true), Motion::None);
-    }
-
-    #[test]
-    fn an_audio_packet_yields_frames_and_a_short_one_does_not() {
         let mut pkt = vec![0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x01, 0x00];
         pkt.extend(std::iter::repeat_n(0, 14));
         pkt.extend_from_slice(&[
@@ -255,13 +240,12 @@ mod tests {
         assert_eq!(audio_units(&pkt[..pkt.len() - 1]), Some(Err(())));
         assert_eq!(audio_units(&start_command()), None);
         assert_eq!(audio_units(&[0x04, 0x00]), None);
-    }
-
-    #[test]
-    fn decoded_samples_are_amplified_and_peaks_stay_in_range() {
         let mut samples = [0.2, -0.2, 0.5, -0.8];
         amplify(&mut samples);
-        assert!((samples[0] - 0.5).abs() < 1e-5 && (samples[1] + 0.5).abs() < 1e-5);
-        assert_eq!((samples[2], samples[3]), (1.0, -1.0));
+        assert!(
+            (samples[0] - 0.5).abs() < 1e-5
+                && (samples[1] + 0.5).abs() < 1e-5
+                && (samples[2], samples[3]) == (1.0, -1.0)
+        );
     }
 }

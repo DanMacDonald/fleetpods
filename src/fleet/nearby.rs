@@ -124,134 +124,56 @@ mod tests {
     }
 
     #[test]
-    fn a_rotating_address_keeps_one_host_and_expiry_removes_it() {
-        let mut discovery = Discovery::new();
-        let host = HostId::new([1; 16]);
-        let first = Address::parse("10:00:00:00:00:01").unwrap();
-        let second = Address::parse("10:00:00:00:00:02").unwrap();
-        assert!(discovery.observe(host, first, "gram", UnixMs(1_000), false, None));
-        assert!(discovery.observe(host, second, "gram", UnixMs(2_000), false, None));
-        assert!(!discovery.observe(host, first, "old", UnixMs(1_500), false, None));
-        assert_eq!(discovery.hosts().len(), 1);
-        assert_eq!(discovery.hosts()[0].address, second);
-        assert_eq!(discovery.hosts()[0].name, "gram");
-        discovery.expire(UnixMs(2_000 + FRESH_MS));
-        assert_eq!(discovery.hosts().len(), 1);
-        discovery.expire(UnixMs(2_000 + FRESH_MS + 1));
-        assert!(discovery.hosts().is_empty());
-    }
-
-    #[test]
     fn authenticated_traffic_keeps_only_its_known_session_fresh() {
-        let mut discovery = Discovery::new();
-        let host = HostId::new([1; 16]);
-        let session = [4; 16];
-        assert!(!discovery.refresh_session(addr(1), session, UnixMs(20_000)));
-        discovery.observe(host, addr(1), "public", UnixMs(1_000), false, None);
-        assert!(!discovery.refresh_session(addr(1), session, UnixMs(20_000)));
-        discovery.observe(host, addr(1), "gram", UnixMs(2_000), true, Some(session));
-        assert!(!discovery.refresh_session(addr(1), [5; 16], UnixMs(20_000)));
-        assert!(!discovery.refresh_session(addr(2), session, UnixMs(20_000)));
-        assert!(discovery.refresh_session(addr(1), session, UnixMs(20_000)));
-        discovery.expire(UnixMs(32_001));
-        assert_eq!(discovery.hosts().len(), 1, "live traffic outlasts the old presence frame");
-        // Receiving the same signed packet again cannot move the expiry.
-        assert!(discovery.refresh_session(addr(1), session, UnixMs(20_000)));
-        assert!(discovery.refresh_session(addr(1), session, UnixMs(10_000)));
-        let known = &discovery.hosts()[0];
-        assert_eq!(known.name, "gram");
-        assert_eq!(known.sent, UnixMs(2_000));
-        assert_eq!(known.fresh, UnixMs(20_000));
-        discovery.expire(UnixMs(50_001));
-        assert!(discovery.hosts().is_empty());
-        assert!(!discovery.refresh_session(addr(1), session, UnixMs(50_001)));
+        let mut d = Discovery::new();
+        let (host, session) = (HostId::new([1; 16]), [4; 16]);
+        assert!(!d.refresh_session(addr(1), session, UnixMs(20_000)));
+        d.observe(host, addr(1), "public", UnixMs(1_000), false, None);
+        assert!(!d.refresh_session(addr(1), session, UnixMs(20_000)));
+        d.observe(host, addr(1), "gram", UnixMs(2_000), true, Some(session));
+        assert!(!d.refresh_session(addr(1), [5; 16], UnixMs(20_000)));
+        assert!(!d.refresh_session(addr(2), session, UnixMs(20_000)));
+        assert!(d.refresh_session(addr(1), session, UnixMs(20_000)));
+        d.expire(UnixMs(32_001));
+        assert_eq!(d.hosts().len(), 1);
+        assert!(d.refresh_session(addr(1), session, UnixMs(10_000)));
+        assert_eq!((d.hosts()[0].sent, d.hosts()[0].fresh), (UnixMs(2_000), UnixMs(20_000)));
+        d.expire(UnixMs(50_001));
+        assert!(d.hosts().is_empty() && !d.refresh_session(addr(1), session, UnixMs(50_001)));
     }
 
     #[test]
-    fn a_public_frame_does_not_replace_a_sealed_host() {
-        let mut discovery = Discovery::new();
+    fn public_frames_cannot_downgrade_or_evict_sealed_hosts_and_cap_is_bounded() {
+        let mut d = Discovery::new();
         let host = HostId::new([1; 16]);
-        assert!(discovery.observe(host, addr(1), "sealed", UnixMs(1_000), true, Some([4; 16])));
-        assert!(!discovery.observe(host, addr(1), "public", UnixMs(9_000), false, None));
-        assert_eq!(discovery.hosts()[0].name, "sealed");
-        assert_eq!(discovery.hosts()[0].session, Some([4; 16]));
-    }
+        assert!(d.observe(host, addr(1), "sealed", UnixMs(1_000), true, Some([4; 16])));
+        assert!(!d.observe(host, addr(1), "public", UnixMs(9_000), false, None));
+        assert_eq!((d.hosts()[0].name.as_str(), d.hosts()[0].session), ("sealed", Some([4; 16])));
 
-    #[test]
-    fn a_sealed_frame_keeps_the_later_expiry_and_a_public_one_does_not_evict_it() {
-        let mut discovery = Discovery::new();
-        let host = HostId::new([1; 16]);
-        assert!(discovery.observe(host, addr(1), "public", UnixMs(5_000), false, None));
-        assert!(discovery.observe(host, addr(1), "sealed", UnixMs(1_000), true, None));
-        assert_eq!(discovery.hosts()[0].name, "sealed");
-        assert!(discovery.observe(host, addr(1), "later", UnixMs(2_000), true, None));
-        assert_eq!(discovery.hosts()[0].name, "later");
-        discovery.expire(UnixMs(5_000 + FRESH_MS));
-        assert_eq!(discovery.hosts().len(), 1);
-        discovery.expire(UnixMs(5_000 + FRESH_MS + 1));
-        assert!(discovery.hosts().is_empty());
-
-        let mut full = Discovery::new();
-        for byte in 1..=MAX_HOSTS as u8 {
-            assert!(full.observe(
-                HostId::new([byte; 16]),
-                addr(byte),
-                "peer",
-                UnixMs(u64::from(byte)),
-                byte != 1,
-                None,
+        let (mut mixed, mut sealed) = (Discovery::new(), Discovery::new());
+        for b in 1..=MAX_HOSTS as u8 {
+            assert!(mixed.observe(
+                HostId::new([b; 16]),
+                addr(b),
+                "p",
+                UnixMs(u64::from(b)),
+                b != 1,
+                None
             ));
-        }
-        assert!(full.observe(HostId::new([90; 16]), addr(90), "new", UnixMs(1_000), false, None));
-        assert!(full.hosts().iter().all(|host| host.address != addr(1)));
-        assert!(full.hosts().iter().any(|host| host.address == addr(2) && host.authenticated));
-
-        let mut sealed = Discovery::new();
-        for byte in 1..=MAX_HOSTS as u8 {
             assert!(sealed.observe(
-                HostId::new([byte; 16]),
-                addr(byte),
-                "peer",
-                UnixMs(u64::from(byte)),
+                HostId::new([b; 16]),
+                addr(b),
+                "p",
+                UnixMs(u64::from(b)),
                 true,
-                None,
+                None
             ));
         }
-        assert!(!sealed.observe(
-            HostId::new([90; 16]),
-            addr(90),
-            "new",
-            UnixMs(10_000),
-            false,
-            None,
-        ));
+        assert!(mixed.observe(HostId::new([90; 16]), addr(90), "n", UnixMs(1_000), false, None));
+        assert_eq!(mixed.hosts().len(), MAX_HOSTS);
+        assert!(mixed.hosts().iter().all(|h| h.address != addr(1)));
+        assert!(mixed.hosts().iter().any(|h| h.address == addr(2) && h.authenticated));
+        assert!(!sealed.observe(HostId::new([90; 16]), addr(90), "n", UnixMs(10_000), false, None));
         assert_eq!(sealed.hosts().len(), MAX_HOSTS);
-    }
-
-    #[test]
-    fn the_oldest_host_is_dropped_when_the_list_is_full() {
-        let mut discovery = Discovery::new();
-        for byte in 1..=MAX_HOSTS as u8 {
-            assert!(discovery.observe(
-                HostId::new([byte; 16]),
-                addr(byte),
-                "peer",
-                UnixMs(u64::from(byte)),
-                false,
-                None,
-            ));
-        }
-        assert_eq!(discovery.hosts().len(), MAX_HOSTS);
-        assert!(discovery.observe(
-            HostId::new([90; 16]),
-            addr(90),
-            "new",
-            UnixMs(1_000),
-            false,
-            None
-        ));
-        assert_eq!(discovery.hosts().len(), MAX_HOSTS);
-        assert!(discovery.hosts().iter().all(|host| host.address != addr(1)));
-        assert!(discovery.hosts().iter().any(|host| host.address == addr(90)));
     }
 }

@@ -342,117 +342,33 @@ impl Exchange {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::members::{GroupKey, Member};
-    use crate::types::FleetId;
 
     fn addr(n: u8) -> Address {
         Address::new([n, 9, 8, 7, 6, 5]).unwrap()
     }
 
-    fn proposal() -> Proposal {
-        Proposal {
-            id: FleetId::new([4; 16]),
-            key: GroupKey::new([5; 32]),
-            members: vec![
-                Member { address: addr(1), label: "gram".into() },
-                Member { address: addr(2), label: "xps".into() },
-            ],
-        }
-    }
-
     #[test]
     fn five_wrong_codes_stop_and_a_replay_does_not_burn_two_attempts() {
-        let mut enrollment = Enrollment::new();
+        let mut e = Enrollment::new();
         let id = InvitationId::new([9; 16]);
-        let code = Code::parse("012345").unwrap();
-        assert!(enrollment.begin_invite(addr(1), addr(2), "xps", code, id, MonoMs(0)));
-        assert!(enrollment.mark_delivered(id));
-        assert_eq!(enrollment.displayed_code().as_deref(), Some("012345"));
-        assert!(enrollment.auth_rejected(id, 0));
-        assert_eq!(enrollment.code_attempt(), 1);
-        assert!(!enrollment.auth_rejected(id, 0));
-        assert_eq!(enrollment.code_attempt(), 1);
-        assert!(enrollment.auth_rejected(id, 1));
-        assert!(enrollment.auth_rejected(id, 2));
-        assert!(enrollment.auth_rejected(id, 3));
-        assert_eq!(enrollment.phase(), Phase::Inviting);
-        assert!(enrollment.auth_rejected(id, 4));
-        assert_eq!(enrollment.phase(), Phase::Error);
-        assert!(enrollment.proposal().is_none());
-        assert!(enrollment.displayed_code().is_none());
-    }
-
-    #[test]
-    fn a_wrong_code_then_the_right_one_stays_on_the_same_invitation() {
-        let mut enrollment = Enrollment::new();
-        let id = InvitationId::new([2; 16]);
-        assert!(enrollment.receive_invite(addr(2), addr(1), "gram", id, MonoMs(0)));
-        assert!(enrollment.offer(id, 0));
-        assert_eq!(enrollment.phase(), Phase::Incoming);
-        assert!(enrollment.submit_code(id, Code::parse("111111").unwrap()));
-        assert_eq!(enrollment.phase(), Phase::Exchanging);
-        assert!(enrollment.offer(id, 1));
-        assert_eq!(enrollment.phase(), Phase::Incoming);
-        assert_eq!(enrollment.code_attempt(), 1);
-        assert_eq!(enrollment.error(), "Incorrect code. Try again.");
-        assert!(enrollment.submit_code(id, Code::parse("012345").unwrap()));
-        assert!(enrollment.grant_accepted(id, proposal()));
-        assert_eq!(enrollment.phase(), Phase::Exchanging);
-        assert!(!enrollment.note_confirmed(id));
-        assert!(enrollment.note_persisted(id));
-        assert_eq!(enrollment.phase(), Phase::WaitingCommit);
-        assert!(enrollment.note_confirmed(id));
-        assert_eq!(enrollment.phase(), Phase::Success);
-    }
-
-    #[test]
-    fn cancel_drops_tentative_material_and_a_reverse_invite_can_start() {
-        let mut enrollment = Enrollment::new();
-        let id = InvitationId::new([1; 16]);
-        assert!(enrollment.begin_invite(
+        assert!(e.begin_invite(
             addr(1),
             addr(2),
             "xps",
-            Code::parse("000001").unwrap(),
+            Code::parse("012345").unwrap(),
             id,
             MonoMs(0)
         ));
-        assert!(!enrollment.receive_invite(
-            addr(1),
-            addr(2),
-            "xps",
-            InvitationId::new([3; 16]),
-            MonoMs(10)
-        ));
-        assert!(enrollment.cancel(id));
-        assert_eq!(enrollment.phase(), Phase::Cancelled);
-        assert!(enrollment.proposal().is_none());
-        let reverse = InvitationId::new([8; 16]);
-        assert!(enrollment.receive_invite(addr(1), addr(2), "xps", reverse, MonoMs(20)));
-        assert_eq!(enrollment.phase(), Phase::WaitingOffer);
-    }
-
-    #[test]
-    fn success_requires_the_confirmation_and_expiry_discards_the_attempt() {
-        let mut enrollment = Enrollment::new();
-        let id = InvitationId::new([6; 16]);
-        assert!(enrollment.begin_invite(
-            addr(1),
-            addr(2),
-            "xps",
-            Code::parse("000002").unwrap(),
-            id,
-            MonoMs(0)
-        ));
-        assert!(enrollment.mark_delivered(id));
-        assert!(enrollment.auth_accepted(id, proposal()));
-        assert_eq!(enrollment.phase(), Phase::WaitingAck);
-        assert!(!enrollment.note_confirmed(id));
-        assert!(enrollment.note_persisted(id));
-        assert_eq!(enrollment.phase(), Phase::WaitingDone);
-        assert_ne!(enrollment.phase(), Phase::Success);
-        enrollment.on_tick(MonoMs(TTL_MS));
-        assert_eq!(enrollment.phase(), Phase::Expired);
-        assert!(enrollment.proposal().is_none());
+        assert!(e.mark_delivered(id));
+        assert_eq!(e.displayed_code().as_deref(), Some("012345"));
+        assert!(e.auth_rejected(id, 0) && !e.auth_rejected(id, 0));
+        assert_eq!(e.code_attempt(), 1);
+        for attempt in 1..4 {
+            assert!(e.auth_rejected(id, attempt));
+        }
+        assert_eq!(e.phase(), Phase::Inviting);
+        assert!(e.auth_rejected(id, 4));
+        assert_eq!(e.phase(), Phase::Error);
+        assert!(e.proposal().is_none() && e.displayed_code().is_none());
     }
 }

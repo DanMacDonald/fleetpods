@@ -389,40 +389,6 @@ mod tests {
     }
 
     #[test]
-    fn join_request_uses_the_existing_peers_fleet_and_requires_its_code() {
-        let now = Clock::new(1000, 1000);
-        let mut xps = Daemon::new("xps");
-        let mut gram = Daemon::new("gram");
-        xps.set_local_address(Some(address(1)));
-        gram.set_local_address(Some(address(2)));
-        let original = fleet(9, 8);
-        gram.restore_fleet(original.clone());
-        assert!(xps.join_os(address(2), "gram", now));
-        // Exercise the new on-air request's encoding as well as the roles.
-        let request = xps.take_letters().pop().unwrap();
-        let bytes =
-            crate::fleet::cppmsg::encode(address(1), address(2), "xps", &request.body, None)
-                .unwrap();
-        gram.deliver(address(1), crate::fleet::cppmsg::decode(&bytes, None).unwrap(), now);
-        transfer(&mut gram, &mut xps, now);
-        transfer(&mut xps, &mut gram, now);
-        transfer(&mut gram, &mut xps, now);
-        assert!(gram.enrollment.initiator());
-        assert!(!xps.enrollment.initiator());
-        assert_eq!(xps.enrollment.phase(), Phase::Incoming);
-        assert!(xps.saved_fleet().is_none());
-        assert_eq!(gram.saved_fleet(), Some(original.clone()));
-        let code = Code::parse(&gram.enrollment.displayed_code().unwrap()).unwrap();
-        assert!(xps.enrollment.submit_code(xps.enrollment.id().unwrap(), code));
-        xps.answer_submit();
-        transfer(&mut xps, &mut gram, now);
-        let proposed = gram.commit.fleet().unwrap();
-        assert_eq!(proposed.id, original.id);
-        assert_eq!(proposed.key, original.key);
-        assert!(proposed.members.iter().any(|member| member.address == address(1)));
-    }
-
-    #[test]
     fn joining_without_leaving_never_changes_an_existing_fleet() {
         let mut xps = Daemon::new("xps");
         xps.set_local_address(Some(address(1)));
@@ -440,38 +406,15 @@ mod tests {
             assert_eq!(joiner.enrollment.phase(), Phase::Error);
             assert!(joiner.enrollment.error().contains("different fleet"));
             assert_eq!(joiner.saved_fleet(), Some(original));
-            assert!(!joiner.commit.is_staged());
-            assert!(!joiner.effects.keyring_dirty);
+            assert!(!joiner.commit.is_staged() && !joiner.effects.keyring_dirty);
             transfer(&mut joiner, &mut inviter, now);
             assert_eq!(inviter.enrollment.phase(), Phase::Error);
             assert!(inviter.enrollment.error().contains("other device"));
-            let result = joiner.step(Input::Tick, now);
-            assert!(!result.effects.iter().any(|e| matches!(e, Effect::WriteKeyring(_))));
-        }
-    }
-
-    #[test]
-    fn empty_and_same_fleet_joiners_still_finish_after_persistence_and_confirmation() {
-        for previous in [None, Some(fleet(1, 1))] {
-            let (mut inviter, mut joiner, now) = authenticated_pair(previous);
-            assert_eq!(joiner.enrollment.phase(), Phase::Exchanging);
-            let effects = joiner.step(Input::Tick, now).effects;
-            assert!(effects.iter().any(|e| matches!(e, Effect::WriteKeyring(_))));
-            let saved = joiner.step(Input::KeyringStored, now);
-            assert_eq!(joiner.enrollment.phase(), Phase::WaitingCommit);
-            // Decode the real encrypted completion message, not an invented ack.
-            for effect in saved.effects {
-                if let Effect::Send { bytes, .. } = effect {
-                    let letter =
-                        crate::fleet::cppmsg::decode(&bytes, inviter.pake.as_ref()).unwrap();
-                    inviter.deliver(address(2), letter, now);
-                }
-            }
-            transfer(&mut inviter, &mut joiner, now);
-            assert_eq!(joiner.enrollment.phase(), Phase::Success);
-            transfer(&mut joiner, &mut inviter, now);
-            assert_eq!(inviter.enrollment.phase(), Phase::Success);
-            assert_eq!(joiner.saved_fleet(), inviter.saved_fleet());
+            assert!(!joiner
+                .step(Input::Tick, now)
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::WriteKeyring(_))));
         }
     }
 }

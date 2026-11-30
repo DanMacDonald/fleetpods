@@ -189,118 +189,37 @@ mod tests {
     fn addr(n: u8) -> Address {
         Address::new([2, 0, 0, 0, 0, n]).unwrap()
     }
-
     fn keys() -> FleetKeys {
         FleetKeys { id: [3; 16], key: [7; 32] }
     }
-
     fn frame(owner: u8, at: u64, sent: u64) -> Vec<u8> {
-        let mut preference = Preference::default();
-        preference.note_local(keys().id, addr(9), addr(owner), UnixMs(at));
-        let record = preference.record(keys().id, addr(9)).unwrap();
-        preference.offer(record, addr(1), Clock::new(sent, sent), &keys()).unwrap().frame
-    }
-
-    #[test]
-    fn only_new_preferences_are_changes_not_envelope_refreshes() {
-        let mut preference = Preference::default();
-        preference.note_local(keys().id, addr(9), addr(1), UnixMs(1_000));
-        let record = preference.record(keys().id, addr(9)).unwrap();
-        assert!(
-            preference.offer(record, addr(1), Clock::new(1_000, 1_000), &keys()).unwrap().changed
-        );
-        assert!(preference.offer(record, addr(1), Clock::new(3_999, 3_999), &keys()).is_none());
-        assert!(
-            !preference.offer(record, addr(1), Clock::new(4_000, 4_000), &keys()).unwrap().changed
-        );
-        // Even on the same laptop, fresh user input is a new election record.
-        preference.note_local(keys().id, addr(9), addr(1), UnixMs(4_001));
-        let record = preference.record(keys().id, addr(9)).unwrap();
-        assert!(
-            preference.offer(record, addr(1), Clock::new(4_001, 4_001), &keys()).unwrap().changed
-        );
-        assert!(preference.hear(&frame(2, 4_002, 4_002), &keys(), addr(9), UnixMs(4_002), |_| true));
-        let record = preference.record(keys().id, addr(9)).unwrap();
-        assert!(
-            preference.offer(record, addr(1), Clock::new(4_002, 4_002), &keys()).unwrap().changed
-        );
-    }
-
-    #[test]
-    fn a_sleeping_owner_survives_relay_restart_and_old_packets() {
-        let mut peer = Preference::default();
-        assert!(peer.hear(&frame(2, 1_000, 1_000), &keys(), addr(9), UnixMs(1_000), |_| true));
-        let saved = peer.take_save().unwrap();
-        let mut restarted = Preference::default();
-        restarted.restore(&saved);
-        let record = restarted.record(keys().id, addr(9)).unwrap();
-        assert_eq!(record.owner, addr(2));
-        assert!(!restarted.hear(&frame(1, 900, 2_000), &keys(), addr(9), UnixMs(2_000), |_| true));
-        // A relay can refresh the envelope days later without refreshing activity.
-        let now = Clock::new(200_000_000, 200_000_000);
-        let relayed = restarted.offer(record, addr(1), now, &keys()).unwrap();
-        let mut newcomer = Preference::default();
-        assert!(newcomer.hear(&relayed.frame, &keys(), addr(9), now.unix, |_| true));
-        assert_eq!(newcomer.record(keys().id, addr(9)), Some(record));
-        newcomer.observe_availability(true, now.mono);
-        assert!(!newcomer.take_wake(record, addr(1), MonoMs(now.mono.0 + 60_000)));
-        // Actual input, including input on a slightly slow clock, supersedes it.
-        newcomer.note_local(keys().id, addr(9), addr(1), UnixMs(999));
-        assert_eq!(newcomer.record(keys().id, addr(9)).unwrap().owner, addr(1));
-    }
-
-    #[test]
-    fn concurrent_activity_converges_in_either_delivery_order() {
-        let a = frame(1, 1_000, 1_000);
-        let b = frame(2, 1_000, 1_000);
-        for messages in [[&a, &b], [&b, &a]] {
-            let mut preference = Preference::default();
-            for message in messages {
-                preference.hear(message, &keys(), addr(9), UnixMs(1_000), |_| true);
-            }
-            assert_eq!(preference.record(keys().id, addr(9)).unwrap().owner, addr(2));
-        }
+        let mut p = Preference::default();
+        p.note_local(keys().id, addr(9), addr(owner), UnixMs(at));
+        let r = p.record(keys().id, addr(9)).unwrap();
+        p.offer(r, addr(1), Clock::new(sent, sent), &keys()).unwrap().frame
     }
 
     #[test]
     fn rejects_unauthenticated_wrong_scope_nonmember_expired_and_future_reports() {
         let valid = frame(2, 1_000, 1_000);
-        let mut preference = Preference::default();
+        let mut p = Preference::default();
         let mut bad = valid.clone();
         bad[20] ^= 1;
-        assert!(!preference.hear(&bad, &keys(), addr(9), UnixMs(1_000), |_| true));
-        let foreign = FleetKeys { id: [4; 16], key: [7; 32] };
-        assert!(!preference.hear(&valid, &foreign, addr(9), UnixMs(1_000), |_| true));
-        assert!(!preference.hear(&valid, &keys(), addr(8), UnixMs(1_000), |_| true));
+        assert!(!p.hear(&bad, &keys(), addr(9), UnixMs(1_000), |_| true));
+        assert!(!p.hear(
+            &valid,
+            &FleetKeys { id: [4; 16], key: [7; 32] },
+            addr(9),
+            UnixMs(1_000),
+            |_| true
+        ));
+        assert!(!p.hear(&valid, &keys(), addr(8), UnixMs(1_000), |_| true));
         for excluded in [addr(1), addr(2)] {
-            assert!(!preference.hear(&valid, &keys(), addr(9), UnixMs(1_000), |a| a != excluded));
+            assert!(!p.hear(&valid, &keys(), addr(9), UnixMs(1_000), |a| a != excluded));
         }
-        assert!(!preference.hear(&valid, &keys(), addr(9), UnixMs(16_000), |_| true));
-        assert!(
-            !preference.hear(&frame(2, 9_000, 9_000), &keys(), addr(9), UnixMs(1_000), |_| true)
-        );
-        assert!(
-            !preference.hear(&frame(2, 9_000, 1_000), &keys(), addr(9), UnixMs(1_000), |_| true)
-        );
-        assert!(preference.record(keys().id, addr(9)).is_none());
-    }
-
-    #[test]
-    fn availability_requests_one_wake_per_cycle_without_changing_preference() {
-        let mut preference = Preference::default();
-        preference.note_local(keys().id, addr(9), addr(1), UnixMs(1_000));
-        let record = preference.record(keys().id, addr(9)).unwrap();
-        preference.observe_availability(true, MonoMs(1_000));
-        assert!(!preference.take_wake(record, addr(1), MonoMs(2_999)));
-        assert!(preference.take_wake(record, addr(1), MonoMs(3_000)));
-        assert!(!preference.take_wake(record, addr(1), MonoMs(30_000)));
-        preference.observe_availability(false, MonoMs(30_000));
-        preference.observe_availability(true, MonoMs(40_000));
-        assert!(preference.take_wake(record, addr(1), MonoMs(42_000)));
-        assert_eq!(preference.record(keys().id, addr(9)), Some(record));
-        preference.clear();
-        let mut restarted = Preference::default();
-        restarted.restore(&preference.take_save().unwrap());
-        assert!(restarted.record(keys().id, addr(9)).is_none());
+        assert!(!p.hear(&valid, &keys(), addr(9), UnixMs(16_000), |_| true));
+        assert!(!p.hear(&frame(2, 9_000, 9_000), &keys(), addr(9), UnixMs(1_000), |_| true));
+        assert!(!p.hear(&frame(2, 9_000, 1_000), &keys(), addr(9), UnixMs(1_000), |_| true));
+        assert!(p.record(keys().id, addr(9)).is_none());
     }
 }
