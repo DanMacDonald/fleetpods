@@ -2,7 +2,7 @@
 
 ## Tested hardware
 
-FleetPods 0.2.0 currently targets AirPods Pro 3 and AirPods Max 2 on Omarchy.
+FleetPods 0.3.0 currently targets AirPods Pro 3 and AirPods Max 2 on Omarchy.
 
 | Device or platform | Validation |
 | --- | --- |

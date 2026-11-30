@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.danmacdonald.fleetpods",
   "name": "FleetPods",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "DMac",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://github.com/DanMacDonald/fleetpods",
