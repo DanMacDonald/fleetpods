@@ -12,6 +12,8 @@ const SOL_BLUETOOTH: i32 = 274;
 const BT_SECURITY: i32 = 4;
 const BT_SECURITY_MEDIUM: u8 = 2;
 
+pub const CONNECT_DEADLINE: Duration = Duration::from_secs(8);
+
 #[repr(C)]
 struct BtSecurity {
     level: u8,
@@ -26,8 +28,6 @@ struct SockAddrL2 {
     cid: u16,
     bdaddr_type: u8,
 }
-
-pub const CONNECT_DEADLINE: Duration = Duration::from_secs(8);
 
 #[derive(Default)]
 enum LinkState {
@@ -53,6 +53,18 @@ pub enum Attach {
     Connecting,
 }
 
+fn check(rc: libc::c_int) -> io::Result<()> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn l2_addr(psm: u16, bdaddr: [u8; 6]) -> SockAddrL2 {
+    SockAddrL2 { family: AF_BLUETOOTH as u16, psm, bdaddr, cid: 0, bdaddr_type: 0 }
+}
+
 impl ControlLink {
     pub fn new() -> Self {
         Self::default()
@@ -63,15 +75,15 @@ impl ControlLink {
     }
 
     pub fn connect_expired(&self, now: Instant) -> bool {
-        matches!(
-            self.state,
-            LinkState::Connecting { since, .. }
-                if now.saturating_duration_since(since) >= CONNECT_DEADLINE
-        )
+        matches!(self.state, LinkState::Connecting { since, .. } if now.saturating_duration_since(since) >= CONNECT_DEADLINE)
     }
 
     pub fn is_open(&self) -> bool {
         matches!(self.state, LinkState::Open { .. })
+    }
+
+    pub fn connecting(&self) -> bool {
+        matches!(self.state, LinkState::Connecting { .. })
     }
 
     pub fn fd(&self) -> Option<RawFd> {
@@ -83,10 +95,6 @@ impl ControlLink {
 
     pub fn identity(&self) -> Option<(RawFd, u64)> {
         self.fd().map(|fd| (fd, self.serial))
-    }
-
-    pub fn connecting(&self) -> bool {
-        matches!(self.state, LinkState::Connecting { .. })
     }
 
     pub fn close(&mut self) {
@@ -107,22 +115,51 @@ impl ControlLink {
             return Err(io::Error::last_os_error());
         }
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        set_nonblocking(fd.as_raw_fd())
-            .and_then(|_| require_encryption(fd.as_raw_fd()))
-            .and_then(|_| bind_any(fd.as_raw_fd()))?;
-        match connect_to(fd.as_raw_fd(), address) {
+        let r = fd.as_raw_fd();
+        let flags = unsafe { libc::fcntl(r, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        check(unsafe { libc::fcntl(r, libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
+        let sec = BtSecurity { level: BT_SECURITY_MEDIUM, key_size: 0 };
+        check(unsafe {
+            libc::setsockopt(
+                r,
+                SOL_BLUETOOTH,
+                BT_SECURITY,
+                std::ptr::from_ref(&sec).cast(),
+                std::mem::size_of::<BtSecurity>() as libc::socklen_t,
+            )
+        })?;
+        let any = l2_addr(0, [0; 6]);
+        check(unsafe {
+            libc::bind(
+                r,
+                std::ptr::from_ref(&any).cast(),
+                std::mem::size_of::<SockAddrL2>() as libc::socklen_t,
+            )
+        })?;
+        let peer = l2_addr(CONTROL_PSM, bdaddr(address));
+        let conn = check(unsafe {
+            libc::connect(
+                r,
+                std::ptr::from_ref(&peer).cast(),
+                std::mem::size_of::<SockAddrL2>() as libc::socklen_t,
+            )
+        });
+        match conn {
             Ok(()) => {
                 self.state = LinkState::Open { fd };
                 Ok(Attach::Up)
             }
-            Err(err)
-                if err.raw_os_error() == Some(libc::EINPROGRESS)
-                    || err.kind() == io::ErrorKind::WouldBlock =>
+            Err(e)
+                if e.raw_os_error() == Some(libc::EINPROGRESS)
+                    || e.kind() == io::ErrorKind::WouldBlock =>
             {
                 self.state = LinkState::Connecting { fd, since: Instant::now() };
                 Ok(Attach::Connecting)
             }
-            Err(err) => Err(err),
+            Err(e) => Err(e),
         }
     }
 
@@ -132,7 +169,16 @@ impl ControlLink {
             LinkState::Open { .. } => return Ok(true),
             LinkState::Connecting { fd, .. } => fd.as_raw_fd(),
         };
-        let err = socket_error(fd)?;
+        let (mut err, mut len) = (0, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        check(unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                std::ptr::from_mut(&mut err).cast(),
+                &mut len,
+            )
+        })?;
         if err == 0 {
             if let LinkState::Connecting { fd, .. } = std::mem::take(&mut self.state) {
                 self.state = LinkState::Open { fd };
@@ -147,9 +193,9 @@ impl ControlLink {
     }
 
     pub fn send(&self, bytes: &[u8]) -> io::Result<()> {
-        let Some(fd) = self.fd() else {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "control socket is closed"));
-        };
+        let fd = self.fd().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "control socket is closed")
+        })?;
         let n = unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), libc::MSG_NOSIGNAL) };
         if n == bytes.len() as isize {
             Ok(())
@@ -159,119 +205,23 @@ impl ControlLink {
     }
 
     pub fn read_packets(&mut self) -> io::Result<Vec<Vec<u8>>> {
-        let Some(fd) = self.fd() else {
-            return Ok(Vec::new());
-        };
-        let mut packets = Vec::new();
-        let mut buf = [0u8; 4096];
+        let Some(fd) = self.fd() else { return Ok(Vec::new()) };
+        let (mut packets, mut buf) = (Vec::new(), [0u8; 4096]);
         loop {
             let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
                 packets.push(buf[..n as usize].to_vec());
-                continue;
-            }
-            if n < 0 {
+            } else if n < 0 {
                 let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::WouldBlock
-                    || err.kind() == io::ErrorKind::Interrupted
-                {
+                if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) {
                     return Ok(packets);
                 }
                 self.close();
                 return Err(err);
+            } else {
+                self.close();
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "control socket closed"));
             }
-            self.close();
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "control socket closed"));
         }
-    }
-}
-
-fn bind_any(fd: RawFd) -> io::Result<()> {
-    let addr =
-        SockAddrL2 { family: AF_BLUETOOTH as u16, psm: 0, bdaddr: [0; 6], cid: 0, bdaddr_type: 0 };
-    let rc = unsafe {
-        libc::bind(
-            fd,
-            std::ptr::from_ref(&addr).cast(),
-            std::mem::size_of::<SockAddrL2>() as libc::socklen_t,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-fn connect_to(fd: RawFd, address: Address) -> io::Result<()> {
-    let addr = SockAddrL2 {
-        family: AF_BLUETOOTH as u16,
-        psm: CONTROL_PSM,
-        bdaddr: bdaddr(address),
-        cid: 0,
-        bdaddr_type: 0,
-    };
-    let rc = unsafe {
-        libc::connect(
-            fd,
-            std::ptr::from_ref(&addr).cast(),
-            std::mem::size_of::<SockAddrL2>() as libc::socklen_t,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-// AACP needs the bonded, encrypted link even when A2DP has not connected first.
-fn require_encryption(fd: RawFd) -> io::Result<()> {
-    let security = BtSecurity { level: BT_SECURITY_MEDIUM, key_size: 0 };
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            SOL_BLUETOOTH,
-            BT_SECURITY,
-            std::ptr::from_ref(&security).cast(),
-            std::mem::size_of::<BtSecurity>() as libc::socklen_t,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-fn socket_error(fd: RawFd) -> io::Result<libc::c_int> {
-    let mut err = 0;
-    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_ERROR,
-            std::ptr::from_mut(&mut err).cast(),
-            &mut len,
-        )
-    };
-    if rc == 0 {
-        Ok(err)
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-fn set_nonblocking(fd: RawFd) -> io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
     }
 }

@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use dbus::arg::{RefArg, Variant};
@@ -9,13 +11,9 @@ use crate::audio::play::PlayerSeen;
 use crate::linux::wake::Wake;
 use crate::step::Input;
 
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::JoinHandle;
-
 enum Job {
     Stop,
-    Pause(Vec<String>),
-    Play(Vec<String>),
+    Call(&'static str, Vec<String>),
 }
 
 pub struct Handle {
@@ -25,20 +23,19 @@ pub struct Handle {
 }
 
 impl Handle {
-    pub fn pause(&self, names: Vec<String>) {
-        if names.is_empty() {
-            return;
+    fn dispatch(&self, method: &'static str, names: Vec<String>) {
+        if !names.is_empty() {
+            let _ = self.jobs.send(Job::Call(method, names));
+            self.wake.poke();
         }
-        let _ = self.jobs.send(Job::Pause(names));
-        self.wake.poke();
+    }
+
+    pub fn pause(&self, names: Vec<String>) {
+        self.dispatch("Pause", names);
     }
 
     pub fn play(&self, names: Vec<String>) {
-        if names.is_empty() {
-            return;
-        }
-        let _ = self.jobs.send(Job::Play(names));
-        self.wake.poke();
+        self.dispatch("Play", names);
     }
 
     pub fn stop(&mut self) {
@@ -69,10 +66,10 @@ pub fn spawn_on_address(address: String, reports: Sender<Input>) -> Option<Handl
     spawn_with(reports, move || crate::linux::bluez::open_bus_address(&address))
 }
 
-fn spawn_with<F>(reports: Sender<Input>, open: F) -> Option<Handle>
-where
-    F: FnOnce() -> Result<Connection, String> + Send + 'static,
-{
+fn spawn_with(
+    reports: Sender<Input>,
+    open: impl FnOnce() -> Result<Connection, String> + Send + 'static,
+) -> Option<Handle> {
     let (jobs_tx, jobs_rx) = mpsc::channel();
     let (wake, thread_wake) = Wake::pair().ok()?;
     let thread = std::thread::Builder::new()
@@ -87,12 +84,17 @@ where
 }
 
 fn run(bus: Connection, jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
-    if listen(&bus).is_err() {
-        return;
+    for rule in [
+        "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
+        "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
+    ] {
+        if bus.add_match_no_cb(rule).is_err() {
+            return;
+        }
     }
     let mut players = HashMap::new();
-    if let Some(startup) = startup(&bus, &mut players) {
-        let _ = reports.send(Input::Players(startup));
+    if let Some(seen) = startup(&bus, &mut players) {
+        let _ = reports.send(Input::Players(seen));
     }
     let fd = bus.channel().watch().fd;
     loop {
@@ -103,7 +105,7 @@ fn run(bus: Connection, jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake)
             libc::pollfd { fd: wake.raw(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
         ];
-        let _ = unsafe { libc::poll(waiting.as_mut_ptr(), waiting.len() as libc::nfds_t, -1) };
+        let _ = unsafe { libc::poll(waiting.as_mut_ptr(), 2, -1) };
         wake.drain();
         if !drain_jobs(&jobs, &bus) {
             break;
@@ -114,8 +116,8 @@ fn run(bus: Connection, jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake)
         if bus.channel().read_write(Some(Duration::ZERO)).is_err() {
             break;
         }
-        while let Some(message) = bus.channel().pop_message() {
-            apply(&bus, &reports, &mut players, message);
+        while let Some(msg) = bus.channel().pop_message() {
+            apply(&bus, &reports, &mut players, msg);
         }
     }
 }
@@ -124,44 +126,28 @@ fn drain_jobs(jobs: &Receiver<Job>, bus: &Connection) -> bool {
     loop {
         match jobs.try_recv() {
             Ok(Job::Stop) | Err(mpsc::TryRecvError::Disconnected) => return false,
-            Ok(Job::Pause(names)) => {
-                for name in names {
-                    call_player(bus, &name, "Pause");
-                }
-            }
-            Ok(Job::Play(names)) => {
-                for name in names {
-                    call_player(bus, &name, "Play");
+            Ok(Job::Call(method, names)) => {
+                for svc in names {
+                    let proxy =
+                        bus.with_proxy(&svc, "/org/mpris/MediaPlayer2", Duration::from_millis(200));
+                    eprintln!("fleetpodsd: media command source=fleetpods player={svc:?} method={method} sent");
+                    match proxy.method_call::<(), _, _, _>(
+                        "org.mpris.MediaPlayer2.Player",
+                        method,
+                        (),
+                    ) {
+                        Ok(()) => eprintln!(
+                            "fleetpodsd: media command player={svc:?} method={method} accepted"
+                        ),
+                        Err(e) => eprintln!(
+                            "fleetpodsd: media command player={svc:?} method={method} failed: {e}"
+                        ),
+                    }
                 }
             }
             Err(mpsc::TryRecvError::Empty) => return true,
         }
     }
-}
-
-fn call_player(bus: &Connection, service: &str, method: &str) {
-    let proxy = bus.with_proxy(service, "/org/mpris/MediaPlayer2", Duration::from_millis(200));
-    eprintln!("fleetpodsd: media command source=fleetpods player={service:?} method={method} sent");
-    let called: Result<(), dbus::Error> =
-        proxy.method_call("org.mpris.MediaPlayer2.Player", method, ());
-    match called {
-        Ok(()) => {
-            eprintln!("fleetpodsd: media command player={service:?} method={method} accepted")
-        }
-        Err(err) => {
-            eprintln!("fleetpodsd: media command player={service:?} method={method} failed: {err}")
-        }
-    }
-}
-
-fn listen(bus: &Connection) -> Result<(), String> {
-    bus.add_match_no_cb("type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'")
-        .map_err(|err| err.to_string())?;
-    bus.add_match_no_cb(
-        "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
-    )
-    .map_err(|err| err.to_string())?;
-    Ok(())
 }
 
 fn startup(bus: &Connection, players: &mut HashMap<String, Known>) -> Option<Vec<PlayerSeen>> {
@@ -170,21 +156,15 @@ fn startup(bus: &Connection, players: &mut HashMap<String, Known>) -> Option<Vec
     let (names,): (Vec<String>,) =
         proxy.method_call("org.freedesktop.DBus", "ListNames", ()).ok()?;
     let mut seen = Vec::new();
-    for name in names {
-        if !name.starts_with("org.mpris.MediaPlayer2.") {
-            continue;
-        }
-        let Some(owner) = name_owner(bus, &name) else {
-            continue;
-        };
-        let Some(playing) = status(bus, &name) else {
+    for name in names.into_iter().filter(|n| n.starts_with("org.mpris.MediaPlayer2.")) {
+        let Some((owner, playing)) = name_owner(bus, &name).zip(status(bus, &name)) else {
             continue;
         };
         eprintln!("fleetpodsd: media snapshot source=mpris player={name:?} playing={playing}");
         players.insert(owner, Known { service: name.clone(), playing });
         seen.push(PlayerSeen { service: name, playing });
     }
-    seen.sort_by(|left, right| left.service.cmp(&right.service));
+    seen.sort_by(|l, r| l.service.cmp(&r.service));
     Some(seen)
 }
 
@@ -192,93 +172,71 @@ fn apply(
     bus: &Connection,
     reports: &Sender<Input>,
     players: &mut HashMap<String, Known>,
-    message: Message,
+    msg: Message,
 ) {
-    let interface = message.interface().map(|value| value.to_string()).unwrap_or_default();
-    let member = message.member().map(|value| value.to_string()).unwrap_or_default();
-    if interface == "org.freedesktop.DBus" && member == "NameOwnerChanged" {
-        let Ok((name, _old, new)) = message.read3::<String, String, String>() else {
-            return;
-        };
+    let iface = msg.interface().map(|v| v.to_string()).unwrap_or_default();
+    let member = msg.member().map(|v| v.to_string()).unwrap_or_default();
+    if iface == "org.freedesktop.DBus" && member == "NameOwnerChanged" {
+        let Ok((name, _old, new)) = msg.read3::<String, String, String>() else { return };
         if !name.starts_with("org.mpris.MediaPlayer2.") {
             return;
         }
         if new.is_empty() {
-            let gone = players
-                .iter()
-                .find(|(_, known)| known.service == name)
-                .map(|(owner, _)| owner.clone());
-            if let Some(owner) = gone {
+            if let Some(owner) =
+                players.iter().find(|(_, k)| k.service == name).map(|(o, _)| o.clone())
+            {
                 players.remove(&owner);
                 eprintln!("fleetpodsd: media event source=mpris player={name:?} removed");
                 let _ = reports.send(Input::Player { service: name, playing: None });
             }
-            return;
+        } else if let Some(playing) = status(bus, &name) {
+            eprintln!("fleetpodsd: media snapshot source=mpris player={name:?} playing={playing}");
+            players.insert(new, Known { service: name.clone(), playing });
+            let _ = reports.send(Input::Player { service: name, playing: Some(playing) });
         }
-        let Some(playing) = status(bus, &name) else {
-            return;
-        };
-        eprintln!("fleetpodsd: media snapshot source=mpris player={name:?} playing={playing}");
-        players.insert(new, Known { service: name.clone(), playing });
-        let _ = reports.send(Input::Player { service: name, playing: Some(playing) });
         return;
     }
-    if interface != "org.freedesktop.DBus.Properties" || member != "PropertiesChanged" {
+    if iface != "org.freedesktop.DBus.Properties" || member != "PropertiesChanged" {
         return;
     }
-    let Some(sender) = message.sender().map(|sender| sender.to_string()) else {
+    let Some(sender) = msg.sender().map(|s| s.to_string()) else { return };
+    let Some(known) = players.get_mut(&sender) else { return };
+    let Ok((pi, changed)) = msg.read2::<String, HashMap<String, Variant<Box<dyn RefArg>>>>() else {
         return;
     };
-    let Some(known) = players.get(&sender) else {
-        return;
-    };
-    let Ok((iface, changed)) = message.read2::<String, HashMap<String, Variant<Box<dyn RefArg>>>>()
-    else {
-        return;
-    };
-    if iface != "org.mpris.MediaPlayer2.Player" {
+    if pi != "org.mpris.MediaPlayer2.Player" {
         return;
     }
-    if let Some(volume) = changed.get("Volume").and_then(|value| value.0.as_f64()) {
-        eprintln!(
-            "fleetpodsd: media event source=mpris player={:?} volume={volume}",
-            known.service
-        );
+    if let Some(vol) = changed.get("Volume").and_then(|v| v.0.as_f64()) {
+        eprintln!("fleetpodsd: media event source=mpris player={:?} volume={vol}", known.service);
     }
-    let Some(playing) = changed.get("PlaybackStatus").and_then(|value| value.0.as_str()) else {
-        return;
-    };
+    let Some(state) = changed.get("PlaybackStatus").and_then(|v| v.0.as_str()) else { return };
     eprintln!(
-        "fleetpodsd: media event source=mpris player={:?} playback={playing:?} previous_playing={}",
+        "fleetpodsd: media event source=mpris player={:?} playback={state:?} previous_playing={}",
         known.service, known.playing
     );
-    let playing = playing == "Playing";
-    if known.playing == playing {
-        return;
-    }
-    let service = known.service.clone();
-    if let Some(known) = players.get_mut(&sender) {
+    let playing = state == "Playing";
+    if known.playing != playing {
         known.playing = playing;
+        let _ =
+            reports.send(Input::Player { service: known.service.clone(), playing: Some(playing) });
     }
-    let _ = reports.send(Input::Player { service, playing: Some(playing) });
 }
 
 fn name_owner(bus: &Connection, name: &str) -> Option<String> {
-    let proxy =
-        bus.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", Duration::from_millis(80));
-    let (owner,): (String,) =
-        proxy.method_call("org.freedesktop.DBus", "GetNameOwner", (name,)).ok()?;
-    Some(owner)
+    bus.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", Duration::from_millis(80))
+        .method_call::<(String,), _, _, _>("org.freedesktop.DBus", "GetNameOwner", (name,))
+        .ok()
+        .map(|(o,)| o)
 }
 
 fn status(bus: &Connection, name: &str) -> Option<bool> {
-    let proxy = bus.with_proxy(name, "/org/mpris/MediaPlayer2", Duration::from_millis(80));
-    let (value,): (Variant<String>,) = proxy
-        .method_call(
+    bus.with_proxy(name, "/org/mpris/MediaPlayer2", Duration::from_millis(80))
+        .method_call::<(Variant<String>,), _, _, _>(
             "org.freedesktop.DBus.Properties",
             "Get",
             ("org.mpris.MediaPlayer2.Player", "PlaybackStatus"),
         )
-        .ok()?;
-    Some(value.0 == "Playing")
+        .ok()
+        .map(|(v,)| v.0 == "Playing")
 }
