@@ -436,7 +436,6 @@ fn monitorable_stream(s: &LiveStream) -> bool {
 }
 
 struct MeterEntry {
-    node: String,
     state: MeterState,
     stream: Option<PeakStream>,
 }
@@ -474,35 +473,20 @@ impl StreamMeters {
         let now = self.now();
         let startup_until = (!std::mem::replace(&mut self.primed, true))
             .then(|| now.saturating_add(STARTUP_PROBE_MS));
-        let live: HashMap<StreamTarget, (&str, bool)> = graph
+        let live: HashMap<StreamTarget, bool> = graph
             .streams
             .iter()
             .filter(|s| monitorable_stream(s))
-            .map(|s| {
-                (
-                    StreamTarget { id: s.id, generation: s.generation },
-                    (s.node.as_str(), s.temporarily_muted),
-                )
-            })
+            .map(|s| (StreamTarget { id: s.id, generation: s.generation }, s.temporarily_muted))
             .collect();
-        self.meters.retain(|target, entry| {
-            let keep = live.contains_key(target);
-            if !keep && entry.state.audible {
-                eprintln!(
-                    "fleetpodsd: media audio source=pipewire id={} generation={} node={:?} audible=false reason=gone_or_corked",
-                    target.id, target.generation, entry.node
-                );
-            }
-            keep
-        });
-        for (target, (node, muted)) in live {
+        self.meters.retain(|target, _| live.contains_key(target));
+        for (target, muted) in live {
             if let Some(entry) = self.meters.get_mut(&target) {
                 entry.state.temporarily_muted = muted;
             } else if let Some(stream) = PeakStream::open(context, target.id) {
                 self.meters.insert(
                     target,
                     MeterEntry {
-                        node: node.to_string(),
                         state: MeterState {
                             startup_until,
                             temporarily_muted: muted,
@@ -528,18 +512,11 @@ impl StreamMeters {
 
     fn poll(&mut self) -> Option<Vec<AudibleStream>> {
         let now = self.now();
-        for (target, entry) in &mut self.meters {
-            let was = entry.state.audible;
+        for entry in self.meters.values_mut() {
             if let Some(peak) = entry.stream.as_ref().and_then(|s| unsafe { (&*s.sink).take() }) {
                 entry.state.observe_peak(peak, now);
             } else {
                 entry.state.tick(now);
-            }
-            if entry.state.audible != was {
-                eprintln!(
-                    "fleetpodsd: media audio source=pipewire id={} generation={} node={:?} audible={} initial={}",
-                    target.id, target.generation, entry.node, entry.state.audible, entry.state.initial
-                );
             }
         }
         let mut cur: Vec<_> = self
@@ -563,12 +540,6 @@ struct Sample {
     cache: HashMap<u32, StreamIdentity>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct SinkLevel {
-    mute: bool,
-    volume_percent: Vec<f64>,
-}
-
 struct RawStream {
     id: u32,
     object_id: Option<u32>,
@@ -588,7 +559,8 @@ struct RawSink {
     address: Option<Address>,
     profile: Option<String>,
     state: SinkState,
-    level: SinkLevel,
+    muted: bool,
+    volume_percent: f64,
 }
 
 enum Fetch<T> {
@@ -771,8 +743,8 @@ impl Query {
                 address: s.address,
                 profile: s.profile.clone(),
                 state: s.state,
-                muted: s.level.mute,
-                volume_percent: s.level.volume_percent.iter().copied().fold(0.0, f64::max),
+                muted: s.muted,
+                volume_percent: s.volume_percent,
             })
             .collect();
         Some(Sample { graph: Graph { default_sink, sinks, streams, cards }, outputs, cache })
@@ -902,14 +874,6 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
         if pw.query.as_ref().is_some_and(Query::ready) {
             if let Some(mut sample) = pw.query.take().and_then(Query::finish) {
                 if last_outputs != sample.outputs {
-                    for o in &sample.outputs {
-                        if o.address.is_some() && !last_outputs.contains(o) {
-                            eprintln!(
-                                "fleetpodsd: audio output state sink={:?} state={:?}",
-                                o.name, o.state
-                            );
-                        }
-                    }
                     last_outputs.clone_from(&sample.outputs);
                     let _ = reports.send(Input::Outputs(sample.outputs));
                 }
@@ -1125,18 +1089,7 @@ fn run_pw_cli(args: &[&str], timeout_ms: u64, poll_ms: u64) -> Option<bool> {
 
 fn soft_mute_once(object_id: u32, muted: bool) -> bool {
     let value = if muted { "{ softMute: true }" } else { "{ softMute: false }" };
-    let id = object_id.to_string();
-    eprintln!("fleetpodsd: media command source=fleetpods node={object_id} soft_mute={muted} sent");
-    match run_pw_cli(&["set-param", &id, "Props", value], 500, 5) {
-        Some(ok) => {
-            eprintln!("fleetpodsd: media command node={object_id} soft_mute={muted} success={ok}");
-            ok
-        }
-        None => {
-            eprintln!("fleetpodsd: media command node={object_id} soft_mute={muted} spawn_failed");
-            false
-        }
-    }
+    run_pw_cli(&["set-param", &object_id.to_string(), "Props", value], 500, 5).unwrap_or(false)
 }
 
 struct PwCli {
@@ -1201,21 +1154,12 @@ impl OutputStartWorker {
         self.0.retain(|t| !t.is_finished());
         let failed = reports.clone();
         match std::thread::Builder::new().name("fleetpods-output-start".into()).spawn(move || {
-            let ok = match run_pw_cli(&["send-command", &name, "Start", "{}"], 1_000, 10) {
-                Some(ok) => {
-                    eprintln!("fleetpodsd: PipeWire output Start completed (ok={ok})");
-                    ok
-                }
-                None => {
-                    eprintln!("fleetpodsd: could not start PipeWire output command for {name}");
-                    false
-                }
-            };
+            let ok =
+                run_pw_cli(&["send-command", &name, "Start", "{}"], 1_000, 10).unwrap_or(false);
             let _ = reports.send(Input::OutputStarted { id, ok });
         }) {
             Ok(t) => self.0.push(t),
             Err(_) => {
-                eprintln!("fleetpodsd: could not launch PipeWire output worker");
                 let _ = failed.send(Input::OutputStarted { id, ok: false });
             }
         }
@@ -1335,20 +1279,18 @@ fn read_sink(info: *const libpulse_sys::pa_sink_info) -> Option<RawSink> {
         .as_deref()
         .and_then(Address::parse);
     let volume = unsafe { (*info).volume };
-    let level = SinkLevel {
-        mute: unsafe { (*info).mute } != 0,
-        volume_percent: volume.values[..usize::from(volume.channels).min(volume.values.len())]
-            .iter()
-            .map(|v| f64::from(*v) * 100.0 / f64::from(Volume::NORMAL.0))
-            .collect(),
-    };
+    let volume_percent = volume.values[..usize::from(volume.channels).min(volume.values.len())]
+        .iter()
+        .map(|v| f64::from(*v) * 100.0 / f64::from(Volume::NORMAL.0))
+        .fold(0.0, f64::max);
     Some(RawSink {
         index: unsafe { (*info).index },
         name,
         address,
         profile: prop(props, c"api.bluez5.profile"),
         state,
-        level,
+        muted: unsafe { (*info).mute } != 0,
+        volume_percent,
     })
 }
 
@@ -1414,7 +1356,7 @@ mod tests {
             assert_eq!(sink.index, 7);
             assert_eq!(sink.name, "bluez_output.CC_22_FE_54_DF_C7.1");
             assert!(sink.address.is_none());
-            assert_eq!(sink.level, SinkLevel { mute: true, volume_percent: vec![50.0, 100.0] });
+            assert!(sink.muted && (sink.volume_percent - 100.0).abs() < 1e-6);
             state.write(-2);
             let init = read_sink(ptr).expect("init sink");
             assert_eq!(init.name, sink.name);

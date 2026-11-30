@@ -104,7 +104,6 @@ impl Radio {
         let _ = self.jobs.send(job);
         self.wake.poke();
     }
-
     fn stop(&mut self) {
         self.send(Job::Stop);
         if let Some(t) = self.thread.take() {
@@ -135,14 +134,8 @@ impl Session {
             Ok(Load::Open(fleet)) => daemon.restore_fleet(fleet),
             Ok(Load::Missing) => {}
             other => {
-                match other {
-                    Ok(Load::Locked) => eprintln!(
-                        "fleetpodsd: the keyring is locked; the fleet loads once it is unlocked"
-                    ),
-                    Err(err) => eprintln!(
-                        "fleetpodsd: keyring is not available; retrying every five seconds: {err}"
-                    ),
-                    _ => {}
+                if let Err(err) = other {
+                    eprintln!("fleetpodsd: keyring unavailable; retrying: {err}");
                 }
                 daemon.set_keyring_locked(true);
                 daemon.mark_secrets_unavailable();
@@ -281,13 +274,12 @@ impl Session {
         for input in self.reports.try_iter().collect::<Vec<_>>() {
             match input {
                 Input::KeyringStored | Input::KeyringFailed => {}
-                Input::KeyringUnlocked { keys, .. } => {
-                    if !self.daemon.membership().any_accessory_keys() {
-                        if let Some(keys) = keys {
-                            self.daemon.set_accessory_key_map(keys);
-                        }
-                    }
+                Input::KeyringUnlocked { keys: Some(keys), .. }
+                    if !self.daemon.membership().any_accessory_keys() =>
+                {
+                    self.daemon.set_accessory_key_map(keys);
                 }
+                Input::KeyringUnlocked { .. } => {}
                 other => {
                     self.step_and_perform(other, now);
                 }
@@ -348,10 +340,7 @@ impl Session {
         if let Some(r) = &mut self.radio {
             r.stop();
         }
-        if let Some(t) = self.secret_thread.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = self.reports_thread.take() {
+        for t in [self.secret_thread.take(), self.reports_thread.take()].into_iter().flatten() {
             let _ = t.join();
         }
     }
@@ -473,10 +462,8 @@ impl Session {
     }
 
     fn park_microphone(&mut self) {
-        if let Some(running) = self.mic_source.take() {
-            if let Some(consumer) = running.stop() {
-                self.mic_consumer = Some(consumer);
-            }
+        if let Some(consumer) = self.mic_source.take().and_then(|r| r.stop()) {
+            self.mic_consumer = Some(consumer);
         }
         self.mic_path.streaming.store(false, Ordering::Relaxed);
         self.mic_path.muted.store(false, Ordering::Relaxed);
@@ -500,15 +487,14 @@ impl Session {
     }
 
     fn radio(&mut self, job: Job) {
-        match &self.radio {
-            Some(r) => r.send(job),
-            None => eprintln!("fleetpodsd: bluetooth worker is not running"),
+        if let Some(r) = &self.radio {
+            r.send(job);
         }
     }
 
     fn secret(&mut self, job: SecretJob) {
-        if self.secrets.as_ref().is_none_or(|s| s.send(job).is_err()) {
-            eprintln!("fleetpodsd: keyring thread is not running");
+        if let Some(s) = &self.secrets {
+            let _ = s.send(job);
         }
     }
 }
@@ -646,11 +632,7 @@ fn spawn_secrets(reports: Sender<Input>) -> (Option<Sender<SecretJob>>, Option<J
             }
         })
         .ok();
-    if thread.is_some() {
-        (Some(tx), thread)
-    } else {
-        (None, None)
-    }
+    (thread.is_some().then_some(tx), thread)
 }
 
 fn worker(
@@ -667,12 +649,10 @@ fn worker(
             return;
         }
     };
-    if let Err(err) = bus.listen() {
-        eprintln!("fleetpodsd: bluetooth signals are unavailable: {err}");
-    }
+    let _ = bus.listen();
     let mut live = Live::default();
-    let mut bluez_owner = bus.name_owner("org.bluez");
-    let mut login1_owner = bus.name_owner("org.freedesktop.login1");
+    let (mut bluez_owner, mut login1_owner) =
+        (bus.name_owner("org.bluez"), bus.name_owner("org.freedesktop.login1"));
     if let Ok(inv) = bus.inventory() {
         remember_inventory(&reports, configured, &mut live, inv);
         sync(&reports, configured, &mut live);
@@ -683,7 +663,6 @@ fn worker(
         let (dbus_ready, socket_ready) = wait(&wake, &bus, &live.link, timeout);
         expire_calls(&reports, &mut live);
         if live.link.connect_expired(Instant::now()) {
-            eprintln!("fleetpodsd: control socket connect timed out; retrying");
             drop_socket(&mut live, &reports);
             let _ = reports.send(Input::LinkFailed { generation: live.generation, busy: false });
         }
@@ -712,7 +691,7 @@ fn worker(
                     login1_owner.as_deref(),
                     |serial| live.calls.iter().any(|c| c.serial == serial),
                 ) else {
-                    eprintln!("fleetpodsd: ignored bus message from untrusted sender (interface={iface} member={member})");
+                    eprintln!("fleetpodsd: ignored untrusted bus message ({iface}.{member})");
                     continue;
                 };
                 if iface == "org.freedesktop.DBus" && member == "NameOwnerChanged" {
@@ -729,8 +708,6 @@ fn worker(
         }
         if socket_ready && polled_socket == live.link.identity() {
             on_socket(&reports, &mut live);
-        } else if socket_ready {
-            eprintln!("fleetpodsd: discarded readiness for a replaced control socket");
         }
         report_profiles(&reports, &mut live);
         if live.bluez_back_pending {
@@ -818,10 +795,9 @@ fn connect_profile(
         } else {
             (bluez::A2DP_SINK, CallKind::Profile { id })
         };
-        device_call(bus, live, address, "ConnectProfile", Some(uuid), kind).err().map(|err| {
-            eprintln!("fleetpodsd: profile request failed: {err}");
-            TransportReply::Failed
-        })
+        device_call(bus, live, address, "ConnectProfile", Some(uuid), kind)
+            .is_err()
+            .then_some(TransportReply::Failed)
     };
     if let Some(reply) = failure {
         let _ = reports.send(if handsfree {
@@ -908,14 +884,6 @@ pub mod formal_air {
         fn at(&self, now: MonoMs) -> Instant {
             self.air.clock_origin + Duration::from_millis(now.0)
         }
-        fn calls(&self, in_flight: Option<InFlight>) -> Vec<PendingCall> {
-            let kind = match in_flight {
-                Some(InFlight::Register(id)) => CallKind::Advertise { id },
-                Some(InFlight::Unregister(id)) => CallKind::Unadvertise { id },
-                None => return Vec::new(),
-            };
-            vec![PendingCall { serial: 1, kind, sent: self.air.clock_origin }]
-        }
         pub fn request(&mut self, bytes: Vec<u8>) {
             self.air.request_advertisement(bytes);
         }
@@ -923,7 +891,7 @@ pub mod formal_air {
             self.air.release_advertisement();
         }
         pub fn can_update(&self, f: Option<InFlight>) -> bool {
-            self.air.can_update_advertisement(&self.calls(f))
+            self.air.can_update_advertisement(f.is_some())
         }
         pub fn note_update_sent(&mut self, now: MonoMs) {
             self.air.updated_at = Some(self.at(now));
@@ -935,21 +903,17 @@ pub mod formal_air {
             std::mem::take(&mut self.air.update_after_registration)
         }
         pub fn advance(&mut self, now: MonoMs, f: Option<InFlight>) -> Option<Action> {
-            let (at, calls) = (self.at(now), self.calls(f));
-            self.air.advance_advertisement(at, &calls)
+            self.air.advance_advertisement(self.at(now), f.is_some())
         }
         pub fn register_reply(&mut self, id: RequestId, ok: bool, now: MonoMs) {
-            let at = self.at(now);
-            self.air.advertisement_reply(id, ok, at);
+            self.air.advertisement_reply(id, ok, self.at(now));
         }
         pub fn register_timeout(&mut self, id: RequestId, now: MonoMs) {
-            let at = self.at(now);
-            self.air.advertisement_reply(id, false, at);
+            self.air.advertisement_reply(id, false, self.at(now));
             self.air.retire_advertisement();
         }
         pub fn unregister_reply(&mut self, id: RequestId, removed: bool, now: MonoMs) {
-            let at = self.at(now);
-            self.air.advertisement_removal_reply(id, removed, at);
+            self.air.advertisement_removal_reply(id, removed, self.at(now));
         }
         pub fn release_callback(&mut self) {
             self.air.advertisement_removed();
@@ -1006,12 +970,11 @@ impl Air {
         if !self.wanted {
             self.advertisement.reset();
         }
-        self.current = bytes;
-        self.wanted = true;
+        (self.current, self.wanted) = (bytes, true);
     }
 
-    fn can_update_advertisement(&self, calls: &[PendingCall]) -> bool {
-        self.registered && !has_adv_call(calls)
+    fn can_update_advertisement(&self, in_flight: bool) -> bool {
+        self.registered && !in_flight
     }
 
     fn updates_settle_at(&self, now: Instant) -> Option<Instant> {
@@ -1019,17 +982,16 @@ impl Air {
     }
 
     fn release_advertisement(&mut self) {
-        self.wanted = false;
-        self.update_after_registration = false;
+        (self.wanted, self.update_after_registration) = (false, false);
         self.advertisement.reset();
     }
 
     fn advance_advertisement(
         &mut self,
         now: Instant,
-        calls: &[PendingCall],
+        in_flight: bool,
     ) -> Option<AdvertisementAction> {
-        if has_adv_call(calls) {
+        if in_flight {
             return None;
         }
         if (!self.wanted || self.pairing_paused(now)) && self.registered {
@@ -1074,9 +1036,7 @@ impl Air {
     }
 
     fn advertisement_removed(&mut self) {
-        self.registered = false;
-        self.update_after_registration = false;
-        self.removal = None;
+        (self.registered, self.update_after_registration, self.removal) = (false, false, None);
         if matches!(
             self.advertisement.state(),
             TaskState::Succeeded { .. } | TaskState::Running { .. }
@@ -1122,7 +1082,7 @@ impl Air {
         accepted: bool,
         now: Instant,
     ) {
-        self.scan_transport = if accepted { transport } else { None };
+        self.scan_transport = accepted.then_some(transport).flatten();
         self.scan_retry_at = (!accepted).then_some(now + Duration::from_secs(1));
     }
 }
@@ -1197,30 +1157,29 @@ fn handle_job(
             if live.generation != generation {
                 close_control(live, reports);
             }
-            live.defer_attach = false;
-            live.generation = generation;
-            live.socket_for = None;
+            (live.defer_attach, live.generation, live.socket_for) = (false, generation, None);
             begin_open(bus, reports, *configured, live);
         }
         Job::Follow => {
             live.defer_attach = false;
             sync(reports, *configured, live);
         }
-        Job::Select { address } => {
-            if *configured != address {
-                *configured = address;
-                if live.accessory != address {
-                    close_control(live, reports);
-                    live.accessory = None;
-                    live.name.clear();
-                    live.bonded = None;
-                    live.connected = None;
-                    live.reported_profiles = None;
-                    live.defer_attach = false;
-                }
-                sync(reports, *configured, live);
+        Job::Select { address } if *configured != address => {
+            *configured = address;
+            if live.accessory != address {
+                close_control(live, reports);
+                live.name.clear();
+                (
+                    live.accessory,
+                    live.bonded,
+                    live.connected,
+                    live.reported_profiles,
+                    live.defer_attach,
+                ) = (None, None, None, None, false);
             }
+            sync(reports, *configured, live);
         }
+        Job::Select { .. } => {}
         Job::ConnectTransport { address, id } => {
             connect_profile(bus, reports, live, address, id, false)
         }
@@ -1228,32 +1187,16 @@ fn handle_job(
             connect_profile(bus, reports, live, address, id, true)
         }
         Job::RestartOutput { id, address } => {
-            if let Err(err) = device_call(
-                bus,
-                live,
-                address,
-                "DisconnectProfile",
-                Some(bluez::A2DP_SINK),
-                CallKind::RestartDisconnect { id, address },
-            ) {
-                eprintln!("fleetpodsd: A2DP restart failed: {err}");
+            let kind = CallKind::RestartDisconnect { id, address };
+            if device_call(bus, live, address, "DisconnectProfile", Some(bluez::A2DP_SINK), kind)
+                .is_err()
+            {
                 let _ = reports.send(Input::OutputRestarted { id, ok: false });
             }
         }
         Job::Disconnect { address } => {
-            eprintln!(
-                "fleetpodsd: local disconnect requested address={address} generation={}",
-                live.generation.0
-            );
-            if let Err(err) = device_call(
-                bus,
-                live,
-                address,
-                "Disconnect",
-                None,
-                CallKind::Disconnect { address, generation: live.generation },
-            ) {
-                eprintln!("fleetpodsd: BlueZ disconnect of {address} failed: {err}");
+            let kind = CallKind::Disconnect { address, generation: live.generation };
+            if device_call(bus, live, address, "Disconnect", None, kind).is_err() {
                 let _ = reports.send(Input::LinkReleased {
                     accessory: address,
                     generation: live.generation,
@@ -1266,16 +1209,16 @@ fn handle_job(
         }
         Job::Remove { address } => {
             close_control(live, reports);
-            match (live.paths.get(&address).cloned(), live.adapter_path.clone()) {
-                (Some(dev), Some(adapter)) => match bus.remove_device(&adapter, &dev) {
-                    Ok(serial) => live.calls.push(PendingCall {
+            if let (Some(dev), Some(adapter)) =
+                (live.paths.get(&address).cloned(), live.adapter_path.clone())
+            {
+                if let Ok(serial) = bus.remove_device(&adapter, &dev) {
+                    live.calls.push(PendingCall {
                         serial,
                         kind: CallKind::Remove,
                         sent: Instant::now(),
-                    }),
-                    Err(err) => eprintln!("fleetpodsd: forget {address} failed: {err}"),
-                },
-                _ => eprintln!("fleetpodsd: no BlueZ device to forget {address}"),
+                    });
+                }
             }
         }
         Job::Advertise(bytes) => {
@@ -1297,13 +1240,12 @@ fn handle_job(
         }
         Job::ReleaseAir => release_advertisement(bus, live),
         Job::Write { address, bytes } => {
-            if live.held != Some(address) || !live.link.is_open() {
-                eprintln!("fleetpodsd: control socket for {address} is not open");
-            } else if let Err(err) = live.link.send(&bytes) {
-                eprintln!("fleetpodsd: control write failed: {err}");
-                drop_socket(live, reports);
-            } else {
-                let _ = read_socket(live, reports);
+            if live.held == Some(address) && live.link.is_open() {
+                if live.link.send(&bytes).is_err() {
+                    drop_socket(live, reports);
+                } else {
+                    let _ = read_socket(live, reports);
+                }
             }
         }
     }
@@ -1322,22 +1264,16 @@ fn begin_open(bus: &Bus, reports: &Sender<Input>, configured: Option<Address>, l
     }
     if live.link.is_open() {
         announce_socket(live, reports);
-    } else if !live.link.connecting() {
-        if let Err(err) = attach_control(live, device.address, reports) {
-            eprintln!("fleetpodsd: {err}");
-            let _ = reports.send(Input::LinkFailed { generation: live.generation, busy: false });
-        }
+    } else if !live.link.connecting() && attach_control(live, device.address, reports).is_err() {
+        let _ = reports.send(Input::LinkFailed { generation: live.generation, busy: false });
     }
-    match bus.connected(&device.path) {
-        Ok(up) => {
-            if let Some(d) = live.devices.iter_mut().find(|d| d.address == device.address) {
-                d.connected = up;
-            }
-            if up {
-                note_connected(live, reports, true);
-            }
+    if let Ok(up) = bus.connected(&device.path) {
+        if let Some(d) = live.devices.iter_mut().find(|d| d.address == device.address) {
+            d.connected = up;
         }
-        Err(err) => eprintln!("fleetpodsd: could not read Connected for {}: {err}", device.address),
+        if up {
+            note_connected(live, reports, true);
+        }
     }
 }
 
@@ -1349,11 +1285,7 @@ fn device_call(
     arg: Option<&str>,
     kind: CallKind,
 ) -> Result<(), String> {
-    let path = live
-        .paths
-        .get(&address)
-        .cloned()
-        .ok_or_else(|| format!("no BlueZ device for {address}"))?;
+    let path = live.paths.get(&address).cloned().ok_or_else(|| format!("no device {address}"))?;
     let serial = bus.call(&path, method, arg)?;
     live.calls.push(PendingCall { serial, kind, sent: Instant::now() });
     Ok(())
@@ -1379,7 +1311,6 @@ fn fail_call(
 ) {
     match kind {
         CallKind::ScanFilter { transport } if timed_out => {
-            eprintln!("fleetpodsd: Bluetooth discovery filter timed out; retrying");
             live.air.scan_filter_result(transport, false, now);
         }
         CallKind::Advertise { id } if timed_out => {
@@ -1387,37 +1318,20 @@ fn fail_call(
             live.air.retire_advertisement();
         }
         CallKind::Unadvertise { id } if timed_out => {
-            live.air.advertisement_removal_reply(id, false, now)
+            live.air.advertisement_removal_reply(id, false, now);
         }
-        CallKind::StopDiscovery if timed_out => {
-            eprintln!("fleetpodsd: Bluetooth discovery stop timed out; retrying");
-        }
-        CallKind::StartDiscovery if timed_out => {
-            eprintln!("fleetpodsd: Bluetooth discovery start timed out; retrying");
-            live.air.scan_result(false, now);
-        }
+        CallKind::StartDiscovery if timed_out => live.air.scan_result(false, now),
         CallKind::Profile { id } => {
-            let reply = if timed_out {
-                eprintln!("fleetpodsd: AirPods audio profile request went unanswered");
-                TransportReply::TimedOut
-            } else {
-                TransportReply::Failed
-            };
+            let reply = if timed_out { TransportReply::TimedOut } else { TransportReply::Failed };
             let _ = reports.send(Input::TransportReply { id, reply });
         }
         CallKind::Handsfree { id } => {
-            if timed_out {
-                eprintln!("fleetpodsd: optional hands-free setup timed out");
-            }
             let _ = reports.send(Input::HandsfreeReply { id, ok: false });
         }
         CallKind::RestartDisconnect { id, .. } | CallKind::RestartConnect { id } => {
             let _ = reports.send(Input::OutputRestarted { id, ok: false });
         }
         CallKind::Disconnect { address, generation } => {
-            if timed_out {
-                eprintln!("fleetpodsd: Bluetooth release timed out address={address}");
-            }
             let _ = reports.send(Input::LinkReleased { accessory: address, generation, ok: false });
         }
         _ => {}
@@ -1473,8 +1387,7 @@ fn on_notice(
         Notice::Adapter { path, address } => {
             live.adapters.insert(path.clone(), address);
             if live.adapter.is_none() {
-                live.adapter = Some(address);
-                live.adapter_path = Some(path.clone());
+                (live.adapter, live.adapter_path) = (Some(address), Some(path.clone()));
                 let _ = reports.send(Input::Controller(address));
             }
             for dev in &mut live.devices {
@@ -1485,9 +1398,8 @@ fn on_notice(
             sync(reports, configured, live);
         }
         Notice::Name { present: false } => {
-            live.restoring_bluez = true;
-            live.bluez_back_pending = false;
-            live.defer_attach = true;
+            (live.restoring_bluez, live.bluez_back_pending, live.defer_attach) =
+                (true, false, true);
             reset_bluez_state(reports, live);
             let _ = reports.send(Input::BluezLost);
             note_connected(live, reports, false);
@@ -1495,7 +1407,6 @@ fn on_notice(
         Notice::Name { present: true } => {
             live.bluez_back_pending = true;
             reset_bluez_state(reports, live);
-            eprintln!("fleetpodsd: bluetoothd returned; resyncing inventory");
             bluez_returned(reports, configured, live, bus.inventory().ok());
         }
         Notice::Sleep(sleeping) => {
@@ -1505,38 +1416,31 @@ fn on_notice(
                 close_control(live, reports);
             }
         }
-        Notice::AdapterPower { path, up } => {
-            if live.adapter_path.as_deref() == Some(path.as_str()) {
-                if !up {
-                    live.air.scan_result(false, Instant::now());
-                    live.defer_attach = true;
-                    close_control(live, reports);
-                }
-                let _ = reports.send(Input::AdapterPower(up));
-            }
-        }
-        Notice::DiscoveryStopped(path) => {
-            if live.adapter_path.as_deref() == Some(path.as_str()) {
-                if live.air.want_scan {
-                    eprintln!("fleetpodsd: Bluetooth discovery stopped; restarting");
-                }
+        Notice::AdapterPower { path, up }
+            if live.adapter_path.as_deref() == Some(path.as_str()) =>
+        {
+            if !up {
                 live.air.scan_result(false, Instant::now());
+                live.defer_attach = true;
+                close_control(live, reports);
             }
+            let _ = reports.send(Input::AdapterPower(up));
         }
-        Notice::Transport { device, active } => {
-            if let Some(accessory) =
-                device.filter(|_| device == live.accessory || device == configured)
-            {
-                let _ = reports.send(Input::Transport { accessory, active });
-            }
+        Notice::DiscoveryStopped(path) if live.adapter_path.as_deref() == Some(path.as_str()) => {
+            live.air.scan_result(false, Instant::now());
         }
-        Notice::Volume { device, level } => {
-            if let Some(accessory) =
-                device.filter(|_| device == live.accessory || device == configured)
-            {
-                let _ = reports.send(Input::Volume { accessory, level });
-            }
+        Notice::AdapterPower { .. } | Notice::DiscoveryStopped(_) => {}
+        Notice::Transport { device: Some(accessory), active }
+            if Some(accessory) == live.accessory || Some(accessory) == configured =>
+        {
+            let _ = reports.send(Input::Transport { accessory, active });
         }
+        Notice::Volume { device: Some(accessory), level }
+            if Some(accessory) == live.accessory || Some(accessory) == configured =>
+        {
+            let _ = reports.send(Input::Volume { accessory, level });
+        }
+        Notice::Transport { .. } | Notice::Volume { .. } => {}
         Notice::Patch(patch) => {
             observe_pairing(bus, live, patch.apple.as_deref());
             report_advertisement(
@@ -1598,57 +1502,33 @@ fn report_advertisement(
 fn on_reply(bus: &Bus, reports: &Sender<Input>, live: &mut Live, serial: u32, result: CallResult) {
     let Some(idx) = live.calls.iter().position(|c| c.serial == serial) else { return };
     let call = live.calls.remove(idx);
+    let now = Instant::now();
     let failed = match &result {
-        CallResult::Done => None,
+        CallResult::Done => false,
         CallResult::Failed { name, .. }
             if name.ends_with("InProgress")
                 || name.ends_with("AlreadyConnected")
                 || (matches!(call.kind, CallKind::Disconnect { .. })
                     && name.ends_with("NotConnected")) =>
         {
-            None
+            false
         }
-        CallResult::Failed { name, message } => Some(format!("{name}: {message}")),
+        CallResult::Failed { .. } => true,
     };
-    let status_text = |r: &CallResult| match r {
-        CallResult::Done => "connected".to_string(),
-        CallResult::Failed { name, message } => format!("{name}: {message}"),
-    };
+    let should_stop_scan = |air: &Air| (!air.want_scan && !air.wanted) || air.pairing_paused(now);
     match call.kind {
         CallKind::ScanFilter { transport } => {
-            live.air.scan_filter_result(
-                transport,
-                matches!(&result, CallResult::Done),
-                Instant::now(),
-            );
-            if let CallResult::Failed { name, message } = &result {
-                eprintln!(
-                    "fleetpodsd: Bluetooth discovery filter failed: {name}: {message}; retrying"
-                );
-            }
-            if live.air.scanned
-                && ((!live.air.want_scan && !live.air.wanted)
-                    || live.air.pairing_paused(Instant::now()))
-            {
+            live.air.scan_filter_result(transport, matches!(&result, CallResult::Done), now);
+            if live.air.scanned && should_stop_scan(&live.air) {
                 stop_discovery(bus, live);
             }
         }
         CallKind::StartDiscovery => {
             let accepted = matches!(&result, CallResult::Done)
                 || matches!(&result, CallResult::Failed { name, .. } if name.ends_with("InProgress"));
-            live.air.scan_result(accepted, Instant::now());
-            if accepted {
-                eprintln!(
-                    "fleetpodsd: Bluetooth discovery {}",
-                    if matches!(&result, CallResult::Done) { "started" } else { "already running" }
-                );
-                if (!live.air.want_scan && !live.air.wanted)
-                    || live.air.pairing_paused(Instant::now())
-                {
-                    stop_discovery(bus, live);
-                }
-            } else if let CallResult::Failed { name, message } = &result {
-                eprintln!("fleetpodsd: Bluetooth discovery failed: {name}: {message}; retrying");
+            live.air.scan_result(accepted, now);
+            if accepted && should_stop_scan(&live.air) {
+                stop_discovery(bus, live);
             }
         }
         CallKind::StopDiscovery => {
@@ -1657,46 +1537,26 @@ fn on_reply(bus: &Bus, reports: &Sender<Input>, live: &mut Live, serial: u32, re
                     if name.ends_with("NotReady")
                         || (name.ends_with("Failed") && message == "No discovery started"));
             if stopped {
-                live.air.scan_result(false, Instant::now());
+                live.air.scan_result(false, now);
                 live.air.scan_transport = None;
                 set_scan_filter(bus, live, None);
-                eprintln!("fleetpodsd: Bluetooth discovery released");
-            } else if let Some(err) = failed {
-                eprintln!("fleetpodsd: Bluetooth discovery stop failed: {err}");
             }
         }
         CallKind::RestartDisconnect { id, address } => {
-            if let Some(err) = failed {
-                eprintln!("fleetpodsd: A2DP reset disconnect: {err}");
-            }
-            if let Err(err) = device_call(
-                bus,
-                live,
-                address,
-                "ConnectProfile",
-                Some(bluez::A2DP_SINK),
-                CallKind::RestartConnect { id },
-            ) {
-                eprintln!("fleetpodsd: A2DP reset reconnect: {err}");
+            let kind = CallKind::RestartConnect { id };
+            if device_call(bus, live, address, "ConnectProfile", Some(bluez::A2DP_SINK), kind)
+                .is_err()
+            {
                 let _ = reports.send(Input::OutputRestarted { id, ok: false });
             }
         }
         CallKind::RestartConnect { id } => {
-            if let Some(err) = &failed {
-                eprintln!("fleetpodsd: A2DP reset reconnect: {err}");
-            }
-            let _ = reports.send(Input::OutputRestarted { id, ok: failed.is_none() });
+            let _ = reports.send(Input::OutputRestarted { id, ok: !failed });
         }
         CallKind::Advertise { id } => {
-            let accepted = match &result {
-                CallResult::Done => true,
-                CallResult::Failed { name, .. } if name.ends_with("AlreadyExists") => true,
-                CallResult::Failed { name, message } => {
-                    eprintln!("fleetpodsd: fleet advertisement failed: {name}: {message}");
-                    false
-                }
-            };
-            live.air.advertisement_reply(id, accepted, Instant::now());
+            let accepted = matches!(&result, CallResult::Done)
+                || matches!(&result, CallResult::Failed { name, .. } if name.ends_with("AlreadyExists"));
+            live.air.advertisement_reply(id, accepted, now);
             if std::mem::take(&mut live.air.update_after_registration) {
                 update_advertisement(bus, live);
             }
@@ -1704,41 +1564,21 @@ fn on_reply(bus: &Bus, reports: &Sender<Input>, live: &mut Live, serial: u32, re
         CallKind::Unadvertise { id } => {
             let removed = matches!(&result, CallResult::Done)
                 || matches!(&result, CallResult::Failed { name, .. } if name.ends_with("DoesNotExist"));
-            if !removed {
-                eprintln!(
-                    "fleetpodsd: fleet advertisement removal failed; keeping cleanup pending"
-                );
-            }
-            live.air.advertisement_removal_reply(id, removed, Instant::now());
+            live.air.advertisement_removal_reply(id, removed, now);
         }
         CallKind::Disconnect { address, generation } => {
             let ok = matches!(&result, CallResult::Done)
                 || matches!(&result, CallResult::Failed { name, .. } if name.ends_with("NotConnected"));
-            eprintln!(
-                "fleetpodsd: Bluetooth release completed address={address} generation={} ok={ok}",
-                generation.0
-            );
             let _ = reports.send(Input::LinkReleased { accessory: address, generation, ok });
-            if let Some(err) = failed {
-                eprintln!("fleetpodsd: bluetooth disconnect failed: {err}");
-            }
         }
         CallKind::Profile { id } => {
-            eprintln!(
-                "fleetpodsd: AirPods audio profile reply after {} ms: {}",
-                call.sent.elapsed().as_millis(),
-                status_text(&result)
-            );
-            if let Some(err) = &failed {
-                eprintln!("fleetpodsd: bluetooth call failed: {err}");
-            }
             let reply = match &result {
                 CallResult::Failed { name, message }
                     if name.ends_with("InProgress") || message.contains("br-connection-busy") =>
                 {
                     TransportReply::Busy
                 }
-                _ if failed.is_some() => TransportReply::Failed,
+                _ if failed => TransportReply::Failed,
                 _ => TransportReply::Connected,
             };
             let _ = reports.send(Input::TransportReply { id, reply });
@@ -1746,17 +1586,8 @@ fn on_reply(bus: &Bus, reports: &Sender<Input>, live: &mut Live, serial: u32, re
         CallKind::Handsfree { id } => {
             let _ =
                 reports.send(Input::HandsfreeReply { id, ok: matches!(result, CallResult::Done) });
-            eprintln!(
-                "fleetpodsd: hands-free profile reply after {} ms: {}",
-                call.sent.elapsed().as_millis(),
-                status_text(&result)
-            );
         }
-        CallKind::Remove => {
-            if let Some(err) = failed {
-                eprintln!("fleetpodsd: bluetooth call failed: {err}");
-            }
-        }
+        CallKind::Remove => {}
     }
 }
 
@@ -1768,8 +1599,7 @@ fn on_socket(reports: &Sender<Input>, live: &mut Live) {
                 announce_socket(live, reports);
                 let _ = read_socket(live, reports);
             }
-            Err(err) => {
-                eprintln!("fleetpodsd: control socket failed: {err}");
+            Err(_) => {
                 drop_socket(live, reports);
                 let _ =
                     reports.send(Input::LinkFailed { generation: live.generation, busy: false });
@@ -1820,8 +1650,7 @@ fn remember_inventory(
     live: &mut Live,
     inventory: bluez::Inventory,
 ) {
-    live.adapters = inventory.adapters;
-    live.devices = inventory.devices;
+    (live.adapters, live.devices) = (inventory.adapters, inventory.devices);
     let selected = bluez::select(&live.devices, configured)
         .and_then(|d| d.adapter.map(|a| (d.adapter_path.clone(), a)))
         .or_else(|| live.adapters.iter().min_by_key(|(p, _)| *p).map(|(p, a)| (p.clone(), *a)));
@@ -1887,9 +1716,8 @@ fn sync(reports: &Sender<Input>, configured: Option<Address>, live: &mut Live) {
             if let Some(address) = live.accessory.take() {
                 close_control(live, reports);
                 live.name.clear();
-                live.bonded = None;
+                (live.bonded, live.defer_attach) = (None, false);
                 live.paths.remove(&address);
-                live.defer_attach = false;
                 let _ = reports.send(Input::Unpaired { address });
             }
         }
@@ -1921,13 +1749,11 @@ fn sync(reports: &Sender<Input>, configured: Option<Address>, live: &mut Live) {
 fn note_device(live: &mut Live, reports: &Sender<Input>, adapter: Address, device: &Device) {
     live.paths.insert(device.address, device.path.clone());
     if live.adapter != Some(adapter) {
-        live.adapter = Some(adapter);
-        live.adapter_path = Some(device.adapter_path.clone());
+        (live.adapter, live.adapter_path) = (Some(adapter), Some(device.adapter_path.clone()));
         let _ = reports.send(Input::Controller(adapter));
     }
     if live.accessory != Some(device.address) || live.name != device.name {
-        live.accessory = Some(device.address);
-        live.name = device.name.clone();
+        (live.accessory, live.name) = (Some(device.address), device.name.clone());
         let _ = reports.send(Input::Paired { address: device.address, name: device.name.clone() });
     }
     if live.bonded != Some((device.address, device.bonded)) {
@@ -1936,10 +1762,6 @@ fn note_device(live: &mut Live, reports: &Sender<Input>, adapter: Address, devic
             live.air.pairing_until = Some(Instant::now() + Duration::from_secs(5));
         }
         let _ = reports.send(Input::Bonded { address: device.address, saved: device.bonded });
-        eprintln!(
-            "fleetpodsd: Bluetooth pairing address={} paired={} bonded={}",
-            device.address, device.paired, device.bonded
-        );
     }
 }
 
@@ -1965,13 +1787,10 @@ fn observe_pairing(bus: &Bus, live: &mut Live, payload: Option<&[u8]>) {
         return;
     }
     let Some(adapter) = live.adapter_path.as_deref() else { return };
-    match bus.enable_pairing(adapter) {
-        Ok(()) => live.air.pairing_prepare_at = live.air.pairing_until,
-        Err(err) => {
-            eprintln!("fleetpodsd: could not enable Bluetooth pairing: {err}");
-            live.air.pairing_prepare_at = Some(now + Duration::from_secs(5));
-        }
-    }
+    live.air.pairing_prepare_at = match bus.enable_pairing(adapter) {
+        Ok(()) => live.air.pairing_until,
+        Err(_) => Some(now + Duration::from_secs(5)),
+    };
 }
 
 fn observe_foreign_pairing_devices(live: &mut Live, configured: Option<Address>, now: Instant) {
@@ -2006,21 +1825,18 @@ fn service_advertisement(bus: &Bus, live: &mut Live) {
     if live.adapter_path.is_none() {
         return;
     }
-    match live.air.advance_advertisement(Instant::now(), &live.calls) {
+    match live.air.advance_advertisement(Instant::now(), has_adv_call(&live.calls)) {
         Some(AdvertisementAction::Register(id)) => register_advertisement(bus, live, id),
         Some(AdvertisementAction::Unregister(id)) => unregister_advertisement(bus, live, id),
         None => {}
     }
 }
 
-fn tear_down_socket(live: &mut Live, reports: &Sender<Input>, defer_attach: bool, log_close: bool) {
+fn tear_down_socket(live: &mut Live, reports: &Sender<Input>, defer_attach: bool) {
     if defer_attach {
         live.defer_attach = true;
     }
     let open = live.link.fd().is_some();
-    if open && log_close {
-        eprintln!("fleetpodsd: locally closing control generation={}", live.generation.0);
-    }
     live.link.close();
     live.held = None;
     if open {
@@ -2030,11 +1846,11 @@ fn tear_down_socket(live: &mut Live, reports: &Sender<Input>, defer_attach: bool
 }
 
 fn close_control(live: &mut Live, reports: &Sender<Input>) {
-    tear_down_socket(live, reports, false, true);
+    tear_down_socket(live, reports, false);
 }
 
 fn drop_socket(live: &mut Live, reports: &Sender<Input>) {
-    tear_down_socket(live, reports, true, false);
+    tear_down_socket(live, reports, true);
     note_connected(live, reports, false);
 }
 
@@ -2042,15 +1858,10 @@ fn note_connected(live: &mut Live, reports: &Sender<Input>, up: bool) {
     if live.connected == Some(up) {
         return;
     }
-    eprintln!(
-        "fleetpodsd: Bluetooth connection changed up={up} generation={} control_open={}",
-        live.generation.0,
-        live.link.is_open()
-    );
     live.connected = Some(up);
     let _ = reports.send(Input::Bluez(up));
     if !up && live.link.fd().is_some() {
-        tear_down_socket(live, reports, true, false);
+        tear_down_socket(live, reports, true);
     }
 }
 
@@ -2061,9 +1872,7 @@ fn attach_control(
 ) -> Result<(), String> {
     if !(live.held == Some(address) && (live.link.is_open() || live.link.connecting())) {
         live.link.close();
-        live.held = None;
-        live.socket_for = None;
-        eprintln!("fleetpodsd: starting control socket generation={}", live.generation.0);
+        (live.held, live.socket_for) = (None, None);
     }
     match live.link.attach(address) {
         Ok(Attach::Up) => {
@@ -2075,13 +1884,12 @@ fn attach_control(
             live.held = Some(address);
             Ok(())
         }
-        Err(err) => Err(format!("control socket to {address} failed: {err}")),
+        Err(err) => Err(err.to_string()),
     }
 }
 
 fn announce_socket(live: &mut Live, reports: &Sender<Input>) {
     if live.socket_for != Some(live.generation) {
-        eprintln!("fleetpodsd: control socket ready generation={}", live.generation.0);
         let _ = reports.send(Input::ControlSocket { up: true, generation: live.generation });
         live.socket_for = Some(live.generation);
     }
@@ -2089,13 +1897,7 @@ fn announce_socket(live: &mut Live, reports: &Sender<Input>) {
 
 fn read_socket(live: &mut Live, reports: &Sender<Input>) -> Result<(), String> {
     let packets = live.link.read_packets().map_err(|err| {
-        eprintln!(
-            "fleetpodsd: control read ended generation={} address={:?} error={err}",
-            live.generation.0, live.held
-        );
-        live.defer_attach = true;
-        live.held = None;
-        live.socket_for = None;
+        (live.defer_attach, live.held, live.socket_for) = (true, None, None);
         let _ = reports.send(Input::ControlSocket { up: false, generation: live.generation });
         err.to_string()
     })?;
@@ -2133,8 +1935,7 @@ fn unregister_advertisement(bus: &Bus, live: &mut Live, id: RequestId) {
     ) else {
         return;
     };
-    if let Err(err) = submit_call(bus, live, msg.append1(obj), CallKind::Unadvertise { id }) {
-        eprintln!("fleetpodsd: fleet advertisement removal submit failed: {err}");
+    if submit_call(bus, live, msg.append1(obj), CallKind::Unadvertise { id }).is_err() {
         live.air.advertisement_removal_reply(id, false, Instant::now());
     }
 }
@@ -2158,10 +1959,7 @@ fn set_scan_filter(bus: &Bus, live: &mut Live, transport: Option<&'static str>) 
         filter.insert("Transport".into(), Variant(Box::new(t.to_string())));
         filter.insert("DuplicateData".into(), Variant(Box::new(true)));
     }
-    if let Err(err) =
-        submit_call(bus, live, msg.append1(filter), CallKind::ScanFilter { transport })
-    {
-        eprintln!("fleetpodsd: Bluetooth discovery filter submit failed: {err}; retrying");
+    if submit_call(bus, live, msg.append1(filter), CallKind::ScanFilter { transport }).is_err() {
         live.air.scan_filter_result(transport, false, Instant::now());
     }
 }
@@ -2177,7 +1975,6 @@ fn verify_scan(bus: &Bus, live: &mut Live) {
     let Some(path) = live.adapter_path.as_deref() else { return };
     live.air.scan_checked_at = Some(now);
     if matches!(bus.discovering(path), Ok(false)) {
-        eprintln!("fleetpodsd: Bluetooth discovery stopped without notice; restarting");
         stop_discovery(bus, live);
     }
 }
@@ -2202,8 +1999,7 @@ fn ensure_scan(bus: &Bus, live: &mut Live) {
     if live.air.scan_transport != Some(transport) {
         set_scan_filter(bus, live, Some(transport));
     } else if let Some(msg) = adapter_msg(live, "org.bluez.Adapter1", "StartDiscovery") {
-        if let Err(err) = submit_call(bus, live, msg, CallKind::StartDiscovery) {
-            eprintln!("fleetpodsd: Bluetooth discovery request failed: {err}; retrying");
+        if submit_call(bus, live, msg, CallKind::StartDiscovery).is_err() {
             live.air.scan_result(false, Instant::now());
         }
     }
@@ -2217,14 +2013,13 @@ fn register_advertisement(bus: &Bus, live: &mut Live, id: RequestId) {
         return;
     };
     let opts: HashMap<String, Variant<Box<dyn RefArg>>> = HashMap::new();
-    if let Err(err) = submit_call(bus, live, msg.append2(obj, opts), CallKind::Advertise { id }) {
-        eprintln!("fleetpodsd: fleet advertisement submit failed: {err}");
+    if submit_call(bus, live, msg.append2(obj, opts), CallKind::Advertise { id }).is_err() {
         live.air.advertisement_reply(id, false, Instant::now());
     }
 }
 
 fn update_advertisement(bus: &Bus, live: &mut Live) -> bool {
-    if !live.air.can_update_advertisement(&live.calls) {
+    if !live.air.can_update_advertisement(has_adv_call(&live.calls)) {
         return false;
     }
     let services = HashMap::from([(
@@ -2280,24 +2075,16 @@ fn serve_advertisement(bus: &Bus, live: &mut Live, msg: &dbus::Message) -> bool 
         ("org.freedesktop.DBus.Properties", "Get") => match msg.read2::<String, String>() {
             Ok((name, prop)) if name == adv_iface => match adv_prop(&prop, &live.air.current) {
                 Some(v) => msg.method_return().append1(v),
-                None => err(
-                    "org.freedesktop.DBus.Error.UnknownProperty",
-                    "Unknown advertisement property",
-                ),
+                None => err("org.freedesktop.DBus.Error.UnknownProperty", "Unknown property"),
             },
-            Ok(_) => {
-                err("org.freedesktop.DBus.Error.UnknownProperty", "Unknown advertisement property")
-            }
-            Err(_) => err(
-                "org.freedesktop.DBus.Error.InvalidArgs",
-                "Expected interface and property name",
-            ),
+            Ok(_) => err("org.freedesktop.DBus.Error.UnknownProperty", "Unknown property"),
+            Err(_) => err("org.freedesktop.DBus.Error.InvalidArgs", "Expected interface/property"),
         },
         ("org.freedesktop.DBus.Introspectable", "Introspect") => {
             msg.method_return().append1(ADVERTISEMENT_XML)
         }
         ("org.bluez.LEAdvertisement1", "Release") => msg.method_return(),
-        _ => err("org.freedesktop.DBus.Error.UnknownMethod", "Unknown advertisement method"),
+        _ => err("org.freedesktop.DBus.Error.UnknownMethod", "Unknown method"),
     };
     let _ = bus.submit(reply);
     true
@@ -2349,7 +2136,7 @@ fn store_configured_accessory(address: Option<Address>) {
                 let _ = fs::create_dir_all(p);
             }
             if let Err(err) = fs::write(&path, format!("{}\n", addr.display())) {
-                eprintln!("fleetpodsd: could not save the selected accessory: {err}");
+                eprintln!("fleetpodsd: could not save selected accessory: {err}");
             }
         }
         None => {

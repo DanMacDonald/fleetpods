@@ -130,19 +130,11 @@ fn drain_jobs(jobs: &Receiver<Job>, bus: &Connection) -> bool {
                 for svc in names {
                     let proxy =
                         bus.with_proxy(&svc, "/org/mpris/MediaPlayer2", Duration::from_millis(200));
-                    eprintln!("fleetpodsd: media command source=fleetpods player={svc:?} method={method} sent");
-                    match proxy.method_call::<(), _, _, _>(
+                    let _ = proxy.method_call::<(), _, _, _>(
                         "org.mpris.MediaPlayer2.Player",
                         method,
                         (),
-                    ) {
-                        Ok(()) => eprintln!(
-                            "fleetpodsd: media command player={svc:?} method={method} accepted"
-                        ),
-                        Err(e) => eprintln!(
-                            "fleetpodsd: media command player={svc:?} method={method} failed: {e}"
-                        ),
-                    }
+                    );
                 }
             }
             Err(mpsc::TryRecvError::Empty) => return true,
@@ -160,7 +152,6 @@ fn startup(bus: &Connection, players: &mut HashMap<String, Known>) -> Option<Vec
         let Some((owner, playing)) = name_owner(bus, &name).zip(status(bus, &name)) else {
             continue;
         };
-        eprintln!("fleetpodsd: media snapshot source=mpris player={name:?} playing={playing}");
         players.insert(owner, Known { service: name.clone(), playing });
         seen.push(PlayerSeen { service: name, playing });
     }
@@ -186,11 +177,9 @@ fn apply(
                 players.iter().find(|(_, k)| k.service == name).map(|(o, _)| o.clone())
             {
                 players.remove(&owner);
-                eprintln!("fleetpodsd: media event source=mpris player={name:?} removed");
                 let _ = reports.send(Input::Player { service: name, playing: None });
             }
         } else if let Some(playing) = status(bus, &name) {
-            eprintln!("fleetpodsd: media snapshot source=mpris player={name:?} playing={playing}");
             players.insert(new, Known { service: name.clone(), playing });
             let _ = reports.send(Input::Player { service: name, playing: Some(playing) });
         }
@@ -207,14 +196,7 @@ fn apply(
     if pi != "org.mpris.MediaPlayer2.Player" {
         return;
     }
-    if let Some(vol) = changed.get("Volume").and_then(|v| v.0.as_f64()) {
-        eprintln!("fleetpodsd: media event source=mpris player={:?} volume={vol}", known.service);
-    }
     let Some(state) = changed.get("PlaybackStatus").and_then(|v| v.0.as_str()) else { return };
-    eprintln!(
-        "fleetpodsd: media event source=mpris player={:?} playback={state:?} previous_playing={}",
-        known.service, known.playing
-    );
     let playing = state == "Playing";
     if known.playing != playing {
         known.playing = playing;

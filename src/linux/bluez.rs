@@ -112,7 +112,6 @@ impl Bus {
         let proxy = self.connection.with_proxy("org.bluez", adapter, Duration::from_secs(2));
         if !proxy.get::<bool>("org.bluez.Adapter1", "Pairable").map_err(|e| e.to_string())? {
             proxy.set("org.bluez.Adapter1", "Pairable", true).map_err(|e| e.to_string())?;
-            eprintln!("fleetpodsd: enabled Bluetooth pairing so setup can save a bond");
         }
         Ok(())
     }
@@ -338,7 +337,6 @@ fn properties(msg: &Message) -> Option<Notice> {
     let (iface, changed, _): (String, Props, Vec<String>) = msg.read3().ok()?;
     match iface.as_str() {
         "org.bluez.MediaTransport1" => {
-            trace_transport(&path, &changed, "event");
             if let Some(level) = changed.get("Volume").and_then(|v| v.0.as_u64()) {
                 return Some(Notice::Volume {
                     device: address_of_path(&path),
@@ -419,7 +417,6 @@ fn fleet_service_data(value: Option<&dyn RefArg>) -> Option<Vec<u8>> {
 fn added(msg: &Message) -> Option<Notice> {
     let (path, ifaces): (dbus::Path, HashMap<String, Props>) = msg.read2().ok()?;
     if let Some(props) = ifaces.get("org.bluez.MediaTransport1") {
-        trace_transport(&path, props, "snapshot");
         return transport_notice(&path, props);
     }
     if let Some(props) = ifaces.get("org.bluez.Adapter1") {
@@ -433,17 +430,6 @@ fn added(msg: &Message) -> Option<Notice> {
         fleet: fleet_service_data(props.get("ServiceData").map(|v| v.0.as_ref())),
         apple: apple_payload(props),
     })
-}
-
-fn trace_transport(path: &str, props: &Props, kind: &str) {
-    if let Some(volume) = props.get("Volume").and_then(|v| v.0.as_u64()) {
-        eprintln!(
-            "fleetpodsd: media {kind} source=bluez transport={path:?} volume={volume} scale=0..127"
-        );
-    }
-    if let Some(state) = prop_text(props, "State") {
-        eprintln!("fleetpodsd: media {kind} source=bluez transport={path:?} state={state:?}");
-    }
 }
 
 fn transport_notice(path: &str, props: &Props) -> Option<Notice> {
