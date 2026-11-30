@@ -575,6 +575,11 @@ impl Daemon {
                 self.note_pod_peers(peers, now.unix);
                 if let (Some(owner), Some(local)) = (owner, self.local_address) {
                     if owner != local {
+                        if self.accessory.remote_address.known().is_some_and(|prev| *prev != owner)
+                            && self.accessory.source.known().is_some_and(|source| !source.local)
+                        {
+                            self.accessory.source = crate::types::Evidence::Unknown;
+                        }
                         self.note_remote(owner, now.mono);
                     }
                     eprintln!("fleetpodsd: media event source=airpods-roster owner={owner}");

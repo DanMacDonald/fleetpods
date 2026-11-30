@@ -139,6 +139,9 @@ impl Accessory {
     }
 
     pub fn note_ownership(&mut self, local: bool, at: MonoMs) {
+        if self.source.known().is_some_and(|source| source.local != local) {
+            self.source = Evidence::Unknown;
+        }
         self.ownership = Evidence::fresh(local, at);
     }
 

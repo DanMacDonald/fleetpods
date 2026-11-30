@@ -282,7 +282,7 @@ fn from_direct(
 
 fn source_takes_precedence(source_at: MonoMs, local: bool, ownership: &Evidence<bool>) -> bool {
     match ownership {
-        Evidence::Fresh { at, value } => source_at > *at || (source_at == *at && local == *value),
+        Evidence::Fresh { at, value } => local == *value || source_at > *at,
         _ => true,
     }
 }
@@ -292,5 +292,36 @@ fn holder(local: bool, playing: bool, remote: &Evidence<Address>) -> Holder {
         Holder::Local { playing }
     } else {
         Holder::Remote { address: remote.as_fresh().copied(), playing }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pods::reports::{Accessory, SourceKind};
+
+    #[test]
+    fn confirming_ownership_preserves_remote_playing_while_owner_change_retires_it() {
+        let iphone = Address::parse("28:02:2E:BF:7F:7D").unwrap();
+        let mut acc = Accessory::new();
+        acc.note_ownership(false, MonoMs(3_029));
+        acc.note_source(false, SourceKind::Media.wire(), MonoMs(3_213));
+        acc.note_remote_address(iphone, MonoMs(3_213));
+        // Confirming PodPeers / 0x09 ownership report 26 ms later must keep iPhone playing.
+        acc.note_ownership(false, MonoMs(3_239));
+        let playing =
+            resolve(&acc.ownership, &acc.source, &acc.remote_address, None, None, false, false);
+        assert_eq!(playing.holder, Holder::Remote { address: Some(iphone), playing: true });
+
+        // Switching ownership to local retires the previous remote source so returning
+        // to remote later without a fresh 0x0E does not resurrect phantom playback.
+        acc.note_ownership(true, MonoMs(4_000));
+        let local =
+            resolve(&acc.ownership, &acc.source, &acc.remote_address, None, None, false, false);
+        assert_eq!(local.holder, Holder::Local { playing: false });
+        acc.note_ownership(false, MonoMs(5_000));
+        let back =
+            resolve(&acc.ownership, &acc.source, &acc.remote_address, None, None, false, false);
+        assert_eq!(back.holder, Holder::Remote { address: Some(iphone), playing: false });
     }
 }
