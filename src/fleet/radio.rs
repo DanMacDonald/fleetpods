@@ -55,6 +55,7 @@ const EXPIRE_MS: u64 = 10_000;
 const AIR_MS: u64 = 500;
 const MAX_LETTERS: usize = 4;
 const REPEAT_MS: u64 = 120_000;
+const TERMINAL_REPEAT_MS: u64 = 10_000;
 
 pub fn fragments(frame: &[u8], source: Address, target: Address, id: [u8; 8]) -> Vec<Vec<u8>> {
     let count = frame.len().div_ceil(CHUNK);
@@ -155,6 +156,7 @@ struct RepeatSlot {
     parts: Vec<Vec<u8>>,
     next: usize,
     until: MonoMs,
+    terminal: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,8 +182,8 @@ pub(crate) struct RouteSlot {
 
 #[derive(Default)]
 pub struct Schedule {
-    waiting: VecDeque<(Address, Vec<u8>)>,
-    parts: VecDeque<Vec<Vec<u8>>>,
+    waiting: VecDeque<(Address, Vec<u8>, bool)>,
+    parts: VecDeque<(Vec<Vec<u8>>, bool)>,
     part_at: usize,
     repeat: Option<RepeatSlot>,
     letter_slot: u8,
@@ -216,24 +218,36 @@ impl Schedule {
         }
     }
     pub fn push(&mut self, to: Address, frame: Vec<u8>) {
+        self.enqueue(to, frame, false);
+    }
+    pub fn push_terminal(&mut self, to: Address, frame: Vec<u8>) {
+        self.enqueue(to, frame, true);
+    }
+    pub fn stop_repeat(&mut self) {
+        self.repeat = None;
+    }
+    pub fn stop_non_terminal_repeat(&mut self) {
+        self.repeat.take_if(|r| !r.terminal);
+    }
+    fn enqueue(&mut self, to: Address, frame: Vec<u8>, terminal: bool) {
         while self.waiting.len() + self.parts.len() >= MAX_LETTERS {
             if self.waiting.pop_front().is_none() {
                 self.parts.pop_front();
                 self.part_at = 0;
             }
         }
-        self.waiting.push_back((to, frame));
+        self.waiting.push_back((to, frame, terminal));
     }
     pub fn note_source(&mut self, source: Address, mut ident: impl FnMut() -> Option<[u8; 8]>) {
-        for (to, frame) in std::mem::take(&mut self.waiting) {
+        for (to, frame, terminal) in std::mem::take(&mut self.waiting) {
             let Some(id) = ident() else {
-                self.waiting.push_back((to, frame));
+                self.waiting.push_back((to, frame, terminal));
                 continue;
             };
             let parts = fragments(&frame, source, to, id);
             if !parts.is_empty() {
                 self.repeat = None;
-                self.parts.push_back(parts);
+                self.parts.push_back((parts, terminal));
             }
         }
     }
@@ -265,7 +279,7 @@ impl Schedule {
         if self.parts.is_empty() || self.air_busy(now) {
             return None;
         }
-        let letter = self.parts.front()?;
+        let (letter, _) = self.parts.front()?;
         if self.part_at >= letter.len() {
             self.parts.pop_front();
             self.part_at = 0;
@@ -274,9 +288,10 @@ impl Schedule {
         let part = letter[self.part_at].clone();
         self.part_at += 1;
         if self.part_at >= letter.len() {
-            if let Some(parts) = self.parts.pop_front() {
+            if let Some((parts, terminal)) = self.parts.pop_front() {
+                let ttl = if terminal { TERMINAL_REPEAT_MS } else { REPEAT_MS };
                 self.repeat =
-                    Some(RepeatSlot { parts, next: 0, until: now.saturating_add(REPEAT_MS) });
+                    Some(RepeatSlot { parts, next: 0, until: now.saturating_add(ttl), terminal });
             }
             self.part_at = 0;
         }
@@ -419,5 +434,23 @@ mod tests {
         parts[0][23] ^= 0xff;
         assert!(Inbox::default().accept(&parts[0], Some(addr(2)), MonoMs(0)).is_none());
         assert!(fragments(&vec![1u8; MAX_FRAME + 1], addr(1), addr(2), [0; 8]).is_empty());
+    }
+
+    #[test]
+    fn non_terminal_repeats_stop_immediately_and_terminal_repeats_expire_early() {
+        let mut sched = Schedule::default();
+        sched.push(addr(2), b"offer".to_vec());
+        sched.note_source(addr(1), || Some([1; 8]));
+        assert!(matches!(sched.due(MonoMs(0)), Duty::Publish(Item::Letter(_))));
+        sched.stop_non_terminal_repeat();
+        assert_eq!(sched.due(MonoMs(AIR_MS)), Duty::Release);
+        assert_eq!(sched.due(MonoMs(AIR_MS * 2)), Duty::Hold);
+
+        sched.push_terminal(addr(2), b"done".to_vec());
+        sched.note_source(addr(1), || Some([2; 8]));
+        assert!(matches!(sched.due(MonoMs(2_000)), Duty::Publish(Item::Letter(_))));
+        sched.stop_non_terminal_repeat();
+        assert!(matches!(sched.due(MonoMs(2_000 + AIR_MS)), Duty::Publish(Item::Letter(_))));
+        assert_eq!(sched.due(MonoMs(2_000 + TERMINAL_REPEAT_MS + 1)), Duty::Release);
     }
 }

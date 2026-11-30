@@ -1006,7 +1006,6 @@ impl Daemon {
         if reason.is_service_outage() || reason == InterruptReason::Disconnect {
             self.routing.restart();
             self.route_air.pending_admission = None;
-            self.roster_dirty |= !self.peers.air_seen.is_empty();
             self.peers.invalidate();
         }
     }

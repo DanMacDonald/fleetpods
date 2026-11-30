@@ -182,7 +182,7 @@ pub(crate) struct RouteAirState {
     tx: Option<u64>,
     air_at: Option<MonoMs>,
     wait_from: Option<MonoMs>,
-    water: Vec<(Address, [u8; 16], u64)>,
+    water: BTreeMap<Address, ([u8; 16], u64)>,
     seen: Vec<(Address, [u8; 16], u64, RouteKind, u64)>,
     reply: Option<(Address, [u8; 16], u64, Vec<u8>)>,
     pub(crate) pending_admission: Option<PendingAdmission>,
@@ -197,6 +197,13 @@ impl RouteAirState {
     }
     fn retry_due(&self, now: MonoMs) -> bool {
         self.air_at.is_none_or(|at| now.saturating_since(at) >= route_air::RETRY_MS)
+    }
+    fn record_water(&mut self, source: Address, session: [u8; 16], seq: u64) {
+        let next = match self.water.get(&source) {
+            Some(&(prev_ses, prev_seq)) if prev_ses == session => prev_seq.max(seq),
+            _ => seq,
+        };
+        self.water.insert(source, (session, next));
     }
 }
 
@@ -541,6 +548,13 @@ impl Daemon {
             self.outbound.presence = None;
             return;
         };
+        if self.keyring_locked
+            || matches!(self.membership.store, crate::fleet::members::Store::Unavailable)
+        {
+            self.outbound.presence = None;
+            self.presence_air = Default::default();
+            return;
+        }
         let mark = self.presence_plan(address, now.mono);
         if !self.presence_air.due(&mark, now.mono, presence::REFRESH_MS) {
             return;
@@ -549,12 +563,7 @@ impl Daemon {
             Some(keys) => {
                 presence::advertise_sealed(address, &self.local_name, now.unix, &keys, mark.session)
             }
-            None => presence::advertise_setup(
-                address,
-                &self.local_name,
-                now.unix,
-                (!self.keyring_locked).then_some(self.membership.fleet().is_some()),
-            ),
+            None => presence::advertise_setup(address, &self.local_name, now.unix, Some(false)),
         };
         self.outbound.presence = frame.map(|f| (f, mark.handoff));
     }
@@ -1060,9 +1069,12 @@ impl Daemon {
         }
     }
     fn hear_request(&mut self, msg: RouteMessage, now: Clock) {
-        if self.route_air.water.iter().any(|&(s, ses, seq)| {
-            s == msg.source && ses == msg.source_session && msg.sequence <= seq
-        }) {
+        if self
+            .route_air
+            .water
+            .get(&msg.source)
+            .is_some_and(|&(ses, seq)| ses == msg.source_session && msg.sequence <= seq)
+        {
             self.replay_saved_route(&msg, now);
             return;
         }
@@ -1095,12 +1107,11 @@ impl Daemon {
             } else {
                 (Answer::RosterChanged, None, false)
             };
-        let mark = (msg.source, msg.source_session, msg.sequence);
         if take {
             let tx = u64::from_be_bytes(msg.transaction);
             if !self.routing.accept_request(msg.source, tx) || !self.routing.grant(tx, retain) {
                 if self.reply_route(&msg, RouteKind::Admission, Answer::Busy, None, now) {
-                    push_cap(&mut self.route_air.water, mark);
+                    self.route_air.record_water(msg.source, msg.source_session, msg.sequence);
                 }
                 return;
             }
@@ -1119,18 +1130,18 @@ impl Daemon {
                     None
                 };
                 if let Some((timeout_ms, release)) = prereq {
+                    self.route_air.record_water(msg.source, msg.source_session, msg.sequence);
                     self.route_air.pending_admission = Some(PendingAdmission {
                         until: now.mono.saturating_add(timeout_ms),
                         release,
                         request: msg,
                     });
-                    push_cap(&mut self.route_air.water, mark);
                     return;
                 }
             }
         }
         if self.reply_route(&msg, RouteKind::Admission, answer, retain, now) {
-            push_cap(&mut self.route_air.water, mark);
+            self.route_air.record_water(msg.source, msg.source_session, msg.sequence);
         }
     }
     pub(crate) fn finish_admission(&mut self, result: Answer, now: Clock) {
@@ -1266,6 +1277,7 @@ impl Daemon {
         self.membership.remove(peer);
         self.discovery.forget(peer);
         self.peers.forget(peer);
+        self.route_air.water.remove(&peer);
         for list in [
             &mut self.selected.peers_seated,
             &mut self.selected.held_peers,
@@ -1325,7 +1337,7 @@ impl Daemon {
         self.outbox.clear();
         self.activity_preference.clear();
         self.pod_state.scope(None);
-        self.peers.invalidate();
+        self.peers = Default::default();
         self.roster_dirty = true;
         self.selected.held_peers.clear();
         self.selected.held_reporter = None;
@@ -2166,10 +2178,42 @@ mod tests {
 
         let mut restarted = make_daemon("other", 1, Some((3, 0x11)), Some(pods));
         restarted.import_roster_watermark(&saved);
-        restarted.step(Input::Advertisement(seen), now);
-        let rejected = restarted.step(Input::Advertisement(packet), now);
+        restarted.step(Input::Advertisement(seen.clone()), now);
+        let rejected = restarted.step(Input::Advertisement(packet.clone()), now);
         assert!(rejected.effects.iter().all(|e| !matches!(e, Effect::StoreWatermark(_))));
         assert!(restarted.status_value(now)["fleet"]["roster"].as_object().unwrap().is_empty());
+
+        for reason in
+            [InterruptReason::Disconnect, InterruptReason::Suspend, InterruptReason::Bluez]
+        {
+            daemon.interrupt(reason, now);
+            let after_outage = daemon.step(Input::Advertisement(packet.clone()), now);
+            assert!(after_outage.effects.iter().all(|e| !matches!(e, Effect::StoreWatermark(_))));
+            assert!(daemon.status_value(now)["fleet"]["roster"].as_object().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn locked_keyring_suppresses_presence_and_route_watermarks_stay_per_peer() {
+        let now = clock();
+        let mut locked = make_daemon("xps", 1, None, None);
+        locked.keyring_locked = true;
+        locked.membership.store = crate::fleet::members::Store::Unavailable;
+        let out = locked.step(Input::Tick, now);
+        assert!(out.effects.iter().all(|e| !matches!(e, Effect::Advertise(_))));
+
+        locked.keyring_unlocked(Some(fleet(3, 0x11)), None);
+        let unlocked = locked.step(Input::Tick, Clock::new(now.mono.0 + 100, now.unix.0 + 100));
+        let frame = advertised(&unlocked.effects);
+        assert!(!presence::is_public(frame) && frame[0] == presence::SEALED_SESSION);
+
+        let mut water = RouteAirState::default();
+        water.record_water(addr(2), [2; 16], 5);
+        for seq in 1..=140 {
+            water.record_water(addr(3), [3; 16], seq);
+        }
+        assert_eq!(water.water.get(&addr(2)), Some(&([2; 16], 5)));
+        assert_eq!(water.water.get(&addr(3)), Some(&([3; 16], 140)));
     }
 
     #[test]

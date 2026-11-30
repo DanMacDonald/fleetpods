@@ -11,24 +11,7 @@ use crate::daemon::Daemon;
 impl Daemon {
     pub(crate) fn deliver(&mut self, from: Address, letter: Letter, now: Clock) {
         match letter {
-            Letter::JoinRequest { id, name } => {
-                if self.matches_enrolled_peer(from, id) {
-                    return;
-                }
-                if self.keyring_locked
-                    || self.membership.fleet().is_none()
-                    || self.enrollment.phase().active()
-                {
-                    self.send(from, Letter::Cancel { id });
-                    return;
-                }
-                if let Ok(code) = crate::types::Code::from_os() {
-                    if self.invite(from, &name, code, id, now) {
-                        (self.pake, self.offer) = (None, None);
-                        self.send(from, Letter::Hello { id, name: self.local_name.clone() });
-                    }
-                }
-            }
+            Letter::JoinRequest { .. } => {}
             Letter::Hello { id, name } => {
                 let requested = self.enrollment.current.as_ref().is_some_and(|e| {
                     !e.initiator && e.id == id && e.peer == from && e.phase == Phase::WaitingOffer
@@ -56,6 +39,7 @@ impl Daemon {
             Letter::Offer { id, attempt, public } if self.matches_enrolled_peer(from, id) => {
                 if self.enrollment.offer(id, attempt) {
                     self.offer = Some(public);
+                    self.outbound.stop_repeat();
                 }
             }
             Letter::Response { id, attempt, public, confirm }
@@ -158,6 +142,7 @@ impl Daemon {
         if !self.enrollment.auth_accepted(id, proposal.clone()) {
             return;
         }
+        self.outbound.stop_repeat();
         let Some((peer, _)) = self.enrollment.peer() else { return };
         debug_assert!(self.commit.is_none(), "commit staged while another commit is pending");
         self.commit =
@@ -171,6 +156,7 @@ impl Daemon {
             return;
         }
         if let Some(proposal) = self.prepare_enrollment(id, proposal) {
+            self.outbound.stop_repeat();
             debug_assert!(self.commit.is_none(), "commit staged while another commit is pending");
             self.commit = Some(crate::fleet::enroll::Pending::Saved { to: from, id, proposal });
             self.effects.keyring_dirty = true;
@@ -380,6 +366,39 @@ mod tests {
                 .effects
                 .iter()
                 .any(|e| matches!(e, Effect::WriteKeyring(_))));
+        }
+    }
+
+    #[test]
+    fn unsolicited_join_request_is_silently_ignored_regardless_of_enrollment() {
+        let now = Clock::new(1000, 1000);
+        let id = InvitationId::new([9; 16]);
+        let wire = crate::fleet::cppmsg::encode(
+            address(3),
+            address(1),
+            "probe",
+            &Letter::JoinRequest { id, name: "probe".into() },
+            None,
+        )
+        .unwrap();
+        let parts = crate::fleet::radio::fragments(&wire, address(3), address(1), [1; 8]);
+
+        for (enrolled, locked) in [(true, false), (false, false), (false, true)] {
+            let mut host = Daemon::new("xps");
+            host.set_local_address(Some(address(1)));
+            if enrolled {
+                host.restore_fleet(fleet(1, 1));
+            }
+            if locked {
+                host.keyring_locked = true;
+            }
+            for part in &parts {
+                let out = host.step(Input::Advertisement(part.clone()), now);
+                assert!(out.effects.iter().all(|e| !matches!(e, Effect::Send { .. })));
+            }
+            assert_eq!(host.enrollment.phase(), Phase::Idle);
+            assert!(host.outbox.is_empty());
+            assert!(host.discovery.hosts().is_empty());
         }
     }
 }

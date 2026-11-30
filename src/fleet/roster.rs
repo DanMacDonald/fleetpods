@@ -208,7 +208,6 @@ impl Peers {
     }
     pub fn invalidate(&mut self) {
         self.reports.clear();
-        self.air_seen.clear();
     }
     pub(crate) fn forget(&mut self, address: Address) {
         self.reports.retain(|r| r.reporter_address != address);

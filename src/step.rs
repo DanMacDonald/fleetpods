@@ -370,6 +370,9 @@ impl Daemon {
         if let Some((source, frame)) = self.radio_inbox.accept(bytes, self.local_address, now.mono)
         {
             if let Some(letter) = crate::fleet::cppmsg::decode(&frame, self.pake.as_ref()) {
+                if matches!(letter, crate::fleet::cppmsg::Letter::JoinRequest { .. }) {
+                    return;
+                }
                 let name = serde_json::from_slice::<serde_json::Value>(&frame).ok().and_then(|v| {
                     v.get("name")?
                         .as_str()
@@ -500,6 +503,7 @@ impl Daemon {
         if std::mem::take(&mut self.apple_labels_dirty) {
             effects.push(Effect::StoreDevices(self.apple_labels.clone()));
         }
+        let active = self.enrollment.phase().active();
         if let Some(from) = self.local_address {
             for outbound in std::mem::take(&mut self.outbox) {
                 if let Some(bytes) = crate::fleet::cppmsg::encode(
@@ -509,13 +513,18 @@ impl Daemon {
                     &outbound.body,
                     self.pake.as_ref(),
                 ) {
-                    self.outbound.push(outbound.to, bytes.clone());
+                    if active {
+                        self.outbound.push(outbound.to, bytes.clone());
+                    } else {
+                        self.outbound.push_terminal(outbound.to, bytes.clone());
+                    }
                     effects.push(Effect::Send { to: outbound.to, bytes });
                 }
             }
         }
-        if !self.enrollment.phase().active() {
+        if !active {
             (self.pake, self.offer) = (None, None);
+            self.outbound.stop_non_terminal_repeat();
         } else {
             self.outbox.clear();
         }
