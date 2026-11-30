@@ -47,16 +47,16 @@ See [support and known limitations](docs/support.md) for the details of what was
 
 ## Features
 
-- **Automatic AirPods switching:** Press play on any machine in your fleet and the AirPods move there. The machine giving them up mutes and pauses first, so nothing plays through the wrong speakers.
+- **Automatic AirPods switching:** Press play on any machine in your fleet—including apps and browsers without media-player controls, detected through PipeWire peak monitoring—and the AirPods move there. The machine giving them up mutes and pauses first, so nothing plays through the wrong speakers.
 - **Activity takes an idle seat:** When two fleet machines are connected and nothing is playing, using one makes it the audio owner without dropping either connection.
 - **Works alongside Apple devices:** FleetPods does not pull the AirPods away from an iPhone or Mac that is playing, and if one takes them back while this machine connects, the notification names it. **Reconnect** on the Apple seat briefly releases the Omarchy connections so an Apple device can get back on, then reconnects this machine.
-- **Encrypted fleet protocol:** Machines in your fleet find each other and coordinate over encrypted, authenticated Bluetooth Low Energy advertisements. New machines join with a six-digit pairing code.
+- **Encrypted fleet protocol:** Machines in your fleet find each other and coordinate over encrypted, authenticated Bluetooth Low Energy advertisements with persisted replay protection. New machines join with a six-digit pairing code.
 - **Multiple pairs of AirPods:** Several pairs are tracked at once, with the pair you are wearing or playing on taking over.
 - **Listening controls:** Right-click the bar icon to cycle noise control (Off, Noise Cancellation, Transparency, Adaptive). The `fleetpods` command also sets the adaptive level, Conversation Awareness, single-bud noise cancellation, and what happens when you take the AirPods off, as each model supports them.
-- **Ear detection:** Playback pauses when you take a bud out or lift a Max cup, and resumes when you put it back. FleetPods resumes only playback it paused itself.
+- **Ear detection:** Playback pauses when you take a bud out or lift a Max cup, and resumes when you put it back. When the AirPods come fully off, audio plays on your speakers and switches back automatically when you put them on again. FleetPods resumes only playback it paused itself.
 - **High-resolution microphone:** The AirPods microphone records at 64 kHz on AirPods Pro 3, Pro 2 (Lightning), and Max 2, while playback stays in stereo.
 - **Live connection view:** See which devices hold each of the AirPods' two connections, which one is playing, nearby fleet machines, and battery for each bud, the case, or the headset.
-- **Notifications:** A notification follows each connection from start to playing, and one shows volume changes made on the AirPods.
+- **Notifications:** A notification follows each connection from start to playing, one shows volume changes made on the AirPods, and incoming fleet invitations post a clickable notification and red bar indicator when the panel is closed.
 - **Audio recovery:** If playback goes silent while this machine owns the AirPods, FleetPods reopens the audio output automatically; `fleetpods audio reset` does the same on demand.
 
 ## Road to 1.0
@@ -78,7 +78,7 @@ FleetPods includes a Rust daemon and an Omarchy plugin. Behavior is specified in
 
 ```
 src/             the Rust daemon
-  types/         shared words: addresses, clocks, evidence, model data
+  types.rs       shared words: addresses, clocks, evidence, model data
   pods/          this machine's AirPods: link, reports, saved preferences
   fleet/         the other computers: nearby hosts, enrollment, members, routes
   audio/         this machine's sound: playback, microphone, who is playing
@@ -94,7 +94,8 @@ src/             the Rust daemon
 plugin/          the Quickshell panel and its dot-mesh artwork
 wireplumber/     the microphone hooks for WirePlumber 0.5
 packaging/       the systemd user service
-tests/           acceptance scenarios, run with `cargo xtask test`
+tests/           acceptance scenarios and real-boundary E2E tests
+formal/          Stateright formal verification models
 tools/artwork/   the artwork pipeline, previews, and logo
 docs/            guides, design notes, and validation reports
 ```
