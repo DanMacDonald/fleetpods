@@ -60,6 +60,10 @@ TestCase {
     cover.presentation = { phase: "volume", artworkProgress: 1, variant: "max", name: "AirPods Max 2", battery: 92, volume: 25, text: { detail: "" } }
     verify(findChild(cover, "notificationVolume").visible)
     fuzzyCompare(findChild(cover, "notificationRing").doneSweep, Math.PI * 2 * 0.92, 0.001)
+    var art = findChild(cover, "notificationDotArtwork")
+    verify(art.renderFrame(16, 16).values.some(function(v) { return v > 0 }))
+    cover.presentation = { phase: "playing", artworkProgress: 1, variant: "pro", name: "AirPods Pro 3", battery: 80, volume: -1, text: { detail: "Playing" } }
+    verify(art.renderFrame(16, 16).values.some(function(v) { return v > 0 }))
     card.destroy(); tryCompare(test, "destroyedOverlays", d0 + 1)
     var n = createTemporaryObject(adapter, test)
     var v = function(ep) { return { episode: ep, phase: "connecting", visible: true, name: "AirPods", variant: "pro", battery: 92, artworkProgress: 0, text: { summary: "s", body: "b", detail: "d" } } }

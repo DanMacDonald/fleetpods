@@ -114,6 +114,7 @@ Panel {
 
   Service { id: pods; settings: root.settings; onViewChanged: root.syncFleet() }
   readonly property bool podsConnecting: pods.view.connecting === true
+  readonly property var notificationHost: typeof shell !== "undefined" ? shell : null
   onPodsConnectingChanged: syncConnectionRing()
   Item {
     id: connectionNotification
@@ -129,7 +130,7 @@ Panel {
       nativeCard.sync(presentation, now)
       Toast.diagnostic = Object.assign(nativeCard.diagnostics(), { phase: presentation.phase, visible: presentation.visible, preview: presentation.preview, publisher: publisher })
     }
-    NativeNotification { id: nativeCard; shell: (typeof shell !== "undefined" ? shell : null) || (root.bar ? root.bar.shell : null); onChanged: Qt.callLater(connectionNotification.tick) }
+    NativeNotification { id: nativeCard; shell: root.notificationHost || (root.bar ? root.bar.shell : null); onChanged: Qt.callLater(connectionNotification.tick) }
     Timer { interval: connectionNotification.presentation.animating ? 33 : 250; running: true; repeat: true; onTriggered: connectionNotification.tick() }
     Connections { target: pods; function onStatusLogStateChanged() { connectionNotification.tick() } function onDaemonReachableChanged() { connectionNotification.tick() } }
     onToastEnabledChanged: tick()
