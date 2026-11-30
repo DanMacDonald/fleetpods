@@ -731,6 +731,10 @@ impl Daemon {
         {
             let _ = self.routing.fail(tx, "timed_out", now.unix);
             self.outbound.route = None;
+            self.session.background_requested = false;
+            if self.output.wants_output() {
+                self.begin_direct_open(now);
+            }
             return;
         }
         let (kind, retain, note) = match self.routing.phase {
@@ -1019,7 +1023,10 @@ impl Daemon {
             }
             (RouteKind::Admission, other) => {
                 let _ = self.routing.fail(tx, other.text(), now.unix);
-                if other == Answer::Unavailable && self.session.background_requested {
+                if other == Answer::Unavailable && self.output.wants_output() {
+                    self.session.background_requested = false;
+                    self.begin_direct_open(now);
+                } else if other == Answer::Unavailable && self.session.background_requested {
                     self.open_background_connection(now);
                 } else {
                     self.session.background_requested = false;

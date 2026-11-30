@@ -32,6 +32,7 @@ const ADV_MIN_MS: u32 = 100;
 const ADV_MAX_MS: u32 = 150;
 const SCAN_CHECK: Duration = Duration::from_secs(30);
 const UPDATE_SETTLE: Duration = Duration::from_secs(1);
+const TX_POWER_SETTLE: Duration = Duration::from_secs(5);
 const ADVERTISEMENT_POLICY: Policy = Policy {
     delay: Delay::Staged(&[5_000, 10_000, 20_000, 40_000]),
     limit: Limit::Attempts(5),
@@ -46,6 +47,7 @@ const ADVERTISEMENT_XML: &str = "<node>\
 <property name=\"ServiceUUIDs\" type=\"as\" access=\"read\"/><property name=\"ServiceData\" type=\"a{sv}\" access=\"read\"/></interface>\
 <interface name=\"org.freedesktop.DBus.Properties\">\
 <method name=\"Get\"><arg name=\"interface\" type=\"s\" direction=\"in\"/><arg name=\"name\" type=\"s\" direction=\"in\"/><arg name=\"value\" type=\"v\" direction=\"out\"/></method>\
+<method name=\"Set\"><arg name=\"interface\" type=\"s\" direction=\"in\"/><arg name=\"name\" type=\"s\" direction=\"in\"/><arg name=\"value\" type=\"v\" direction=\"in\"/></method>\
 <method name=\"GetAll\"><arg name=\"interface\" type=\"s\" direction=\"in\"/><arg name=\"properties\" type=\"a{sv}\" direction=\"out\"/></method></interface></node>";
 
 enum Job {
@@ -821,6 +823,7 @@ fn connect_profile(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AdvertisementAction {
     Register(RequestId),
+    Update,
     Unregister(RequestId),
 }
 
@@ -844,8 +847,9 @@ impl Default for AdvTask {
 pub struct Air {
     pub current: Vec<u8>,
     pub registered: bool,
-    pub update_after_registration: bool,
+    pub pending_update: bool,
     pub updated_at: Option<Instant>,
+    pub tx_power_reported: bool,
     pub wanted: bool,
     want_scan: bool,
     scanned: bool,
@@ -898,6 +902,7 @@ impl Air {
     }
     pub fn reset_advertisement(&mut self) {
         self.advertisement.0.reset();
+        self.tx_power_reported = false;
     }
     fn monotonic(&self, now: Instant) -> MonoMs {
         MonoMs(now.saturating_duration_since(self.clock_origin.0).as_millis() as u64)
@@ -906,13 +911,25 @@ impl Air {
         if !self.wanted {
             self.advertisement.0.reset();
         }
+        if self.registered
+            && self.removal.as_ref().is_some_and(|t| matches!(t.state(), TaskState::Idle))
+        {
+            self.removal = None;
+        }
+        if self.current != bytes {
+            self.pending_update = true;
+        }
         (self.current, self.wanted) = (bytes, true);
     }
+    pub fn note_refresh_settled(&mut self) {
+        (self.tx_power_reported, self.updated_at) = (true, None);
+    }
     fn updates_settle_at(&self, now: Instant) -> Option<Instant> {
-        self.updated_at.map(|at| at + UPDATE_SETTLE).filter(|u| now < *u)
+        let settle = if self.tx_power_reported { TX_POWER_SETTLE } else { UPDATE_SETTLE };
+        self.updated_at.map(|at| at + settle).filter(|u| now < *u)
     }
     pub fn release_advertisement(&mut self) {
-        (self.wanted, self.update_after_registration) = (false, false);
+        (self.wanted, self.pending_update) = (false, false);
         self.advertisement.0.reset();
     }
     pub fn advance_advertisement(
@@ -926,22 +943,33 @@ impl Air {
         if (!self.wanted || self.pairing_paused(now)) && self.registered {
             self.retire_advertisement();
         }
-        if self.removal.is_some() && self.updates_settle_at(now).is_some() {
-            return None;
-        }
-        let at = self.monotonic(now);
-        if let Some(removal) = &mut self.removal {
-            return removal
+        if self.removal.is_some() {
+            if self.updates_settle_at(now).is_some() {
+                return None;
+            }
+            let at = self.monotonic(now);
+            return self
+                .removal
+                .as_mut()?
                 .launch(&mut self.requests, Generation(0), at)
                 .map(AdvertisementAction::Unregister);
         }
-        if !self.wanted || self.pairing_paused(now) || self.registered {
+        if !self.wanted || self.pairing_paused(now) {
             return None;
         }
-        self.advertisement
-            .0
-            .launch(&mut self.requests, Generation(0), at)
-            .map(AdvertisementAction::Register)
+        if self.registered {
+            if self.pending_update && self.updates_settle_at(now).is_none() {
+                self.pending_update = false;
+                self.updated_at = Some(now);
+                return Some(AdvertisementAction::Update);
+            }
+            return None;
+        }
+        let at = self.monotonic(now);
+        self.advertisement.0.launch(&mut self.requests, Generation(0), at).map(|id| {
+            self.pending_update = false;
+            AdvertisementAction::Register(id)
+        })
     }
     pub fn advertisement_reply(&mut self, id: RequestId, accepted: bool, now: Instant) {
         let current = self.advertisement.0.reply(id, accepted, self.monotonic(now));
@@ -962,7 +990,8 @@ impl Air {
         }
     }
     pub fn advertisement_removed(&mut self) {
-        (self.registered, self.update_after_registration, self.removal) = (false, false, None);
+        (self.registered, self.pending_update, self.removal, self.updated_at) =
+            (false, false, None, None);
         if matches!(
             self.advertisement.0.state(),
             TaskState::Succeeded { .. } | TaskState::Running { .. }
@@ -984,6 +1013,9 @@ impl Air {
         }
         if self.pairing_paused(now) {
             return self.pairing_until.into_iter().chain(self.foreign_pairing_until).max();
+        }
+        if self.registered {
+            return self.pending_update.then(|| self.updates_settle_at(now)).flatten();
         }
         match self.advertisement.0.state() {
             TaskState::Backoff { until } | TaskState::Deferred { until } => {
@@ -1121,9 +1153,7 @@ fn handle_job(
         }
         Job::Advertise(bytes) => {
             live.air.request_advertisement(bytes);
-            if !update_advertisement(bus, live) {
-                live.air.update_after_registration = true;
-            }
+            service_advertisement(bus, live);
             ensure_scan(bus, live);
         }
         Job::Listen => {
@@ -1437,9 +1467,6 @@ fn on_reply(bus: &Bus, reports: &Sender<Input>, live: &mut Live, serial: u32, re
         }
         CallKind::Advertise { id } => {
             live.air.advertisement_reply(id, ok_or("AlreadyExists"), now);
-            if std::mem::take(&mut live.air.update_after_registration) {
-                update_advertisement(bus, live);
-            }
         }
         CallKind::Unadvertise { id } => {
             live.air.advertisement_removal_reply(id, ok_or("DoesNotExist"), now);
@@ -1678,6 +1705,10 @@ fn service_advertisement(bus: &Bus, live: &mut Live) {
     let Some(action) = live.air.advance_advertisement(Instant::now(), live.has_adv_call()) else {
         return;
     };
+    if matches!(action, AdvertisementAction::Update) {
+        emit_advertisement_update(bus, &live.air.current);
+        return;
+    }
     let Ok(obj) = dbus::Path::new(ADVERTISEMENT) else { return };
     let (method, kind, reg) = match action {
         AdvertisementAction::Register(id) => {
@@ -1688,7 +1719,7 @@ fn service_advertisement(bus: &Bus, live: &mut Live) {
         {
             ("UnregisterAdvertisement", CallKind::Unadvertise { id }, false)
         }
-        AdvertisementAction::Unregister(_) => return,
+        AdvertisementAction::Update | AdvertisementAction::Unregister(_) => return,
     };
     let Some(msg) = adapter_msg(live, "org.bluez.LEAdvertisingManager1", method) else { return };
     let msg = if reg {
@@ -1704,6 +1735,7 @@ fn service_advertisement(bus: &Bus, live: &mut Live) {
             AdvertisementAction::Unregister(id) => {
                 live.air.advertisement_removal_reply(id, false, Instant::now())
             }
+            AdvertisementAction::Update => {}
         }
     }
 }
@@ -1828,13 +1860,10 @@ fn ensure_scan(bus: &Bus, live: &mut Live) {
     }
 }
 
-fn update_advertisement(bus: &Bus, live: &mut Live) -> bool {
-    if !live.air.registered || live.has_adv_call() {
-        return false;
-    }
+fn emit_advertisement_update(bus: &Bus, payload: &[u8]) {
     let services = HashMap::from([(
         crate::fleet::crypto::FLEET_SERVICE_UUID.to_string(),
-        Variant(live.air.current.clone()),
+        Variant(payload.to_vec()),
     )]);
     let changed: HashMap<String, Variant<Box<dyn RefArg>>> =
         HashMap::from([("ServiceData".into(), Variant(Box::new(services) as Box<dyn RefArg>))]);
@@ -1846,8 +1875,6 @@ fn update_advertisement(bus: &Bus, live: &mut Live) -> bool {
         let _ =
             bus.submit(msg.append3("org.bluez.LEAdvertisement1", changed, Vec::<String>::new()));
     }
-    live.air.updated_at = Some(Instant::now());
-    true
 }
 
 fn serve_advertisement(bus: &Bus, live: &mut Live, msg: &dbus::Message) -> bool {
@@ -1896,6 +1923,14 @@ fn serve_advertisement(bus: &Bus, live: &mut Live, msg: &dbus::Message) -> bool 
             Ok(_) => err("UnknownProperty", "Unknown property"),
             Err(_) => err("InvalidArgs", "Expected interface/property"),
         },
+        ("org.freedesktop.DBus.Properties", "Set") => {
+            if let Ok((n, p, _)) = msg.read3::<String, String, Variant<Box<dyn RefArg>>>() {
+                if n == adv_iface && p == "TxPower" {
+                    live.air.note_refresh_settled();
+                }
+            }
+            msg.method_return()
+        }
         ("org.freedesktop.DBus.Introspectable", "Introspect") => {
             msg.method_return().append1(ADVERTISEMENT_XML)
         }
@@ -1992,5 +2027,44 @@ mod fleet_reset_tests {
         assert!(s.daemon.saved_fleet().is_none());
         assert_eq!(s.daemon.membership.accessory_keys.get(&acc), Some(&keys));
         t.join().unwrap();
+    }
+
+    #[test]
+    fn advertisement_paces_updates_cancels_unstarted_removal_and_settles_on_tx_power() {
+        let mut air = Air::default();
+        let t0 = air.clock_origin.0;
+        air.request_advertisement(vec![1]);
+        let Some(AdvertisementAction::Register(id)) = air.advance_advertisement(t0, false) else {
+            panic!("expected Register");
+        };
+        air.note_refresh_settled();
+        air.advertisement_reply(id, true, t0);
+        assert_eq!(air.advance_advertisement(t0, false), None);
+
+        // First payload change emits Update immediately; rapid second change waits for TxPower/5s.
+        air.request_advertisement(vec![2]);
+        assert_eq!(air.advance_advertisement(t0, false), Some(AdvertisementAction::Update));
+        air.request_advertisement(vec![3]);
+        assert_eq!(air.advance_advertisement(t0 + Duration::from_millis(500), false), None);
+
+        // Release arms removal during settle, then a new request cancels the unstarted removal.
+        air.release_advertisement();
+        assert_eq!(air.advance_advertisement(t0 + Duration::from_millis(600), false), None);
+        air.request_advertisement(vec![4]);
+        assert_eq!(air.advance_advertisement(t0 + Duration::from_secs(2), false), None);
+
+        // TxPower Set immediately settles the refresh so Update fires without waiting 5s.
+        air.note_refresh_settled();
+        assert_eq!(
+            air.advance_advertisement(t0 + Duration::from_secs(2), false),
+            Some(AdvertisementAction::Update)
+        );
+        // Unregister still waits up to 5s while TxPower hasn't answered, then retires cleanly.
+        air.release_advertisement();
+        assert_eq!(air.advance_advertisement(t0 + Duration::from_secs(5), false), None);
+        assert!(matches!(
+            air.advance_advertisement(t0 + Duration::from_secs(7), false),
+            Some(AdvertisementAction::Unregister(_))
+        ));
     }
 }

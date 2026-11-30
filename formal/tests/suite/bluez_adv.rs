@@ -8,6 +8,7 @@ enum Bug {
     None,
     MutateInFlight,
     SkipUpdateSettle,
+    OverlapUpdate,
     SkipTimeoutCleanup,
 }
 
@@ -29,6 +30,7 @@ struct AdvState {
     restarts: u8,
     mutated_in_flight: bool,
     withdrew_before_settle: bool,
+    overlapped_update: bool,
     overlapped_slot: bool,
 }
 
@@ -40,6 +42,7 @@ enum Act {
     RegisterReply(bool),
     RegisterTimeout(bool),
     UnregisterReply(bool),
+    TxPowerSet,
     BluezRelease,
     BluezRestart,
     Tick(u64),
@@ -83,6 +86,9 @@ impl Model for BluezAdvModel {
             }
             None => {}
         }
+        if s.last_prop_change.is_some() && s.bluez_has_slot && s.in_flight.is_none() {
+            actions.push(Act::TxPowerSet);
+        }
         if s.restarts < 1 && s.bluez_has_slot && s.in_flight.is_none() {
             actions.push(Act::BluezRelease);
         }
@@ -94,21 +100,27 @@ impl Model for BluezAdvModel {
     fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
         let mut next = state.clone();
         let at = next.adv.instant(next.now);
+        let settle_ms = if next.adv.tx_power_reported { 5_000 } else { 1_000 };
         match action {
             Act::Request(p) => {
                 next.req_ops += 1;
                 next.adv.request_advertisement(vec![p]);
-                let can_update = if self.0 == Bug::MutateInFlight {
-                    next.adv.registered || next.in_flight.is_some()
-                } else {
-                    next.adv.registered && next.in_flight.is_none()
-                };
-                if can_update {
+                if self.0 == Bug::MutateInFlight
+                    && (next.adv.registered || next.in_flight.is_some())
+                {
                     next.mutated_in_flight |= next.in_flight.is_some();
                     next.adv.updated_at = Some(at);
                     next.last_prop_change = Some(next.now);
-                } else if matches!(next.in_flight, Some(InFlight::Register(_))) {
-                    next.adv.update_after_registration = true;
+                } else if self.0 == Bug::OverlapUpdate
+                    && next.adv.registered
+                    && next.in_flight.is_none()
+                {
+                    next.overlapped_update |= next
+                        .last_prop_change
+                        .is_some_and(|prev| next.now.saturating_since(prev) < settle_ms);
+                    next.adv.pending_update = false;
+                    next.adv.updated_at = Some(at);
+                    next.last_prop_change = Some(next.now);
                 }
             }
             Act::Release => {
@@ -119,36 +131,35 @@ impl Model for BluezAdvModel {
                     && next.adv.registered
                     && next
                         .last_prop_change
-                        .is_some_and(|at| next.now.saturating_since(at) < 1_000);
+                        .is_some_and(|prev| next.now.saturating_since(prev) < settle_ms);
             }
             Act::Advance => {
                 if let Some(op) = next.adv.advance_advertisement(at, next.in_flight.is_some()) {
                     next.mutated_in_flight |= next.in_flight.is_some();
-                    next.in_flight = Some(match op {
+                    match op {
                         Action::Register(id) => {
                             next.overlapped_slot |= next.bluez_has_slot;
-                            InFlight::Register(id)
+                            next.in_flight = Some(InFlight::Register(id));
+                        }
+                        Action::Update => {
+                            next.overlapped_update |= next
+                                .last_prop_change
+                                .is_some_and(|prev| next.now.saturating_since(prev) < settle_ms);
+                            next.last_prop_change = Some(next.now);
                         }
                         Action::Unregister(id) => {
                             next.withdrew_before_settle |= next
                                 .last_prop_change
-                                .is_some_and(|at| next.now.saturating_since(at) < 1_000);
-                            InFlight::Unregister(id)
+                                .is_some_and(|prev| next.now.saturating_since(prev) < settle_ms);
+                            next.in_flight = Some(InFlight::Unregister(id));
                         }
-                    });
+                    }
                 }
             }
             Act::RegisterReply(accepted) => {
                 let Some(InFlight::Register(id)) = next.in_flight.take() else { return None };
                 next.bluez_has_slot |= accepted;
                 next.adv.advertisement_reply(id, accepted, at);
-                if std::mem::take(&mut next.adv.update_after_registration)
-                    && next.adv.registered
-                    && next.in_flight.is_none()
-                {
-                    next.adv.updated_at = Some(at);
-                    next.last_prop_change = Some(next.now);
-                }
             }
             Act::RegisterTimeout(kept) => {
                 let Some(InFlight::Register(id)) = next.in_flight.take() else { return None };
@@ -162,12 +173,18 @@ impl Model for BluezAdvModel {
                 let Some(InFlight::Unregister(id)) = next.in_flight.take() else { return None };
                 if removed {
                     next.bluez_has_slot = false;
+                    next.last_prop_change = None;
                 }
                 next.adv.advertisement_removal_reply(id, removed, at);
+            }
+            Act::TxPowerSet => {
+                next.adv.note_refresh_settled();
+                next.last_prop_change = None;
             }
             Act::BluezRelease => {
                 next.restarts += 1;
                 next.bluez_has_slot = false;
+                next.last_prop_change = None;
                 next.adv.advertisement_removed();
             }
             Act::BluezRestart => {
@@ -187,9 +204,8 @@ impl Model for BluezAdvModel {
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
             prop!("never mutate or overlap in-flight adv call", |s| !s.mutated_in_flight),
-            prop!("never withdraw inside 1s update settle window", |s| {
-                !s.withdrew_before_settle
-            }),
+            prop!("never withdraw inside update settle window", |s| !s.withdrew_before_settle),
+            prop!("never overlap property refreshes before settle", |s| !s.overlapped_update),
             prop!("never re-register over an uncleared BlueZ slot", |s| !s.overlapped_slot),
             prop!("attempt budget stays within policy limit", |s| s.adv.budget() <= 5),
         ]
@@ -201,7 +217,8 @@ suite_tests!(
     BluezAdvModel,
     [
         (Bug::MutateInFlight, "never mutate or overlap in-flight adv call"),
-        (Bug::SkipUpdateSettle, "never withdraw inside 1s update settle window"),
+        (Bug::SkipUpdateSettle, "never withdraw inside update settle window"),
+        (Bug::OverlapUpdate, "never overlap property refreshes before settle"),
         (Bug::SkipTimeoutCleanup, "never re-register over an uncleared BlueZ slot"),
     ]
 );

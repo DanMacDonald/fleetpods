@@ -199,3 +199,22 @@ fn a20_stale_and_malformed_fleet_traffic_does_not_stick() {
     let line = w.command("gram", "status");
     assert!(!line.contains("GroupKey") && !line.to_lowercase().contains("irk"));
 }
+
+#[test]
+fn playback_falls_back_directly_after_control_unavailable_route() {
+    let mut w = World::joined_pair();
+    w.open_case_on("gram");
+    w.command("gram", "connect");
+    w.run_for(12_000);
+    assert!(w.seat_up("gram") && !w.seat_up("xps"));
+    w.drop_route_frames("gram", 1);
+    w.command("xps", "activity");
+    w.settle();
+    assert_eq!(w.status("xps")["fleet"]["routing"]["phase"], "waiting_admission");
+    w.command("gram", "disconnect");
+    w.play("xps");
+    w.run_for(5_000);
+    assert_eq!(w.status("xps")["fleet_outcome"]["result"], "control_unavailable");
+    assert!(w.seat_up("xps"));
+    assert_eq!(w.holder("xps"), "local");
+}

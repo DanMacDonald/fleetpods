@@ -505,7 +505,7 @@ impl Daemon {
         {
             self.connection.prepare();
             self.session.background_requested = true;
-            self.begin_background_open(now);
+            self.begin_direct_open(now);
         }
     }
     pub(super) fn activity(&mut self, observed_at: Option<UnixMs>, now: Clock) -> &'static str {
@@ -580,10 +580,10 @@ impl Daemon {
     pub(super) fn open_background_connection(&mut self, now: Clock) {
         self.session.background_requested = self.background_connection_allowed(now.mono);
         if self.session.background_requested {
-            self.begin_background_open(now);
+            self.begin_direct_open(now);
         }
     }
-    fn begin_background_open(&mut self, now: Clock) {
+    pub(super) fn begin_direct_open(&mut self, now: Clock) {
         if self.routing.phase == Phase::Failed {
             (
                 self.routing.phase,
