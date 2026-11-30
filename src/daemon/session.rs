@@ -340,7 +340,6 @@ impl Daemon {
             }
         }
         self.tick_connection(now);
-        self.audio.touch_players(now.unix);
         self.session.expire_resumed(now.mono);
         if self.session.yield_paused.is_empty()
             && self

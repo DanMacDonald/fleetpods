@@ -169,13 +169,6 @@ impl Routing {
         self.outcome.as_ref()
     }
 
-    pub fn retry_deadline(&self) -> Option<MonoMs> {
-        match self.retry.state() {
-            TaskState::Backoff { until } | TaskState::Deferred { until } => Some(until),
-            _ => None,
-        }
-    }
-
     fn reset_retry(&mut self) {
         self.retry.reset();
         self.retry_id = None;

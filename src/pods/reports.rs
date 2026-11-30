@@ -307,24 +307,6 @@ impl Accessory {
         self.noise = Evidence::fresh(mode, at);
     }
 
-    pub fn note_adaptive(&mut self, level: u8, at: MonoMs) {
-        if level <= 100 {
-            self.adaptive = Evidence::fresh(level, at);
-        }
-    }
-
-    pub fn note_conversation(&mut self, enabled: bool, at: MonoMs) {
-        self.conversation = Evidence::fresh(enabled, at);
-    }
-
-    pub fn note_one_bud(&mut self, enabled: bool, at: MonoMs) {
-        self.one_bud = Evidence::fresh(enabled, at);
-    }
-
-    pub fn note_ear(&mut self, behavior: EarBehavior, at: MonoMs) {
-        self.ear = Evidence::fresh(behavior, at);
-    }
-
     pub fn expire(&mut self, now: MonoMs, linked: bool) {
         self.lid.latest = std::mem::take(&mut self.lid.latest).expire(now, REPORT_TTL_MS);
         if self.pairing_at.is_some_and(|at| now.saturating_since(at) >= PAIRING_TTL_MS) {

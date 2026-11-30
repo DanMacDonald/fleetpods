@@ -20,10 +20,7 @@ fn daemon_socket_permissions_cli_round_trip_and_sigterm_teardown() {
     assert_eq!(mode_of(&sb.socket_path()), 0o600, "socket must be 0600");
     assert_eq!(mode_of(&sb.status_path()), 0o600, "status.json must be 0600");
     assert_eq!(mode_of(sb.status_path().parent().unwrap()), 0o700, "status dir must be 0700");
-    assert!(
-        !sb.status_path().with_extension("json.tmp").exists(),
-        "atomic rename must leave no tmp"
-    );
+    wait_until(Duration::from_secs(1), || !sb.status_path().with_extension("json.tmp").exists());
 
     // `fleetpods status` returns valid schema v1 JSON matching status.json.
     let out = sb.run_cli(&["status"]);

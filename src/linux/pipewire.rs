@@ -152,14 +152,6 @@ pub mod formal_mutes {
             self.inner.clean_up(&map, now, set);
         }
 
-        pub fn is_confirmed(&self, generation: u64) -> bool {
-            self.inner.held.get(&generation).is_some_and(|held| held.confirmed)
-        }
-
-        pub fn held_count(&self) -> usize {
-            self.inner.held.len()
-        }
-
         pub fn is_empty(&self) -> bool {
             self.inner.held.is_empty()
         }

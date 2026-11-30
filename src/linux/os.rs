@@ -10,10 +10,6 @@ pub fn stop_requested() -> bool {
     STOP.load(Ordering::Relaxed)
 }
 
-pub fn request_stop() {
-    STOP.store(true, Ordering::Relaxed);
-}
-
 extern "C" fn on_signal(_sig: i32) {
     STOP.store(true, Ordering::Relaxed);
 }

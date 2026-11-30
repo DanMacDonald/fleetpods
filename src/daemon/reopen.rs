@@ -31,9 +31,6 @@ pub struct ReopenHold {
 
 #[cfg(feature = "formal")]
 impl ReopenHold {
-    pub fn formal_clear(&mut self) {
-        self.clear();
-    }
     pub fn formal_is_displaced(&self) -> bool {
         self.is_displaced()
     }

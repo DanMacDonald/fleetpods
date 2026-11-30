@@ -159,11 +159,6 @@ impl Bus {
         call_device(proxy, "Disconnect", ())
     }
 
-    pub fn connect_audio(&self, path: &str) -> Result<(), String> {
-        let proxy = self.connection.with_proxy("org.bluez", path, Duration::from_secs(25));
-        call_device(proxy, "ConnectProfile", (A2DP_SINK,))
-    }
-
     pub fn name_owner(&self, name: &str) -> Option<String> {
         let proxy = self.connection.with_proxy(
             "org.freedesktop.DBus",

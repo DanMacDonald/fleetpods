@@ -26,16 +26,6 @@ pub enum RosterFlag {
 }
 
 impl RosterFlag {
-    pub const fn from_booleans(pending: bool, audio_idle: bool, intent: bool) -> Option<Self> {
-        match (pending, audio_idle, intent) {
-            (false, false, false) => Some(Self::Plain),
-            (true, false, false) => Some(Self::Pending),
-            (false, true, false) => Some(Self::AudioIdle),
-            (false, false, true) => Some(Self::Intent),
-            _ => None,
-        }
-    }
-
     pub const fn is_pending(self) -> bool {
         matches!(self, Self::Pending)
     }

@@ -6,7 +6,6 @@ use crate::types::{EarBehavior, MonoMs, PlayKind, PlaybackEvent, UnixMs};
 const TOKEN_LIMIT: usize = 64;
 const EAR_DEBOUNCE_MS: u64 = 400;
 const HEAD_REMOVAL_DEBOUNCE_MS: u64 = 100;
-const OBSERVER_TTL_MS: u64 = 5_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -71,13 +70,6 @@ pub fn best_playback(candidates: &[Profile]) -> Option<&Profile> {
     best
 }
 
-pub fn snap_percent(value: i32, step: i32) -> i32 {
-    let step = if step <= 0 { 1 } else { step.min(100) };
-    let clamped = value.clamp(0, 100);
-    let snapped = ((clamped + step / 2) / step) * step;
-    snapped.clamp(0, 100)
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct StreamSnap {
     pub id: u32,
@@ -130,12 +122,6 @@ pub enum EarAction {
 }
 
 #[derive(Clone, Debug)]
-struct Duck {
-    saved: Option<f64>,
-    active: bool,
-}
-
-#[derive(Clone, Debug)]
 struct Ears {
     settled: Option<Removal>,
     pending: Option<(Removal, MonoMs)>,
@@ -149,21 +135,12 @@ pub struct Audio {
     selected: Option<String>,
     local_playing: bool,
     routed: bool,
-    observers: BTreeMap<String, UnixMs>,
     tokens: VecDeque<String>,
     token_set: BTreeSet<String>,
-    duck: Duck,
     ears: Ears,
     conversation_suspended: Option<bool>,
     known_players: BTreeMap<String, bool>,
-    /// PipeWire streams currently producing sustained non-zero audio.
-    /// `true` contributes to `local_playing`; `false` was already playing when
-    /// this host yielded and must not advertise playback or re-claim while it
-    /// keeps running on the speakers.
     audible_streams: BTreeMap<StreamTarget, bool>,
-    /// At least one audible PipeWire stream has been observed since audio
-    /// connected, so a later silence counts as an explicit local pause even
-    /// without an MPRIS player.
     stream_observed: bool,
     socket_playing: bool,
     players_primed: bool,
@@ -176,7 +153,6 @@ pub struct PlayerSeen {
     pub playing: bool,
 }
 
-/// One PipeWire playback stream currently producing sustained non-zero audio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudibleStream {
     pub target: StreamTarget,
@@ -190,10 +166,8 @@ impl Audio {
             selected: None,
             local_playing: false,
             routed: false,
-            observers: BTreeMap::new(),
             tokens: VecDeque::new(),
             token_set: BTreeSet::new(),
-            duck: Duck { saved: None, active: false },
             ears: Ears {
                 settled: None,
                 pending: None,
@@ -215,7 +189,6 @@ impl Audio {
         self.offers.clear();
         self.selected = None;
         self.routed = false;
-        self.duck = Duck { saved: None, active: false };
         self.ears = Ears {
             settled: None,
             pending: None,
@@ -319,14 +292,7 @@ impl Audio {
             return PlayReply::InvalidOrStale;
         }
         match event.kind {
-            PlayKind::Heartbeat => {
-                self.observers.insert(event.application.clone(), now);
-                PlayReply::Ok
-            }
-            PlayKind::Reset => {
-                self.observers.remove(&event.application);
-                PlayReply::Ok
-            }
+            PlayKind::Heartbeat | PlayKind::Reset => PlayReply::Ok,
             PlayKind::Play | PlayKind::Pause | PlayKind::Snapshot => {
                 if event.token.is_empty()
                     || event.player.is_empty()
@@ -344,7 +310,6 @@ impl Audio {
                         self.token_set.remove(&old);
                     }
                 }
-                self.observers.insert(event.application.clone(), now);
                 if event.kind == PlayKind::Play {
                     self.yielded = false;
                     self.forget_ear_pause();
@@ -419,18 +384,6 @@ impl Audio {
         claim
     }
 
-    /// MPRIS names stay fresh without a synthetic playback event.
-    pub fn touch_players(&mut self, now: UnixMs) {
-        let names: Vec<String> = self.known_players.keys().cloned().collect();
-        for name in names {
-            self.observers.insert(name, now);
-        }
-    }
-
-    /// Replace the set of currently audible PipeWire streams.
-    ///
-    /// Returns `true` when a newly audible, non-initial stream should claim
-    /// playback (while no MPRIS player already owns the claim).
     pub fn update_audible_streams(&mut self, seen: &[AudibleStream]) -> bool {
         let was_playing = self.local_playing;
         let was_yielded = self.yielded;
@@ -474,31 +427,6 @@ impl Audio {
         let mpris = self.known_players.values().any(|playing| *playing);
         let streams = self.audible_streams.values().any(|active| *active);
         self.local_playing = self.socket_playing || mpris || streams;
-    }
-
-    pub fn observer_fresh(&self, application: &str, now: UnixMs) -> bool {
-        self.observers
-            .get(application)
-            .is_some_and(|seen| now.0.saturating_sub(seen.0) <= OBSERVER_TTL_MS)
-    }
-
-    pub fn begin_duck(&mut self, current: f64) {
-        if !self.duck.active {
-            self.duck.saved = Some(current);
-            self.duck.active = true;
-        }
-    }
-
-    pub fn end_duck(&mut self) -> Option<f64> {
-        self.duck.active = false;
-        self.duck.saved.take()
-    }
-
-    /// A notification caused by our own duck must not replace the saved level.
-    pub fn user_volume(&mut self, level: f64) {
-        if !self.duck.active {
-            self.duck.saved = Some(level);
-        }
     }
 
     pub fn suspend_conversation(&mut self, currently_on: bool) {
