@@ -11,6 +11,7 @@ Item {
   property var presentation: source.presentation
   property real iconSize: Commons.Style.space(40); property real contentOpacity: 1
   readonly property bool volume: presentation.phase === "volume"
+  readonly property bool invite: presentation.phase === "invite"
   readonly property bool chargeRing: volume && presentation.battery >= 0
   function motionState() {
     return { visible: visible, phase: presentation.phase, rotation: ring.rotation, running: spin.running, duration: spin.duration,
@@ -24,7 +25,7 @@ Item {
     Item {
       id: device; width: root.iconSize; height: width; y: (root.height - height) / 2
       DotPods {
-        id: artwork; objectName: "notificationDotArtwork"; anchors.centerIn: parent
+        id: artwork; objectName: "notificationDotArtwork"; visible: !root.invite; anchors.centerIn: parent
         anchors.verticalCenterOffset: root.presentation.variant === "max" ? -Commons.Style.space(2) : 0
         width: parent.width * (root.presentation.variant === "max" ? 0.60 : 0.759); height: width
         property string variant: root.presentation.variant; property real progress: root.presentation.artworkProgress
@@ -46,14 +47,18 @@ Item {
         onTpChanged: requestPaint(); onVariantChanged: requestPaint()
       }
       ConnectionRing {
-        id: ring; anchors.fill: parent; objectName: "notificationRing"
+        id: ring; anchors.fill: parent; objectName: "notificationRing"; visible: !root.invite
         ringColor: root.chargeRing ? charge.fillColor : Commons.Color.notifications.text
-        spinning: root.presentation.phase !== "playing" && !root.volume; sweep: 1.6
+        spinning: root.presentation.phase !== "playing" && !root.volume && !root.invite; sweep: 1.6
         doneSweep: Math.PI * 2 * (root.chargeRing ? Math.min(100, root.presentation.battery) / 100 : 1); doneOpacity: spinning ? 0 : 1
         RotationAnimation on rotation {
           id: spin; from: 0; to: 360; duration: Math.max(1, Motion.duration(Commons.Style, 1800))
           loops: Animation.Infinite; running: ring.spinning && root.visible && Motion.duration(Commons.Style, 1800) > 0
         }
+      }
+      FleetIcon {
+        objectName: "notificationFleetIcon"; visible: root.invite; anchors.centerIn: parent
+        width: parent.width * 0.78; height: width; ink: Commons.Color.urgent; paired: true
       }
     }
     Column {
@@ -61,11 +66,11 @@ Item {
       width: Math.max(0, root.width - x - (loudness.visible ? loudness.width + Commons.Style.space(12) : charge.visible ? charge.width + Commons.Style.space(12) : 0))
       spacing: Commons.Style.space(3)
       Text { width: parent.width; text: root.presentation.name; textFormat: Text.PlainText; elide: Text.ElideRight; color: Commons.Color.notifications.text; font { family: "Liberation Sans"; pixelSize: Commons.Style.font.title; bold: true } }
-      Text { width: parent.width; text: root.presentation.text.detail; visible: text !== ""; textFormat: Text.PlainText; elide: Text.ElideRight; color: Commons.Color.notifications.text; opacity: 0.8; font { family: "Liberation Sans"; pixelSize: Commons.Style.font.body } }
+      Text { width: parent.width; text: root.presentation.text.detail; visible: text !== ""; textFormat: Text.PlainText; wrapMode: root.invite ? Text.Wrap : Text.NoWrap; maximumLineCount: root.invite ? 2 : 1; elide: Text.ElideRight; color: Commons.Color.notifications.text; opacity: 0.8; font { family: "Liberation Sans"; pixelSize: Commons.Style.font.body } }
     }
     BatteryIndicator {
       id: charge; objectName: "notificationBattery"; anchors.right: parent.right; y: device.y; width: ringSize; height: ringSize
-      ringSize: root.iconSize; captionInside: true; level: root.presentation.battery; visible: level >= 0 && !root.volume
+      ringSize: root.iconSize; captionInside: true; level: root.presentation.battery; visible: level >= 0 && !root.volume && !root.invite
       foreground: Commons.Color.notifications.text; lowColor: Commons.Color.urgent; fontFamily: "Liberation Sans"
     }
     Column {

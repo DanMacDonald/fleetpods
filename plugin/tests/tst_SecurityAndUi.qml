@@ -64,12 +64,20 @@ TestCase {
     verify(art.renderFrame(16, 16).values.some(function(v) { return v > 0 }))
     cover.presentation = { phase: "playing", artworkProgress: 1, variant: "pro", name: "AirPods Pro 3", battery: 80, volume: -1, text: { detail: "Playing" } }
     verify(art.renderFrame(16, 16).values.some(function(v) { return v > 0 }))
+    cover.presentation = { phase: "invite", artworkProgress: 1, variant: "fleet", name: "Fleet invitation", battery: -1, volume: -1, text: { detail: "omarchy-xps is inviting you to join their fleet" } }
+    verify(findChild(cover, "notificationFleetIcon").visible)
+    verify(!findChild(cover, "notificationDotArtwork").visible && !findChild(cover, "notificationRing").visible)
     card.destroy(); tryCompare(test, "destroyedOverlays", d0 + 1)
     var n = createTemporaryObject(adapter, test)
     var v = function(ep) { return { episode: ep, phase: "connecting", visible: true, name: "AirPods", variant: "pro", battery: 92, artworkProgress: 0, text: { summary: "s", body: "b", detail: "d" } } }
     n.sync(v(1000), 1000); n.sync(v(2000), 2000); Transport.finish(0, 41, 0)
     compare(n.observation(2000).failed, false)
     n.sync(v(2000), 2000); compare([Transport.calls.length, Quickshell.commands[0].slice(-2)], [2, ["u", "41"]])
+    Transport.finish(1, 42, 0)
+    n.sync({ episode: "invite:inv-1", phase: "invite", visible: true, sticky: true, execArgv: ["omarchy-shell", "fleetpods", "open"], name: "Fleet invitation", variant: "fleet", battery: -1, artworkProgress: 1, text: { summary: "Fleet invitation", body: "omarchy-xps is inviting you to join their fleet", detail: "omarchy-xps is inviting you to join their fleet" } }, 3000)
+    var cmd = Transport.calls[Transport.calls.length - 1].command
+    verify(cmd.indexOf("omarchy-sticky") >= 0 && cmd.indexOf("omarchy-exec-argv") >= 0)
+    compare(cmd[cmd.length - 1], "0")
   }
 
   function test_deviceGlowFollowsPlayback() {

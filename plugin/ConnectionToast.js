@@ -3,14 +3,16 @@
 
 var owner = "", serial = 0, diagnostic = {}, machine = initial(), previewAt = 0, demo = 0
 var volume = volumeInitial(), volumeDemo = 0
+var invite = inviteInitial(), inviteDemo = 0
 var VOLUME_MS = 2000, LEAD = 500, HOLD = 1000, LIMIT_MS = 30000, WAITING_MS = 10000, PREVIEW_MS = 14000
 
 function acquire(tok) { if (!owner) owner = tok; return owner === tok }
-function release(tok) { if (owner === tok) { machine.visible = false; previewAt = demo = 0; owner = "" } }
+function release(tok) { if (owner === tok) { machine.visible = false; invite.visible = false; previewAt = demo = inviteDemo = 0; owner = "" } }
 function token() { return "fleetpods-toast-" + (++serial) }
 function preview(now) { previewAt = now }
 function previewVolume(now) { volumeDemo = now }
-function reset() { machine = initial(); volume = volumeInitial(); volumeDemo = 0 }
+function previewInvite(now) { inviteDemo = now }
+function reset() { machine = initial(); volume = volumeInitial(); invite = inviteInitial(); volumeDemo = 0; inviteDemo = 0 }
 function endPreview() { previewAt = demo = 0; machine = initial() }
 function previewInput(age) {
   return { key: "preview", target: "preview", busy: age < 5000,
@@ -23,10 +25,33 @@ function advance(input, now, observed, duration, enabled) {
   var result = presentation(machine, now, duration)
   result.preview = demo !== 0
   if (demo && (!machine.visible || now - demo >= PREVIEW_MS)) endPreview()
+  if (inviteDemo && now - inviteDemo >= 6000) inviteDemo = 0
+  var inviteInput = inviteDemo ? Object.assign({}, input, { inviteId: "preview-" + inviteDemo, invitePeer: "omarchy-xps", panelOpen: false }) : input
+  invite = inviteStep(invite, inviteInput, observed)
+  if (invite.visible) return invitePresentation(invite, inviteDemo !== 0)
   if (volumeDemo && now - volumeDemo >= 3000) volumeDemo = 0
   if (volumeDemo) input = Object.assign({}, input, { volumeAt: now, volume: Math.round(50 + 35 * Math.sin((now - volumeDemo) / 450)) })
   volume = volumeStep(volume, input, now, observed, enabled)
   return result.visible || !volume.visible ? result : volumePresentation(volume, volumeDemo !== 0)
+}
+
+function inviteInitial() { return { id: "", peer: "", dismissed: "", episode: "", visible: false } }
+function inviteStep(previous, input, observed) {
+  observed = observed || {}
+  var s = Object.assign({}, previous)
+  if (s.visible && observed.episode === s.episode && (observed.dismissed || observed.failed)) s.dismissed = s.id
+  s.id = input.inviteId || ""; s.peer = input.invitePeer || ""
+  if (s.id && input.panelOpen) s.dismissed = s.id
+  s.visible = s.id !== "" && !input.panelOpen && s.id !== s.dismissed
+  if (s.visible && previous.id !== s.id) s.episode = "invite:" + s.id
+  return s
+}
+function invitePresentation(s, prev) {
+  var peer = s.peer || "A nearby machine", body = peer + " is inviting you to join their fleet"
+  return { episode: s.episode, visible: true, phase: "invite", name: "Fleet invitation", variant: "fleet",
+    battery: -1, volume: -1, artworkProgress: 1, animating: false, preview: prev, sticky: true,
+    execArgv: ["omarchy-shell", "fleetpods", "open"],
+    text: { summary: "Fleet invitation", body: body, detail: body } }
 }
 
 function volumeInitial() { return { started: 0, at: 0, dismissed: 0, visible: false, input: {} } }
@@ -53,8 +78,8 @@ function label(value) {
   return String(value || "AirPods").slice(0, 100).replace(/[<>]/g, function(c) { return c === "<" ? "‹" : "›" })
     .replace(/&/g, "＆").replace(/[\x00-\x1f\x7f]/g, " ")
 }
-function project(status, reachable, now) {
-  var s = status || {}, life = s.connectionLifecycle || {}, native = s.nativeHandoff || {}, state = life.state || "", route = (s.fleet || {}).routing || {}
+function project(status, reachable, now, panelOpen) {
+  var s = status || {}, life = s.connectionLifecycle || {}, native = s.nativeHandoff || {}, state = life.state || "", fleet = s.fleet || {}, route = fleet.routing || {}
   var key = (s.accessories || []).filter(function(a) { return a.selected }).map(function(a) { return a.address }).join("") || s.deviceName || s.modelName || "pods"
   var success = state === "streaming" && s.audioTransportActive === true
   var busy = reachable && !success && Model.acquiringPlayback(s)
@@ -67,10 +92,12 @@ function project(status, reachable, now) {
   var levels = (s.isHeadset ? [s.headset] : [s.left, s.right]).filter(function(p) { return p && typeof p.level === "number" && p.level >= 0 && p.level <= 100 }).map(function(p) { return p.level })
   var fresh = s.connected || (Number(s.lastAdvertisementMs) > 0 && now - s.lastAdvertisementMs < 300000)
   var target = reachable && state ? (busy || (s.ownershipIntent === "claim" && success) ? key : "") : null
-  var vol = s.volume || {}
+  var vol = s.volume || {}, inviteId = reachable && fleet.phase === "incoming" ? String(fleet.id || "") : ""
+  var invitePeer = inviteId ? label(fleet.peer_name || fleet.peer_address || "A nearby machine") : ""
   return { key: key, target: target, busy: busy, phase: phase, name: label(s.modelName || s.deviceName),
     takenBy: taker && taker.kind !== "unknown" ? label(taker.label) : "",
     volume: typeof vol.percent === "number" ? vol.percent : -1, volumeAt: vol.adjustedMs || 0,
+    inviteId: inviteId, invitePeer: invitePeer, panelOpen: panelOpen === true,
     variant: s.isHeadset ? "max" : "pro", battery: fresh && levels.length ? Math.min.apply(Math, levels) : -1 }
 }
 function step(previous, input, now, observed, duration, enabled) {

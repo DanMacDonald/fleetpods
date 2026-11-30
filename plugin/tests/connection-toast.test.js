@@ -80,4 +80,15 @@ const reclaimed = {...idle, ownershipIntent: 'claim', audioOwner: {holder: 'remo
 s = T.step(T.step(T.initial(), p(linking), 1000), p(reclaimed), 2000)
 eq([s.phase, T.text(s.input).body], ['cancelled', 'MacBook Pro took them back'], 'Reclaim names playing peer')
 eq(T.text(p({...reclaimed, devices: {}})).body, 'Audio connection cancelled', 'Unknown peer not named')
+
+T.reset()
+const incoming = {...idle, fleet: {phase: 'incoming', id: 'inv-1', peer_name: 'omarchy-xps'}}
+let inv = T.advance(T.project(incoming, true, 60000, false), 60000, {}, 1000, true)
+eq([inv.visible, inv.phase, inv.sticky, inv.text.body, inv.execArgv],
+  [true, 'invite', true, 'omarchy-xps is inviting you to join their fleet', ['omarchy-shell', 'fleetpods', 'open']],
+  'Closed panel shows sticky clickable invite notification')
+eq(T.advance(T.project(incoming, true, 61000, true), 61000, {episode: inv.episode}, 1000, true).visible, false, 'Opening panel closes invite notification')
+eq(T.advance(T.project(incoming, true, 62000, false), 62000, {}, 1000, true).visible, false, 'Closing panel does not re-notify same invite')
+const incoming2 = {...idle, fleet: {phase: 'incoming', id: 'inv-2', peer_name: 'omarchy-xps'}}
+eq(T.advance(T.project(incoming2, true, 63000, false), 63000, {}, 1000, true).visible, true, 'New invite notifies again')
 console.log('Connection toast checks passed')

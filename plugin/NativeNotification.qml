@@ -72,11 +72,14 @@ Item {
     if (now - scannedAt >= 250) { attach(); scannedAt = now }
     var message = next.text, signature = JSON.stringify(message)
     if (!notificationId || (!overlays.length && now - sentAt > 1000 && sentText !== signature)) {
+      var hints = ["urgency", "y", "1", "transient", "b", "true", "omarchy-glyph", "s", "󰋋"]
+      if (next.sticky) hints.push("omarchy-sticky", "b", "true")
+      if (next.execArgv && next.execArgv.length) hints.push("omarchy-exec-argv", "s", JSON.stringify(next.execArgv))
       sender.episode = next.episode; sender.signature = signature
       sender.command = ["busctl", "--user", "--timeout=3s", "--", "call", "org.freedesktop.Notifications",
         "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify", "susssasa{sv}i",
-        "FleetPods", String(notificationId), "", message.summary, message.body, "0", "3",
-        "urgency", "y", "1", "transient", "b", "true", "omarchy-glyph", "s", "󰋋", String(Toast.LIMIT_MS)]
+        "FleetPods", String(notificationId), "", message.summary, message.body, "0", String(hints.length / 3)]
+        .concat(hints, [next.sticky ? "0" : String(Toast.LIMIT_MS)])
       sender.running = true; publications++
     }
   }
@@ -97,7 +100,7 @@ Item {
     }
   }
   Process {
-    id: sender; property real episode: 0; property string signature: ""
+    id: sender; property var episode: 0; property string signature: ""
     stdout: StdioCollector { id: reply; waitForEnd: true }
     onExited: function(code) {
       var match = /^u (\d+)\s*$/.exec(reply.text.trim()), id = code === 0 && match ? Number(match[1]) : 0

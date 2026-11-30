@@ -34,6 +34,7 @@ Panel {
   }
 
   property string shownFleetId: ""; property string dismissedFleetId: "-"; property bool fleetAutoOpened: false; property var fleetChoicePeer: null
+  readonly property bool incomingInvitePending: pods.view.fleet.phase === "incoming" && String(pods.view.fleet.id || "") !== dismissedFleetId
   readonly property bool fleetVisible: fleetChoicePeer !== null || (pods.view.fleet.phase !== "idle" && !!pods.view.fleet.phase && String(pods.view.fleet.id || "") !== dismissedFleetId)
   function chooseFleet(address, name, peerEnrolled) {
     if (pods.fleetBusy || pods.view.fleetWaitingForKeyring) return
@@ -58,12 +59,14 @@ Panel {
   function syncFleet() {
     var st = pods.view.fleet
     if ((st.phase === "incoming" || st.phase === "inviting") && st.id !== shownFleetId) {
-      shownFleetId = st.id; dismissedFleetId = "-"; fleetAutoOpened = !opened; root.open()
+      shownFleetId = st.id; dismissedFleetId = "-"
       var addr = Model.normalizeAddress(st.peer_address), known = pods.view.devices[addr]
       if (st.phase === "incoming" && st.enrolled === true && !(known && known.discovered !== true)) {
         fleetChoice.stage = "leave"; fleetChoice.error = ""; root.fleetChoicePeer = { address: addr, name: st.peer_name, invitationId: st.id }
       }
-      Qt.callLater(function() { if (!root.fleetChoicePeer) fleetPane.codeInput.forceActiveFocus() })
+      if (st.phase === "inviting") { fleetAutoOpened = !opened; root.open() }
+      else fleetAutoOpened = false
+      if (opened) Qt.callLater(function() { if (!root.fleetChoicePeer) fleetPane.codeInput.forceActiveFocus() })
     }
     if (st.phase === "cancelled" || st.phase === "expired") { dismissedFleetId = String(st.id || ""); if (fleetAutoOpened) root.close(); fleetAutoOpened = false }
   }
@@ -102,7 +105,9 @@ Panel {
 
   visible: true; implicitWidth: button.implicitWidth; implicitHeight: button.implicitHeight
   Component.onCompleted: console.log("fleetpods-ring panel-ready fade_ms=200 activity_hold_ms=" + pods.activityHoldMs + " keys=arrows-enter activity=fresh-input audio=domain roster=fleet local-link=explicit caption=local")
-  onOpenedChanged: if (opened) {
+  onOpenedChanged: {
+    connectionNotification.tick()
+    if (!opened) return
     statusConsole.expanded = false; cursorActive = false; cursorIndex = 0; pods.refresh()
     if (!fleetVisible) pods.requestActivity("panel-opened", Date.now())
     Qt.callLater(function () {
@@ -126,7 +131,7 @@ Panel {
     function tick() {
       if (!ready || !Toast.acquire(publisher)) return
       var now = Date.now()
-      presentation = Toast.advance(Toast.project(pods.statusLogState.status, pods.daemonReachable, now), now, nativeCard.observation(now), artworkDuration, toastEnabled)
+      presentation = Toast.advance(Toast.project(pods.statusLogState.status, pods.daemonReachable, now, root.opened), now, nativeCard.observation(now), artworkDuration, toastEnabled)
       nativeCard.sync(presentation, now)
       Toast.diagnostic = Object.assign(nativeCard.diagnostics(), { phase: presentation.phase, visible: presentation.visible, preview: presentation.preview, publisher: publisher })
     }
@@ -150,6 +155,7 @@ Panel {
     function connecting(): bool { return root.showConnecting }
     function connectionToastPreview(): string { Toast.preview(Date.now()); return "Connection preview queued; audio is unchanged" }
     function volumeToastPreview(): string { Toast.previewVolume(Date.now()); connectionNotification.tick(); return "Volume preview queued; volume is unchanged" }
+    function inviteToastPreview(): string { Toast.previewInvite(Date.now()); connectionNotification.tick(); return "Invite preview queued" }
     function connectionToastState(): string { return JSON.stringify(Toast.diagnostic) }
     function iconState(): string {
       return JSON.stringify({
@@ -175,8 +181,9 @@ Panel {
     iconComponent: Component {
       Item {
         readonly property real drop: Math.max(0, barPods.inkBox.width - barPods.inkBox.height) / 4
-        AirPodsIcon { id: barPods; anchors.centerIn: parent; iconSize: Style.space(13); color: root.barIconColor; variant: root.podsVariant; caseState: root.barCaseState; animatePlacement: pods.caseIconReady; opacity: 0 }
-        ShaderEffectSource { x: barPods.x; y: barPods.y; width: barPods.width; height: barPods.height; sourceItem: barPods; textureSize: Qt.size(width * 8, height * 8); mipmap: true }
+        AirPodsIcon { id: barPods; visible: !root.incomingInvitePending; anchors.centerIn: parent; iconSize: Style.space(13); color: root.barIconColor; variant: root.podsVariant; caseState: root.barCaseState; animatePlacement: pods.caseIconReady; opacity: 0 }
+        ShaderEffectSource { visible: !root.incomingInvitePending; x: barPods.x; y: barPods.y; width: barPods.width; height: barPods.height; sourceItem: barPods; textureSize: Qt.size(width * 8, height * 8); mipmap: true }
+        FleetIcon { objectName: "barFleetInviteIcon"; visible: root.incomingInvitePending; anchors.centerIn: parent; width: Style.space(13); height: width; ink: root.urgent }
         Rectangle { color: "transparent"; width: barPods.inkBox.width / 1.1; height: barPods.inkBox.height / 1.1; x: barPods.x + barPods.inkBox.x + (barPods.inkBox.width - width) / 2; y: barPods.y + barPods.inkBox.y + (barPods.inkBox.height - height) / 2 - parent.drop }
       }
     }
@@ -184,7 +191,7 @@ Panel {
   }
 
   Item {
-    id: connectionMark; anchors.centerIn: button; width: Style.space(21); height: width; z: 1
+    id: connectionMark; visible: !root.incomingInvitePending; anchors.centerIn: button; width: Style.space(21); height: width; z: 1
     function applyState() {
       spinning.stop(); completion.stop()
       if (root.connectionRingState === 1) { root.connectionDoneOpacity = 0; root.connectionDoneSweep = 0.15; root.connectionSpinVisible = true; spinning.restart() }
