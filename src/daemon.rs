@@ -177,24 +177,44 @@ pub struct Daemon {
     idle_claimed: Option<(Address, MonoMs)>,
     activity_at: Option<MonoMs>,
     pub(crate) activity_preference: crate::fleet::activity::Preference,
-    pod_state: crate::fleet::pod_state::Sharing,
-    route_seq: u64,
-    route_air_tx: Option<u64>,
-    route_air_at: Option<MonoMs>,
-    route_wait_from: Option<MonoMs>,
-    route_water: Vec<RouteMark>,
-    route_seen: Vec<SeenRoute>,
-    route_reply: Option<SavedRoute>,
-    pending_admission: Option<PendingAdmission>,
-    route_packet: Option<Vec<u8>>,
-    route_block: Option<&'static str>,
-    route_connection: Option<Vec<u8>>,
+    pub(crate) pod_state: crate::fleet::pod_state::Sharing,
+    pub(crate) route_air: RouteAirState,
 }
 
-struct PendingAdmission {
-    request: crate::fleet::route_air::Message,
-    until: MonoMs,
-    release: Option<Generation>,
+#[derive(Default)]
+pub(crate) struct RouteAirState {
+    seq: u64,
+    tx: Option<u64>,
+    air_at: Option<MonoMs>,
+    wait_from: Option<MonoMs>,
+    water: Vec<RouteMark>,
+    seen: Vec<SeenRoute>,
+    reply: Option<SavedRoute>,
+    pub(crate) pending_admission: Option<PendingAdmission>,
+    packet: Option<Vec<u8>>,
+    block: Option<&'static str>,
+    connection: Option<Vec<u8>>,
+}
+
+impl RouteAirState {
+    fn clear_tx(&mut self) {
+        self.tx = None;
+        self.air_at = None;
+        self.wait_from = None;
+        self.packet = None;
+        self.block = None;
+        self.connection = None;
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+pub(crate) struct PendingAdmission {
+    pub(crate) request: crate::fleet::route_air::Message,
+    pub(crate) until: MonoMs,
+    pub(crate) release: Option<Generation>,
 }
 
 struct RouteMark {
@@ -236,19 +256,13 @@ enum ActivityTarget {
     Several,
 }
 
-/// How long a yielded slot stays yielded: long enough for the Apple device
 const SLOT_HOLD_MS: u64 = 30_000;
-
 const DISPLACEMENT_HOLD_MS: u64 = 5_000;
 const ROSTER_PROBE_MS: u64 = 5_000;
 const ROSTER_PROBE_INTERVAL_MS: u64 = 15_000;
-
 const REOPEN_HOLD_MS: u64 = 15_000;
-
-/// An Apple device reconnecting as the buds go back in can reset this
 const REJOIN_DELAY_MS: u64 = 2_000;
 const REJOIN_WINDOW_MS: u64 = 20_000;
-
 const JOIN_WITNESS_MS: u64 = 30_000;
 
 pub(crate) struct InvitationSave {
@@ -335,18 +349,14 @@ impl Daemon {
             activity_at: None,
             activity_preference: crate::fleet::activity::Preference::default(),
             pod_state: crate::fleet::pod_state::Sharing::default(),
-            route_seq: 0,
-            route_air_tx: None,
-            route_air_at: None,
-            route_wait_from: None,
-            route_water: Vec::new(),
-            route_seen: Vec::new(),
-            route_reply: None,
-            pending_admission: None,
-            route_packet: None,
-            route_block: None,
-            route_connection: None,
+            route_air: RouteAirState::default(),
         }
+    }
+
+    fn fleet_keys(&self) -> Option<crate::fleet::presence::FleetKeys> {
+        self.membership
+            .fleet()
+            .map(|f| crate::fleet::presence::FleetKeys { id: f.id.bytes(), key: *f.key.as_bytes() })
     }
 
     pub fn local_name(&self) -> &str {
@@ -408,13 +418,8 @@ impl Daemon {
         self.output.release();
         self.output.fail_acquisition();
         self.routing.restart();
-        self.pending_admission = None;
-        self.route_packet = None;
-        self.route_connection = None;
-        self.route_block = None;
-        self.route_air_tx = None;
-        self.route_air_at = None;
-        self.route_wait_from = None;
+        self.route_air.pending_admission = None;
+        self.route_air.clear_tx();
         self.effects.control_out.clear();
         self.selected = SelectedAccessory::default();
         self.hold.clear();
@@ -632,7 +637,7 @@ impl Daemon {
                 Response::none()
             }
             Command::Solo => self.priority_solo(now),
-            Command::Priority(peer) => self.priority_peer(&peer, false, now),
+            Command::Priority(peer) => self.priority_peer(&peer, now),
             Command::Incoming(Ok(request)) => self.incoming_route(&request, now),
             Command::Incoming(Err(())) => self.incoming_reply(false, "invalid_json", 0),
             Command::Unknown => Response::none(),
@@ -813,28 +818,12 @@ impl Daemon {
         self.accessory.note_noise(mode, at);
     }
 
-    pub fn observe_nearby(
-        &mut self,
-        host: HostId,
-        address: Address,
-        name: impl Into<String>,
-        sent: crate::types::UnixMs,
-        authenticated: bool,
-        session: Option<[u8; 16]>,
-    ) {
-        self.discovery.observe(host, address, name, sent, authenticated, session);
-    }
-
     pub(crate) fn read_presence(
         &self,
         bytes: &[u8],
         now: crate::types::UnixMs,
     ) -> Option<crate::fleet::presence::Sight> {
-        let fleet = self.membership.fleet().map(|fleet| crate::fleet::presence::FleetKeys {
-            id: fleet.id.bytes(),
-            key: *fleet.key.as_bytes(),
-        });
-        crate::fleet::presence::observe(bytes, self.local_address, now, fleet.as_ref())
+        crate::fleet::presence::observe(bytes, self.local_address, now, self.fleet_keys().as_ref())
     }
 
     pub(crate) fn note_letter_peer(&mut self, from: Address, name: Option<String>, now: Clock) {
@@ -842,38 +831,28 @@ impl Daemon {
             return;
         }
         let name = name
-            .filter(|name| crate::types::valid_name(name))
+            .filter(|n| crate::types::valid_name(n))
             .or_else(|| {
-                self.discovery
-                    .hosts()
-                    .iter()
-                    .find(|host| host.address == from)
-                    .map(|host| host.name.clone())
+                self.discovery.hosts().iter().find(|h| h.address == from).map(|h| h.name.clone())
             })
             .or_else(|| {
                 let (peer, peer_name) = self.enrollment.peer()?;
                 (peer == from).then(|| peer_name.to_string())
             });
-        let Some(name) = name.filter(|name| !name.is_empty()) else {
-            return;
-        };
-        self.observe_nearby(host_id(Some(from)), from, name, now.unix, false, None);
+        if let Some(name) = name.filter(|n| !n.is_empty()) {
+            self.discovery.observe(host_id(Some(from)), from, name, now.unix, false, None);
+        }
     }
 
     pub(crate) fn refresh_letter_peer(&mut self, from: Address, now: Clock) {
         if self.local_address == Some(from) || self.membership.contains(from) {
             return;
         }
-        let Some(name) = self
-            .discovery
-            .hosts()
-            .iter()
-            .find(|host| host.address == from)
-            .map(|host| host.name.clone())
-        else {
-            return;
-        };
-        self.observe_nearby(host_id(Some(from)), from, name, now.unix, false, None);
+        if let Some(name) =
+            self.discovery.hosts().iter().find(|h| h.address == from).map(|h| h.name.clone())
+        {
+            self.discovery.observe(host_id(Some(from)), from, name, now.unix, false, None);
+        }
     }
 
     pub(crate) fn hear_presence(&mut self, sight: crate::fleet::presence::Sight) {
@@ -897,12 +876,8 @@ impl Daemon {
         else {
             return;
         };
-        let frame = match (self.membership.fleet(), due) {
-            (Some(fleet), crate::fleet::airtime::PresenceDue::Sealed) => {
-                let keys = crate::fleet::presence::FleetKeys {
-                    id: fleet.id.bytes(),
-                    key: *fleet.key.as_bytes(),
-                };
+        let frame = match (self.fleet_keys(), due) {
+            (Some(keys), crate::fleet::airtime::PresenceDue::Sealed) => {
                 crate::fleet::presence::advertise_sealed(
                     address,
                     &self.local_name,
@@ -915,7 +890,7 @@ impl Daemon {
                 address,
                 &self.local_name,
                 now.unix,
-                if self.keyring_locked { None } else { Some(self.membership.fleet().is_some()) },
+                (!self.keyring_locked).then_some(self.membership.fleet().is_some()),
             ),
         };
         match frame {
@@ -976,12 +951,10 @@ impl Daemon {
         }
         let mut air = snapshot.air;
         air.sequence = self.roster_air.next_seq();
-        let Some(fleet) = self.membership.fleet() else {
+        let Some(keys) = self.fleet_keys() else {
             self.outbound.clear_roster();
             return;
         };
-        let keys =
-            crate::fleet::presence::FleetKeys { id: fleet.id.bytes(), key: *fleet.key.as_bytes() };
         match crate::fleet::roster_air::advertise(&air, &keys) {
             Some(frame) => {
                 if peers_changed {
@@ -1072,10 +1045,7 @@ impl Daemon {
     }
 
     pub(crate) fn read_roster(&self, bytes: &[u8]) -> Option<crate::fleet::roster_air::Snapshot> {
-        let fleet = self.membership.fleet()?;
-        let keys =
-            crate::fleet::presence::FleetKeys { id: fleet.id.bytes(), key: *fleet.key.as_bytes() };
-        crate::fleet::roster_air::read(bytes, &keys)
+        crate::fleet::roster_air::read(bytes, &self.fleet_keys()?)
     }
 
     pub(crate) fn hear_roster(&mut self, snapshot: crate::fleet::roster_air::Snapshot, now: Clock) {
@@ -1236,25 +1206,18 @@ impl Daemon {
 
     fn expire_route(&mut self, now: Clock) {
         if !self.routing.phase().busy() {
-            self.route_wait_from = None;
-            self.route_air_tx = None;
-            self.route_air_at = None;
-            self.route_packet = None;
-            self.route_block = None;
-            self.route_connection = None;
+            self.route_air.clear_tx();
             return;
         }
         let tx = self.routing.tx();
-        if self.route_air_tx != Some(tx) {
-            self.route_air_tx = Some(tx);
-            self.route_wait_from = Some(now.mono);
-            self.route_air_at = None;
-            self.route_packet = None;
-            self.route_block = None;
-            self.route_connection = None;
+        if self.route_air.tx != Some(tx) {
+            self.route_air.clear_tx();
+            self.route_air.tx = Some(tx);
+            self.route_air.wait_from = Some(now.mono);
         }
         if self
-            .route_wait_from
+            .route_air
+            .wait_from
             .is_some_and(|at| now.mono.saturating_since(at) >= crate::fleet::route_air::LIFETIME_MS)
         {
             let _ = self.routing.fail(tx, "timed_out", now.unix);
@@ -1264,67 +1227,76 @@ impl Daemon {
 
     fn queue_request(&mut self, now: Clock) {
         let due = self
-            .route_air_at
+            .route_air
+            .air_at
             .is_none_or(|at| now.mono.saturating_since(at) >= crate::fleet::route_air::RETRY_MS);
         if !due {
             return;
         }
-        if self.route_packet.is_none() {
-            match self.seal_request(now, self.routing.tx()) {
+        if self.route_air.packet.is_none() {
+            match self.seal_route(
+                crate::fleet::route_air::Kind::Request,
+                crate::fleet::route_air::Answer::Ok,
+                self.routing.tx(),
+                None,
+                now,
+            ) {
                 Ok(frame) => {
-                    let peer =
-                        self.routing.peer().map(|address| address.display()).unwrap_or_default();
+                    let peer = self.routing.peer().map(|a| a.display()).unwrap_or_default();
                     eprintln!("fleetpodsd: asking {peer} for the AirPods");
-                    self.route_block = None;
-                    self.route_packet = Some(frame);
+                    self.route_air.block = None;
+                    self.route_air.packet = Some(frame);
                 }
                 Err(reason) => {
-                    if self.route_block != Some(reason) {
+                    if self.route_air.block != Some(reason) {
                         eprintln!("fleetpodsd: AirPods request not sent: {reason}");
-                        self.route_block = Some(reason);
+                        self.route_air.block = Some(reason);
                     }
                     return;
                 }
             }
         }
-        let Some(frame) = self.route_packet.clone() else {
-            return;
-        };
-        self.route_air_at = Some(now.mono);
-        self.offer_route_frame(frame, now);
+        if let Some(frame) = self.route_air.packet.clone() {
+            self.route_air.air_at = Some(now.mono);
+            self.offer_route_frame(frame, now);
+        }
     }
 
     fn queue_connection(&mut self, now: Clock) {
         if self.connection.stage() != Stage::Ready {
             return;
         }
-        if self.route_connection.is_none() {
-            self.route_connection = self.seal_followup(
-                crate::fleet::route_air::Kind::Connection,
-                crate::fleet::route_air::Answer::Ok,
-                now,
-            );
+        if self.route_air.connection.is_none() {
+            if let Some(retain) = self.routing.retain() {
+                self.route_air.connection = self
+                    .seal_route(
+                        crate::fleet::route_air::Kind::Connection,
+                        crate::fleet::route_air::Answer::Ok,
+                        self.routing.tx(),
+                        Some(retain),
+                        now,
+                    )
+                    .ok();
+            }
         }
-        let Some(frame) = self.route_connection.clone() else {
+        let Some(frame) = self.route_air.connection.clone() else {
             return;
         };
         if self.routing.note_connecting(self.routing.tx()) {
-            self.route_air_at = Some(now.mono);
+            self.route_air.air_at = Some(now.mono);
             self.offer_route_frame(frame, now);
         }
     }
 
     fn resend_connection(&mut self, now: Clock) {
         let due = self
-            .route_air_at
+            .route_air
+            .air_at
             .is_none_or(|at| now.mono.saturating_since(at) >= crate::fleet::route_air::RETRY_MS);
-        let Some(frame) = self.route_connection.clone() else {
+        let Some(frame) = self.route_air.connection.clone().filter(|_| due) else {
             return;
         };
-        if !due {
-            return;
-        }
-        self.route_air_at = Some(now.mono);
+        self.route_air.air_at = Some(now.mono);
         self.offer_route_frame(frame, now);
     }
 
@@ -1544,15 +1516,12 @@ impl Daemon {
             return Err("peer is not a fleet member");
         }
         let fleet_id = fleet.id;
-        let keys =
-            crate::fleet::presence::FleetKeys { id: fleet.id.bytes(), key: *fleet.key.as_bytes() };
+        let keys = self.fleet_keys().ok_or("no fleet")?;
         let target_session = self
             .discovery
             .hosts()
             .iter()
-            .find_map(|host| {
-                (host.address == target && host.authenticated).then_some(host.session).flatten()
-            })
+            .find_map(|h| (h.address == target && h.authenticated).then_some(h.session).flatten())
             .ok_or("peer has no routing session")?;
         let source_session = self.routing_session(Some(fleet_id));
         if source_session == [0; 16] {
@@ -1561,8 +1530,8 @@ impl Daemon {
         if now.unix.0 == 0 {
             return Err("clock is unset");
         }
-        self.route_seq = self.route_seq.saturating_add(1);
-        if self.route_seq == 0 {
+        self.route_air.seq = self.route_air.seq.saturating_add(1);
+        if self.route_air.seq == 0 {
             return Err("route sequence wrapped");
         }
         let message = crate::fleet::route_air::Message {
@@ -1572,7 +1541,7 @@ impl Daemon {
             target,
             source_session,
             target_session,
-            sequence: self.route_seq,
+            sequence: self.route_air.seq,
             transaction: tx.to_be_bytes(),
             sent: now.unix,
             accessory,
@@ -1581,65 +1550,32 @@ impl Daemon {
         crate::fleet::route_air::advertise(&message, &keys).ok_or("route packet did not seal")
     }
 
-    fn seal_request(&mut self, now: Clock, tx: u64) -> Result<Vec<u8>, &'static str> {
-        self.seal_route(
-            crate::fleet::route_air::Kind::Request,
-            crate::fleet::route_air::Answer::Ok,
-            tx,
-            None,
-            now,
-        )
-    }
-
-    fn seal_followup(
-        &mut self,
-        kind: crate::fleet::route_air::Kind,
-        result: crate::fleet::route_air::Answer,
-        now: Clock,
-    ) -> Option<Vec<u8>> {
-        let retain = self.routing.retain()?;
-        self.seal_route(kind, result, self.routing.tx(), Some(retain), now).ok()
-    }
-
     pub(crate) fn read_route(&self, bytes: &[u8]) -> Option<crate::fleet::route_air::Message> {
-        let fleet = self.membership.fleet()?;
-        let keys =
-            crate::fleet::presence::FleetKeys { id: fleet.id.bytes(), key: *fleet.key.as_bytes() };
-        crate::fleet::route_air::read(bytes, &keys)
+        crate::fleet::route_air::read(bytes, &self.fleet_keys()?)
     }
 
     pub(crate) fn hear_route(&mut self, message: crate::fleet::route_air::Message, now: Clock) {
         use crate::fleet::route_air::{Answer, Kind};
-        let Some(local) = self.local_address else {
-            return;
-        };
+        let Some(local) = self.local_address else { return };
         if message.target != local || !crate::fleet::route_air::fresh(message.sent, now.unix) {
             return;
         }
-        let Some(fleet) = self.membership.fleet().map(|fleet| fleet.id) else {
-            return;
+        let Some(fleet) = self.membership.fleet().map(|f| f.id) else { return };
+        let reject = if message.target_session != self.routing_session(Some(fleet)) {
+            Some("session does not match")
+        } else if !self.membership.contains(message.source) {
+            Some("not a fleet member")
+        } else if !self.discovery.refresh_session(
+            message.source,
+            message.source_session,
+            message.sent,
+        ) {
+            Some("sender session is not the one heard")
+        } else {
+            None
         };
-        if message.target_session != self.routing_session(Some(fleet)) {
-            eprintln!(
-                "fleetpodsd: route from {} ignored: session does not match",
-                message.source.display()
-            );
-            return;
-        }
-        if !self.membership.contains(message.source) {
-            eprintln!(
-                "fleetpodsd: route from {} ignored: not a fleet member",
-                message.source.display()
-            );
-            return;
-        }
-        let known =
-            self.discovery.refresh_session(message.source, message.source_session, message.sent);
-        if !known {
-            eprintln!(
-                "fleetpodsd: route from {} ignored: sender session is not the one heard",
-                message.source.display()
-            );
+        if let Some(reason) = reject {
+            eprintln!("fleetpodsd: route from {} ignored: {reason}", message.source.display());
             return;
         }
         if message.kind == Kind::Request {
@@ -1650,7 +1586,6 @@ impl Daemon {
         if self.routing.tx() != tx || self.routing.peer() != Some(message.source) {
             return;
         }
-        // BLE advertisements genuinely reorder, and an older admission
         let seen = SeenRoute {
             source: message.source,
             session: message.source_session,
@@ -1658,12 +1593,12 @@ impl Daemon {
             kind: message.kind,
             sequence: message.sequence,
         };
-        if self.route_seen.contains(&seen) {
+        if self.route_air.seen.contains(&seen) {
             return;
         }
-        self.route_seen.push(seen);
-        if self.route_seen.len() > 128 {
-            self.route_seen.remove(0);
+        self.route_air.seen.push(seen);
+        if self.route_air.seen.len() > 128 {
+            self.route_air.seen.remove(0);
         }
         match (message.kind, message.result) {
             (Kind::Admission, Answer::Ok | Answer::VerifyConnection) => {
@@ -1705,29 +1640,32 @@ impl Daemon {
         holder: &Holder,
     ) -> Option<Address> {
         let local = local?;
-        if seated.len() != 2 || !seated.contains(&local) || seated.contains(&source) {
-            return None;
+        (seated.len() == 2
+            && seated.contains(&local)
+            && !seated.contains(&source)
+            && !matches!(holder, Holder::Remote { playing: true, .. }))
+        .then_some(local)
+    }
+
+    fn replay_saved_route(&mut self, msg: &crate::fleet::route_air::Message, now: Clock) {
+        if let Some(packet) = self.route_air.reply.as_ref().and_then(|s| {
+            (s.source == msg.source
+                && s.session == msg.source_session
+                && s.sequence == msg.sequence)
+                .then(|| s.packet.clone())
+        }) {
+            self.offer_route_frame(packet, now);
         }
-        if matches!(holder, Holder::Remote { playing: true, .. }) {
-            return None;
-        }
-        Some(local)
     }
 
     fn hear_request(&mut self, message: crate::fleet::route_air::Message, now: Clock) {
-        use crate::fleet::route_air::Answer;
-        let key = (message.source, message.source_session);
-        if self.route_water.iter().any(|mark| {
-            mark.source == key.0 && mark.session == key.1 && message.sequence <= mark.sequence
+        use crate::fleet::route_air::{Answer, Kind};
+        if self.route_air.water.iter().any(|m| {
+            m.source == message.source
+                && m.session == message.source_session
+                && message.sequence <= m.sequence
         }) {
-            if let Some(saved) = &self.route_reply {
-                if saved.source == key.0
-                    && saved.session == key.1
-                    && saved.sequence == message.sequence
-                {
-                    self.offer_route_frame(saved.packet.clone(), now);
-                }
-            }
+            self.replay_saved_route(&message, now);
             return;
         }
         let mut seated = self.seated_members();
@@ -1737,6 +1675,7 @@ impl Daemon {
             message.source,
             self.connection.stage().wire()
         );
+        let holder = self.resolved(now).holder;
         let (answer, retain, take) = if self.routing.phase().busy()
             || self.selected.priority_until.is_some()
             || self.connection.apple_reconnect()
@@ -1744,9 +1683,7 @@ impl Daemon {
             (Answer::Busy, None, false)
         } else if self.connection.stage() != Stage::Ready {
             (Answer::Unavailable, None, false)
-        } else if let Holder::Remote { address: Some(peer), playing: true } =
-            self.resolved(now).holder
-        {
+        } else if let Holder::Remote { address: Some(peer), playing: true } = holder {
             if self.pod_peers_known
                 && self.pod_peers.contains(&peer)
                 && Some(peer) != self.local_address
@@ -1758,29 +1695,22 @@ impl Daemon {
             }
         } else if seated.len() == 1 {
             (Answer::Ok, Some(seated[0]), true)
-        } else if let Some(local) = Self::full_seat_retain(
-            &seated,
-            self.local_address,
-            message.source,
-            &self.resolved(now).holder,
-        ) {
+        } else if let Some(local) =
+            Self::full_seat_retain(&seated, self.local_address, message.source, &holder)
+        {
             (Answer::Ok, Some(local), true)
         } else {
             (Answer::RosterChanged, None, false)
         };
         if !take {
             eprintln!(
-                "fleetpodsd: fleet seat request from {} refused answer={answer:?} holder={:?} seated={seated:?} pod_peers={:?} known={}",
-                message.source,
-                self.resolved(now).holder,
-                self.pod_peers,
-                self.pod_peers_known
+                "fleetpodsd: fleet seat request from {} refused answer={answer:?} holder={holder:?} seated={seated:?} pod_peers={:?} known={}",
+                message.source, self.pod_peers, self.pod_peers_known
             );
-        }
-        if take {
+        } else {
             let tx = u64::from_be_bytes(message.transaction);
             if !self.routing.accept_request(message.source, tx) || !self.routing.grant(tx, retain) {
-                if self.reply_admission(&message, Answer::Busy, None, now) {
+                if self.reply_route(&message, Kind::Admission, Answer::Busy, None, now) {
                     self.remember_route(&message);
                 }
                 return;
@@ -1789,7 +1719,7 @@ impl Daemon {
                 if Some(stay) != self.local_address {
                     self.step_back(now);
                     self.effects.drop_link = true;
-                    self.pending_admission = Some(PendingAdmission {
+                    self.route_air.pending_admission = Some(PendingAdmission {
                         request: message.clone(),
                         until: now.mono.saturating_add(8_000),
                         release: Some(self.connection.generation()),
@@ -1806,7 +1736,7 @@ impl Daemon {
                 {
                     let packet = crate::pods::setup::priority(stay, Some(message.source)).unwrap();
                     self.queue_priority(packet, now);
-                    self.pending_admission = Some(PendingAdmission {
+                    self.route_air.pending_admission = Some(PendingAdmission {
                         request: message.clone(),
                         until: now.mono.saturating_add(5_000),
                         release: None,
@@ -1820,26 +1750,24 @@ impl Daemon {
                 }
             }
         }
-        if self.reply_admission(&message, answer, retain, now) {
+        if self.reply_route(&message, Kind::Admission, answer, retain, now) {
             self.remember_route(&message);
         }
     }
 
     fn remember_route(&mut self, message: &crate::fleet::route_air::Message) {
-        self.route_water.push(RouteMark {
+        self.route_air.water.push(RouteMark {
             source: message.source,
             session: message.source_session,
             sequence: message.sequence,
         });
-        if self.route_water.len() > 128 {
-            self.route_water.remove(0);
+        if self.route_air.water.len() > 128 {
+            self.route_air.water.remove(0);
         }
     }
 
     pub(crate) fn finish_admission(&mut self, result: crate::fleet::route_air::Answer, now: Clock) {
-        let Some(pending) = self.pending_admission.take() else {
-            return;
-        };
+        let Some(pending) = self.route_air.pending_admission.take() else { return };
         let request = pending.request;
         self.selected.priority_until = None;
         let tx = u64::from_be_bytes(request.transaction);
@@ -1857,7 +1785,7 @@ impl Daemon {
             result.text(),
             request.source
         );
-        self.reply_admission(&request, result, retain, now);
+        self.reply_route(&request, crate::fleet::route_air::Kind::Admission, result, retain, now);
     }
 
     pub(crate) fn note_link_released(
@@ -1867,9 +1795,12 @@ impl Daemon {
         ok: bool,
         now: Clock,
     ) {
-        if self.pending_admission.as_ref().is_some_and(|pending| {
-            pending.release == Some(generation) && pending.request.accessory == accessory
-        }) {
+        if self
+            .route_air
+            .pending_admission
+            .as_ref()
+            .is_some_and(|p| p.release == Some(generation) && p.request.accessory == accessory)
+        {
             let result = if ok {
                 crate::fleet::route_air::Answer::Ok
             } else {
@@ -1880,32 +1811,30 @@ impl Daemon {
     }
 
     pub(crate) fn note_pair_reserved(&mut self, now: Clock) {
-        if self.pending_admission.as_ref().is_some_and(|pending| pending.release.is_none()) {
+        if self.route_air.pending_admission.as_ref().is_some_and(|p| p.release.is_none()) {
             self.finish_admission(crate::fleet::route_air::Answer::Ok, now);
         }
     }
 
     fn hear_connection(&mut self, message: &crate::fleet::route_air::Message, now: Clock) {
-        if self.pending_admission.is_some() {
+        if self.route_air.pending_admission.is_some() {
             return;
         }
         if self.routing.phase() != crate::fleet::route::Phase::WaitingConnection {
-            if let Some(saved) = &self.route_reply {
-                if saved.source == message.source
-                    && saved.session == message.source_session
-                    && saved.sequence == message.sequence
-                {
-                    self.offer_route_frame(saved.packet.clone(), now);
-                }
-            }
+            self.replay_saved_route(message, now);
             return;
         }
         let tx = u64::from_be_bytes(message.transaction);
         if self.routing.tx() != tx || self.routing.peer() != Some(message.source) {
             return;
         }
-        self.reply_followup(message, crate::fleet::route_air::Kind::Complete, now);
-        // Retaining the Apple player replaces this laptop, not a join alongside it.
+        self.reply_route(
+            message,
+            crate::fleet::route_air::Kind::Complete,
+            crate::fleet::route_air::Answer::Ok,
+            message.retain,
+            now,
+        );
         let alongside = self.routing.retain() == Some(message.target);
         let _ = self.routing.complete(tx, alongside, now.unix);
     }
@@ -1918,15 +1847,11 @@ impl Daemon {
         retain: Option<Address>,
         now: Clock,
     ) -> bool {
-        let Some(fleet) = self.membership.fleet() else {
-            return false;
-        };
-        let fleet_id = fleet.id;
-        let keys =
-            crate::fleet::presence::FleetKeys { id: fleet.id.bytes(), key: *fleet.key.as_bytes() };
+        let Some(fleet_id) = self.membership.fleet().map(|f| f.id) else { return false };
+        let Some(keys) = self.fleet_keys() else { return false };
         let source_session = self.routing_session(Some(fleet_id));
-        self.route_seq = self.route_seq.saturating_add(1);
-        if self.route_seq == 0 || now.unix.0 == 0 {
+        self.route_air.seq = self.route_air.seq.saturating_add(1);
+        if self.route_air.seq == 0 || now.unix.0 == 0 {
             return false;
         }
         let message = crate::fleet::route_air::Message {
@@ -1936,7 +1861,7 @@ impl Daemon {
             target: incoming.source,
             source_session,
             target_session: incoming.source_session,
-            sequence: self.route_seq,
+            sequence: self.route_air.seq,
             transaction: incoming.transaction,
             sent: now.unix,
             accessory: incoming.accessory,
@@ -1945,7 +1870,7 @@ impl Daemon {
         let Some(packet) = crate::fleet::route_air::advertise(&message, &keys) else {
             return false;
         };
-        self.route_reply = Some(SavedRoute {
+        self.route_air.reply = Some(SavedRoute {
             source: incoming.source,
             session: incoming.source_session,
             sequence: incoming.sequence,
@@ -1953,25 +1878,6 @@ impl Daemon {
         });
         self.offer_route_frame(packet, now);
         true
-    }
-
-    fn reply_followup(
-        &mut self,
-        incoming: &crate::fleet::route_air::Message,
-        kind: crate::fleet::route_air::Kind,
-        now: Clock,
-    ) {
-        self.reply_route(incoming, kind, crate::fleet::route_air::Answer::Ok, incoming.retain, now);
-    }
-
-    fn reply_admission(
-        &mut self,
-        request: &crate::fleet::route_air::Message,
-        result: crate::fleet::route_air::Answer,
-        retain: Option<Address>,
-        now: Clock,
-    ) -> bool {
-        self.reply_route(request, crate::fleet::route_air::Kind::Admission, result, retain, now)
     }
 
     pub(crate) fn take_roster_watermark(&mut self) -> Option<Vec<u8>> {
@@ -2231,18 +2137,8 @@ impl Daemon {
         if self.output.wants_output() {
             self.routing.claim_audio();
         }
-        self.route_seq = 0;
-        self.route_air_tx = None;
-        self.route_air_at = None;
-        self.route_wait_from = None;
-        self.route_water.clear();
-        self.route_seen.clear();
-        self.route_reply = None;
-        self.pending_admission = None;
+        self.route_air.reset();
         self.session.clear_intent();
-        self.route_packet = None;
-        self.route_block = None;
-        self.route_connection = None;
         self.routing_session(None);
         self.roster_seq = 0;
         self.roster_air.reset();
@@ -2340,86 +2236,51 @@ impl Daemon {
             return;
         }
         let keys = self.selected_keys().cloned();
-        let irk_known = keys.is_some();
-        let irk_match =
-            keys.as_ref().is_some_and(|keys| crate::pods::air::resolves(&keys.irk, address));
+        let irk_match = keys.as_ref().is_some_and(|k| crate::pods::air::resolves(&k.irk, address));
         if !irk_match && self.config.accessory != Some(address) {
             return;
         }
-        let recognized = sight.model != Model::Unknown;
-        let model = if recognized { sight.model } else { self.accessory.model };
-        let Some(decision) =
-            crate::pods::air::decide(irk_match, recognized, model.is_headset(), irk_known)
-        else {
+        let link_up = self.connection.stage() == Stage::Ready;
+        let prev_worn = self.accessory.head_worn();
+        let prev_places = (
+            self.accessory.left_placement.known().copied(),
+            self.accessory.right_placement.known().copied(),
+        );
+        let Some(applied) = apply_proximity_frame(
+            &mut self.accessory,
+            &sight,
+            keys.as_ref(),
+            irk_match,
+            !link_up,
+            Some(&mut self.selected.advertised_self_at),
+            now.mono,
+        ) else {
             return;
         };
-        if sight.lid == Some(LidState::Closed) {
-            self.accessory.pairing_at = None;
-        }
-        self.accessory.note_advertisement(now.mono, sight.connection);
-        if decision.adopt_model {
-            self.accessory.note_model(sight.model);
-        }
-        if let Some(worn) = sight.head_worn {
-            let previous = self.accessory.head_worn();
-            self.accessory.note_head_worn(worn, now.mono);
-            let changed = previous != self.accessory.head_worn();
+        if sight.head_worn.is_some() {
             self.note_ears(now.mono);
-            if changed {
-                eprintln!("fleetpodsd: advertised head wear address={owner} worn={worn}");
+            if prev_worn != self.accessory.head_worn() {
+                eprintln!(
+                    "fleetpodsd: advertised head wear address={owner} worn={:?}",
+                    sight.head_worn
+                );
             }
         }
-        let link_up = self.connection.stage() == Stage::Ready;
-        if !link_up && !model.is_headset() {
-            let previous = (
-                self.accessory.left_placement.known().copied(),
-                self.accessory.right_placement.known().copied(),
-            );
-            let sender_right = !sight.primary_left;
-            self.selected.advertised_self_at[usize::from(sender_right)] = Some(now.mono);
-            let mut placements = [(None, None); 2];
-            for right in [false, true] {
-                let prior = if right {
-                    self.accessory.right_placement.as_fresh().copied()
-                } else {
-                    self.accessory.left_placement.as_fresh().copied()
-                };
-                let spoke = self.selected.advertised_self_at[usize::from(right)]
-                    .is_some_and(|at| now.mono.saturating_since(at) < ADVERTISED_SELF_MS);
-                placements[usize::from(right)] = match prior {
-                    Some(prior) if right != sender_right && spoke => (prior.in_ear, prior.in_case),
-                    _ => placement(&sight, right, prior),
-                };
-                let (in_ear, in_case) = placements[usize::from(right)];
-                self.accessory.note_placement(right, in_ear, in_case, now.mono);
-            }
+        if applied.buds {
             self.note_ears(now.mono);
-            if decision.encrypted {
-                if let Some(keys) = &keys {
-                    apply_encrypted_buds(&mut self.accessory, &sight, keys, placements, now.mono);
-                    self.note_ears(now.mono);
-                    self.enforce_connection_admission(now.mono);
-                }
+            if applied.encrypted {
+                self.enforce_connection_admission(now.mono);
             }
             let current = (
                 self.accessory.left_placement.as_fresh().copied(),
                 self.accessory.right_placement.as_fresh().copied(),
             );
-            if current != previous {
+            if current != prev_places {
                 eprintln!(
                     "fleetpodsd: advertised placement without control stage={:?} left={:?} right={:?} frame(primary_left={} this_in_case={} both_in_case={} left_in_ear={} right_in_ear={})",
                     self.connection.stage(), current.0, current.1, sight.primary_left,
                     sight.this_in_case, sight.both_in_case, sight.left_in_ear, sight.right_in_ear
                 );
-            }
-        } else if !link_up && decision.encrypted {
-            if let Some(keys) = &keys {
-                apply_encrypted_headset(&mut self.accessory, &sight, keys, now.mono);
-            }
-        }
-        if decision.case_battery {
-            if let Some(level) = sight.case_level {
-                self.note_case_battery(level, sight.case_charging, now.mono);
             }
         }
         if let Some(state) = sight.lid {
@@ -2431,8 +2292,7 @@ impl Daemon {
         if self.config.accessory == Some(candidate) {
             return;
         }
-        let bond_verified =
-            self.tracked.get(&candidate).is_some_and(|report| report.bluez_connected);
+        let bond_verified = self.tracked.get(&candidate).is_some_and(|r| r.bluez_connected);
         if (!self.membership.accessory_keys_ready(candidate) && !bond_verified)
             || self.accessory.wearing() == Some(true)
             || (self.audio.local_playing() && self.selected.transport_active)
@@ -2452,56 +2312,14 @@ impl Daemon {
     ) {
         let keys = self.membership.accessory_keys(owner).cloned();
         let irk_match =
-            keys.as_ref().is_some_and(|keys| crate::pods::air::resolves(&keys.irk, advertiser));
+            keys.as_ref().is_some_and(|k| crate::pods::air::resolves(&k.irk, advertiser));
         let report = self.tracked.entry(owner).or_default();
-        let recognized = sight.model != Model::Unknown;
-        let model = if recognized { sight.model } else { report.model };
-        let Some(decision) =
-            crate::pods::air::decide(irk_match, recognized, model.is_headset(), keys.is_some())
-        else {
-            return;
-        };
-        if sight.lid == Some(LidState::Closed) {
-            report.pairing_at = None;
-        }
-        report.note_advertisement(now.mono, sight.connection);
-        if decision.adopt_model {
-            report.note_model(sight.model);
-        }
-        if let Some(worn) = sight.head_worn {
-            report.note_head_worn(worn, now.mono);
-        }
-        if !model.is_headset() {
-            let mut placements = [(None, None); 2];
-            for right in [false, true] {
-                let prior = if right {
-                    report.right_placement.known().copied()
-                } else {
-                    report.left_placement.known().copied()
-                };
-                placements[usize::from(right)] = placement(sight, right, prior);
-                let (in_ear, in_case) = placements[usize::from(right)];
-                report.note_placement(right, in_ear, in_case, now.mono);
+        if apply_proximity_frame(report, sight, keys.as_ref(), irk_match, true, None, now.mono)
+            .is_some()
+        {
+            if let Some(state) = sight.lid {
+                report.note_lid(state, now.mono);
             }
-            if decision.encrypted {
-                if let Some(keys) = &keys {
-                    apply_encrypted_buds(report, sight, keys, placements, now.mono);
-                }
-            }
-        } else if decision.encrypted {
-            if let Some(keys) = &keys {
-                apply_encrypted_headset(report, sight, keys, now.mono);
-            }
-        }
-        if decision.case_battery {
-            if let Some(level) = sight.case_level {
-                if let Some(battery) = crate::types::Battery::new(level, sight.case_charging) {
-                    report.note_case(battery, now.mono);
-                }
-            }
-        }
-        if let Some(state) = sight.lid {
-            report.note_lid(state, now.mono);
         }
     }
 
@@ -2731,12 +2549,11 @@ impl Daemon {
     }
 
     pub(crate) fn hear_activity(&mut self, bytes: &[u8], now: Clock) {
-        let (Some(fleet), Some(accessory)) = (self.membership.fleet(), self.config.accessory)
+        let (Some(keys), Some(fleet), Some(accessory)) =
+            (self.fleet_keys(), self.membership.fleet(), self.config.accessory)
         else {
             return;
         };
-        let keys =
-            crate::fleet::presence::FleetKeys { id: fleet.id.bytes(), key: *fleet.key.as_bytes() };
         let local = self.local_address;
         let members = &fleet.members;
         if self.activity_preference.hear(bytes, &keys, accessory, now.unix, |address| {
@@ -2749,14 +2566,12 @@ impl Daemon {
     }
 
     pub(crate) fn offer_activity(&mut self, now: Clock) {
-        let (Some(record), Some(local), Some(fleet)) =
-            (self.preferred_connector(), self.local_address, self.membership.fleet())
+        let (Some(record), Some(local), Some(keys)) =
+            (self.preferred_connector(), self.local_address, self.fleet_keys())
         else {
             self.outbound.clear_activity();
             return;
         };
-        let keys =
-            crate::fleet::presence::FleetKeys { id: fleet.id.bytes(), key: *fleet.key.as_bytes() };
         if let Some(offer) = self.activity_preference.offer(record, local, now, &keys) {
             self.outbound.offer_activity(offer);
         }
@@ -2773,7 +2588,9 @@ impl Daemon {
             && self.connection.stage() == Stage::Ready
             && self.local_address.is_some()
             && self.roster_audio(now).0 == self.local_address;
-        let (Some((_, accessory)), Some(local)) = (scope, self.local_address) else {
+        let (Some((_, accessory)), Some(local), Some(keys)) =
+            (scope, self.local_address, self.fleet_keys())
+        else {
             self.pod_state.stop_publishing();
             self.outbound.clear_pod_state();
             return;
@@ -2788,9 +2605,6 @@ impl Daemon {
         if session == [0; 16] {
             return;
         }
-        let fleet = self.membership.fleet().unwrap();
-        let keys =
-            crate::fleet::presence::FleetKeys { id: fleet.id.bytes(), key: *fleet.key.as_bytes() };
         let identity = crate::fleet::pod_state::Identity { reporter: local, accessory, session };
         if let Some(frame) = self.pod_state.offer(identity, &self.accessory, now, &keys) {
             self.outbound.offer_pod_state(frame);
@@ -2801,12 +2615,11 @@ impl Daemon {
         if self.keyring_locked {
             return;
         }
-        let (Some(fleet), Some(accessory)) = (self.membership.fleet(), self.config.accessory)
+        let (Some(keys), Some(fleet), Some(accessory)) =
+            (self.fleet_keys(), self.membership.fleet(), self.config.accessory)
         else {
             return;
         };
-        let keys =
-            crate::fleet::presence::FleetKeys { id: fleet.id.bytes(), key: *fleet.key.as_bytes() };
         let local = self.local_address;
         self.pod_state.hear(bytes, &keys, accessory, now, |reporter| {
             Some(reporter) != local && fleet.members.iter().any(|m| m.address == reporter)
@@ -3231,7 +3044,7 @@ impl Daemon {
         Response::line("written_waiting_for_ack")
     }
 
-    fn priority_peer(&mut self, text: &str, incoming: bool, now: Clock) -> Response {
+    fn priority_peer(&mut self, text: &str, now: Clock) -> Response {
         let Some(peer) = Address::parse(text.trim()) else {
             return Response::line("invalid_address");
         };
@@ -3244,12 +3057,7 @@ impl Daemon {
         if let Some(reason) = self.priority_blocked() {
             return Response::line(reason);
         }
-        let packet = if incoming {
-            crate::pods::setup::priority(local, Some(peer))
-        } else {
-            crate::pods::setup::priority(peer, Some(local))
-        };
-        let Some(packet) = packet else {
+        let Some(packet) = crate::pods::setup::priority(peer, Some(local)) else {
             return Response::line("invalid_priority_pair");
         };
         self.queue_priority(packet, now);
@@ -3427,6 +3235,87 @@ impl Daemon {
             apple_labels: &self.apple_labels,
         }
     }
+}
+
+struct ProximityApplied {
+    buds: bool,
+    encrypted: bool,
+}
+
+fn apply_proximity_frame(
+    report: &mut Accessory,
+    sight: &crate::pods::air::Frame,
+    keys: Option<&AccessoryKeys>,
+    irk_match: bool,
+    apply_levels: bool,
+    mut advertised_self_at: Option<&mut [Option<MonoMs>; 2]>,
+    now: MonoMs,
+) -> Option<ProximityApplied> {
+    let recognized = sight.model != Model::Unknown;
+    let model = if recognized { sight.model } else { report.model };
+    let decision =
+        crate::pods::air::decide(irk_match, recognized, model.is_headset(), keys.is_some())?;
+    if sight.lid == Some(LidState::Closed) {
+        report.pairing_at = None;
+    }
+    report.note_advertisement(now, sight.connection);
+    if decision.adopt_model {
+        report.note_model(sight.model);
+    }
+    if let Some(worn) = sight.head_worn {
+        report.note_head_worn(worn, now);
+    }
+    let mut buds = false;
+    let mut encrypted = false;
+    if apply_levels && !model.is_headset() {
+        buds = true;
+        let sender_right = !sight.primary_left;
+        if let Some(self_at) = advertised_self_at.as_deref_mut() {
+            self_at[usize::from(sender_right)] = Some(now);
+        }
+        let mut placements = [(None, None); 2];
+        for right in [false, true] {
+            let prior = if advertised_self_at.is_some() {
+                if right {
+                    report.right_placement.as_fresh()
+                } else {
+                    report.left_placement.as_fresh()
+                }
+            } else if right {
+                report.right_placement.known()
+            } else {
+                report.left_placement.known()
+            }
+            .copied();
+            let spoke = advertised_self_at.as_deref().is_some_and(|self_at| {
+                self_at[usize::from(right)]
+                    .is_some_and(|at| now.saturating_since(at) < ADVERTISED_SELF_MS)
+            });
+            placements[usize::from(right)] = match prior {
+                Some(prior) if right != sender_right && spoke => (prior.in_ear, prior.in_case),
+                _ => placement(sight, right, prior),
+            };
+            let (in_ear, in_case) = placements[usize::from(right)];
+            report.note_placement(right, in_ear, in_case, now);
+        }
+        if decision.encrypted {
+            if let Some(keys) = keys {
+                apply_encrypted_buds(report, sight, keys, placements, now);
+                encrypted = true;
+            }
+        }
+    } else if apply_levels && decision.encrypted {
+        if let Some(keys) = keys {
+            apply_encrypted_headset(report, sight, keys, now);
+            encrypted = true;
+        }
+    }
+    if decision.case_battery {
+        if let Some(battery) = sight.case_level.and_then(|l| Battery::new(l, sight.case_charging)) {
+            report.note_case(battery, now);
+        }
+    }
+    Some(ProximityApplied { buds, encrypted })
 }
 
 fn apply_encrypted_buds(

@@ -132,13 +132,6 @@ pub enum TransportReply {
     TimedOut,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PodSlot {
-    Left,
-    Right,
-    Case,
-}
-
 #[derive(Clone, Debug)]
 pub enum Effect {
     OpenLink { generation: Generation },
@@ -182,34 +175,26 @@ pub struct StepOutcome {
 impl Daemon {
     pub fn step(&mut self, input: Input, now: Clock) -> StepOutcome {
         let tick = matches!(input, Input::Tick);
-        let reply = self.apply(input, now);
+        let reply = match input {
+            Input::Command(command) => self.handle(command, now).body,
+            other => {
+                self.apply(other, now);
+                None
+            }
+        };
         StepOutcome { reply, effects: self.advance_session(now, tick) }
     }
 
-    fn apply(&mut self, input: Input, now: Clock) -> Option<String> {
+    fn apply(&mut self, input: Input, now: Clock) {
         match input {
-            Input::Outputs(outputs) => {
-                self.output_health.observe(outputs);
-                None
-            }
-            Input::Transport { accessory, active } => {
-                if self.config.accessory != Some(accessory) {
-                    return None;
-                }
+            Input::Outputs(outputs) => self.output_health.observe(outputs),
+            Input::Transport { accessory, active } if self.config.accessory == Some(accessory) => {
                 if self.selected.transport_active != active {
                     eprintln!("fleetpodsd: AirPods audio transport active={active}");
                 }
                 self.selected.transport_active = active;
-                None
             }
-            Input::Volume { accessory, level } => {
-                if self.config.accessory != Some(accessory) {
-                    return None;
-                }
-                // PipeWire mirrors the output's slider to the transport, so a
-                // level the output already shows was set on this laptop.
-                // Before the output exists this is the transport's opening
-                // report. Anything else was adjusted on the accessory.
+            Input::Volume { accessory, level } if self.config.accessory == Some(accessory) => {
                 let level = AvrcpVolume::new(level);
                 let on_accessory = self
                     .output_health
@@ -222,50 +207,29 @@ impl Daemon {
                 let adjusted = if on_accessory {
                     Some(now.unix)
                 } else {
-                    self.selected.pods_volume.and_then(|volume| volume.adjusted)
+                    self.selected.pods_volume.and_then(|v| v.adjusted)
                 };
                 self.selected.pods_volume = Some(PodsVolume { level, adjusted });
-                None
             }
-            Input::OutputRestarted { id, ok } => {
-                self.output_restarted(id, ok, now);
-                None
-            }
-            Input::OutputStarted { id, ok } => {
-                self.output_started(id, ok, now);
-                None
-            }
-            Input::Command(command) => self.handle(command, now).body,
-            Input::Tick => None,
-            Input::Lid { open } => {
-                self.note_lid(open, now.mono);
-                None
-            }
-            Input::LinkFailed { generation, busy } => {
-                self.link_failed(generation, busy, now);
-                None
-            }
-            Input::Controller(address) => {
-                self.set_local_address(Some(address));
-                None
-            }
+            Input::Transport { .. } | Input::Volume { .. } | Input::Command(_) | Input::Tick => {}
+            Input::OutputRestarted { id, ok } => self.output_restarted(id, ok, now),
+            Input::OutputStarted { id, ok } => self.output_started(id, ok, now),
+            Input::Lid { open } => self.note_lid(open, now.mono),
+            Input::LinkFailed { generation, busy } => self.link_failed(generation, busy, now),
+            Input::Controller(address) => self.set_local_address(Some(address)),
             Input::KnownAccessory { address, name, connected } => {
                 self.note_known_accessory(address, &name, connected, now);
-                None
             }
             Input::Paired { address, .. }
-                if self.config.accessory.is_some_and(|selected| selected != address) =>
-            {
-                None
-            }
+                if self.config.accessory.is_some_and(|selected| selected != address) => {}
             Input::Paired { address, name } => {
                 let known = self.config.accessory == Some(address);
                 if !known {
                     self.activate_accessory(address, now);
                 }
                 self.select_accessory(Some(address));
-                let sku = self.accessory.sku.clone();
                 if !name.is_empty() {
+                    let sku = self.accessory.sku.clone();
                     if sku.is_empty() {
                         self.accessory.name = name;
                     } else {
@@ -275,21 +239,14 @@ impl Daemon {
                 if !known && self.audio.local_playing() && !self.audio.yielded() {
                     self.claim_playback(now);
                 }
-                None
             }
-            Input::Unpaired { address } => {
-                self.unpaired(address, now);
-                None
+            Input::Unpaired { address } => self.unpaired(address, now),
+            Input::Bonded { address, saved } if self.config.accessory == Some(address) => {
+                self.bluetooth_bonded = Some(saved);
             }
-            Input::Bonded { address, saved } => {
-                if self.config.accessory == Some(address) {
-                    self.bluetooth_bonded = Some(saved);
-                }
-                None
-            }
+            Input::Bonded { .. } => {}
             Input::LinkReleased { accessory, generation, ok } => {
                 self.note_link_released(accessory, generation, ok, now);
-                None
             }
             Input::Bluez(up) => {
                 if !up {
@@ -298,57 +255,33 @@ impl Daemon {
                 }
                 self.note_acl(up, now.unix);
                 self.note_bluez(up);
-                None
             }
-            Input::AttachAvailable { generation } => {
-                self.attach_available(generation, now.mono);
-                None
-            }
+            Input::AttachAvailable { generation } => self.attach_available(generation, now.mono),
             Input::ControlSocket { up, generation } => {
                 self.control_socket_changed(up, generation, now);
-                None
             }
-            Input::Accessory { generation, packet } => {
-                if generation == self.connection.generation() {
-                    self.feed_accessory(&packet, generation, now);
-                }
-                None
+            Input::Accessory { generation, packet }
+                if generation == self.connection.generation() =>
+            {
+                self.feed_accessory(&packet, generation, now);
             }
-            Input::KeyringStored => {
-                self.commit_keyring();
-                None
-            }
-            Input::KeyringUnlocked { fleet, keys } => {
-                self.keyring_unlocked(fleet, keys);
-                None
-            }
+            Input::Accessory { .. } => {}
+            Input::KeyringStored => self.commit_keyring(),
+            Input::KeyringUnlocked { fleet, keys } => self.keyring_unlocked(fleet, keys),
             Input::KeyringFailed => {
                 if let Some(pending) = self.commit.take() {
                     self.enrollment.note_store_failed(pending.id());
                 }
-                None
             }
-            Input::ProfilePending(pending) => {
-                self.note_profile_pending(pending);
-                None
-            }
+            Input::ProfilePending(pending) => self.note_profile_pending(pending),
             Input::Observation(observation) => {
-                let generation = self.connection.generation();
-                self.apply_observation(observation, generation, now);
-                None
+                self.apply_observation(observation, self.connection.generation(), now);
             }
-            Input::Profiles(profiles) => {
-                self.set_profiles(profiles);
-                None
-            }
+            Input::Profiles(profiles) => self.set_profiles(profiles),
             Input::ActivateAudio => {
                 self.activate_profile();
-                None
             }
-            Input::Proximity { address, payload } => {
-                self.hear_proximity(address, &payload, now);
-                None
-            }
+            Input::Proximity { address, payload } => self.hear_proximity(address, &payload, now),
             Input::NearbyMetadata { address, name, rssi } => {
                 self.nearby_pods.metadata(address, &name, rssi, now.mono);
                 if self.config.accessory.is_none() {
@@ -356,69 +289,24 @@ impl Daemon {
                         self.accessory = report;
                     }
                 }
-                None
             }
-            Input::Advertisement(bytes) => {
-                if bytes.first() == Some(&1) && bytes.len() >= 13 {
-                    if let Ok(raw) = <[u8; 6]>::try_from(&bytes[1..7]) {
-                        if let Some(source) = Address::new(raw) {
-                            self.refresh_letter_peer(source, now);
-                        }
-                    }
-                }
-                if let Some((source, frame)) =
-                    self.radio_inbox.accept(&bytes, self.local_address, now.mono)
-                {
-                    if let Some(letter) = crate::fleet::cppmsg::decode(&frame, self.pake.as_ref()) {
-                        eprintln!("fleetpodsd: fleet letter from {source}");
-                        self.note_letter_peer(
-                            source,
-                            crate::fleet::cppmsg::sender_name(&frame),
-                            now,
-                        );
-                        self.deliver(source, letter, now);
-                    }
-                } else if bytes.first() == Some(&crate::fleet::pod_state::VERSION) {
-                    self.hear_pod_state(&bytes, now);
-                } else if bytes.first() == Some(&crate::fleet::activity::VERSION) {
-                    self.hear_activity(&bytes, now);
-                } else if let Some(sight) = self.read_presence(&bytes, now.unix) {
-                    self.hear_presence(sight);
-                } else if let Some(snapshot) = self.read_roster(&bytes) {
-                    self.hear_roster(snapshot, now);
-                } else if let Some(message) = self.read_route(&bytes) {
-                    self.hear_route(message, now);
-                }
-                None
-            }
-            Input::KeyringLocked(locked) => {
-                self.set_keyring_locked(locked);
-                None
-            }
-            Input::Microphone { streaming, muted } => {
-                self.set_microphone(streaming, muted, now);
-                None
-            }
+            Input::Advertisement(bytes) => self.apply_advertisement(&bytes, now),
+            Input::KeyringLocked(locked) => self.set_keyring_locked(locked),
+            Input::Microphone { streaming, muted } => self.set_microphone(streaming, muted, now),
             Input::Suspend => {
                 self.suspending = true;
                 self.interrupt(InterruptReason::Suspend, now);
-                None
             }
             Input::Resume => {
                 self.suspending = false;
                 self.note_link_returned(now.mono);
-                None
             }
             Input::BluezLost => {
                 self.selected.transport_active = false;
                 self.selected.pods_volume = None;
                 self.interrupt(InterruptReason::Bluez, now);
-                None
             }
-            Input::BluezBack => {
-                self.note_link_returned(now.mono);
-                None
-            }
+            Input::BluezBack => self.note_link_returned(now.mono),
             Input::AdapterPower(up) => {
                 self.adapter_down = !up;
                 if up {
@@ -426,48 +314,43 @@ impl Daemon {
                 } else {
                     self.interrupt(InterruptReason::Adapter, now);
                 }
-                None
             }
-            Input::AudioLost => {
-                self.audio_server_lost();
-                None
+            Input::AudioLost => self.audio_server_lost(),
+            Input::ProfileResult { id, ok } => self.note_profile(id, ok, now),
+            Input::TransportReply { id, reply } => self.note_transport_reply(id, reply, now.mono),
+            Input::BluetoothProfiles(profiles) => self.lifecycle.note_profiles(profiles),
+            Input::HandsfreeReply { id, ok } => self.lifecycle.note_handsfree(id, ok),
+            Input::Streams(streams) => self.output.hold_streams(&streams),
+            Input::Players(players) => self.audio.startup_players(&players),
+            Input::Player { service, playing } => self.player_changed(service, playing, now),
+            Input::Audio(graph) => self.observe_audio_graph(&graph, now),
+            Input::AudibleStreams(streams) => self.audible_streams_changed(streams, now),
+        }
+    }
+
+    fn apply_advertisement(&mut self, bytes: &[u8], now: Clock) {
+        if bytes.first() == Some(&1) && bytes.len() >= 13 {
+            if let Some(source) = bytes[1..7].try_into().ok().and_then(Address::new) {
+                self.refresh_letter_peer(source, now);
             }
-            Input::ProfileResult { id, ok } => {
-                self.note_profile(id, ok, now);
-                None
+        }
+        if let Some((source, frame)) = self.radio_inbox.accept(bytes, self.local_address, now.mono)
+        {
+            if let Some(letter) = crate::fleet::cppmsg::decode(&frame, self.pake.as_ref()) {
+                eprintln!("fleetpodsd: fleet letter from {source}");
+                self.note_letter_peer(source, crate::fleet::cppmsg::sender_name(&frame), now);
+                self.deliver(source, letter, now);
             }
-            Input::TransportReply { id, reply } => {
-                self.note_transport_reply(id, reply, now.mono);
-                None
-            }
-            Input::BluetoothProfiles(profiles) => {
-                self.lifecycle.note_profiles(profiles);
-                None
-            }
-            Input::HandsfreeReply { id, ok } => {
-                self.lifecycle.note_handsfree(id, ok);
-                None
-            }
-            Input::Streams(streams) => {
-                self.output.hold_streams(&streams);
-                None
-            }
-            Input::Players(players) => {
-                self.audio.startup_players(&players);
-                None
-            }
-            Input::Player { service, playing } => {
-                self.player_changed(service, playing, now);
-                None
-            }
-            Input::Audio(graph) => {
-                self.observe_audio_graph(&graph, now);
-                None
-            }
-            Input::AudibleStreams(streams) => {
-                self.audible_streams_changed(streams, now);
-                None
-            }
+        } else if bytes.first() == Some(&crate::fleet::pod_state::VERSION) {
+            self.hear_pod_state(bytes, now);
+        } else if bytes.first() == Some(&crate::fleet::activity::VERSION) {
+            self.hear_activity(bytes, now);
+        } else if let Some(sight) = self.read_presence(bytes, now.unix) {
+            self.hear_presence(sight);
+        } else if let Some(snapshot) = self.read_roster(bytes) {
+            self.hear_roster(snapshot, now);
+        } else if let Some(message) = self.read_route(bytes) {
+            self.hear_route(message, now);
         }
     }
 
@@ -543,11 +426,9 @@ impl Daemon {
                 }
             }
             Observation::CaseBattery { level, charging } => {
-                self.note_battery(PodSlot::Case, level, charging, now.mono);
+                self.note_case_battery(level, charging, now.mono);
             }
-            Observation::Ownership(local) => {
-                self.observe_ownership(local, now);
-            }
+            Observation::Ownership(local) => self.observe_ownership(local, now),
             Observation::Source { local, kind, remote } => {
                 self.observe_source(local, kind, remote, now);
             }
@@ -582,9 +463,7 @@ impl Daemon {
                     self.observe_ownership(owner == local, now);
                 }
             }
-            Observation::PeerName { address, label } => {
-                self.learn_apple_name(address, &label);
-            }
+            Observation::PeerName { address, label } => self.learn_apple_name(address, &label),
             Observation::PeerPlaying { address, playing } => {
                 self.note_peer_playback(address, playing, now);
             }
@@ -592,27 +471,8 @@ impl Daemon {
                 self.note_priority_ack();
                 self.note_pair_reserved(now);
             }
-            Observation::PeerReconnect(peer) => {
-                self.free_slot(peer, now);
-            }
-            Observation::Ready => {
-                self.control_ready(generation, now);
-            }
-        }
-    }
-
-    fn note_battery(&mut self, slot: PodSlot, level: u8, charging: bool, now: MonoMs) {
-        let Some(battery) = Battery::new(level, charging) else {
-            return;
-        };
-        match slot {
-            PodSlot::Case => self.note_case_battery(level, charging, now),
-            PodSlot::Left => {
-                self.note_pod(false, Pod { battery, in_ear: None, in_case: None }, now)
-            }
-            PodSlot::Right => {
-                self.note_pod(true, Pod { battery, in_ear: None, in_case: None }, now)
-            }
+            Observation::PeerReconnect(peer) => self.free_slot(peer, now),
+            Observation::Ready => self.control_ready(generation, now),
         }
     }
 
@@ -670,31 +530,26 @@ impl Daemon {
             self.offer_activity(now);
             self.offer_pod_state(now);
             self.queue_outgoing_route(now);
+            use crate::fleet::radio::{Duty, Item};
             match self.outbound.due(now.mono) {
-                crate::fleet::radio::Duty::Publish(crate::fleet::radio::Item::PodState(bytes)) => {
-                    effects.push(Effect::Advertise(bytes));
-                }
-                crate::fleet::radio::Duty::Publish(crate::fleet::radio::Item::Letter(bytes)) => {
-                    effects.push(Effect::Advertise(bytes));
-                }
-                crate::fleet::radio::Duty::Publish(crate::fleet::radio::Item::Presence(bytes)) => {
+                Duty::Publish(Item::Presence(bytes)) => {
                     self.note_presence_aired(now.mono);
                     effects.push(Effect::Advertise(bytes));
                 }
-                crate::fleet::radio::Duty::Publish(crate::fleet::radio::Item::Roster(bytes)) => {
+                Duty::Publish(Item::Roster(bytes)) => {
                     self.note_roster_aired(now.mono);
                     effects.push(Effect::Advertise(bytes));
                 }
-                crate::fleet::radio::Duty::Publish(crate::fleet::radio::Item::Activity(bytes)) => {
+                Duty::Publish(Item::Activity(bytes)) => {
                     if connecting {
                         eprintln!("fleetpodsd: airing changed connector preference while Bluetooth connects");
                     }
                     effects.push(Effect::Advertise(bytes));
                 }
-                crate::fleet::radio::Duty::Publish(crate::fleet::radio::Item::Route(bytes)) => {
+                Duty::Publish(Item::PodState(bytes) | Item::Letter(bytes) | Item::Route(bytes)) => {
                     effects.push(Effect::Advertise(bytes));
                 }
-                crate::fleet::radio::Duty::Release => {
+                Duty::Release => {
                     if connecting {
                         eprintln!(
                             "fleetpodsd: released fleet advertisement while Bluetooth connects"
@@ -702,7 +557,7 @@ impl Daemon {
                     }
                     effects.push(Effect::ReleaseAir);
                 }
-                crate::fleet::radio::Duty::Hold => {}
+                Duty::Hold => {}
             }
         }
         if let Some(bytes) = self.activity_preference.take_save() {

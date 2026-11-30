@@ -131,38 +131,30 @@ impl OutputRecovery {
         direct: bool,
         admit: impl FnOnce(u64) -> bool,
     ) -> bool {
-        if direct {
-            if matches!(self.task.state(), TaskState::Running { .. } | TaskState::Confirming { .. })
-            {
-                return true;
-            }
-            if matches!(self.task.state(), TaskState::Succeeded { .. } | TaskState::Exhausted) {
-                self.cancel();
-            }
-            let Some(id) = self.task.try_launch(&mut self.requests, generation, now, |id| {
-                admit(id.serial);
-                true
-            }) else {
-                return false;
-            };
-            self.task.reply(id, true, now);
+        if direct
+            && matches!(self.task.state(), TaskState::Running { .. } | TaskState::Confirming { .. })
+        {
             return true;
         }
-        if requested
+        if (direct || requested)
             && matches!(self.task.state(), TaskState::Succeeded { .. } | TaskState::Exhausted)
         {
             self.cancel();
         }
-        let began = self
-            .task
-            .try_launch(&mut self.requests, generation, now, |id| admit(id.serial))
-            .is_some();
-        if began {
+        let Some(id) = self.task.try_launch(&mut self.requests, generation, now, |id| {
+            let ok = admit(id.serial);
+            direct || ok
+        }) else {
+            return false;
+        };
+        if direct {
+            self.task.reply(id, true, now);
+        } else {
             self.repair_requested = false;
             self.resets += 1;
             self.last_ok = None;
         }
-        began
+        true
     }
 }
 const REBUILD_PAUSE_MS: u64 = 500;
@@ -256,27 +248,10 @@ impl Session {
     }
 
     pub(super) fn reset_accessory(&mut self) {
-        self.rejoin = None;
-        self.rejoined_at = None;
-        self.background_requested = false;
-        self.claim = PlaybackClaim::Idle;
-        self.manual_output = false;
-        self.moved_off_ear = false;
-        self.clear_claim_timers();
-        self.clear_yield_guard();
-        self.clear_intent();
-        self.link_ready_at = None;
-        self.resume_output_on_grant = false;
-        self.rearm_after_loss = false;
-        self.retire_player_work();
-        self.resumed_players.clear();
-        self.release_output_until = None;
-        self.ownership_loss_at = None;
-        self.stem_loss_at = None;
-        self.stem_peer = None;
-        self.stem_claims_sent = 0;
-        self.clear_stem_resume();
-        self.unworn_play = None;
+        let (last_input_at, desk) = (self.last_input_at, self.desk);
+        *self = Self::default();
+        self.last_input_at = last_input_at;
+        self.desk = desk;
     }
 }
 
@@ -290,7 +265,7 @@ impl Daemon {
             if matches!(self.routing.phase(), Phase::Connecting | Phase::WaitingCompletion) {
                 eprintln!("fleetpodsd: admitted AirPods request ended: the connection failed");
                 self.routing.restart();
-                self.pending_admission = None;
+                self.route_air.pending_admission = None;
             }
         }
         self.advance_rejoin(now);
@@ -327,7 +302,7 @@ impl Daemon {
             self.offer = None;
         }
         self.advance_deferred_claim(now);
-        if let Some(pending) = &self.pending_admission {
+        if let Some(pending) = &self.route_air.pending_admission {
             let failure = if pending.release.is_none() && self.connection.stage() != Stage::Ready {
                 Some(crate::fleet::route_air::Answer::Unavailable)
             } else if now.mono.0 >= pending.until.0 {
@@ -711,7 +686,7 @@ impl Daemon {
         };
         if cancel_routing {
             self.routing.restart();
-            self.pending_admission = None;
+            self.route_air.pending_admission = None;
         }
     }
 
@@ -1286,7 +1261,7 @@ impl Daemon {
         }
         if reason.resets_fleet_routing() {
             self.routing.restart();
-            self.pending_admission = None;
+            self.route_air.pending_admission = None;
             if self.peers.has_air() {
                 self.roster_dirty = true;
             }
@@ -1768,13 +1743,11 @@ impl Daemon {
         streams: Vec<crate::audio::play::AudibleStream>,
         now: Clock,
     ) {
-        let was_playing = self.audio.local_playing();
         let after_yield = self.audio.yielded();
         if self.audio.update_audible_streams(&streams) {
             eprintln!("fleetpodsd: audible non-MPRIS playback started (after_yield={after_yield})");
             self.remember_activity(now);
             self.claim_playback(now);
-        } else if self.audio.local_playing() != was_playing {
         }
     }
 
@@ -2095,71 +2068,37 @@ impl Daemon {
                 self.follow_graph(&graph, now);
             }
         }
-        struct EffectBatch {
-            quiet: Vec<Effect>,
-            before_link: Vec<Effect>,
-            setup: Vec<Effect>,
-            after_setup: Vec<Effect>,
-        }
-        impl EffectBatch {
-            fn into_vec(self) -> Vec<Effect> {
-                let mut out = Vec::with_capacity(
-                    self.quiet.len()
-                        + self.before_link.len()
-                        + self.setup.len()
-                        + self.after_setup.len(),
-                );
-                out.extend(self.quiet);
-                out.extend(self.before_link);
-                out.extend(self.setup);
-                out.extend(self.after_setup);
-                out
-            }
-        }
-        let mut incoming = std::mem::take(effects);
-        let setup_at = incoming
+        let mut before_link = std::mem::take(effects);
+        let setup_at = before_link
             .iter()
-            .position(|effect| {
+            .position(|e| {
                 matches!(
-                    effect,
+                    e,
                     Effect::OpenLink { .. } | Effect::FollowLink | Effect::WriteControl { .. }
                 )
             })
-            .unwrap_or(incoming.len());
-        let after_setup = incoming.split_off(setup_at);
-        let mut batch = EffectBatch {
-            quiet: Vec::new(),
-            before_link: incoming,
-            setup: self.advance_connection_tasks(now.mono),
-            after_setup,
-        };
+            .unwrap_or(before_link.len());
+        let mut after_setup = before_link.split_off(setup_at);
+        let setup = self.advance_connection_tasks(now.mono);
+        let mut quiet = Vec::new();
         for work in self.output.take_work(now.mono, self.audio.local_playing()) {
+            use crate::audio::route::Work;
             match work {
-                crate::audio::route::Work::Restore(streams) => {
-                    batch.after_setup.push(Effect::Restore(streams));
-                }
-                crate::audio::route::Work::Quiet(streams) => {
-                    batch.quiet.push(Effect::MuteStreams(streams));
-                }
-                crate::audio::route::Work::Restart(restart) => {
+                Work::Quiet(streams) => quiet.push(Effect::MuteStreams(streams)),
+                Work::Restore(streams) => after_setup.push(Effect::Restore(streams)),
+                Work::Restart(r) => {
                     if let Some(accessory) = accessory {
-                        batch.after_setup.push(Effect::RestartOutput {
-                            id: restart.id,
-                            name: restart.name,
+                        after_setup.push(Effect::RestartOutput {
+                            id: r.id,
+                            name: r.name,
                             accessory,
                             card: self.playback_card(),
                         });
                     }
                 }
-                crate::audio::route::Work::Start(start) => {
-                    batch.after_setup.push(Effect::StartOutput { id: start.id, name: start.name });
-                }
-                crate::audio::route::Work::SetDefault(name) => {
-                    batch.after_setup.push(Effect::SetDefaultSink { name });
-                }
-                crate::audio::route::Work::Move(moves) => {
-                    batch.after_setup.push(Effect::MoveStreams(moves));
-                }
+                Work::Start(s) => after_setup.push(Effect::StartOutput { id: s.id, name: s.name }),
+                Work::SetDefault(name) => after_setup.push(Effect::SetDefaultSink { name }),
+                Work::Move(moves) => after_setup.push(Effect::MoveStreams(moves)),
             }
         }
         if !self.output.wants_output() {
@@ -2170,13 +2109,13 @@ impl Daemon {
         {
             let players = std::mem::take(&mut self.session.resume_players);
             self.session.record_resumed(&players, now.mono);
-            batch.after_setup.push(Effect::ResumePlayers(players));
+            after_setup.push(Effect::ResumePlayers(players));
         }
         let players = std::mem::take(&mut self.effects.resume_players);
         if !players.is_empty() {
             self.session.record_resumed(&players, now.mono);
-            batch.after_setup.push(Effect::ResumePlayers(players));
+            after_setup.push(Effect::ResumePlayers(players));
         }
-        *effects = batch.into_vec();
+        *effects = [quiet, before_link, setup, after_setup].concat();
     }
 }
