@@ -3,7 +3,7 @@ use super::crypto::{
     ROUTE_DOMAIN,
 };
 use super::presence::{FleetKeys, SKEW_MS};
-use crate::types::{Address, MonoMs, UnixMs};
+use crate::types::{Address, UnixMs};
 
 pub const VERSION: u8 = 5;
 pub const PACKET_LEN: usize = 111;
@@ -150,8 +150,9 @@ fn valid_message(m: &Message) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Phase {
+    #[default]
     Idle,
     WaitingAdmission,
     Admitting,
@@ -187,8 +188,9 @@ impl Phase {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Intent {
+    #[default]
     None,
     Claim,
     Release,
@@ -209,13 +211,6 @@ pub enum Start {
     Sent { tx: u64 },
     Duplicate,
     Busy,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Admit {
-    Beside,
-    NeedsHandoff,
-    Stale,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -300,25 +295,19 @@ impl Routing {
         (self.retain, self.phase, self.admission) = (retain, Phase::WaitingConnection, "ok");
         true
     }
-    pub fn peer_busy(&mut self, tx: u64, _now: MonoMs) -> bool {
+    pub fn peer_busy(&mut self, tx: u64) -> bool {
         if tx != self.tx || self.phase != Phase::WaitingAdmission {
             return false;
         }
         self.error = "peer_busy";
         true
     }
-    pub fn admit(&mut self, tx: u64, free_slot: bool, retain: Option<Address>) -> Admit {
+    pub fn admit(&mut self, tx: u64, retain: Option<Address>) -> bool {
         if tx != self.tx || self.phase != Phase::WaitingAdmission {
-            return Admit::Stale;
+            return false;
         }
-        (self.retain, self.admission) = (retain, "ok");
-        if free_slot {
-            self.phase = Phase::Connecting;
-            Admit::Beside
-        } else {
-            self.phase = Phase::Admitting;
-            Admit::NeedsHandoff
-        }
+        (self.retain, self.admission, self.phase) = (retain, "ok", Phase::Connecting);
+        true
     }
     pub fn note_connecting(&mut self, tx: u64) -> bool {
         if tx != self.tx || !self.phase.busy() {

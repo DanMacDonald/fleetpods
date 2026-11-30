@@ -264,9 +264,7 @@ impl Peers {
 
     pub fn export_air(&self) -> Vec<u8> {
         let mut lines = vec!["v1".to_string()];
-        let mut marks: Vec<_> = self.air_seen.iter().collect();
-        marks.sort_by_key(|(a, _)| a.display());
-        for (a, m) in marks {
+        for (a, m) in &self.air_seen {
             lines.push(format!(
                 "{} {} {} {}",
                 a.display(),

@@ -113,11 +113,11 @@ pub fn resolves(irk: &[u8; 16], address: Address) -> bool {
     if bytes[0] & 0xc0 != 0x40 {
         return false;
     }
-    let mut padded = [0u8; 16];
-    padded[0] = bytes[2];
-    padded[1] = bytes[1];
-    padded[2] = bytes[0];
-    let hashed = security_e(irk, &padded);
+    let (mut secret, mut block) = (*irk, [0u8; 16]);
+    (block[15], block[14], block[13]) = (bytes[2], bytes[1], bytes[0]);
+    secret.reverse();
+    let mut hashed = aes_block(&secret, &block, true);
+    hashed.reverse();
     hashed[0] == bytes[5] && hashed[1] == bytes[4] && hashed[2] == bytes[3]
 }
 
@@ -137,15 +137,6 @@ pub fn levels(plain: &[u8; 16], primary_left: bool, pod_in_case: bool, headset: 
 fn cell(byte: u8) -> Option<Cell> {
     let level = byte & 0x7f;
     (level <= 100).then_some(Cell { level, charging: byte & 0x80 != 0 })
-}
-
-fn security_e(key: &[u8; 16], plaintext: &[u8; 16]) -> [u8; 16] {
-    let (mut secret, mut block) = (*key, *plaintext);
-    secret.reverse();
-    block.reverse();
-    let mut out = aes_block(&secret, &block, true);
-    out.reverse();
-    out
 }
 
 fn aes_block(key: &[u8; 16], block: &[u8; 16], encrypt: bool) -> [u8; 16] {
@@ -179,7 +170,6 @@ mod tests {
             assert_eq!(parsed.head_worn, Some(worn));
             assert_eq!(parsed.lid, None);
         }
-        // Bud-only case flags are never a headset case observation.
         frame[5] = 0x64;
         assert_eq!(parse(&frame).unwrap().lid, None);
         for product in [0x0a, 0x1f, 0x27, 0xff] {

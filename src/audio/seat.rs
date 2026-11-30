@@ -24,13 +24,6 @@ pub struct Resolved {
     pub source: Source,
 }
 
-#[must_use]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Intent {
-    Claim,
-    Release,
-}
-
 pub struct Inputs<'a> {
     pub ownership: &'a Evidence<bool>,
     pub source_report: &'a Evidence<SourceReport>,
@@ -68,24 +61,22 @@ impl Seat {
         self.state == SeatState::Yielded
     }
 
-    pub fn claim(&mut self, now: Clock) -> Intent {
+    pub fn claim(&mut self, now: Clock) {
         (self.state, self.failure, self.updated) = (SeatState::Held, "", Some(now.unix));
-        Intent::Claim
     }
 
-    pub fn claim_user(&mut self, now: Clock) -> Intent {
+    pub fn claim_user(&mut self, now: Clock) {
         self.user_claimed_at = Some(now.mono);
-        self.claim(now)
+        self.claim(now);
     }
 
     pub fn user_intent_fresh(&self, now: MonoMs) -> bool {
         self.user_claimed_at.is_some_and(|at| now.saturating_since(at) < USER_WINDOW_MS)
     }
 
-    pub fn step_back(&mut self, now: Clock) -> Intent {
+    pub fn step_back(&mut self, now: Clock) {
         (self.state, self.failure, self.updated, self.user_claimed_at) =
             (SeatState::Yielded, "", Some(now.unix), None);
-        Intent::Release
     }
 
     pub fn note_failure(&mut self, reason: &'static str, now: Clock) {

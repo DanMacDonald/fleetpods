@@ -96,21 +96,6 @@ pub fn priority(first: Address, second: Option<Address>) -> Option<Vec<u8>> {
     Some(pkt)
 }
 
-pub fn priority_acknowledged(packet: &[u8]) -> bool {
-    packet == [4, 0, 4, 0, 0x40, 0, 0x14, 0, 0, 0, 0, 0]
-}
-
-pub fn peer_reconnect(packet: &[u8]) -> Option<Address> {
-    if packet.len() < 12 || !packet.starts_with(&[4, 0, 4, 0, 0x11, 0]) {
-        return None;
-    }
-    let marker = b"omarchyReconnect";
-    let at = packet.windows(marker.len()).position(|w| w == marker)?;
-    (packet.get(at + marker.len()) == Some(&1))
-        .then(|| Address::new([packet[11], packet[10], packet[9], packet[8], packet[7], packet[6]]))
-        .flatten()
-}
-
 pub fn reconnect_request(peer: Address, local: Address) -> Option<Vec<u8>> {
     if peer == local {
         return None;
@@ -168,13 +153,11 @@ pub fn parse_peer_relay(packet: &[u8]) -> Option<PeerReport> {
                 name = Some(crate::devices::valid_label(relay_string(&mut body)?)?.to_owned())
             }
             "playingApp" => {
+                const DICTATION_PREFIX: &str = "com.apple.inputmethod.";
                 let value = relay_string(&mut body)?;
                 if value != "Unknown" {
-                    // Dictation (`com.apple.inputmethod.ironwood`) names itself while holding the mic.
                     app = Some(
-                        !value.is_empty()
-                            && value != "NA"
-                            && !value.starts_with("com.apple.inputmethod."),
+                        !value.is_empty() && value != "NA" && !value.starts_with(DICTATION_PREFIX),
                     );
                 }
             }
@@ -241,9 +224,13 @@ fn peer_envelope(target: Address, body: Vec<u8>) -> Vec<u8> {
     packet
 }
 
+fn host_label(host: &str) -> String {
+    let clean: String = host.chars().filter(|c| !c.is_control()).take(48).collect();
+    format!("Omarchy - {clean}")
+}
+
 pub fn media_information(local: Address, peer: Address, host: &str, playing: bool) -> Vec<u8> {
-    let host: String = host.chars().filter(|c| !c.is_control()).take(48).collect();
-    let label = format!("Omarchy - {host}");
+    let label = host_label(host);
     let mut media = vec![1, 0xe5];
     for (k, v) in [
         ("playingApp", if playing { "Omarchy" } else { "NA" }),
@@ -263,20 +250,19 @@ pub fn introduction(local: Address, peer: Address, host: &str, playing: bool) ->
     if local == peer {
         return Vec::new();
     }
-    let host: String = host.chars().filter(|c| !c.is_control()).take(48).collect();
-    let label = format!("Omarchy - {host}");
+    let label = host_label(host);
     let mut join = vec![1, 0xe5];
-    put_string(&mut join, "idleTime");
-    join.push(8);
-    put_string(&mut join, "newTipi");
-    join.push(1);
-    put_string(&mut join, "btAddress");
-    put_string(&mut join, &local.display());
-    put_string(&mut join, "btName");
-    put_string(&mut join, &label);
+    for (k, v) in [("idleTime", 8u8), ("newTipi", 1)] {
+        put_string(&mut join, k);
+        join.push(v);
+    }
+    for (k, v) in [("btAddress", local.display().as_str()), ("btName", label.as_str())] {
+        put_string(&mut join, k);
+        put_string(&mut join, v);
+    }
     put_string(&mut join, "nearbyAudioScore");
     join.push(0x0e);
-    vec![media_information(local, peer, &host, playing), peer_envelope(peer, join)]
+    vec![media_information(local, peer, host, playing), peer_envelope(peer, join)]
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -392,11 +378,18 @@ impl Setup {
                 events.push(Observation::PeerPlaying { address: r.sender, playing });
             }
         }
-        if priority_acknowledged(p) {
+        if p == [4, 0, 4, 0, 0x40, 0, 0x14, 0, 0, 0, 0, 0] {
             events.push(Observation::PriorityAcknowledged);
         }
-        if let Some(peer) = peer_reconnect(p) {
-            events.push(Observation::PeerReconnect(peer));
+        if p.len() >= 12 && p.starts_with(&[4, 0, 4, 0, 0x11, 0]) {
+            let marker = b"omarchyReconnect";
+            if let Some(at) = p.windows(marker.len()).position(|w| w == marker) {
+                if p.get(at + marker.len()) == Some(&1) {
+                    if let Some(peer) = Address::new([p[11], p[10], p[9], p[8], p[7], p[6]]) {
+                        events.push(Observation::PeerReconnect(peer));
+                    }
+                }
+            }
         }
         self.parse_report(p, local, &mut events);
         if self.saw_battery

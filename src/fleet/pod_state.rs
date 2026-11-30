@@ -147,14 +147,6 @@ fn push<T>(bytes: &mut Vec<u8>, r: Option<Reading<T>>, encode: impl Fn(T) -> [u8
     bytes.extend(at.to_be_bytes());
 }
 
-fn battery(value: Battery) -> [u8; 2] {
-    [value.level(), u8::from(value.charging)]
-}
-fn placement(value: Placement) -> [u8; 2] {
-    let bit = |v: Option<bool>| v.map(u8::from).unwrap_or(255);
-    [bit(value.in_ear), bit(value.in_case)]
-}
-
 fn seal(packet: &Packet, keys: &FleetKeys) -> Option<Vec<u8>> {
     let mut body = Vec::with_capacity(BODY_LEN);
     body.extend(packet.identity.reporter.bytes());
@@ -163,11 +155,13 @@ fn seal(packet: &Packet, keys: &FleetKeys) -> Option<Vec<u8>> {
     body.extend(packet.sequence.to_be_bytes());
     body.extend(packet.sent.0.to_be_bytes());
     let s = packet.state;
-    push(&mut body, s.left, battery);
-    push(&mut body, s.right, battery);
-    push(&mut body, s.left_place, placement);
-    push(&mut body, s.right_place, placement);
-    push(&mut body, s.case, battery);
+    let bat = |v: Battery| [v.level(), u8::from(v.charging)];
+    let plc = |v: Placement| [v.in_ear.map_or(255, u8::from), v.in_case.map_or(255, u8::from)];
+    push(&mut body, s.left, bat);
+    push(&mut body, s.right, bat);
+    push(&mut body, s.left_place, plc);
+    push(&mut body, s.right_place, plc);
+    push(&mut body, s.case, bat);
     push(&mut body, s.lid, |v| [v.wire() as u8, 255]);
     seal_frame(VERSION, DOMAIN, &keys.id, &keys.key, &body)
 }
@@ -230,10 +224,6 @@ fn read(bytes: &[u8], keys: &FleetKeys, now: UnixMs) -> Option<Packet> {
             lid: parse_reading(&b[94..104], sent, lid)?,
         },
     })
-}
-
-fn fresh(sent: UnixMs, now: UnixMs) -> bool {
-    fresh_within(sent, now, SKEW_MS, TTL_MS, false)
 }
 
 #[derive(Default)]
@@ -315,7 +305,7 @@ impl Sharing {
         }
         let (packet, at) = self.received.get(&identity.reporter)?;
         (packet.identity == identity
-            && fresh(packet.sent, now.unix)
+            && fresh_within(packet.sent, now.unix, SKEW_MS, TTL_MS, false)
             && now.mono.saturating_since(*at) < TTL_MS)
             .then_some(packet)
     }

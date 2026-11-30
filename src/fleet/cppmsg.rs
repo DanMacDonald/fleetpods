@@ -106,20 +106,18 @@ pub fn decode(payload: &[u8], pake: Option<&Pake>) -> Option<Letter> {
             }
             let members = field_b64("members_sealed")
                 .and_then(|b| pake?.open(&b))
-                .and_then(|clear| members_of(&clear))
+                .and_then(|clear| parse_members(&serde_json::from_slice(&clear).ok()?))
                 .unwrap_or_default();
             Some(Letter::Saved { id, members })
         }
-        "commit" => opened(pake, &v, b"commit").map(|()| Letter::Commit { id }),
-        "done" => opened(pake, &v, b"done").map(|()| Letter::Done { id }),
+        "commit" => {
+            (pake?.open(&field_b64("sealed")?)? == b"commit").then_some(Letter::Commit { id })
+        }
+        "done" => (pake?.open(&field_b64("sealed")?)? == b"done").then_some(Letter::Done { id }),
         "cancel" => Some(Letter::Cancel { id }),
         "code_rejected" => Some(Letter::Rejected { id, attempt: attempt(&v) }),
         _ => None,
     }
-}
-
-fn opened(pake: Option<&Pake>, v: &Value, expect: &[u8]) -> Option<()> {
-    (pake?.open(&unb64(v.get("sealed")?.as_str()?)?)? == expect).then_some(())
 }
 
 fn attempt(v: &Value) -> u8 {
@@ -142,13 +140,9 @@ pub fn decode_fleet(bytes: &[u8]) -> Option<Fleet> {
     let members = parse_members(v.get("members")?)?;
     (members.len() <= MEMBER_LIMIT).then_some(Fleet {
         id: FleetId::parse_hex(v.get("id")?.as_str()?)?,
-        key: GroupKey::new(fixed(&unb64(v.get("key")?.as_str()?)?)?),
+        key: GroupKey::new(unb64(v.get("key")?.as_str()?)?.try_into().ok()?),
         members,
     })
-}
-
-fn members_of(bytes: &[u8]) -> Option<Vec<Member>> {
-    parse_members(&serde_json::from_slice::<Value>(bytes).ok()?)
 }
 
 fn parse_members(v: &Value) -> Option<Vec<Member>> {

@@ -17,34 +17,28 @@ pub struct Profile {
     pub sources: u32,
 }
 
-pub fn codec_bitrate_kbps(codec: &str) -> i32 {
-    match codec {
+pub fn best_playback(candidates: &[Profile]) -> Option<&Profile> {
+    let kbps = |c: &str| match c {
         "SBC-XQ" => 453,
         "SBC" => 328,
         "AAC" => 256,
         _ => 0,
-    }
-}
-
-pub fn codec_from_profile_name(name: &str) -> Option<String> {
-    let suffix = name.rsplit_once('-')?.1;
-    (!matches!(suffix, "sink" | "source" | "unit" | "headset"))
-        .then(|| suffix.to_ascii_uppercase().replace('_', "-"))
-}
-
-pub fn codec_from_description(desc: &str) -> Option<String> {
-    let rest = desc.split_once("codec ")?.1;
-    let codec = rest.split(')').next().unwrap_or(rest).trim();
-    (!codec.is_empty()).then(|| codec.to_string())
-}
-
-pub fn best_playback(candidates: &[Profile]) -> Option<&Profile> {
+    };
     candidates.iter().filter(|c| c.available && c.sinks > 0 && c.sources == 0).max_by_key(|c| {
-        let br = codec_from_profile_name(&c.name).map_or(0, |s| codec_bitrate_kbps(&s));
-        let br = if br != 0 {
-            br
+        let from_name = c
+            .name
+            .rsplit_once('-')
+            .map(|(_, s)| s)
+            .filter(|s| !matches!(*s, "sink" | "source" | "unit" | "headset"))
+            .map(|s| kbps(&s.to_ascii_uppercase().replace('_', "-")))
+            .unwrap_or(0);
+        let br = if from_name != 0 {
+            from_name
         } else {
-            codec_from_description(&c.description).map_or(0, |s| codec_bitrate_kbps(&s))
+            c.description
+                .split_once("codec ")
+                .map(|(_, r)| kbps(r.split(')').next().unwrap_or(r).trim()))
+                .unwrap_or(0)
         };
         (br, c.priority)
     })

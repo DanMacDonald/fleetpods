@@ -65,43 +65,35 @@ pub fn reply_line(text: impl Into<String>) -> Option<String> {
     Some(text)
 }
 
-struct Verb {
-    wire: &'static str,
-    waits: bool,
-    make: fn() -> Command,
-}
+type Verb = (&'static str, bool, fn() -> Command);
 
 const SIMPLE: &[Verb] = &[
-    Verb { wire: "status", waits: true, make: || Command::Status },
-    Verb { wire: "fleet-reset", waits: true, make: || Command::FleetReset },
-    Verb { wire: "activity", waits: true, make: || Command::Activity },
-    Verb { wire: "connect", waits: true, make: || Command::Connect },
-    Verb { wire: "audio-reset", waits: true, make: || Command::AudioReset },
-    Verb { wire: "disconnect", waits: false, make: || Command::Disconnect },
-    Verb { wire: "reconnect-peer", waits: true, make: || Command::ReconnectPeer },
-    Verb { wire: "forget", waits: false, make: || Command::Forget },
-    Verb { wire: "reopen", waits: true, make: || Command::Reopen },
-    Verb { wire: "noise:off", waits: false, make: || Command::Noise(NoiseMode::Off) },
-    Verb { wire: "noise:anc", waits: false, make: || Command::Noise(NoiseMode::Anc) },
-    Verb {
-        wire: "noise:transparency",
-        waits: false,
-        make: || Command::Noise(NoiseMode::Transparency),
-    },
-    Verb { wire: "noise:adaptive", waits: false, make: || Command::Noise(NoiseMode::Adaptive) },
-    Verb { wire: "noise:cycle", waits: false, make: || Command::NoiseCycle },
-    Verb { wire: "ear:one", waits: false, make: || Command::Ear(EarBehavior::PauseOne) },
-    Verb { wire: "ear:both", waits: false, make: || Command::Ear(EarBehavior::PauseBoth) },
-    Verb { wire: "ear:off", waits: false, make: || Command::Ear(EarBehavior::Disabled) },
-    Verb { wire: "ca:on", waits: false, make: || Command::Conversation(true) },
-    Verb { wire: "ca:off", waits: false, make: || Command::Conversation(false) },
-    Verb { wire: "onebud:on", waits: false, make: || Command::OneBud(true) },
-    Verb { wire: "onebud:off", waits: false, make: || Command::OneBud(false) },
-    Verb { wire: "handoff:claim", waits: true, make: || Command::HandoffClaim },
-    Verb { wire: "handoff:release", waits: true, make: || Command::HandoffRelease },
-    Verb { wire: "scan:pause", waits: true, make: || Command::ScanPause },
-    Verb { wire: "scan:resume", waits: true, make: || Command::ScanResume },
-    Verb { wire: "solo", waits: false, make: || Command::Solo },
+    ("status", true, || Command::Status),
+    ("fleet-reset", true, || Command::FleetReset),
+    ("activity", true, || Command::Activity),
+    ("connect", true, || Command::Connect),
+    ("audio-reset", true, || Command::AudioReset),
+    ("disconnect", false, || Command::Disconnect),
+    ("reconnect-peer", true, || Command::ReconnectPeer),
+    ("forget", false, || Command::Forget),
+    ("reopen", true, || Command::Reopen),
+    ("noise:off", false, || Command::Noise(NoiseMode::Off)),
+    ("noise:anc", false, || Command::Noise(NoiseMode::Anc)),
+    ("noise:transparency", false, || Command::Noise(NoiseMode::Transparency)),
+    ("noise:adaptive", false, || Command::Noise(NoiseMode::Adaptive)),
+    ("noise:cycle", false, || Command::NoiseCycle),
+    ("ear:one", false, || Command::Ear(EarBehavior::PauseOne)),
+    ("ear:both", false, || Command::Ear(EarBehavior::PauseBoth)),
+    ("ear:off", false, || Command::Ear(EarBehavior::Disabled)),
+    ("ca:on", false, || Command::Conversation(true)),
+    ("ca:off", false, || Command::Conversation(false)),
+    ("onebud:on", false, || Command::OneBud(true)),
+    ("onebud:off", false, || Command::OneBud(false)),
+    ("handoff:claim", true, || Command::HandoffClaim),
+    ("handoff:release", true, || Command::HandoffRelease),
+    ("scan:pause", true, || Command::ScanPause),
+    ("scan:resume", true, || Command::ScanResume),
+    ("solo", false, || Command::Solo),
 ];
 
 pub fn cli_waits(command: &str) -> bool {
@@ -109,23 +101,14 @@ pub fn cli_waits(command: &str) -> bool {
         || command.starts_with("select:")
         || command.starts_with("desktop-activity:")
         || command.starts_with("desktop-idle:")
-        || SIMPLE.iter().any(|verb| verb.wire == command && verb.waits)
+        || SIMPLE.iter().any(|(wire, waits, _)| *wire == command && *waits)
 }
 
 pub fn push(bytes: &[u8]) -> Incoming {
     if bytes.len() > MAX_BYTES {
         return Incoming::TooLarge;
     }
-    if framed_prefix(bytes) && !bytes.ends_with(b"\n") {
-        return Incoming::NeedMore;
-    }
-    let text = String::from_utf8_lossy(bytes);
-    let text = text.trim_end_matches('\n');
-    Incoming::Ready(parse_text(text))
-}
-
-fn framed_prefix(bytes: &[u8]) -> bool {
-    [
+    let framed = [
         b"playback:".as_slice(),
         b"priority:",
         b"incoming:",
@@ -134,7 +117,12 @@ fn framed_prefix(bytes: &[u8]) -> bool {
         b"desktop-idle:",
     ]
     .into_iter()
-    .any(|p| bytes.starts_with(p) || p.starts_with(bytes))
+    .any(|p| bytes.starts_with(p) || p.starts_with(bytes));
+    if framed && !bytes.ends_with(b"\n") {
+        return Incoming::NeedMore;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    Incoming::Ready(parse_text(text.trim_end_matches('\n')))
 }
 
 fn parse_text(text: &str) -> Command {
@@ -180,7 +168,7 @@ fn parse_text(text: &str) -> Command {
     if let Some(payload) = text.strip_prefix("select:") {
         return Address::parse(payload.trim()).map_or(Command::Unknown, Command::Select);
     }
-    SIMPLE.iter().find(|v| v.wire == text).map_or(Command::Unknown, |v| (v.make)())
+    SIMPLE.iter().find(|(wire, _, _)| *wire == text).map_or(Command::Unknown, |(_, _, make)| make())
 }
 
 fn parse_fleet(json: &str) -> Result<FleetCommand, ()> {

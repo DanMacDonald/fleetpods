@@ -136,7 +136,6 @@ impl Clock {
 pub enum Evidence<T> {
     #[default]
     Unknown,
-    Absent,
     Stale {
         value: T,
         at: MonoMs,
@@ -168,9 +167,6 @@ impl<T> Evidence<T> {
             Self::Fresh { at, .. } | Self::Stale { at, .. } => Some(*at),
             _ => None,
         }
-    }
-    pub fn is_unknown(&self) -> bool {
-        matches!(self, Self::Unknown)
     }
     pub fn expire(self, now: MonoMs, ttl_ms: u64) -> Self {
         match self {
@@ -276,14 +272,6 @@ pub enum EarBehavior {
 }
 
 impl EarBehavior {
-    pub fn from_wire(v: i64) -> Option<Self> {
-        Some(match v {
-            0 => Self::PauseOne,
-            1 => Self::PauseBoth,
-            2 => Self::Disabled,
-            _ => return None,
-        })
-    }
     pub fn wire(self) -> i64 {
         self as i64
     }
@@ -500,7 +488,7 @@ mod tests {
         let stale = Evidence::fresh(7u8, MonoMs(100)).expire(MonoMs(250), 100);
         assert_eq!(stale, Evidence::Stale { value: 7, at: MonoMs(100) });
         assert!(stale.as_fresh().is_none() && stale.known() == Some(&7));
-        assert!(Evidence::<u8>::Unknown.is_unknown());
+        assert!(Evidence::<u8>::Unknown.known().is_none());
         let clock = Clock::new(1_000, 50_000);
         assert_eq!(
             (clock.unix_at(MonoMs(1_250)).0, clock.unix_at(MonoMs(900)).0),

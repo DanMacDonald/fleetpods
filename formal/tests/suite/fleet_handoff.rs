@@ -80,7 +80,7 @@ impl Model for FleetHandoffModel {
             }
             Act::AdmitSuccess => {
                 let tx = next.routing.tx;
-                let _ = next.routing.admit(tx, true, None);
+                let _ = next.routing.admit(tx, None);
                 next.admitted_tx = Some(tx);
                 if let Claim::Started(_) = next.conn.claim(next.now) {
                     next.open_count = next.open_count.saturating_add(1);

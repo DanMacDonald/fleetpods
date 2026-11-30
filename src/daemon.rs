@@ -16,13 +16,13 @@ use crate::fleet::members::{AccessoryKeys, Fleet, Membership, Reject};
 use crate::fleet::pod_state::{Identity as PodStateId, Packet as PodStatePacket, Sharing};
 use crate::fleet::presence::{self, Discovery, FleetKeys, Sight};
 use crate::fleet::radio::{
-    Inbox, PresenceAir, PresenceDue, PresenceMark, RosterAir, RosterKind, RosterMark, Schedule,
+    Inbox, PresenceAir, PresenceMark, RosterAir, RosterKind, RosterMark, Schedule,
 };
 use crate::fleet::roster::{
     self as roster_air, Ingest, Peers, RosterFlag, RosterReport, Snapshot as RosterSnapshot,
 };
 use crate::fleet::route::{
-    self as route_air, Admit, Answer, Kind as RouteKind, Message as RouteMessage, Phase, Routing,
+    self as route_air, Answer, Kind as RouteKind, Message as RouteMessage, Phase, Routing,
 };
 use crate::linux::keyring::{KeyringCleared, KeyringStoredFleet};
 use crate::linux::os;
@@ -570,14 +570,14 @@ impl Daemon {
             return;
         };
         let mark = self.presence_plan(address, now.mono);
-        let Some(due) = self.presence_air.due(&mark, now.mono, presence::REFRESH_MS) else {
+        if !self.presence_air.due(&mark, now.mono, presence::REFRESH_MS) {
             return;
-        };
-        let frame = match (self.fleet_keys(), due) {
-            (Some(keys), PresenceDue::Sealed) => {
+        }
+        let frame = match self.fleet_keys().filter(|_| mark.fleet.is_some()) {
+            Some(keys) => {
                 presence::advertise_sealed(address, &self.local_name, now.unix, &keys, mark.session)
             }
-            _ => presence::advertise_setup(
+            None => presence::advertise_setup(
                 address,
                 &self.local_name,
                 now.unix,
@@ -1086,7 +1086,7 @@ impl Daemon {
         push_cap(&mut self.route_air.seen, seen);
         match (msg.kind, msg.result) {
             (RouteKind::Admission, Answer::Ok | Answer::VerifyConnection) => {
-                if self.routing.admit(tx, true, msg.retain) == Admit::Stale {
+                if !self.routing.admit(tx, msg.retain) {
                     return;
                 }
                 if self.seat.user_intent_fresh(now.mono) {
@@ -1095,7 +1095,7 @@ impl Daemon {
                 self.open_connection(now.mono);
             }
             (RouteKind::Admission, Answer::Busy) => {
-                let _ = self.routing.peer_busy(tx, now.mono);
+                let _ = self.routing.peer_busy(tx);
             }
             (RouteKind::Admission, other) => {
                 let _ = self.routing.fail(tx, other.text(), now.unix);

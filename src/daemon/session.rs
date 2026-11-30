@@ -1,6 +1,5 @@
 use super::*;
 use crate::audio::route::SinkState;
-use crate::audio::seat::Intent as SeatIntent;
 use crate::pods::lifecycle::{Action as LifecycleAction, Facts, Intent as LifecycleIntent};
 use crate::pods::link::{Advance, Claim, FailReason, InterruptReason};
 use crate::pods::setup;
@@ -868,9 +867,9 @@ impl Daemon {
     pub(super) fn claim_seat(&mut self, now: Clock, user: bool) {
         if user {
             self.session.manual_output = false;
-            debug_assert_eq!(self.seat.claim_user(now), SeatIntent::Claim);
+            self.seat.claim_user(now);
         } else if !self.session.manual_output {
-            debug_assert_eq!(self.seat.claim(now), SeatIntent::Claim);
+            self.seat.claim(now);
         } else {
             return;
         }
@@ -935,7 +934,7 @@ impl Daemon {
         if matches!(how, Release::AwaitAvailability) {
             return;
         }
-        debug_assert_eq!(self.seat.step_back(now), SeatIntent::Release);
+        self.seat.step_back(now);
         let players = if matches!(how, Release::Speakers) {
             self.audio.step_aside()
         } else {
