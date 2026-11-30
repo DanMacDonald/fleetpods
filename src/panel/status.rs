@@ -78,15 +78,15 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         "pairing_mode": d.config.accessory.is_none()
             && d.connection.bluez != Some(true)
             && acc.pairing_at.is_some_and(|at| now.mono.saturating_since(at) < 3000),
-        "lid_state": live_lid(acc),
+        "lid_state": acc.lid.latest.as_fresh().copied().map_or(2, LidState::wire),
         "last_known_lid_state": acc.lid.last_known.map_or(2, LidState::wire),
         "lid_updated_ms": unix_at(now, acc.lid.latest.at()),
         "last_advertisement_ms": advertised_unix(now, acc.advertised_at),
         "ble_connection_state": acc.ble_connection.unwrap_or(255),
         "case_confirmed_docked": acc.both_docked(),
         "waiting_for_playback": d.hold.is_displaced(),
-        "reported_ownership": bit(acc.ownership.known().copied()),
-        "audio_source_local": bit(acc.source.known().map(|src| src.local)),
+        "reported_ownership": acc.ownership.known().copied().map_or(-1, i64::from),
+        "audio_source_local": acc.source.known().map(|s| s.local).map_or(-1, i64::from),
         "audio_source_type": acc.source.known().map_or(-1, |src| i64::from(src.kind.wire())),
         "audio_owner": { "holder": holder, "playing": playing },
         "remote_playing": matches!(resolved.holder, Holder::Remote { playing: true, .. }),
@@ -170,10 +170,6 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
     Value::Object(status)
 }
 
-fn live_lid(acc: &Accessory) -> i64 {
-    acc.lid.latest.as_fresh().copied().map_or(2, LidState::wire)
-}
-
 fn as_map(v: Value) -> Map<String, Value> {
     match v {
         Value::Object(m) => m,
@@ -191,7 +187,7 @@ fn accessories(d: &Daemon, now: Clock) -> Vec<Value> {
             "is_headset": acc.model.is_headset(),
             "last_advertisement_ms": advertised_unix(now, acc.advertised_at),
             "ble_connection_state": acc.ble_connection.unwrap_or(255),
-            "lid_state": live_lid(acc),
+            "lid_state": acc.lid.latest.as_fresh().copied().map_or(2, LidState::wire),
             "last_known_lid_state": acc.lid.last_known.map_or(2, LidState::wire),
         }));
         insert_batteries(&mut obj, acc);
@@ -402,10 +398,6 @@ fn devices(d: &Daemon) -> Vec<Value> {
         l["address"].as_str().unwrap_or("").cmp(r["address"].as_str().unwrap_or(""))
     });
     rows
-}
-
-fn bit(v: Option<bool>) -> i64 {
-    v.map_or(-1, i64::from)
 }
 
 fn unix_at(clock: Clock, at: Option<MonoMs>) -> u64 {

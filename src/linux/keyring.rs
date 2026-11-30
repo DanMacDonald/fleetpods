@@ -67,8 +67,11 @@ fn load_item(name: &str) -> Result<SecretLoad, String> {
     if unlocked.is_empty() {
         return Ok(if locked.is_empty() { SecretLoad::Missing } else { SecretLoad::Locked });
     }
-    let secret = get_secret(&bus, &unlocked[0], &session)?;
-    Ok(if secret.is_empty() { SecretLoad::Missing } else { SecretLoad::Found(secret) })
+    let (secret,): (Secret,) = bus
+        .with_proxy(SERVICE, &unlocked[0], TIMEOUT)
+        .method_call("org.freedesktop.Secret.Item", "GetSecret", (&session,))
+        .map_err(|e| e.to_string())?;
+    Ok(if secret.2.is_empty() { SecretLoad::Missing } else { SecretLoad::Found(secret.2) })
 }
 
 pub fn load() -> Result<Load, String> {
@@ -142,12 +145,18 @@ pub(super) fn store_secret(name: &str, bytes: &[u8]) -> Result<(), String> {
     let session = open_session(&bus)?;
     let collection = bus.with_proxy(SERVICE, "/org/freedesktop/secrets/aliases/default", TIMEOUT);
     let secret: Secret = (session, Vec::new(), bytes.to_vec(), "application/octet-stream".into());
+    let props: HashMap<String, Variant<Box<dyn RefArg>>> = HashMap::from([
+        (
+            "org.freedesktop.Secret.Item.Label".into(),
+            Variant(Box::new(format!("FleetPods {name}")) as Box<dyn RefArg>),
+        ),
+        (
+            "org.freedesktop.Secret.Item.Attributes".into(),
+            Variant(Box::new(attributes(name)) as Box<dyn RefArg>),
+        ),
+    ]);
     let (item, prompt): (Path<'static>, Path<'static>) = collection
-        .method_call(
-            "org.freedesktop.Secret.Collection",
-            "CreateItem",
-            (properties(name), secret, true),
-        )
+        .method_call("org.freedesktop.Secret.Collection", "CreateItem", (props, secret, true))
         .map_err(|e| e.to_string())?;
     if item.as_str() == Some("/") && prompt.as_str() != Some("/") {
         return Err("keyring is locked".into());
@@ -164,36 +173,11 @@ fn search(
         .map_err(|e| e.to_string())
 }
 
-fn get_secret(
-    bus: &Connection,
-    item: &Path<'static>,
-    session: &Path<'static>,
-) -> Result<Vec<u8>, String> {
-    let (secret,): (Secret,) = bus
-        .with_proxy(SERVICE, item, TIMEOUT)
-        .method_call("org.freedesktop.Secret.Item", "GetSecret", (session,))
-        .map_err(|e| e.to_string())?;
-    Ok(secret.2)
-}
-
 fn attributes(name: &str) -> HashMap<String, String> {
     HashMap::from([
         ("application".into(), KEYRING_APP.into()),
         ("name".into(), name.to_string()),
         ("xdg:schema".into(), KEYRING_SCHEMA.into()),
-    ])
-}
-
-fn properties(name: &str) -> HashMap<String, Variant<Box<dyn RefArg>>> {
-    HashMap::from([
-        (
-            "org.freedesktop.Secret.Item.Label".into(),
-            Variant(Box::new(format!("FleetPods {name}")) as Box<dyn RefArg>),
-        ),
-        (
-            "org.freedesktop.Secret.Item.Attributes".into(),
-            Variant(Box::new(attributes(name)) as Box<dyn RefArg>),
-        ),
     ])
 }
 

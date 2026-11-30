@@ -106,13 +106,28 @@ impl Bus {
     }
 
     pub fn inventory(&self) -> Result<Inventory, String> {
-        let objects = self.proxy("/").get_managed_objects().map_err(|e| e.to_string())?;
-        let adapters = adapters_from(&objects);
+        let objects: Objects = self.proxy("/").get_managed_objects().map_err(|e| e.to_string())?;
+        let adapters: HashMap<_, _> = objects
+            .iter()
+            .filter_map(|(p, ifaces)| {
+                let a = prop_text(ifaces.get("org.bluez.Adapter1")?, "Address")
+                    .and_then(|t| Address::parse(&t))?;
+                Some((p.to_string(), a))
+            })
+            .collect();
         let devices = objects
             .iter()
             .filter_map(|(p, ifaces)| device_from(p, ifaces.get("org.bluez.Device1")?, &adapters))
             .collect();
-        Ok(Inventory { adapters, devices, transports: transports_from(&objects) })
+        let mut transports = HashMap::new();
+        for (path, ifaces) in &objects {
+            if let Some(Notice::Transport { device: Some(d), active }) =
+                ifaces.get("org.bluez.MediaTransport1").and_then(|p| transport_notice(path, p))
+            {
+                *transports.entry(d).or_insert(false) |= active;
+            }
+        }
+        Ok(Inventory { adapters, devices, transports })
     }
 
     pub fn connected(&self, path: &str) -> Result<bool, String> {
@@ -315,20 +330,25 @@ pub fn device_from(
     let address = prop_text(props, "Address").and_then(|t| Address::parse(&t))?;
     let adapter_path = prop_text(props, "Adapter").unwrap_or_default();
     let uuids = prop_strings(props, "UUIDs");
+    let modalias = prop_text(props, "Modalias").unwrap_or_default();
+    let product =
+        modalias.split('p').nth(1).and_then(|r| u32::from_str_radix(&r[..r.len().min(4)], 16).ok());
+    let name = prop_text(props, "Name").unwrap_or_default();
+    let headset = matches!(product, Some(0x200a | 0x201f | 0x202d)) || name.contains("AirPods Max");
     Some(Device {
         path: path.to_string(),
         adapter: adapters.get(&adapter_path).copied(),
         adapter_path,
         address,
-        name: prop_text(props, "Name").unwrap_or_default(),
-        rssi: prop_rssi(props),
-        paired: prop_bool(props, "Paired"),
-        bonded: prop_bool(props, "Bonded"),
-        connected: prop_bool(props, "Connected"),
-        services_resolved: prop_bool(props, "ServicesResolved"),
+        name,
+        rssi: props.get("RSSI").and_then(|v| i16::try_from(v.0.as_i64()?).ok()),
+        paired: flag(props, "Paired").unwrap_or(false),
+        bonded: flag(props, "Bonded").unwrap_or(false),
+        connected: flag(props, "Connected").unwrap_or(false),
+        services_resolved: flag(props, "ServicesResolved").unwrap_or(false),
         handsfree: uuids.iter().any(|u| u.eq_ignore_ascii_case(HANDSFREE)),
         control: uuids.iter().any(|u| u.eq_ignore_ascii_case(CONTROL_SERVICE)),
-        headset: is_headset(props),
+        headset,
     })
 }
 
@@ -362,7 +382,7 @@ fn properties(msg: &Message) -> Option<Notice> {
             paired: flag(&changed, "Paired"),
             bonded: flag(&changed, "Bonded"),
             name: prop_text(&changed, "Name"),
-            rssi: prop_rssi(&changed),
+            rssi: changed.get("RSSI").and_then(|v| i16::try_from(v.0.as_i64()?).ok()),
             uuids: changed.get("UUIDs").map(|_| prop_strings(&changed, "UUIDs")),
             fleet: fleet_service_data(changed.get("ServiceData").map(|v| v.0.as_ref())),
             apple: apple_payload(&changed),
@@ -433,47 +453,14 @@ fn added(msg: &Message) -> Option<Notice> {
 }
 
 fn transport_notice(path: &str, props: &Props) -> Option<Notice> {
-    let state = prop_text(props, "State")?;
-    Some(Notice::Transport { device: address_of_path(path), active: state == "active" })
-}
-
-fn transports_from(objects: &Objects) -> HashMap<Address, bool> {
-    let mut transports = HashMap::new();
-    for (path, ifaces) in objects {
-        if let Some(Notice::Transport { device: Some(d), active }) =
-            ifaces.get("org.bluez.MediaTransport1").and_then(|p| transport_notice(path, p))
-        {
-            *transports.entry(d).or_insert(false) |= active;
-        }
-    }
-    transports
-}
-
-fn adapters_from(objects: &Objects) -> HashMap<String, Address> {
-    objects
-        .iter()
-        .filter_map(|(p, ifaces)| {
-            let addr = prop_text(ifaces.get("org.bluez.Adapter1")?, "Address")
-                .and_then(|t| Address::parse(&t))?;
-            Some((p.to_string(), addr))
-        })
-        .collect()
-}
-
-fn is_headset(props: &Props) -> bool {
-    let modalias = prop_text(props, "Modalias").unwrap_or_default();
-    let product =
-        modalias.split('p').nth(1).and_then(|r| u32::from_str_radix(&r[..r.len().min(4)], 16).ok());
-    matches!(product, Some(0x200a | 0x201f | 0x202d))
-        || prop_text(props, "Name").is_some_and(|n| n.contains("AirPods Max"))
+    Some(Notice::Transport {
+        device: address_of_path(path),
+        active: prop_text(props, "State")? == "active",
+    })
 }
 
 fn flag(props: &Props, key: &str) -> Option<bool> {
-    props.get(key).map(|_| prop_bool(props, key))
-}
-
-fn prop_rssi(props: &Props) -> Option<i16> {
-    i16::try_from(props.get("RSSI")?.0.as_i64()?).ok()
+    props.get(key).map(|v| v.0.as_i64().unwrap_or(0) != 0)
 }
 
 fn prop_text(props: &Props, key: &str) -> Option<String> {
@@ -481,10 +468,6 @@ fn prop_text(props: &Props, key: &str) -> Option<String> {
     v.0.as_str()
         .map(str::to_string)
         .or_else(|| v.0.as_any().downcast_ref::<dbus::Path<'static>>().map(|p| (**p).to_string()))
-}
-
-fn prop_bool(props: &Props, key: &str) -> bool {
-    props.get(key).and_then(|v| v.0.as_i64()).unwrap_or(0) != 0
 }
 
 fn prop_strings(props: &Props, key: &str) -> Vec<String> {

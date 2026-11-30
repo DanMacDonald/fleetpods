@@ -1,4 +1,5 @@
-use fleetpods::linux::session::formal_air::{Action, AdvMachine, InFlight};
+use fleetpods::linux::session::formal_air::{Action, Air};
+use fleetpods::pods::lifecycle::RequestId;
 use fleetpods::types::MonoMs;
 use stateright::{Model, Property};
 
@@ -10,9 +11,15 @@ enum Bug {
     SkipTimeoutCleanup,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum InFlight {
+    Register(RequestId),
+    Unregister(RequestId),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct AdvState {
-    adv: AdvMachine,
+    adv: Air,
     now: MonoMs,
     in_flight: Option<InFlight>,
     bluez_has_slot: bool,
@@ -55,13 +62,13 @@ impl Model for BluezAdvModel {
             actions.extend([Act::Tick(500), Act::Tick(1_000), Act::Tick(5_000)]);
         }
         if s.req_ops < 3 {
-            if s.adv.payload() != [1] {
+            if s.adv.current != [1] {
                 actions.push(Act::Request(1));
             }
-            if s.adv.payload() != [2] && !s.adv.payload().is_empty() {
+            if s.adv.current != [2] && !s.adv.current.is_empty() {
                 actions.push(Act::Request(2));
             }
-            if s.adv.wanted() {
+            if s.adv.wanted {
                 actions.push(Act::Release);
             }
         }
@@ -88,35 +95,36 @@ impl Model for BluezAdvModel {
 
     fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
         let mut next = state.clone();
+        let at = next.adv.instant(next.now);
         match action {
             Act::Request(p) => {
                 next.req_ops += 1;
-                next.adv.request(vec![p]);
+                next.adv.request_advertisement(vec![p]);
                 let can_update = if self.bug == Bug::MutateInFlight {
-                    next.adv.registered() || next.in_flight.is_some()
+                    next.adv.registered || next.in_flight.is_some()
                 } else {
-                    next.adv.can_update(next.in_flight)
+                    next.adv.registered && next.in_flight.is_none()
                 };
                 if can_update {
                     next.mutated_in_flight |= next.in_flight.is_some();
-                    next.adv.note_update_sent(next.now);
+                    next.adv.updated_at = Some(at);
                     next.last_prop_change = Some(next.now);
                 } else if matches!(next.in_flight, Some(InFlight::Register(_))) {
-                    next.adv.defer_update();
+                    next.adv.update_after_registration = true;
                 }
             }
             Act::Release => {
                 next.req_ops += 1;
-                next.adv.release();
+                next.adv.release_advertisement();
                 next.withdrew_before_settle |= self.bug == Bug::SkipUpdateSettle
                     && next.in_flight.is_none()
-                    && next.adv.registered()
+                    && next.adv.registered
                     && next
                         .last_prop_change
                         .is_some_and(|at| next.now.saturating_since(at) < 1_000);
             }
             Act::Advance => {
-                if let Some(op) = next.adv.advance(next.now, next.in_flight) {
+                if let Some(op) = next.adv.advance_advertisement(at, next.in_flight.is_some()) {
                     next.mutated_in_flight |= next.in_flight.is_some();
                     next.in_flight = Some(match op {
                         Action::Register(id) => {
@@ -135,19 +143,21 @@ impl Model for BluezAdvModel {
             Act::RegisterReply(accepted) => {
                 let Some(InFlight::Register(id)) = next.in_flight.take() else { return None };
                 next.bluez_has_slot |= accepted;
-                next.adv.register_reply(id, accepted, next.now);
-                if next.adv.take_deferred_update() && next.adv.can_update(next.in_flight) {
-                    next.adv.note_update_sent(next.now);
+                next.adv.advertisement_reply(id, accepted, at);
+                if std::mem::take(&mut next.adv.update_after_registration)
+                    && next.adv.registered
+                    && next.in_flight.is_none()
+                {
+                    next.adv.updated_at = Some(at);
                     next.last_prop_change = Some(next.now);
                 }
             }
             Act::RegisterTimeout(kept) => {
                 let Some(InFlight::Register(id)) = next.in_flight.take() else { return None };
                 next.bluez_has_slot |= kept;
-                if self.bug == Bug::SkipTimeoutCleanup {
-                    next.adv.register_reply(id, false, next.now);
-                } else {
-                    next.adv.register_timeout(id, next.now);
+                next.adv.advertisement_reply(id, false, at);
+                if self.bug != Bug::SkipTimeoutCleanup {
+                    next.adv.retire_advertisement();
                 }
             }
             Act::UnregisterReply(removed) => {
@@ -155,17 +165,18 @@ impl Model for BluezAdvModel {
                 if removed {
                     next.bluez_has_slot = false;
                 }
-                next.adv.unregister_reply(id, removed, next.now);
+                next.adv.advertisement_removal_reply(id, removed, at);
             }
             Act::BluezRelease => {
                 next.restarts += 1;
                 next.bluez_has_slot = false;
-                next.adv.release_callback();
+                next.adv.advertisement_removed();
             }
             Act::BluezRestart => {
                 next.restarts += 1;
                 (next.bluez_has_slot, next.in_flight, next.last_prop_change) = (false, None, None);
-                next.adv.bluez_restarted();
+                next.adv.advertisement_removed();
+                next.adv.reset_advertisement();
             }
             Act::Tick(ms) => {
                 next.ticks += 1;

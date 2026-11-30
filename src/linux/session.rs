@@ -338,104 +338,107 @@ impl Session {
                 }
                 Effect::Restore(s) => ops.extend(s.iter().cloned().map(Op::Restore)),
                 Effect::RecheckAudio => ops.push(Op::RecheckAudio),
+                Effect::SelectProfile { id, card, profile } => {
+                    ops.push(Op::Profile { id: *id, card: card.clone(), name: profile.clone() })
+                }
+                Effect::SuspendOutput { name } => ops.push(Op::Suspend(name.clone())),
+                Effect::RestartOutput { id, card: Some((card, profile)), .. }
+                    if self.audio.is_some() =>
+                {
+                    ops.push(Op::Refresh {
+                        card: card.clone(),
+                        name: profile.clone(),
+                        restart: *id,
+                    });
+                }
                 other => {
                     self.flush_audio(&mut ops);
-                    self.perform_one(other);
+                    match other {
+                        Effect::OpenLink { generation } => {
+                            self.radio(Job::Open { generation: *generation })
+                        }
+                        Effect::SelectAccessory { accessory } => {
+                            store_configured_accessory(*accessory);
+                            self.radio(Job::Select { address: *accessory });
+                        }
+                        Effect::FollowLink => self.radio(Job::Follow),
+                        Effect::ShowMicrophone { address, rate, description } => {
+                            self.park_microphone();
+                            if let Some(consumer) = self.mic_consumer.take() {
+                                match super::micsource::Running::start(
+                                    Arc::clone(&self.mic_path),
+                                    consumer,
+                                    *address,
+                                    *rate,
+                                    description.clone(),
+                                ) {
+                                    Ok(r) => self.mic_source = Some(r),
+                                    Err(c) => self.mic_consumer = Some(c),
+                                }
+                            }
+                            ops.push(Op::DefaultSource(crate::audio::mic::SOURCE_NAME.into()));
+                        }
+                        Effect::HideMicrophone => self.park_microphone(),
+                        Effect::WriteControl { accessory, bytes, .. } => {
+                            self.radio(Job::Write { address: *accessory, bytes: bytes.clone() })
+                        }
+                        Effect::ConnectTransport { accessory, id } => {
+                            self.radio(Job::ConnectTransport { address: *accessory, id: *id })
+                        }
+                        Effect::ConnectHandsfree { accessory, id } => {
+                            self.radio(Job::ConnectHandsfree { address: *accessory, id: *id })
+                        }
+                        Effect::RestartOutput { id, accessory, .. } => {
+                            self.radio(Job::RestartOutput { id: *id, address: *accessory })
+                        }
+                        Effect::PausePlayers(names) if !names.is_empty() => {
+                            if let Some(p) = &self.players {
+                                p.send(("Pause", names.clone()));
+                            }
+                        }
+                        Effect::ResumePlayers(names) if !names.is_empty() => {
+                            if let Some(p) = &self.players {
+                                p.send(("Play", names.clone()));
+                            }
+                        }
+                        Effect::Disconnect { accessory } => {
+                            self.radio(Job::Disconnect { address: *accessory })
+                        }
+                        Effect::RemoveDevice { accessory } => {
+                            self.radio(Job::Remove { address: *accessory })
+                        }
+                        Effect::WriteSecret { name, bytes } => {
+                            self.secret(SecretJob::Item {
+                                name: name.clone(),
+                                bytes: bytes.clone(),
+                            });
+                        }
+                        Effect::WriteKeyring(fleet) => self.secret(SecretJob::Fleet(fleet.clone())),
+                        Effect::Advertise(bytes) => self.radio(Job::Advertise(bytes.clone())),
+                        Effect::ReleaseAir => self.radio(Job::ReleaseAir),
+                        Effect::Listen => self.radio(Job::Listen),
+                        Effect::StopListen => self.radio(Job::StopListen),
+                        Effect::StoreWatermark(bytes) => {
+                            if let Some(p) = &self.watermark {
+                                store_state(p, bytes);
+                            }
+                        }
+                        Effect::StoreActivity(bytes) => {
+                            if let Some(p) = &self.watermark {
+                                store_state(&p.with_file_name("activity.preference"), bytes);
+                            }
+                        }
+                        Effect::StoreDevices(labels) => {
+                            if let Err(err) = crate::devices::store(labels) {
+                                eprintln!("fleetpodsd: could not save device names: {err}");
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
         self.flush_audio(&mut ops);
-    }
-
-    fn send_audio(&self, op: Op) {
-        if let Some(a) = &self.audio {
-            a.send(vec![op]);
-        }
-    }
-
-    fn perform_one(&mut self, effect: &Effect) {
-        match effect {
-            Effect::OpenLink { generation } => self.radio(Job::Open { generation: *generation }),
-            Effect::SelectAccessory { accessory } => {
-                store_configured_accessory(*accessory);
-                self.radio(Job::Select { address: *accessory });
-            }
-            Effect::FollowLink => self.radio(Job::Follow),
-            Effect::ShowMicrophone { address, rate, description } => {
-                self.park_microphone();
-                if let Some(consumer) = self.mic_consumer.take() {
-                    match super::micsource::Running::start(
-                        Arc::clone(&self.mic_path),
-                        consumer,
-                        *address,
-                        *rate,
-                        description.clone(),
-                    ) {
-                        Ok(r) => self.mic_source = Some(r),
-                        Err(c) => self.mic_consumer = Some(c),
-                    }
-                }
-                self.send_audio(Op::DefaultSource(crate::audio::mic::SOURCE_NAME.into()));
-            }
-            Effect::HideMicrophone => self.park_microphone(),
-            Effect::WriteControl { accessory, bytes, .. } => {
-                self.radio(Job::Write { address: *accessory, bytes: bytes.clone() })
-            }
-            Effect::SelectProfile { id, card, profile } => {
-                self.send_audio(Op::Profile { id: *id, card: card.clone(), name: profile.clone() });
-            }
-            Effect::ConnectTransport { accessory, id } => {
-                self.radio(Job::ConnectTransport { address: *accessory, id: *id })
-            }
-            Effect::ConnectHandsfree { accessory, id } => {
-                self.radio(Job::ConnectHandsfree { address: *accessory, id: *id })
-            }
-            Effect::RestartOutput { id, accessory, card, .. } => match (card, &self.audio) {
-                (Some((card, profile)), Some(a)) => a.send(vec![Op::Refresh {
-                    card: card.clone(),
-                    name: profile.clone(),
-                    restart: *id,
-                }]),
-                _ => self.radio(Job::RestartOutput { id: *id, address: *accessory }),
-            },
-            Effect::PausePlayers(names) if !names.is_empty() => {
-                if let Some(p) = &self.players {
-                    p.send(("Pause", names.clone()));
-                }
-            }
-            Effect::SuspendOutput { name } => self.send_audio(Op::Suspend(name.clone())),
-            Effect::ResumePlayers(names) if !names.is_empty() => {
-                if let Some(p) = &self.players {
-                    p.send(("Play", names.clone()));
-                }
-            }
-            Effect::Disconnect { accessory } => self.radio(Job::Disconnect { address: *accessory }),
-            Effect::RemoveDevice { accessory } => self.radio(Job::Remove { address: *accessory }),
-            Effect::WriteSecret { name, bytes } => {
-                self.secret(SecretJob::Item { name: name.clone(), bytes: bytes.clone() });
-            }
-            Effect::WriteKeyring(fleet) => self.secret(SecretJob::Fleet(fleet.clone())),
-            Effect::Advertise(bytes) => self.radio(Job::Advertise(bytes.clone())),
-            Effect::ReleaseAir => self.radio(Job::ReleaseAir),
-            Effect::Listen => self.radio(Job::Listen),
-            Effect::StopListen => self.radio(Job::StopListen),
-            Effect::StoreWatermark(bytes) => {
-                if let Some(p) = &self.watermark {
-                    store_state(p, bytes);
-                }
-            }
-            Effect::StoreActivity(bytes) => {
-                if let Some(p) = &self.watermark {
-                    store_state(&p.with_file_name("activity.preference"), bytes);
-                }
-            }
-            Effect::StoreDevices(labels) => {
-                if let Err(err) = crate::devices::store(labels) {
-                    eprintln!("fleetpodsd: could not save device names: {err}");
-                }
-            }
-            _ => {}
-        }
     }
 
     fn park_microphone(&mut self) {
@@ -628,7 +631,14 @@ fn worker(
         let timeout = poll_timeout(&live, Instant::now());
         let polled_socket = live.link.identity();
         let (dbus_ready, socket_ready) = wait(&wake, &bus, &live.link, timeout);
-        expire_calls(&reports, &mut live);
+        let now = Instant::now();
+        for call in std::mem::take(&mut live.calls) {
+            if call.sent.elapsed() < Duration::from_secs(25) {
+                live.calls.push(call);
+            } else {
+                fail_call(call.kind, true, &reports, &mut live, now);
+            }
+        }
         if live.link.connect_expired(Instant::now()) {
             drop_socket(&mut live, &reports);
             let _ = reports.send(Input::LinkFailed { generation: live.generation, busy: false });
@@ -678,7 +688,22 @@ fn worker(
             }
         }
         if socket_ready && polled_socket == live.link.identity() {
-            on_socket(&reports, &mut live);
+            if live.link.connecting() {
+                match live.link.finish_connect() {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        announce_socket(&mut live, &reports);
+                        let _ = read_socket(&mut live, &reports);
+                    }
+                    Err(_) => {
+                        drop_socket(&mut live, &reports);
+                        let _ = reports
+                            .send(Input::LinkFailed { generation: live.generation, busy: false });
+                    }
+                }
+            } else {
+                let _ = read_socket(&mut live, &reports);
+            }
         }
         report_profiles(&reports, &mut live);
         if live.bluez_back_pending {
@@ -786,12 +811,28 @@ pub enum AdvertisementAction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct Air {
-    current: Vec<u8>,
-    registered: bool,
-    update_after_registration: bool,
-    updated_at: Option<Instant>,
-    wanted: bool,
+struct ClockOrigin(Instant);
+impl Default for ClockOrigin {
+    fn default() -> Self {
+        Self(Instant::now())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AdvTask(Task);
+impl Default for AdvTask {
+    fn default() -> Self {
+        Self(Task::new(ADVERTISEMENT_POLICY))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Air {
+    pub current: Vec<u8>,
+    pub registered: bool,
+    pub update_after_registration: bool,
+    pub updated_at: Option<Instant>,
+    pub wanted: bool,
     want_scan: bool,
     scanned: bool,
     scan_checked_at: Option<Instant>,
@@ -800,112 +841,16 @@ struct Air {
     pairing_prepare_at: Option<Instant>,
     foreign_pairing: BTreeSet<Address>,
     foreign_pairing_until: Option<Instant>,
-    advertisement: Task,
+    advertisement: AdvTask,
     removal: Option<Task>,
     requests: Requests,
-    clock_origin: Instant,
+    clock_origin: ClockOrigin,
     scan_transport: Option<&'static str>,
-}
-
-impl Default for Air {
-    fn default() -> Self {
-        Self {
-            current: Vec::new(),
-            registered: false,
-            update_after_registration: false,
-            updated_at: None,
-            wanted: false,
-            want_scan: false,
-            scanned: false,
-            scan_checked_at: None,
-            scan_retry_at: None,
-            pairing_until: None,
-            pairing_prepare_at: None,
-            foreign_pairing: BTreeSet::new(),
-            foreign_pairing_until: None,
-            advertisement: Task::new(ADVERTISEMENT_POLICY),
-            removal: None,
-            requests: Requests::default(),
-            clock_origin: Instant::now(),
-            scan_transport: None,
-        }
-    }
 }
 
 #[cfg(feature = "formal")]
 pub mod formal_air {
-    pub use super::AdvertisementAction as Action;
-    use super::*;
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum InFlight {
-        Register(RequestId),
-        Unregister(RequestId),
-    }
-
-    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-    pub struct AdvMachine {
-        air: Air,
-    }
-
-    impl AdvMachine {
-        pub fn new() -> Self {
-            Self::default()
-        }
-        fn at(&self, now: MonoMs) -> Instant {
-            self.air.clock_origin + Duration::from_millis(now.0)
-        }
-        pub fn request(&mut self, bytes: Vec<u8>) {
-            self.air.request_advertisement(bytes);
-        }
-        pub fn release(&mut self) {
-            self.air.release_advertisement();
-        }
-        pub fn can_update(&self, f: Option<InFlight>) -> bool {
-            self.air.can_update_advertisement(f.is_some())
-        }
-        pub fn note_update_sent(&mut self, now: MonoMs) {
-            self.air.updated_at = Some(self.at(now));
-        }
-        pub fn defer_update(&mut self) {
-            self.air.update_after_registration = true;
-        }
-        pub fn take_deferred_update(&mut self) -> bool {
-            std::mem::take(&mut self.air.update_after_registration)
-        }
-        pub fn advance(&mut self, now: MonoMs, f: Option<InFlight>) -> Option<Action> {
-            self.air.advance_advertisement(self.at(now), f.is_some())
-        }
-        pub fn register_reply(&mut self, id: RequestId, ok: bool, now: MonoMs) {
-            self.air.advertisement_reply(id, ok, self.at(now));
-        }
-        pub fn register_timeout(&mut self, id: RequestId, now: MonoMs) {
-            self.air.advertisement_reply(id, false, self.at(now));
-            self.air.retire_advertisement();
-        }
-        pub fn unregister_reply(&mut self, id: RequestId, removed: bool, now: MonoMs) {
-            self.air.advertisement_removal_reply(id, removed, self.at(now));
-        }
-        pub fn release_callback(&mut self) {
-            self.air.advertisement_removed();
-        }
-        pub fn bluez_restarted(&mut self) {
-            self.air.advertisement_removed();
-            self.air.advertisement.reset();
-        }
-        pub fn registered(&self) -> bool {
-            self.air.registered
-        }
-        pub fn wanted(&self) -> bool {
-            self.air.wanted
-        }
-        pub fn budget(&self) -> u32 {
-            self.air.advertisement.budget().0
-        }
-        pub fn payload(&self) -> &[u8] {
-            &self.air.current
-        }
-    }
+    pub use super::{AdvertisementAction as Action, Air};
 }
 
 impl Air {
@@ -933,31 +878,39 @@ impl Air {
         }
     }
 
-    fn monotonic(&self, now: Instant) -> MonoMs {
-        MonoMs(now.saturating_duration_since(self.clock_origin).as_millis() as u64)
+    pub fn instant(&self, now: MonoMs) -> Instant {
+        self.clock_origin.0 + Duration::from_millis(now.0)
     }
 
-    fn request_advertisement(&mut self, bytes: Vec<u8>) {
+    pub fn budget(&self) -> u32 {
+        self.advertisement.0.budget().0
+    }
+
+    pub fn reset_advertisement(&mut self) {
+        self.advertisement.0.reset();
+    }
+
+    fn monotonic(&self, now: Instant) -> MonoMs {
+        MonoMs(now.saturating_duration_since(self.clock_origin.0).as_millis() as u64)
+    }
+
+    pub fn request_advertisement(&mut self, bytes: Vec<u8>) {
         if !self.wanted {
-            self.advertisement.reset();
+            self.advertisement.0.reset();
         }
         (self.current, self.wanted) = (bytes, true);
-    }
-
-    fn can_update_advertisement(&self, in_flight: bool) -> bool {
-        self.registered && !in_flight
     }
 
     fn updates_settle_at(&self, now: Instant) -> Option<Instant> {
         self.updated_at.map(|at| at + UPDATE_SETTLE).filter(|u| now < *u)
     }
 
-    fn release_advertisement(&mut self) {
+    pub fn release_advertisement(&mut self) {
         (self.wanted, self.update_after_registration) = (false, false);
-        self.advertisement.reset();
+        self.advertisement.0.reset();
     }
 
-    fn advance_advertisement(
+    pub fn advance_advertisement(
         &mut self,
         now: Instant,
         in_flight: bool,
@@ -981,12 +934,13 @@ impl Air {
             return None;
         }
         self.advertisement
+            .0
             .launch(&mut self.requests, Generation(0), at)
             .map(AdvertisementAction::Register)
     }
 
-    fn advertisement_reply(&mut self, id: RequestId, accepted: bool, now: Instant) {
-        let current = self.advertisement.reply(id, accepted, self.monotonic(now));
+    pub fn advertisement_reply(&mut self, id: RequestId, accepted: bool, now: Instant) {
+        let current = self.advertisement.0.reply(id, accepted, self.monotonic(now));
         if accepted {
             self.registered = true;
             if !current {
@@ -995,33 +949,31 @@ impl Air {
         }
     }
 
-    fn retire_advertisement(&mut self) {
+    pub fn retire_advertisement(&mut self) {
         self.removal.get_or_insert_with(|| Task::new(ADVERTISEMENT_POLICY));
     }
 
-    fn advertisement_removal_reply(&mut self, id: RequestId, removed: bool, now: Instant) {
+    pub fn advertisement_removal_reply(&mut self, id: RequestId, removed: bool, now: Instant) {
         let at = self.monotonic(now);
         if self.removal.as_mut().is_some_and(|t| t.reply(id, removed, at)) && removed {
             self.advertisement_removed();
         }
     }
 
-    fn advertisement_removed(&mut self) {
+    pub fn advertisement_removed(&mut self) {
         (self.registered, self.update_after_registration, self.removal) = (false, false, None);
         if matches!(
-            self.advertisement.state(),
+            self.advertisement.0.state(),
             TaskState::Succeeded { .. } | TaskState::Running { .. }
         ) {
-            self.advertisement.reset();
+            self.advertisement.0.reset();
         }
     }
 
     fn advertisement_wake(&self, now: Instant) -> Option<Instant> {
         if let Some(removal) = &self.removal {
             let due = match removal.state() {
-                TaskState::Backoff { until } | TaskState::Deferred { until } => {
-                    self.clock_origin + Duration::from_millis(until.0)
-                }
+                TaskState::Backoff { until } | TaskState::Deferred { until } => self.instant(until),
                 TaskState::Idle => now,
                 _ => return None,
             };
@@ -1033,9 +985,9 @@ impl Air {
         if self.pairing_paused(now) {
             return self.pairing_until.into_iter().chain(self.foreign_pairing_until).max();
         }
-        match self.advertisement.state() {
+        match self.advertisement.0.state() {
             TaskState::Backoff { until } | TaskState::Deferred { until } => {
-                Some(self.clock_origin + Duration::from_millis(until.0))
+                Some(self.instant(until))
             }
             _ => None,
         }
@@ -1122,7 +1074,7 @@ fn handle_job(
     match job {
         Job::Open { generation } => {
             if live.generation != generation {
-                close_control(live, reports);
+                tear_down_socket(live, reports, false);
             }
             (live.defer_attach, live.generation, live.socket_for) = (false, generation, None);
             begin_open(bus, reports, *configured, live);
@@ -1134,7 +1086,7 @@ fn handle_job(
         Job::Select { address } if *configured != address => {
             *configured = address;
             if live.accessory != address {
-                close_control(live, reports);
+                tear_down_socket(live, reports, false);
                 live.name.clear();
                 (
                     live.accessory,
@@ -1175,7 +1127,7 @@ fn handle_job(
             }
         }
         Job::Remove { address } => {
-            close_control(live, reports);
+            tear_down_socket(live, reports, false);
             if let (Some(dev), Some(adapter)) =
                 (live.paths.get(&address).cloned(), live.adapter_path.clone())
             {
@@ -1205,7 +1157,10 @@ fn handle_job(
                 stop_discovery(bus, live);
             }
         }
-        Job::ReleaseAir => release_advertisement(bus, live),
+        Job::ReleaseAir => {
+            live.air.release_advertisement();
+            service_advertisement(bus, live);
+        }
         Job::Write { address, bytes } => {
             if live.held == Some(address) && live.link.is_open() {
                 if live.link.send(&bytes).is_err() {
@@ -1304,17 +1259,6 @@ fn fail_call(
     }
 }
 
-fn expire_calls(reports: &Sender<Input>, live: &mut Live) {
-    let now = Instant::now();
-    for call in std::mem::take(&mut live.calls) {
-        if call.sent.elapsed() < Duration::from_secs(25) {
-            live.calls.push(call);
-        } else {
-            fail_call(call.kind, true, reports, live, now);
-        }
-    }
-}
-
 fn on_notice(
     bus: &Bus,
     reports: &Sender<Input>,
@@ -1379,7 +1323,7 @@ fn on_notice(
             let _ = reports.send(if sleeping { Input::Suspend } else { Input::Resume });
             if sleeping {
                 live.defer_attach = true;
-                close_control(live, reports);
+                tear_down_socket(live, reports, false);
             }
         }
         Notice::AdapterPower { path, up }
@@ -1388,7 +1332,7 @@ fn on_notice(
             if !up {
                 live.air.scan_result(false, Instant::now());
                 live.defer_attach = true;
-                close_control(live, reports);
+                tear_down_socket(live, reports, false);
             }
             let _ = reports.send(Input::AdapterPower(up));
         }
@@ -1557,32 +1501,13 @@ fn on_reply(bus: &Bus, reports: &Sender<Input>, live: &mut Live, serial: u32, re
     }
 }
 
-fn on_socket(reports: &Sender<Input>, live: &mut Live) {
-    if live.link.connecting() {
-        match live.link.finish_connect() {
-            Ok(false) => {}
-            Ok(true) => {
-                announce_socket(live, reports);
-                let _ = read_socket(live, reports);
-            }
-            Err(_) => {
-                drop_socket(live, reports);
-                let _ =
-                    reports.send(Input::LinkFailed { generation: live.generation, busy: false });
-            }
-        }
-        return;
-    }
-    let _ = read_socket(live, reports);
-}
-
 fn reset_bluez_state(reports: &Sender<Input>, live: &mut Live) {
     let now = Instant::now();
     for call in std::mem::take(&mut live.calls) {
         fail_call(call.kind, false, reports, live, now);
     }
     live.air.advertisement_removed();
-    live.air.advertisement.reset();
+    live.air.reset_advertisement();
     live.air.scan_transport = None;
     live.air.scan_result(false, now);
     live.air.foreign_pairing.clear();
@@ -1680,7 +1605,7 @@ fn sync(reports: &Sender<Input>, configured: Option<Address>, live: &mut Live) {
     let Some(device) = bluez::select(&live.devices, configured).cloned() else {
         if !live.restoring_bluez {
             if let Some(address) = live.accessory.take() {
-                close_control(live, reports);
+                tear_down_socket(live, reports, false);
                 live.name.clear();
                 (live.bonded, live.defer_attach) = (None, false);
                 live.paths.remove(&address);
@@ -1761,28 +1686,18 @@ fn observe_pairing(bus: &Bus, live: &mut Live, payload: Option<&[u8]>) {
 
 fn observe_foreign_pairing_devices(live: &mut Live, configured: Option<Address>, now: Instant) {
     let mut present = HashSet::new();
-    let devices: Vec<_> = live
-        .devices
-        .iter()
-        .filter(|d| {
-            (d.control || d.handsfree || d.headset)
-                && Some(d.address) != configured
-                && live.accessory != Some(d.address)
-        })
-        .map(|d| (d.address, d.connected, d.has_pairing()))
-        .collect();
-    for (addr, connected, bonded) in devices {
-        present.insert(addr);
-        live.air.observe_foreign_pairing(addr, connected, bonded, now);
+    for dev in &live.devices {
+        if (dev.control || dev.handsfree || dev.headset)
+            && Some(dev.address) != configured
+            && live.accessory != Some(dev.address)
+        {
+            present.insert(dev.address);
+            live.air.observe_foreign_pairing(dev.address, dev.connected, dev.has_pairing(), now);
+        }
     }
-    for addr in live
-        .air
-        .foreign_pairing
-        .iter()
-        .filter(|a| !present.contains(a))
-        .copied()
-        .collect::<Vec<_>>()
-    {
+    let gone: Vec<_> =
+        live.air.foreign_pairing.iter().filter(|a| !present.contains(a)).copied().collect();
+    for addr in gone {
         live.air.observe_foreign_pairing(addr, false, false, now);
     }
 }
@@ -1791,17 +1706,41 @@ fn service_advertisement(bus: &Bus, live: &mut Live) {
     if live.adapter_path.is_none() {
         return;
     }
-    match live.air.advance_advertisement(Instant::now(), has_adv_call(&live.calls)) {
-        Some(AdvertisementAction::Register(id)) => register_advertisement(bus, live, id),
-        Some(AdvertisementAction::Unregister(id)) => unregister_advertisement(bus, live, id),
-        None => {}
+    let Some(action) = live.air.advance_advertisement(Instant::now(), has_adv_call(&live.calls))
+    else {
+        return;
+    };
+    let Ok(obj) = dbus::Path::new(ADVERTISEMENT) else { return };
+    match action {
+        AdvertisementAction::Register(id) => {
+            if let Some(msg) =
+                adapter_msg(live, "org.bluez.LEAdvertisingManager1", "RegisterAdvertisement")
+            {
+                let opts: HashMap<String, Variant<Box<dyn RefArg>>> = HashMap::new();
+                if submit_call(bus, live, msg.append2(obj, opts), CallKind::Advertise { id })
+                    .is_err()
+                {
+                    live.air.advertisement_reply(id, false, Instant::now());
+                }
+            }
+        }
+        AdvertisementAction::Unregister(id)
+            if !live.calls.iter().any(|c| matches!(c.kind, CallKind::Unadvertise { .. })) =>
+        {
+            if let Some(msg) =
+                adapter_msg(live, "org.bluez.LEAdvertisingManager1", "UnregisterAdvertisement")
+            {
+                if submit_call(bus, live, msg.append1(obj), CallKind::Unadvertise { id }).is_err() {
+                    live.air.advertisement_removal_reply(id, false, Instant::now());
+                }
+            }
+        }
+        AdvertisementAction::Unregister(_) => {}
     }
 }
 
 fn tear_down_socket(live: &mut Live, reports: &Sender<Input>, defer_attach: bool) {
-    if defer_attach {
-        live.defer_attach = true;
-    }
+    live.defer_attach |= defer_attach;
     let open = live.link.fd().is_some();
     live.link.close();
     live.held = None;
@@ -1809,10 +1748,6 @@ fn tear_down_socket(live: &mut Live, reports: &Sender<Input>, defer_attach: bool
         live.socket_for = None;
         let _ = reports.send(Input::ControlSocket { up: false, generation: live.generation });
     }
-}
-
-fn close_control(live: &mut Live, reports: &Sender<Input>) {
-    tear_down_socket(live, reports, false);
 }
 
 fn drop_socket(live: &mut Live, reports: &Sender<Input>) {
@@ -1873,37 +1808,17 @@ fn read_socket(live: &mut Live, reports: &Sender<Input>) -> Result<(), String> {
     Ok(())
 }
 
-fn release_advertisement(bus: &Bus, live: &mut Live) {
+fn release_air(bus: &Bus, live: &mut Live) {
     live.air.release_advertisement();
     service_advertisement(bus, live);
-}
-
-fn release_air(bus: &Bus, live: &mut Live) {
-    release_advertisement(bus, live);
     live.air.want_scan = false;
-    if live.air.scanned {
+    if std::mem::take(&mut live.air.scanned) {
         stop_discovery(bus, live);
     }
-    live.air.scanned = false;
 }
 
 fn adapter_msg(live: &Live, iface: &str, method: &str) -> Option<dbus::Message> {
     dbus::Message::new_method_call("org.bluez", live.adapter_path.as_deref()?, iface, method).ok()
-}
-
-fn unregister_advertisement(bus: &Bus, live: &mut Live, id: RequestId) {
-    if live.calls.iter().any(|c| matches!(c.kind, CallKind::Unadvertise { .. })) {
-        return;
-    }
-    let (Some(msg), Ok(obj)) = (
-        adapter_msg(live, "org.bluez.LEAdvertisingManager1", "UnregisterAdvertisement"),
-        dbus::Path::new(ADVERTISEMENT),
-    ) else {
-        return;
-    };
-    if submit_call(bus, live, msg.append1(obj), CallKind::Unadvertise { id }).is_err() {
-        live.air.advertisement_removal_reply(id, false, Instant::now());
-    }
 }
 
 fn stop_discovery(bus: &Bus, live: &mut Live) {
@@ -1971,21 +1886,8 @@ fn ensure_scan(bus: &Bus, live: &mut Live) {
     }
 }
 
-fn register_advertisement(bus: &Bus, live: &mut Live, id: RequestId) {
-    let (Some(msg), Ok(obj)) = (
-        adapter_msg(live, "org.bluez.LEAdvertisingManager1", "RegisterAdvertisement"),
-        dbus::Path::new(ADVERTISEMENT),
-    ) else {
-        return;
-    };
-    let opts: HashMap<String, Variant<Box<dyn RefArg>>> = HashMap::new();
-    if submit_call(bus, live, msg.append2(obj, opts), CallKind::Advertise { id }).is_err() {
-        live.air.advertisement_reply(id, false, Instant::now());
-    }
-}
-
 fn update_advertisement(bus: &Bus, live: &mut Live) -> bool {
-    if !live.air.can_update_advertisement(has_adv_call(&live.calls)) {
+    if !live.air.registered || has_adv_call(&live.calls) {
         return false;
     }
     let services = HashMap::from([(
@@ -2024,15 +1926,21 @@ fn serve_advertisement(bus: &Bus, live: &mut Live, msg: &dbus::Message) -> bool 
         )
     };
     let adv_iface = "org.bluez.LEAdvertisement1";
+    let props = || {
+        ["Type", "SecondaryChannel", "MinInterval", "MaxInterval", "ServiceUUIDs", "ServiceData"]
+            .into_iter()
+            .filter_map(|n| Some((n.into(), adv_prop(n, &live.air.current)?)))
+            .collect::<HashMap<String, Variant<Box<dyn RefArg>>>>()
+    };
     let reply = match (iface.as_str(), member.as_str()) {
         ("org.freedesktop.DBus.ObjectManager", "GetManagedObjects") => {
-            let ifaces = HashMap::from([(adv_iface.to_string(), adv_props(&live.air.current))]);
+            let ifaces = HashMap::from([(adv_iface.to_string(), props())]);
             let objs = HashMap::from([(dbus::Path::new(ADVERTISEMENT).unwrap(), ifaces)]);
             msg.method_return().append1(objs)
         }
         ("org.freedesktop.DBus.Properties", "GetAll") => match msg.read1::<String>() {
             Ok(name) => msg.method_return().append1(if name == adv_iface {
-                adv_props(&live.air.current)
+                props()
             } else {
                 HashMap::new()
             }),
@@ -2069,13 +1977,6 @@ fn adv_prop(name: &str, payload: &[u8]) -> Option<Variant<Box<dyn RefArg>>> {
         }
         _ => None,
     }
-}
-
-fn adv_props(payload: &[u8]) -> HashMap<String, Variant<Box<dyn RefArg>>> {
-    ["Type", "SecondaryChannel", "MinInterval", "MaxInterval", "ServiceUUIDs", "ServiceData"]
-        .into_iter()
-        .filter_map(|n| Some((n.into(), adv_prop(n, payload)?)))
-        .collect()
 }
 
 fn accessory_file() -> Option<PathBuf> {

@@ -14,19 +14,16 @@ use crate::step::Input;
 pub type Handle = Worker<(&'static str, Vec<String>)>;
 
 pub fn spawn(reports: Sender<Input>) -> Option<Handle> {
-    spawn_with(reports, || bluez::open_bus(dbus::channel::BusType::Session))
+    Worker::spawn("fleetpods-mpris", move |jobs, wake| {
+        if let Ok(bus) = bluez::open_bus(dbus::channel::BusType::Session) {
+            run(bus, jobs, reports, wake);
+        }
+    })
 }
 
 pub fn spawn_on_address(address: String, reports: Sender<Input>) -> Option<Handle> {
-    spawn_with(reports, move || bluez::open_bus_address(&address))
-}
-
-fn spawn_with(
-    reports: Sender<Input>,
-    open: impl FnOnce() -> Result<Connection, String> + Send + 'static,
-) -> Option<Handle> {
     Worker::spawn("fleetpods-mpris", move |jobs, wake| {
-        if let Ok(bus) = open() {
+        if let Ok(bus) = bluez::open_bus_address(&address) {
             run(bus, jobs, reports, wake);
         }
     })

@@ -206,16 +206,10 @@ pub enum Work {
     Restore(Vec<StreamSnap>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
     pub routed: bool,
     pub failure: Option<&'static str>,
-}
-
-impl Outcome {
-    const fn pending() -> Self {
-        Self { routed: false, failure: None }
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -259,10 +253,6 @@ impl Recovery {
             | Self::Settling { until, .. }
             | Self::Starting { until, .. } => Some(*until),
         }
-    }
-
-    fn reset_timed_out(&self, now: MonoMs) -> bool {
-        matches!(self, Self::Parking { started, .. } | Self::Resetting { started, .. } if now.saturating_since(*started) >= 1_500)
     }
 }
 
@@ -349,10 +339,6 @@ pub struct Router {
 }
 
 impl Router {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn own_default(&mut self, sink: &str, now: MonoMs) -> bool {
         self.asked_sink.take().is_some_and(|(asked, at)| {
             asked == sink && now.saturating_since(at) <= ASKED_SINK_TTL_MS
@@ -604,7 +590,7 @@ impl Router {
             return self.release_route(pods, graph, now, work, None);
         }
         if accessory.is_none() {
-            return Outcome::pending();
+            return Outcome::default();
         }
         if self
             .state
@@ -635,7 +621,7 @@ impl Router {
             self.state.quiet_at = Some(now);
             work.push(Work::Quiet(quiet));
         }
-        Outcome::pending()
+        Outcome::default()
     }
 
     fn plan(
@@ -659,7 +645,8 @@ impl Router {
                 Some("audio relink/start timed out"),
             );
         }
-        if self.state.recovery.reset_timed_out(now) {
+        if matches!(self.state.recovery, Recovery::Parking { started, .. } | Recovery::Resetting { started, .. } if now.saturating_since(started) >= 1_500)
+        {
             return self.release_route(
                 accessory_sink,
                 graph,
@@ -669,40 +656,30 @@ impl Router {
             );
         }
         if matches!(self.state.recovery, Recovery::Resetting { .. }) {
-            return Outcome::pending();
+            return Outcome::default();
         }
         if let Recovery::Parking { id, sink, via, started, until } = self.state.recovery.clone() {
-            let hot: Vec<_> = self
-                .state
-                .held
-                .iter()
-                .filter_map(|s| find_held(graph, s))
+            let held_live = || self.state.held.iter().filter_map(|s| find_held(graph, s));
+            let hot: Vec<_> = held_live()
                 .filter(|s| (s.sink == sink || s.sink == via) && !s.mute && !s.temporarily_muted)
                 .map(target)
                 .collect();
             if !hot.is_empty() {
                 self.state.quiet_due(hot, now, work);
-                return Outcome::pending();
+                return Outcome::default();
             }
-            let moving: Vec<_> = self
-                .state
-                .held
-                .iter()
-                .filter_map(|s| find_held(graph, s))
-                .filter(|s| s.sink == sink)
-                .map(target)
-                .collect();
+            let moving: Vec<_> = held_live().filter(|s| s.sink == sink).map(target).collect();
             if !moving.is_empty() {
                 if due(&self.state.asked_move, now) {
                     self.state.asked_move = Some(now);
                     work.push(Work::Move(Move { sink: via, streams: moving }));
                 }
-                return Outcome::pending();
+                return Outcome::default();
             }
             let output = Restart { id, name: sink };
             self.state.recovery = Recovery::Resetting { output: output.clone(), started, until };
             work.push(Work::Restart(output));
-            return Outcome::pending();
+            return Outcome::default();
         }
         let Some(sink) = accessory_sink else {
             return self.hold_for_takeover(accessory, graph, now, work);
@@ -727,7 +704,7 @@ impl Router {
         if !quiet.is_empty() {
             self.state.quiet_at = Some(now);
             work.push(Work::Quiet(quiet));
-            return Outcome::pending();
+            return Outcome::default();
         }
         let still_hot: Vec<_> = on_from
             .iter()
@@ -740,15 +717,65 @@ impl Router {
             .collect();
         if !still_hot.is_empty() {
             self.state.quiet_due(still_hot, now, work);
-            return Outcome::pending();
+            return Outcome::default();
         }
-        self.restores.extend(take_arrived(&mut self.state, graph, &sink.name));
+        let mut keep = Vec::new();
+        for saved in self.state.held.drain(..) {
+            let Some(live) = find_held(graph, &saved) else {
+                keep.push(saved);
+                continue;
+            };
+            let saved = StreamSnap { id: live.id, generation: live.generation, ..saved };
+            if self.state.from.as_deref().is_some_and(|f| live.sink == f) && live.sink != sink.name
+            {
+                keep.push(saved);
+                continue;
+            }
+            if !live.temporarily_muted
+                && (saved.mute || self.state.restore_sent.contains(&(saved.id, saved.generation)))
+            {
+                continue;
+            }
+            if self.state.restore_sent.insert((saved.id, saved.generation)) {
+                self.restores.push(saved);
+            }
+            keep.push(saved);
+        }
+        self.state.held = keep;
+        self.state.prune_sets();
         if graph.default_sink != sink.name {
             self.set_default_if_due(sink.name.clone(), now, work);
-            return Outcome::pending();
+            return Outcome::default();
         }
         self.state.asked_default = None;
-        let moving = streams_to_move(&self.state, graph, &sink.name);
+        let mut moving: Vec<_> =
+            self.state
+                .from
+                .as_deref()
+                .map(|from| {
+                    self.state
+                        .held
+                        .iter()
+                        .filter(|h| {
+                            graph.streams.iter().any(|s| {
+                                s.id == h.id && s.generation == h.generation && s.sink == from
+                            })
+                        })
+                        .map(|h| StreamTarget { id: h.id, generation: h.generation })
+                        .collect()
+                })
+                .unwrap_or_default();
+        for s in graph.streams.iter().filter(|s| {
+            managed(s)
+                && s.sink != sink.name
+                && !fixed(s)
+                && follows_seat(&s.sink, self.state.from.as_deref())
+        }) {
+            let next = target(s);
+            if !moving.contains(&next) {
+                moving.push(next);
+            }
+        }
         if !moving.is_empty() && due(&self.state.asked_move, now) {
             self.state.asked_move = Some(now);
             work.push(Work::Move(Move { sink: sink.name.clone(), streams: moving.clone() }));
@@ -877,70 +904,10 @@ fn due(asked: &Option<MonoMs>, now: MonoMs) -> bool {
     asked.is_none_or(|at| now.saturating_since(at) >= RETRY_MS)
 }
 
-fn take_arrived(state: &mut RouteState, graph: &Graph, accessory: &str) -> Vec<StreamSnap> {
-    let from = state.from.clone();
-    let (mut restore, mut keep) = (Vec::new(), Vec::new());
-    for saved in state.held.drain(..) {
-        let Some(live) = find_held(graph, &saved) else {
-            keep.push(saved);
-            continue;
-        };
-        let saved = StreamSnap { id: live.id, generation: live.generation, ..saved };
-        if from.as_deref().is_some_and(|f| live.sink == f) && live.sink != accessory {
-            keep.push(saved);
-            continue;
-        }
-        if !live.temporarily_muted
-            && (saved.mute || state.restore_sent.contains(&(saved.id, saved.generation)))
-        {
-            continue;
-        }
-        if state.restore_sent.insert((saved.id, saved.generation)) {
-            restore.push(saved);
-        }
-        keep.push(saved);
-    }
-    state.held = keep;
-    state.prune_sets();
-    restore
-}
-
 fn find_held<'a>(graph: &'a Graph, saved: &StreamSnap) -> Option<&'a LiveStream> {
     graph.streams.iter().find(|s| s.id == saved.id && s.generation == saved.generation).or_else(
         || graph.streams.iter().find(|s| saved.generation != 0 && s.generation == saved.generation),
     )
-}
-
-fn streams_to_move(state: &RouteState, graph: &Graph, accessory: &str) -> Vec<StreamTarget> {
-    let mut moving: Vec<_> = state
-        .from
-        .as_deref()
-        .map(|from| {
-            state
-                .held
-                .iter()
-                .filter(|h| {
-                    graph
-                        .streams
-                        .iter()
-                        .any(|s| s.id == h.id && s.generation == h.generation && s.sink == from)
-                })
-                .map(|h| StreamTarget { id: h.id, generation: h.generation })
-                .collect()
-        })
-        .unwrap_or_default();
-    for s in graph.streams.iter().filter(|s| {
-        managed(s)
-            && s.sink != accessory
-            && !fixed(s)
-            && follows_seat(&s.sink, state.from.as_deref())
-    }) {
-        let next = target(s);
-        if !moving.contains(&next) {
-            moving.push(next);
-        }
-    }
-    moving
 }
 
 fn follows_seat(sink: &str, from: Option<&str>) -> bool {
