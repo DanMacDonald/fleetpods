@@ -112,7 +112,11 @@ fn lint() -> ExitCode {
             }
         }
     });
+    let mut qml_files = Vec::new();
     walk(Path::new("plugin"), Some("artwork"), None, &mut |rel, src| {
+        if rel.ends_with(".qml") {
+            qml_files.push(rel.to_string());
+        }
         for (idx, line) in src.lines().enumerate() {
             if line.contains("PixelPods") {
                 violations.push(format!(
@@ -122,6 +126,23 @@ fn lint() -> ExitCode {
             }
         }
     });
+    if let Some(qmllint) = ["/usr/lib/qt6/bin/qmllint", "qmllint"]
+        .into_iter()
+        .find(|p| Command::new(p).arg("--version").output().is_ok())
+    {
+        if let Ok(out) =
+            Command::new(qmllint).arg("-I").arg("plugin/tests/imports").args(&qml_files).output()
+        {
+            for line in String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .chain(String::from_utf8_lossy(&out.stdout).lines())
+            {
+                if line.contains("[syntax]") {
+                    violations.push(format!("QML syntax error: {line} — fix: split QML declarations onto separate lines"));
+                }
+            }
+        }
+    }
     if violations.is_empty() {
         eprintln!("xtask lint: all structural invariants passed");
         ExitCode::SUCCESS

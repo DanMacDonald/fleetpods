@@ -132,7 +132,9 @@ Panel {
     NativeNotification { id: nativeCard; shell: (typeof shell !== "undefined" ? shell : null) || (root.bar ? root.bar.shell : null); onChanged: Qt.callLater(connectionNotification.tick) }
     Timer { interval: connectionNotification.presentation.animating ? 33 : 250; running: true; repeat: true; onTriggered: connectionNotification.tick() }
     Connections { target: pods; function onStatusLogStateChanged() { connectionNotification.tick() } function onDaemonReachableChanged() { connectionNotification.tick() } }
-    onToastEnabledChanged: tick(); Component.onCompleted: { ready = true; tick() }; Component.onDestruction: Toast.release(publisher)
+    onToastEnabledChanged: tick()
+    Component.onCompleted: { ready = true; tick() }
+    Component.onDestruction: Toast.release(publisher)
   }
   Timer { interval: 2000; running: true; repeat: true; onTriggered: { pods.refresh(); pods.tickCaseIcon(); root.nearbyTick++ } }
 
