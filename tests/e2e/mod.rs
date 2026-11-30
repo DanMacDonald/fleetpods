@@ -16,8 +16,6 @@ use fleetpods::linux::paths::{SOCKET_NAME, STATUS_DIR, STATUS_FILE};
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Isolated `0o700` runtime + state directory under `target/tmp` (never `/tmp`,
-/// which `fleetpodsd` rightly refuses as unsafe). Cleaned up on drop.
 pub struct Sandbox {
     root: PathBuf,
     pub runtime: PathBuf,
@@ -27,16 +25,13 @@ pub struct Sandbox {
 
 impl Sandbox {
     pub fn new(tag: &str) -> Self {
-        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = base.join(format!("e2e-{tag}-{}-{id}", std::process::id()));
-        let runtime = root.join("run");
-        let state = root.join("state");
-        let config = root.join("config");
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("e2e-{tag}-{}-{id}", std::process::id()));
+        let (runtime, state, config) = (root.join("run"), root.join("state"), root.join("config"));
         for dir in [&root, &runtime, &state, &config] {
             fs::create_dir_all(dir).expect("create sandbox dir");
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-                .expect("chmod 0700 sandbox dir");
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
         }
         Self { root, runtime, state, config }
     }
@@ -44,35 +39,29 @@ impl Sandbox {
     pub fn socket_path(&self) -> PathBuf {
         self.runtime.join(SOCKET_NAME)
     }
-
     pub fn status_path(&self) -> PathBuf {
         self.state.join(STATUS_DIR).join(STATUS_FILE)
     }
-
-    pub fn watermark_path(&self) -> PathBuf {
-        self.state.join(STATUS_DIR).join("roster.watermark")
+    pub fn state_file(&self, name: &str) -> PathBuf {
+        self.state.join(STATUS_DIR).join(name)
     }
 
-    pub fn activity_path(&self) -> PathBuf {
-        self.state.join(STATUS_DIR).join("activity.preference")
-    }
-
-    pub fn spawn_daemon(&self) -> DaemonChild {
-        let child = Command::new(env!("CARGO_BIN_EXE_fleetpodsd"))
-            .env("XDG_RUNTIME_DIR", &self.runtime)
+    pub fn daemon_cmd(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_fleetpodsd"));
+        c.env("XDG_RUNTIME_DIR", &self.runtime)
             .env("XDG_STATE_HOME", &self.state)
             .env("XDG_CONFIG_HOME", &self.config)
             .env("HOME", &self.root)
-            // Keep isolated from host desktop services.
             .env("DBUS_SESSION_BUS_ADDRESS", "")
             .env("DBUS_SYSTEM_BUS_ADDRESS", "")
             .env("PULSE_SERVER", "/nonexistent")
-            .env("PIPEWIRE_REMOTE", "nonexistent")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn fleetpodsd");
+            .env("PIPEWIRE_REMOTE", "nonexistent");
+        c
+    }
 
+    pub fn spawn_daemon(&self) -> DaemonChild {
+        let child =
+            self.daemon_cmd().stdout(Stdio::null()).stderr(Stdio::piped()).spawn().expect("spawn");
         let daemon = DaemonChild { child: Some(child) };
         wait_until(Duration::from_secs(3), || {
             self.socket_path().exists()
@@ -111,9 +100,7 @@ impl DaemonChild {
 
     pub fn stop_sigterm(mut self) -> std::process::ExitStatus {
         let mut child = self.child.take().expect("daemon running");
-        unsafe {
-            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
-        }
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if let Some(status) = child.try_wait().expect("poll daemon exit") {
@@ -128,9 +115,7 @@ impl DaemonChild {
 impl Drop for DaemonChild {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            unsafe {
-                libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
-            }
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
             let deadline = Instant::now() + Duration::from_secs(1);
             while Instant::now() < deadline {
                 if child.try_wait().ok().flatten().is_some() {

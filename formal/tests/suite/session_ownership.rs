@@ -29,17 +29,17 @@ struct OwnershipState {
     last_sent: UnixMs,
     last_session: u8,
     last_seq: u64,
-    passive_opened_while_displaced: bool,
-    input_stole_from_outside_player: bool,
-    passive_opened_during_owner_grace: bool,
-    replayed_intent_triggered_step_back: bool,
-    slot_loss_not_cleared: bool,
+    passive_while_displaced: bool,
+    stole_outside_player: bool,
+    passive_during_grace: bool,
+    replayed_step_back: bool,
+    slot_not_cleared: bool,
     steps: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum OwnershipAction {
-    MarkDisplaced { outside_playing: bool },
+enum Act {
+    MarkDisplaced(bool),
     ClearDisplacement,
     ClearSlotLoss,
     WaitForOwner,
@@ -60,7 +60,7 @@ fn peer_addr() -> fleetpods::types::Address {
 
 impl Model for SessionOwnershipModel {
     type State = OwnershipState;
-    type Action = OwnershipAction;
+    type Action = Act;
 
     fn init_states(&self) -> Vec<Self::State> {
         vec![OwnershipState { now: MonoMs(1_000), unix: UnixMs(10_000), ..Default::default() }]
@@ -71,67 +71,57 @@ impl Model for SessionOwnershipModel {
             return;
         }
         if !s.hold.is_displaced() {
-            actions.extend([
-                OwnershipAction::MarkDisplaced { outside_playing: true },
-                OwnershipAction::MarkDisplaced { outside_playing: false },
-            ]);
+            actions.extend([Act::MarkDisplaced(true), Act::MarkDisplaced(false)]);
         } else {
-            actions.extend([OwnershipAction::ClearDisplacement, OwnershipAction::ClearSlotLoss]);
+            actions.extend([Act::ClearDisplacement, Act::ClearSlotLoss]);
         }
-        actions.push(if s.owner_waiting {
-            OwnershipAction::OwnerLanded
-        } else {
-            OwnershipAction::WaitForOwner
-        });
+        actions.push(if s.owner_waiting { Act::OwnerLanded } else { Act::WaitForOwner });
         actions.extend([
-            OwnershipAction::TryPassiveReopen,
-            OwnershipAction::TryInputClaim,
-            OwnershipAction::DeliverAirIntent { session: 1, seq: s.last_seq + 1, sent_delta: 500 },
+            Act::TryPassiveReopen,
+            Act::TryInputClaim,
+            Act::DeliverAirIntent { session: 1, seq: s.last_seq + 1, sent_delta: 500 },
         ]);
         if s.last_seq > 0 {
             actions.extend([
-                OwnershipAction::DeliverAirIntent { session: 1, seq: s.last_seq, sent_delta: 0 },
-                OwnershipAction::DeliverAirIntent { session: 2, seq: 1, sent_delta: 0 },
+                Act::DeliverAirIntent { session: 1, seq: s.last_seq, sent_delta: 0 },
+                Act::DeliverAirIntent { session: 2, seq: 1, sent_delta: 0 },
             ]);
         }
-        actions.extend([
-            OwnershipAction::Tick(REOPEN_HOLD_MS / 2),
-            OwnershipAction::Tick(OUTSIDE_PLAYING_HOLD_MS),
-        ]);
+        actions.extend([Act::Tick(REOPEN_HOLD_MS / 2), Act::Tick(OUTSIDE_PLAYING_HOLD_MS)]);
     }
 
     fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
         let mut next = state.clone();
         next.steps += 1;
         match action {
-            OwnershipAction::MarkDisplaced { outside_playing } => {
+            Act::MarkDisplaced(outside_playing) => {
                 let until =
                     outside_playing.then(|| next.now.saturating_add(OUTSIDE_PLAYING_HOLD_MS));
                 next.hold.mark_displaced(until);
                 next.hold.hold_slot(next.now.saturating_add(5_000));
                 next.displaced_until = until;
             }
-            OwnershipAction::ClearDisplacement => {
+            Act::ClearDisplacement => {
                 next.hold.clear_displacement();
                 next.displaced_until = None;
             }
-            OwnershipAction::ClearSlotLoss => {
+            Act::ClearSlotLoss => {
                 next.hold.clear_slot_loss();
                 next.displaced_until = None;
-                next.slot_loss_not_cleared |=
+                next.slot_not_cleared |=
                     next.hold.is_displaced() || next.hold.slot_until().is_some();
             }
-            OwnershipAction::WaitForOwner => {
+            Act::WaitForOwner => {
                 next.hold.wait_for_owner();
                 (next.owner_waiting, next.owner_grace_started_at) = (true, None);
             }
-            OwnershipAction::OwnerLanded => {
+            Act::OwnerLanded => {
                 next.hold.owner_landed();
                 (next.owner_waiting, next.owner_grace_started_at) = (false, None);
             }
-            OwnershipAction::TryPassiveReopen => {
+            Act::TryPassiveReopen => {
                 let was_displaced = next.hold.is_displaced();
-                let grace_active = next.owner_waiting && {
+                let grace = next.owner_waiting && {
                     let start = *next.owner_grace_started_at.get_or_insert(next.now);
                     next.now.0 < start.saturating_add(REOPEN_HOLD_MS).0
                 };
@@ -144,20 +134,20 @@ impl Model for SessionOwnershipModel {
                     _ => next.hold.passive_blocked(next.now),
                 };
                 if !blocked {
-                    next.passive_opened_while_displaced |= was_displaced;
-                    next.passive_opened_during_owner_grace |= grace_active;
-                    if next.owner_waiting && !grace_active {
+                    next.passive_while_displaced |= was_displaced;
+                    next.passive_during_grace |= grace;
+                    if next.owner_waiting && !grace {
                         (next.owner_waiting, next.owner_grace_started_at) = (false, None);
                     }
                 }
             }
-            OwnershipAction::TryInputClaim => {
+            Act::TryInputClaim => {
                 let active = next.displaced_until.is_some_and(|u| next.now.0 < u.0);
                 let blocked = self.bug != Bug::InputClaimStealsFromPlayingAppleDevice
                     && next.hold.outside_playing_blocks_input(next.now);
-                next.input_stole_from_outside_player |= !blocked && active;
+                next.stole_outside_player |= !blocked && active;
             }
-            OwnershipAction::DeliverAirIntent { session, seq, sent_delta } => {
+            Act::DeliverAirIntent { session, seq, sent_delta } => {
                 let sent = UnixMs((next.unix.0 as i64 + sent_delta).max(1) as u64);
                 let is_replay = next.last_sent.0 > 0
                     && (sent <= next.last_sent
@@ -185,14 +175,14 @@ impl Model for SessionOwnershipModel {
                 };
                 if ingest == Ingest::Stored {
                     if is_replay {
-                        next.replayed_intent_triggered_step_back = true;
+                        next.replayed_step_back = true;
                     } else {
                         (next.last_sent, next.last_session, next.last_seq) = (sent, session, seq);
                         next.unix = next.unix.max(sent);
                     }
                 }
             }
-            OwnershipAction::Tick(ms) => {
+            Act::Tick(ms) => {
                 next.now = next.now.saturating_add(ms);
                 next.unix = UnixMs(next.unix.0.saturating_add(ms));
                 let _ =
@@ -204,25 +194,20 @@ impl Model for SessionOwnershipModel {
 
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
-            Property::<Self>::always("displacement always blocks passive reopen", |_, s| {
-                !s.passive_opened_while_displaced
-            }),
-            Property::<Self>::always(
+            prop!("displacement always blocks passive reopen", |s| !s.passive_while_displaced),
+            prop!(
                 "outside playing Apple device blocks automatic input claims during hold window",
-                |_, s| !s.input_stole_from_outside_player,
+                |s| !s.stole_outside_player,
             ),
-            Property::<Self>::always(
-                "owner-first hold blocks passive reopen for REOPEN_HOLD_MS",
-                |_, s| !s.passive_opened_during_owner_grace,
-            ),
-            Property::<Self>::always(
-                "BLE roster watermark rejects replayed fleet intents",
-                |_, s| !s.replayed_intent_triggered_step_back,
-            ),
-            Property::<Self>::always(
-                "clear_slot_loss clears both displacement and slot hold",
-                |_, s| !s.slot_loss_not_cleared,
-            ),
+            prop!("owner-first hold blocks passive reopen for REOPEN_HOLD_MS", |s| {
+                !s.passive_during_grace
+            }),
+            prop!("BLE roster watermark rejects replayed fleet intents", |s| {
+                !s.replayed_step_back
+            }),
+            prop!("clear_slot_loss clears both displacement and slot hold", |s| {
+                !s.slot_not_cleared
+            }),
         ]
     }
 }
@@ -239,10 +224,10 @@ struct PodOwnershipState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum PodOwnershipAction {
+enum PodAct {
     RemoteMediaStart,
     RemoteStopped,
-    ReportOwnership { local: bool },
+    ReportOwnership(bool),
 }
 
 struct PodOwnershipModel {
@@ -251,7 +236,7 @@ struct PodOwnershipModel {
 
 impl Model for PodOwnershipModel {
     type State = PodOwnershipState;
-    type Action = PodOwnershipAction;
+    type Action = PodAct;
 
     fn init_states(&self) -> Vec<Self::State> {
         vec![PodOwnershipState { now: 1, ..Default::default() }]
@@ -260,10 +245,10 @@ impl Model for PodOwnershipModel {
     fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
         if s.steps < 5 {
             actions.extend([
-                PodOwnershipAction::RemoteMediaStart,
-                PodOwnershipAction::RemoteStopped,
-                PodOwnershipAction::ReportOwnership { local: false },
-                PodOwnershipAction::ReportOwnership { local: true },
+                PodAct::RemoteMediaStart,
+                PodAct::RemoteStopped,
+                PodAct::ReportOwnership(false),
+                PodAct::ReportOwnership(true),
             ]);
         }
     }
@@ -285,16 +270,16 @@ impl Model for PodOwnershipModel {
         }
         acc.note_remote_address(peer_addr(), MonoMs(next.now));
         match action {
-            PodOwnershipAction::RemoteMediaStart => {
+            PodAct::RemoteMediaStart => {
                 acc.note_source(false, SourceKind::Media.wire(), MonoMs(next.now));
                 (next.source, next.expected_remote_playing) = (Some((false, true, next.now)), true);
             }
-            PodOwnershipAction::RemoteStopped => {
+            PodAct::RemoteStopped => {
                 acc.note_source(false, SourceKind::Inactive.wire(), MonoMs(next.now));
                 (next.source, next.expected_remote_playing) =
                     (Some((false, false, next.now)), false);
             }
-            PodOwnershipAction::ReportOwnership { local } => {
+            PodAct::ReportOwnership(local) => {
                 if self.bug == Bug::OwnerFlipResurrectsStalePlayback {
                     acc.ownership = Evidence::Fresh { value: local, at: MonoMs(next.now) };
                 } else {
@@ -326,13 +311,12 @@ impl Model for PodOwnershipModel {
 
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
-            Property::<Self>::always(
-                "confirming same owner never wipes active remote playback",
-                |_, s| !s.wiped_confirmed_remote_playing,
-            ),
-            Property::<Self>::always(
+            prop!("confirming same owner never wipes active remote playback", |s| {
+                !s.wiped_confirmed_remote_playing
+            }),
+            prop!(
                 "owner flip retires prior playback so returning without fresh 0x0E stays idle",
-                |_, s| !s.resurrected_stale_remote_playing,
+                |s| !s.resurrected_stale_remote_playing,
             ),
         ]
     }

@@ -7,4 +7,4 @@
 pub(crate) mod accessory;
 mod world;
 
-pub use world::{profile, Slot, World};
+pub use world::{default_profiles, Slot, World};

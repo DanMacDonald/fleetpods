@@ -24,10 +24,10 @@ struct WakeState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum WakeAction {
+enum Act {
     Suspend,
     BluezLost,
-    Resume { acl_up: bool },
+    Resume(bool),
     BluezReturnedWithAcl,
     DeliverDelayedSocketClose,
     UserDisconnect,
@@ -40,7 +40,7 @@ struct SuspendWakeModel {
 
 impl Model for SuspendWakeModel {
     type State = WakeState;
-    type Action = WakeAction;
+    type Action = Act;
 
     fn init_states(&self) -> Vec<Self::State> {
         let mut conn = Connection::new();
@@ -58,26 +58,22 @@ impl Model for SuspendWakeModel {
 
     fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
         if !s.sleeping && s.conn.stage() == Stage::Ready {
-            actions.push(WakeAction::Suspend);
+            actions.push(Act::Suspend);
         }
         if s.sleeping {
-            actions.extend([
-                WakeAction::BluezLost,
-                WakeAction::Resume { acl_up: false },
-                WakeAction::Resume { acl_up: true },
-            ]);
+            actions.extend([Act::BluezLost, Act::Resume(false), Act::Resume(true)]);
         }
         if !s.sleeping && s.conn.stage() == Stage::Interrupted && s.conn.bluez() != Some(true) {
-            actions.push(WakeAction::BluezReturnedWithAcl);
+            actions.push(Act::BluezReturnedWithAcl);
         }
         if s.pending_close_gen.is_some() {
-            actions.push(WakeAction::DeliverDelayedSocketClose);
+            actions.push(Act::DeliverDelayedSocketClose);
         }
         if !s.explicit_disconnect && s.ticks < 2 {
-            actions.push(WakeAction::UserDisconnect);
+            actions.push(Act::UserDisconnect);
         }
         if s.ticks < 3 {
-            actions.extend([WakeAction::Tick(500), WakeAction::Tick(RESUME_GRACE_MS)]);
+            actions.extend([Act::Tick(500), Act::Tick(RESUME_GRACE_MS)]);
         }
     }
 
@@ -85,7 +81,7 @@ impl Model for SuspendWakeModel {
         let mut next = state.clone();
         let grace = if self.bug == Bug::SkipWakeGrace { 0 } else { RESUME_GRACE_MS };
         match action {
-            WakeAction::Suspend => {
+            Act::Suspend => {
                 next.sleeping = true;
                 next.conn.note_bluez(false);
                 if self.bug == Bug::SocketCloseBeforeSuspend {
@@ -95,11 +91,11 @@ impl Model for SuspendWakeModel {
                 }
                 next.conn.interrupt(InterruptReason::Suspend);
             }
-            WakeAction::BluezLost => {
+            Act::BluezLost => {
                 next.conn.note_bluez(false);
                 next.conn.interrupt(InterruptReason::Bluez);
             }
-            WakeAction::Resume { acl_up } => {
+            Act::Resume(acl_up) => {
                 (next.sleeping, next.resume_at) = (false, Some(next.now));
                 if acl_up {
                     next.conn.note_bluez(true);
@@ -107,7 +103,7 @@ impl Model for SuspendWakeModel {
                 }
                 next.conn.arm_resume(next.now.saturating_add(grace));
             }
-            WakeAction::BluezReturnedWithAcl => {
+            Act::BluezReturnedWithAcl => {
                 next.conn.note_bluez(true);
                 next.acl_up_before_grace_end = true;
                 if !next.resume_at.is_some_and(|at| next.now.saturating_since(at) < RESUME_GRACE_MS)
@@ -116,7 +112,7 @@ impl Model for SuspendWakeModel {
                     next.conn.arm_resume(next.now.saturating_add(grace));
                 }
             }
-            WakeAction::DeliverDelayedSocketClose => {
+            Act::DeliverDelayedSocketClose => {
                 let old_gen = next.pending_close_gen.take()?;
                 if self.bug == Bug::UnfencedSocketClose {
                     next.conn.note_socket(false, next.conn.generation());
@@ -127,11 +123,11 @@ impl Model for SuspendWakeModel {
                     next.conn.note_socket(false, old_gen);
                 }
             }
-            WakeAction::UserDisconnect => {
+            Act::UserDisconnect => {
                 next.explicit_disconnect = true;
                 next.conn.interrupt(InterruptReason::Disconnect);
             }
-            WakeAction::Tick(ms) => {
+            Act::Tick(ms) => {
                 next.ticks += 1;
                 next.now = next.now.saturating_add(ms);
             }
@@ -141,37 +137,29 @@ impl Model for SuspendWakeModel {
                 && next.conn.interrupt_reason().is_some_and(InterruptReason::is_service_outage);
             let before = next.conn.stage();
             next.conn.on_tick(next.now, resume_existing);
-            if before == Stage::Interrupted
+            next.opened_early |= before == Stage::Interrupted
                 && next.conn.stage().is_opening()
-                && next.resume_at.is_some_and(|at| next.now.saturating_since(at) < RESUME_GRACE_MS)
-            {
-                next.opened_early = true;
-            }
+                && next.resume_at.is_some_and(|at| next.now.saturating_since(at) < RESUME_GRACE_MS);
         }
         Some(next)
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
-            Property::<Self>::always("explicit disconnect never auto-resumes", |_, s| {
+            prop!("explicit disconnect never auto-resumes", |s| {
                 !s.explicit_disconnect || !s.conn.stage().is_opening()
             }),
-            Property::<Self>::always("wake reconnect respects RESUME_GRACE_MS", |_, s| {
-                !s.opened_early
+            prop!("wake reconnect respects RESUME_GRACE_MS", |s| !s.opened_early),
+            prop!("resumed link with ACL past wake grace opens unless disconnected", |s| {
+                let past =
+                    s.resume_at.is_some_and(|at| s.now.saturating_since(at) >= RESUME_GRACE_MS);
+                s.explicit_disconnect
+                    || s.sleeping
+                    || !s.acl_up_before_grace_end
+                    || !past
+                    || s.conn.stage().is_opening()
+                    || s.conn.stage() == Stage::Ready
             }),
-            Property::<Self>::always(
-                "resumed link with ACL past wake grace opens unless disconnected",
-                |_, s| {
-                    let past =
-                        s.resume_at.is_some_and(|at| s.now.saturating_since(at) >= RESUME_GRACE_MS);
-                    s.explicit_disconnect
-                        || s.sleeping
-                        || !s.acl_up_before_grace_end
-                        || !past
-                        || s.conn.stage().is_opening()
-                        || s.conn.stage() == Stage::Ready
-                },
-            ),
         ]
     }
 }

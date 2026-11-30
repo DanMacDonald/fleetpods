@@ -4,6 +4,12 @@ use std::hash::Hash;
 use fleetpods::types::Address;
 use stateright::{Checker, Model};
 
+macro_rules! prop {
+    ($name:expr, |$s:ident| $body:expr $(,)?) => {
+        stateright::Property::<Self>::always($name, |_, $s| $body)
+    };
+}
+
 mod audio_recovery;
 mod bluez_adv;
 mod fleet_handoff;

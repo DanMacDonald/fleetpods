@@ -21,22 +21,7 @@ pub enum Slot {
     Case,
 }
 
-enum Event {
-    Lid { open: bool },
-    ConnectFault { host: String },
-    Profiles { host: String, offers: Vec<Profile> },
-    Activate { host: String },
-    Battery { host: String, slot: Slot, level: u8, charging: bool },
-    Ears { host: String, left: Option<bool>, right: Option<bool>, at: MonoMs },
-    RemotePlay { who: String },
-    Advertisement(Vec<u8>),
-    KeyringLock { host: String },
-    Restart { host: String },
-    Mic { host: String, clients: u32, muted: bool },
-    Streams { host: String, streams: Vec<StreamSnap> },
-    Tone { host: String, millis: u64 },
-    Suspend { host: String },
-}
+type Op = Box<dyn FnOnce(&mut World)>;
 
 struct Host {
     name: String,
@@ -58,7 +43,7 @@ impl Host {
         daemon.select_accessory(Some(pods));
         daemon.set_identity("AirPods Pro", "A3064");
         Self {
-            name: name.to_string(),
+            name: name.into(),
             daemon,
             address,
             connect_attempts: 0,
@@ -76,7 +61,8 @@ pub struct World {
     mono: u64,
     unix: u64,
     hosts: BTreeMap<String, Host>,
-    pending: Vec<Event>,
+    pending: Vec<Op>,
+    mic_pending: Vec<Op>,
     pods: Address,
     iphone: Address,
     case_open: bool,
@@ -93,34 +79,13 @@ pub struct World {
 }
 
 impl World {
-    pub fn pair() -> Self {
-        let mut w = Self::single();
-        w.add_host("xps", 0x20);
-        w
-    }
-
-    pub fn joined_pair() -> Self {
-        let mut w = Self::pair();
-        w.invite("gram", "xps");
-        w.run_for(12_000);
-        let code = w.displayed_code("gram").expect("invitation code");
-        w.submit("xps", "gram", &code);
-        w.run_for(12_000);
-        assert!(w.enrolled("gram") && w.enrolled("xps"));
-        w
-    }
-
-    pub fn open_case_on(&mut self, host: &str) {
-        self.case_open = true;
-        self.step_host(host, Input::Lid { open: true });
-    }
-
     pub fn single() -> Self {
         let mut w = Self {
             mono: 0,
             unix: UNIX_ORIGIN,
             hosts: BTreeMap::new(),
             pending: Vec::new(),
+            mic_pending: Vec::new(),
             pods: Address::new([0xA0, 0, 0, 0, 0, 0x03]).unwrap(),
             iphone: Address::new([0x30, 0, 0, 0, 0, 0x04]).unwrap(),
             case_open: false,
@@ -139,9 +104,44 @@ impl World {
         w
     }
 
+    pub fn pair() -> Self {
+        let mut w = Self::single();
+        w.add_host("xps", 0x20);
+        w
+    }
+
+    pub fn joined_pair() -> Self {
+        let mut w = Self::pair();
+        w.enroll("gram", "xps");
+        assert!(w.enrolled("gram") && w.enrolled("xps"));
+        w
+    }
+
+    pub fn enroll(&mut self, from: &str, to: &str) {
+        self.invite(from, to);
+        self.run_for(12_000);
+        if let Some(code) = self.displayed_code(from) {
+            self.submit(to, from, &code);
+            self.run_for(12_000);
+        }
+    }
+
+    pub fn open_case_on(&mut self, host: &str) {
+        self.case_open = true;
+        self.step_host(host, Input::Lid { open: true });
+    }
+
     fn add_host(&mut self, name: &str, mark: u8) {
-        let address = Address::new([mark, 0, 0, 0, 0, 0x01]).unwrap();
-        self.hosts.insert(name.to_string(), Host::new(name, address, self.pods));
+        let addr = Address::new([mark, 0, 0, 0, 0, 0x01]).unwrap();
+        self.hosts.insert(name.into(), Host::new(name, addr, self.pods));
+    }
+
+    fn defer(&mut self, f: impl FnOnce(&mut Self) + 'static) {
+        self.pending.push(Box::new(f));
+    }
+
+    fn defer_mic(&mut self, f: impl FnOnce(&mut Self) + 'static) {
+        self.mic_pending.push(Box::new(f));
     }
 
     pub fn advance(&mut self, ms: u64) {
@@ -149,24 +149,22 @@ impl World {
         self.unix += ms;
     }
 
+    pub fn step_ms(&mut self, ms: u64) {
+        self.advance(ms);
+        self.settle();
+    }
+
     pub fn settle(&mut self) {
-        let (mut first, mut mic) = (Vec::new(), Vec::new());
-        for event in std::mem::take(&mut self.pending) {
-            match event {
-                Event::Mic { .. } | Event::Tone { .. } => mic.push(event),
-                other => first.push(other),
-            }
-        }
-        for e in first {
-            self.apply_event(e);
+        for op in std::mem::take(&mut self.pending) {
+            op(self);
         }
         self.drain();
         for name in self.host_names() {
             self.step_host(&name, Input::Tick);
         }
         self.drain();
-        for e in mic {
-            self.apply_event(e);
+        for op in std::mem::take(&mut self.mic_pending) {
+            op(self);
         }
         self.drain();
         self.faults.clear();
@@ -176,8 +174,7 @@ impl World {
         self.settle();
         let end = self.mono + ms;
         while self.mono < end {
-            self.advance((end - self.mono).min(100));
-            self.settle();
+            self.step_ms((end - self.mono).min(100));
         }
     }
 
@@ -220,34 +217,146 @@ impl World {
     }
 
     pub fn close_case(&mut self) {
-        self.pending.push(Event::Lid { open: false });
+        self.defer(|w| {
+            w.case_open = false;
+            for n in w.host_names() {
+                w.step_host(&n, Input::Lid { open: false });
+            }
+        });
     }
+
     pub fn open_case(&mut self) {
-        self.pending.push(Event::Lid { open: true });
+        self.defer(|w| {
+            w.case_open = true;
+            for n in w.host_names() {
+                w.step_host(&n, Input::Lid { open: true });
+            }
+        });
     }
+
     pub fn fail_connect(&mut self, host: &str) {
-        self.pending.push(Event::ConnectFault { host: host.into() });
+        let h = host.to_string();
+        self.defer(move |w| {
+            w.faults.insert(h);
+        });
     }
+
     pub fn offer_profiles(&mut self, host: &str, offers: Vec<Profile>) {
-        self.pending.push(Event::Profiles { host: host.into(), offers });
+        let h = host.to_string();
+        self.defer(move |w| {
+            w.step_host(&h, Input::Profiles(offers));
+        });
     }
+
     pub fn activate_audio(&mut self, host: &str) {
-        self.pending.push(Event::Activate { host: host.into() });
+        let h = host.to_string();
+        self.defer(move |w| {
+            w.step_host(&h, Input::ActivateAudio);
+        });
     }
+
     pub fn battery(&mut self, host: &str, slot: Slot, level: u8, charging: bool) {
-        self.pending.push(Event::Battery { host: host.into(), slot, level, charging });
+        let h = host.to_string();
+        let obs = match slot {
+            Slot::Case => Observation::CaseBattery { level, charging },
+            Slot::Left => Observation::Bud { bud: setup::Bud::Left, level, charging, place: None },
+            Slot::Right => {
+                Observation::Bud { bud: setup::Bud::Right, level, charging, place: None }
+            }
+        };
+        self.defer(move |w| {
+            w.step_host(&h, Input::Observation(obs));
+        });
     }
+
     pub fn ears(&mut self, host: &str, left: Option<bool>, right: Option<bool>) {
-        self.pending.push(Event::Ears { host: host.into(), left, right, at: MonoMs(self.mono) });
+        let (h, at) = (host.to_string(), MonoMs(self.mono));
+        let b = |e| match e {
+            Some(true) => 0,
+            Some(false) => 1,
+            None => 0xff,
+        };
+        let packet = vec![4, 0, 4, 0, 6, 0, b(left), b(right)];
+        self.defer(move |w| {
+            let generation = w.hosts[&h].daemon.connection().generation();
+            let clock = Clock::new(at.0, w.unix.saturating_sub(w.mono.saturating_sub(at.0)));
+            let entry = w.hosts.get_mut(&h).expect("host");
+            let out = entry.daemon.step(Input::Accessory { generation, packet }, clock);
+            entry.effects.extend(out.effects);
+        });
     }
+
     pub fn remote_playing(&mut self, who: &str) {
-        self.pending.push(Event::RemotePlay { who: who.into() });
+        let who = who.to_string();
+        self.defer(move |w| {
+            let remote = Some(w.hosts.get(&who).map_or(w.iphone, |h| h.address));
+            for n in w.host_names() {
+                w.step_host(&n, Input::Observation(Observation::Ownership(false)));
+                w.step_host(
+                    &n,
+                    Input::Observation(Observation::Source { local: false, kind: 2, remote }),
+                );
+            }
+        });
     }
+
+    pub fn inject(&mut self, bytes: &[u8]) {
+        let bytes = bytes.to_vec();
+        self.defer(move |w| {
+            for n in w.host_names() {
+                w.step_host(&n, Input::Advertisement(bytes.clone()));
+            }
+        });
+    }
+
+    pub fn lock_keyring(&mut self, host: &str) {
+        let h = host.to_string();
+        self.defer(move |w| {
+            w.locked.insert(h.clone());
+            w.step_host(&h, Input::KeyringLocked(true));
+        });
+    }
+
+    pub fn restart(&mut self, host: &str) {
+        let h = host.to_string();
+        self.defer(move |w| w.restart_host(&h));
+    }
+
+    pub fn hold_streams(&mut self, host: &str, streams: Vec<StreamSnap>) {
+        let h = host.to_string();
+        self.defer(move |w| {
+            w.step_host(&h, Input::Streams(streams));
+        });
+    }
+
+    pub fn suspend(&mut self, host: &str) {
+        let h = host.to_string();
+        self.defer(move |w| {
+            w.step_host(&h, Input::Suspend);
+        });
+    }
+
+    pub fn mic(&mut self, host: &str, clients: u32, muted: bool) {
+        let h = host.to_string();
+        self.defer_mic(move |w| {
+            w.step_host(&h, Input::Microphone { streaming: clients > 0, muted });
+            if !w.hosts[&h].daemon.microphone().capturing() {
+                w.hosts.get_mut(&h).unwrap().samples = 0;
+            }
+        });
+    }
+
+    pub fn tone(&mut self, host: &str, millis: u64) {
+        let h = host.to_string();
+        self.defer_mic(move |w| {
+            let e = w.hosts.get_mut(&h).expect("host");
+            e.samples =
+                if e.daemon.microphone().capturing() { millis.saturating_mul(64) } else { 0 };
+        });
+    }
+
     pub fn advertisements(&self, host: &str) -> Vec<Vec<u8>> {
         self.advertisements.iter().filter(|(n, _)| n == host).map(|(_, b)| b.clone()).collect()
-    }
-    pub fn inject(&mut self, bytes: &[u8]) {
-        self.pending.push(Event::Advertisement(bytes.to_vec()));
     }
     pub fn drop_route_frames(&mut self, host: &str, count: usize) {
         self.dropped_routes.insert(host.into(), count);
@@ -260,24 +369,6 @@ impl World {
     }
     pub fn saved_fleet(&self, host: &str) -> Option<Fleet> {
         self.saved.get(host).cloned()
-    }
-    pub fn lock_keyring(&mut self, host: &str) {
-        self.pending.push(Event::KeyringLock { host: host.into() });
-    }
-    pub fn restart(&mut self, host: &str) {
-        self.pending.push(Event::Restart { host: host.into() });
-    }
-    pub fn mic(&mut self, host: &str, clients: u32, muted: bool) {
-        self.pending.push(Event::Mic { host: host.into(), clients, muted });
-    }
-    pub fn hold_streams(&mut self, host: &str, streams: Vec<StreamSnap>) {
-        self.pending.push(Event::Streams { host: host.into(), streams });
-    }
-    pub fn tone(&mut self, host: &str, millis: u64) {
-        self.pending.push(Event::Tone { host: host.into(), millis });
-    }
-    pub fn suspend(&mut self, host: &str) {
-        self.pending.push(Event::Suspend { host: host.into() });
     }
 
     pub fn replay_letter(&mut self, host: &str, kind: &str) {
@@ -294,12 +385,12 @@ impl World {
         for frame in
             fleetpods::fleet::radio::fragments(bytes, self.hosts[host].address, *to, [0xfe; 8])
         {
-            self.pending.push(Event::Advertisement(frame));
+            self.inject(&frame);
         }
     }
 
     pub fn status(&self, host: &str) -> serde_json::Value {
-        self.hosts[host].daemon.status_value(self.clock())
+        self.hosts[host].daemon.status_value(Clock::new(self.mono, self.unix))
     }
     pub fn displayed_code(&self, host: &str) -> Option<String> {
         self.status(host)["fleet"]["code"].as_str().filter(|s| !s.is_empty()).map(str::to_string)
@@ -347,111 +438,24 @@ impl World {
     }
 
     fn step_host(&mut self, name: &str, input: Input) -> Option<String> {
-        let clock = self.clock();
+        let clock = Clock::new(self.mono, self.unix);
         let host = self.hosts.get_mut(name).expect("host");
         let outcome = host.daemon.step(input, clock);
         host.effects.extend(outcome.effects);
         outcome.reply
     }
 
-    fn apply_event(&mut self, event: Event) {
-        match event {
-            Event::Lid { open } => {
-                self.case_open = open;
-                for name in self.host_names() {
-                    self.step_host(&name, Input::Lid { open });
-                }
-            }
-            Event::ConnectFault { host } => {
-                self.faults.insert(host);
-            }
-            Event::Profiles { host, offers } => {
-                self.step_host(&host, Input::Profiles(offers));
-            }
-            Event::Activate { host } => {
-                self.step_host(&host, Input::ActivateAudio);
-            }
-            Event::Battery { host, slot, level, charging } => {
-                let obs = match slot {
-                    Slot::Case => Observation::CaseBattery { level, charging },
-                    Slot::Left | Slot::Right => Observation::Bud {
-                        bud: if matches!(slot, Slot::Left) {
-                            setup::Bud::Left
-                        } else {
-                            setup::Bud::Right
-                        },
-                        level,
-                        charging,
-                        place: None,
-                    },
-                };
-                self.step_host(&host, Input::Observation(obs));
-            }
-            Event::Ears { host, left, right, at } => {
-                let byte = |e| match e {
-                    Some(true) => 0,
-                    Some(false) => 1,
-                    None => 0xff,
-                };
-                let generation = self.hosts[&host].daemon.connection().generation();
-                let packet = vec![4, 0, 4, 0, 6, 0, byte(left), byte(right)];
-                let clock =
-                    Clock::new(at.0, self.unix.saturating_sub(self.mono.saturating_sub(at.0)));
-                let entry = self.hosts.get_mut(&host).expect("host");
-                let out = entry.daemon.step(Input::Accessory { generation, packet }, clock);
-                entry.effects.extend(out.effects);
-            }
-            Event::RemotePlay { who } => {
-                let remote = Some(self.hosts.get(&who).map_or(self.iphone, |h| h.address));
-                for name in self.host_names() {
-                    self.step_host(&name, Input::Observation(Observation::Ownership(false)));
-                    self.step_host(
-                        &name,
-                        Input::Observation(Observation::Source { local: false, kind: 2, remote }),
-                    );
-                }
-            }
-            Event::Advertisement(bytes) => {
-                for name in self.host_names() {
-                    self.step_host(&name, Input::Advertisement(bytes.clone()));
-                }
-            }
-            Event::KeyringLock { host } => {
-                self.locked.insert(host.clone());
-                self.step_host(&host, Input::KeyringLocked(true));
-            }
-            Event::Restart { host } => self.restart_host(&host),
-            Event::Suspend { host } => {
-                self.step_host(&host, Input::Suspend);
-            }
-            Event::Streams { host, streams } => {
-                self.step_host(&host, Input::Streams(streams));
-            }
-            Event::Mic { host, clients, muted } => {
-                self.step_host(&host, Input::Microphone { streaming: clients > 0, muted });
-                if !self.hosts[&host].daemon.microphone().capturing() {
-                    self.hosts.get_mut(&host).unwrap().samples = 0;
-                }
-            }
-            Event::Tone { host, millis } => {
-                let entry = self.hosts.get_mut(&host).expect("host");
-                entry.samples = if entry.daemon.microphone().capturing() {
-                    millis.saturating_mul(64)
-                } else {
-                    0
-                };
-            }
-        }
-    }
-
     fn drain(&mut self) {
         for _ in 0..32 {
-            let mut batch = Vec::new();
-            for name in self.host_names() {
-                for effect in std::mem::take(&mut self.hosts.get_mut(&name).unwrap().effects) {
-                    batch.push((name.clone(), effect));
-                }
-            }
+            let batch: Vec<_> = self
+                .host_names()
+                .into_iter()
+                .flat_map(|n| {
+                    std::mem::take(&mut self.hosts.get_mut(&n).unwrap().effects)
+                        .into_iter()
+                        .map(move |e| (n.clone(), e))
+                })
+                .collect();
             if batch.is_empty() {
                 return;
             }
@@ -505,12 +509,13 @@ impl World {
                 self.hosts.get_mut(name).unwrap().restorations.extend(streams)
             }
             Effect::WriteKeyring(fleet) => {
-                if self.locked.contains(name) {
-                    self.step_host(name, Input::KeyringFailed);
+                let input = if self.locked.contains(name) {
+                    Input::KeyringFailed
                 } else {
-                    self.saved.insert(name.to_string(), fleet);
-                    self.step_host(name, Input::KeyringStored);
-                }
+                    self.saved.insert(name.into(), fleet);
+                    Input::KeyringStored
+                };
+                self.step_host(name, input);
             }
             Effect::WriteControl { generation, bytes, .. } => {
                 self.answer_accessory(name, generation, &bytes)
@@ -532,7 +537,7 @@ impl World {
             let mut source = vec![4, 0, 4, 0, 0x0e, 0];
             source.extend(self.hosts[name].address.bytes().into_iter().rev());
             source.push(2);
-            let connected: Vec<_> = self
+            let ready: Vec<_> = self
                 .hosts
                 .iter()
                 .filter(|(_, h)| {
@@ -540,7 +545,7 @@ impl World {
                 })
                 .map(|(n, h)| (n.clone(), h.daemon.connection().generation()))
                 .collect();
-            for (target, gen) in connected {
+            for (target, gen) in ready {
                 let own = vec![4, 0, 4, 0, 9, 0, 6, u8::from(target == name), 0, 0, 0];
                 self.step_host(&target, Input::Accessory { generation: gen, packet: own });
                 self.step_host(
@@ -604,15 +609,11 @@ impl World {
         }
         (next.restorations, next.watermark, next.activity) =
             (prev.restorations, prev.watermark, prev.activity);
-        self.hosts.insert(name.to_string(), next);
-    }
-
-    fn clock(&self) -> Clock {
-        Clock::new(self.mono, self.unix)
+        self.hosts.insert(name.into(), next);
     }
 }
 
-fn default_profiles() -> Vec<Profile> {
+pub fn default_profiles() -> Vec<Profile> {
     vec![
         profile("a2dp-sink-aac", "High Fidelity Playback (A2DP Sink, codec AAC)", 80, 0),
         profile("a2dp-sink-sbc_xq", "High Fidelity Playback (A2DP Sink, codec SBC-XQ)", 10, 0),
@@ -625,7 +626,7 @@ fn devices(status: &serde_json::Value) -> impl Iterator<Item = &serde_json::Valu
 }
 
 fn text(value: &serde_json::Value, path: &[&str]) -> String {
-    path.iter().fold(value, |c, k| &c[*k]).as_str().unwrap_or("").to_string()
+    path.iter().fold(value, |c, k| &c[*k]).as_str().unwrap_or("").into()
 }
 
 pub fn profile(name: &str, description: &str, priority: i32, sources: u32) -> Profile {
