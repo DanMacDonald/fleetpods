@@ -1,7 +1,5 @@
-const source = Deno.readTextFileSync(new URL("../Model.js", import.meta.url))
-const Model = new Function(
-  source + "; return { nearbyAccessory, pairingWarning, deviceNameMarkup, logDeviceNames, appleTrayAvailable, fleetOutcome, fleetRouteFailed, statusLog, statusLogState, connectionAttempt, caseQuietConnection, connectingLine, seatPresentation, seatAudioSubtitle, localAudio, backgroundJoin, acquiringPlayback, seatAudioOwner, localSeatConnected, localConnectionLabel, fleetSeatView, remoteOmarchyAudio, omarchyRosterOwner, appleRosterOwner, appleOwnsAudio, confirmedLocalPlayback, idleAudioReady, controlConnectionLabel, audioRouteState, defaultStatus, connectionPresentation, connectionElsewhere, confirmedInCase, telemetryUnavailable, displayedBatteryLevel, parseStatus, podFrom, defaultPod, noiseModeVerb, elideError, availableModes, seatOccupants, availableDevices, linuxHeld, statusText, podsNearby, devicesMap, rememberPodPlacement, casePlacementKnown, caseIconState, budsOut, emptyGuidance, statusLogSuppressed, iconVariant, openingControlLink, statusCaptionChanged, isPhone, appleSeat, omarchySeat, seatPairHold, seatedDevices, trayDevices, seatDeviceLit, NOISE_OFF, NOISE_ANC, NOISE_TRANSPARENCY, NOISE_ADAPTIVE, LEVEL_UNKNOWN, NOISE_UNKNOWN, EAR_PAUSE_ONE_OUT, EAR_PAUSE_BOTH_OUT, LID_OPEN, LID_CLOSED, LID_UNKNOWN, MAX_ERROR_CHARS }"
-)()
+import { loadQmlJs } from "../../tools/artwork/load_qml_js.js"
+const Model = loadQmlJs(new URL("../Model.js", import.meta.url))
 
 let failures = 0
 function check(name, actual, expected) {

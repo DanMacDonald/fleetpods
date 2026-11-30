@@ -6,22 +6,27 @@ import "Model.js" as Model
 
 Rectangle {
   id: root
-  required property var messages
-  required property color foreground
-  required property color urgent
-  required property string fontFamily
-  property string playbackSummary: ""
-  property var deviceNames: []
-  property color nameColor: foreground
-  property color background: Commons.Color.popups.background
+  required property var rows; required property color foreground; required property color urgent; required property string fontFamily
+  property string playbackSummary: ""; property var deviceNames: []; property color nameColor: foreground
+  property color background: Commons.Color.popups.background; property string guidanceText: ""; property bool expanded: false
   readonly property bool lightMode: background.hslLightness > foreground.hslLightness
   readonly property color errorColor: lightMode && urgent.hslSaturation < 0.1 ? "#b42332" : urgent
   readonly property color deviceColor: lightMode && nameColor.hslSaturation < 0.1 ? "#245fa8" : nameColor
   readonly property color audioColor: lightMode ? "#245fa8" : "#6aa9ff"
-  property string guidanceText: ""
   readonly property bool showingGuidance: guidanceText !== ""
-  property bool expanded: false
   onShowingGuidanceChanged: if (showingGuidance) expanded = false
+  ListModel { id: messages }
+  function syncRows() {
+    var list = rows || [], first = list.length ? list[0].id : Infinity
+    while (messages.count > 0 && messages.get(0).rowId < first) messages.remove(0)
+    for (var i = 0; i < list.length; ++i) {
+      var r = list[i], f = { accessory: r.accessory || "", kind: r.kind, retryAt: r.retryAt || 0, retryPeer: r.retryPeer || "",
+        eventKind: r.event && r.event.kind || "", message: r.message, live: r.live, device: r.event && r.event.device || "", detail: r.detail }
+      if (i < messages.count) { var shown = messages.get(i); for (var k in f) if (shown[k] !== f[k]) messages.setProperty(i, k, f[k]) }
+      else messages.append(Object.assign({ rowId: r.id, time: Qt.formatTime(new Date(r.at), "HH:mm:ss") }, f))
+    }
+  }
+  onRowsChanged: syncRows(); Component.onCompleted: syncRows()
   readonly property var latest: messages.count > 0 ? messages.get(messages.count - 1) : null
   readonly property int padding: Style.space(12)
   readonly property color muted: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.6)
@@ -30,22 +35,18 @@ Rectangle {
   readonly property real collapsedHeight: Math.max(Style.space(22), latestStatus.implicitHeight) + padding * 2
   implicitHeight: showingGuidance ? Math.max(collapsedHeight, statusGuidance.implicitHeight + padding)
     : expanded ? activityHeading.y + activityHeading.height + Style.space(14) + Math.min(log.contentHeight, Style.space(180)) + padding : collapsedHeight
-  property int dots: 3
-  property real nowMs: Date.now()
+  property int dots: 3; property real nowMs: Date.now()
 
   function messageText(row) {
     if (!row) return "No recent activity"
     var acc = row.accessory || "AirPods"
     if (row.live && row.retryPeer) {
       var secs = Math.max(0, Math.ceil((row.retryAt - root.nowMs) / 1000))
-      var label = secs > 0 ? "Waiting for " + row.retryPeer + ". Retrying in " + secs + "s" : "Retrying " + acc + " connection"
-      return label + (".".repeat(root.dots) + "   ").slice(0, 3)
+      return (secs > 0 ? "Waiting for " + row.retryPeer + ". Retrying in " + secs + "s" : "Retrying " + acc + " connection") + (".".repeat(root.dots) + "   ").slice(0, 3)
     }
     if (row.live && row.eventKind === "waitingDisconnect") return row.message.slice(0, -3) + ".".repeat(root.dots)
     if (row.live) return Model.connectingLine(row.detail, root.dots, false, row.device, acc)
-    if (row.eventKind === "connected") return "Connected to " + acc
-    if (row.eventKind === "connectingAgain") return "Retrying connection"
-    return row.message
+    return row.eventKind === "connected" ? "Connected to " + acc : row.eventKind === "connectingAgain" ? "Retrying connection" : row.message
   }
   function styledText(row) {
     var text = Model.deviceNameMarkup(messageText(row), root.deviceNames, root.deviceColor, row ? row.accessory || "AirPods" : "")
@@ -60,13 +61,11 @@ Rectangle {
     if (row.kind === "audio" && (row.eventKind === "audioTaken" || row.eventKind === "audioOn")) return "audio"
     if (row.kind === "status" && row.eventKind === "pairedAlongside") return "fleetPair"
     if (row.kind === "status" && row.eventKind === "fleetSwitched") return "fleet"
-    if (row.live || row.eventKind === "connectingAgain") return "retry"
-    return "idle"
+    return row.live || row.eventKind === "connectingAgain" ? "retry" : "idle"
   }
 
   Timer { interval: 400; repeat: true; running: root.visible && !root.showingGuidance; onTriggered: { root.dots = root.dots % 3 + 1; root.nowMs = Date.now() } }
   color: showingGuidance ? "transparent" : Qt.rgba(foreground.r, foreground.g, foreground.b, 0.035)
-
   Text {
     id: statusGuidance; objectName: "statusGuidance"; visible: root.showingGuidance
     anchors { verticalCenter: parent.verticalCenter; left: parent.left; right: parent.right; leftMargin: root.padding; rightMargin: root.padding }
@@ -78,43 +77,30 @@ Rectangle {
 
   AbstractButton {
     id: toggle; visible: !root.showingGuidance; objectName: "statusToggle"
-    x: root.padding; y: root.padding; width: parent.width - root.padding * 2
-    height: headerText.implicitHeight + headerText.y * 2; hoverEnabled: true
+    x: root.padding; y: root.padding; width: parent.width - root.padding * 2; height: headerText.implicitHeight + headerText.y * 2; hoverEnabled: true
     Accessible.name: root.expanded ? "Collapse recent activity" : "Expand recent activity"
     onClicked: { root.expanded = !root.expanded; if (root.expanded) { log.followLatest = true; Qt.callLater(log.scrollToLatest) } }
     background: Rectangle { radius: Style.space(3); color: root.foreground; opacity: toggle.hovered || toggle.activeFocus ? 0.04 : 0 }
     contentItem: Item {
-      StatusSymbol {
-        id: headerSymbol; objectName: "headerSymbol"; anchors.left: parent.left
-        y: headerText.y + (latestStatus.height - height) / 2
-        stateName: root.messageState(root.latest); active: root.latest !== null && root.latest.live
-      }
+      StatusSymbol { id: headerSymbol; objectName: "headerSymbol"; anchors.left: parent.left; y: headerText.y + (latestStatus.height - height) / 2; stateName: root.messageState(root.latest); active: root.latest !== null && root.latest.live }
       Column {
-        id: headerText
-        anchors { left: headerSymbol.right; leftMargin: Style.space(10); right: indicator.left; rightMargin: Style.space(12) }
+        id: headerText; anchors { left: headerSymbol.right; leftMargin: Style.space(10); right: indicator.left; rightMargin: Style.space(12) }
         y: Math.max(0, (Style.space(22) - latestStatus.height) / 2); spacing: Style.space(4)
         Text {
-          id: latestStatus; objectName: "latestStatus"
-          property bool initialized: false; property real entranceProgress: 1
+          id: latestStatus; objectName: "latestStatus"; property bool initialized: false; property real entranceProgress: 1
           readonly property string message: root.latest ? root.latest.message : ""
-          readonly property int entranceDuration: 450; readonly property real entranceDistance: Style.space(8)
           Component.onCompleted: initialized = true
           onMessageChanged: if (initialized && root.visible && message !== "") entrance.restart()
           onVisibleChanged: if (!visible) { entrance.stop(); entranceProgress = 1 }
-          opacity: 0.2 + entranceProgress * 0.8
-          transform: Translate { y: (1 - latestStatus.entranceProgress) * latestStatus.entranceDistance }
-          NumberAnimation { id: entrance; target: latestStatus; property: "entranceProgress"; from: 0; to: 1; duration: latestStatus.entranceDuration; easing.type: Easing.OutCubic }
-          width: parent.width; text: root.styledText(root.latest); textFormat: Text.StyledText
-          color: root.foreground; font { family: root.fontFamily; pixelSize: Style.space(11) } elide: Text.ElideRight
+          opacity: 0.2 + entranceProgress * 0.8; transform: Translate { y: (1 - latestStatus.entranceProgress) * Style.space(8) }
+          NumberAnimation { id: entrance; target: latestStatus; property: "entranceProgress"; from: 0; to: 1; duration: 450; easing.type: Easing.OutCubic }
+          width: parent.width; text: root.styledText(root.latest); textFormat: Text.StyledText; color: root.foreground
+          font { family: root.fontFamily; pixelSize: Style.space(11) } elide: Text.ElideRight
         }
-        Text {
-          visible: root.expanded && text !== ""; width: parent.width; text: root.playbackSummary
-          textFormat: Text.PlainText; color: root.muted; font { family: root.fontFamily; pixelSize: Style.font.caption } elide: Text.ElideRight
-        }
+        Text { visible: root.expanded && text !== ""; width: parent.width; text: root.playbackSummary; textFormat: Text.PlainText; color: root.muted; font { family: root.fontFamily; pixelSize: Style.font.caption } elide: Text.ElideRight }
       }
       Item {
-        id: indicator; anchors.right: parent.right; y: headerText.y + (latestStatus.height - height) / 2
-        width: Style.space(12); height: width; rotation: root.expanded ? 180 : 0
+        id: indicator; anchors.right: parent.right; y: headerText.y + (latestStatus.height - height) / 2; width: Style.space(12); height: width; rotation: root.expanded ? 180 : 0
         Rectangle { width: parent.width * 0.6; height: Style.space(1); x: 0; y: parent.height / 2; rotation: 45; color: root.muted; antialiasing: true }
         Rectangle { width: parent.width * 0.6; height: Style.space(1); x: parent.width * 0.4; y: parent.height / 2; rotation: -45; color: root.muted; antialiasing: true }
       }
@@ -126,17 +112,13 @@ Rectangle {
     id: activityHeading; visible: root.expanded && !root.showingGuidance
     x: root.padding; y: divider.y + divider.height + Style.space(16); width: parent.width - root.padding * 2; height: caption.implicitHeight
     Text { id: caption; text: "RECENT ACTIVITY"; color: root.muted; font { family: root.fontFamily; pixelSize: Style.font.caption } }
-    Text {
-      objectName: "statusEventCount"; anchors.right: parent.right
-      text: root.messages.count + (root.messages.count === 1 ? " event" : " events")
-      color: root.muted; font { family: root.fontFamily; pixelSize: Style.font.caption }
-    }
+    Text { objectName: "statusEventCount"; anchors.right: parent.right; text: messages.count + (messages.count === 1 ? " event" : " events"); color: root.muted; font { family: root.fontFamily; pixelSize: Style.font.caption } }
   }
 
   ListView {
     id: log; objectName: "statusMessages"
     anchors { top: activityHeading.bottom; topMargin: Style.space(14); bottom: parent.bottom; bottomMargin: root.padding; left: parent.left; right: parent.right; leftMargin: root.padding; rightMargin: root.padding }
-    clip: true; visible: root.expanded && !root.showingGuidance; model: root.messages; spacing: Style.space(14)
+    clip: true; visible: root.expanded && !root.showingGuidance; model: messages; spacing: Style.space(14)
     boundsBehavior: Flickable.StopAtBounds; property bool followLatest: true
     function scrollToLatest() { if (followLatest) positionViewAtBeginning() }
     onContentYChanged: if (moving || dragging) followLatest = atYBeginning
@@ -148,26 +130,18 @@ Rectangle {
         var delta = e.pixelDelta.y || e.angleDelta.y / 120 * Style.space(40)
         if (!delta) { e.accepted = false; return }
         log.cancelFlick()
-        var bottom = log.originY + Math.max(0, log.contentHeight - log.height)
-        log.contentY = Math.max(log.originY, Math.min(bottom, log.contentY - delta * 2))
+        log.contentY = Math.max(log.originY, Math.min(log.originY + Math.max(0, log.contentHeight - log.height), log.contentY - delta * 2))
         log.followLatest = log.atYBeginning; e.accepted = true
       }
     }
     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded; onPositionChanged: if (pressed) Qt.callLater(function () { log.followLatest = log.atYBeginning }) }
     delegate: Item {
       id: entry; required property int index
-      readonly property var row: index < root.messages.count ? root.messages.get(root.messages.count - index - 1) : null
+      readonly property var row: index < messages.count ? messages.get(messages.count - index - 1) : null
       width: log.width - Style.space(10); height: body.implicitHeight + Style.space(4) + stamp.implicitHeight
       StatusSymbol { id: symbol; objectName: "statusSymbol"; anchors.left: parent.left; y: (body.implicitHeight - height) / 2; stateName: root.messageState(entry.row); active: entry.row !== null && entry.row.live }
-      Text {
-        id: body; objectName: "statusLine"; anchors { left: symbol.right; leftMargin: Style.space(10); right: parent.right }
-        textFormat: Text.StyledText; text: root.styledText(entry.row); color: root.foreground
-        font { family: root.fontFamily; pixelSize: Style.space(11) } wrapMode: Text.Wrap
-      }
-      Text {
-        id: stamp; objectName: "statusTimestamp"; anchors { left: body.left; top: body.bottom; topMargin: Style.space(4) }
-        text: entry.row ? entry.row.time : ""; color: root.muted; font { family: root.fontFamily; pixelSize: Style.font.caption }
-      }
+      Text { id: body; objectName: "statusLine"; anchors { left: symbol.right; leftMargin: Style.space(10); right: parent.right } textFormat: Text.StyledText; text: root.styledText(entry.row); color: root.foreground; font { family: root.fontFamily; pixelSize: Style.space(11) } wrapMode: Text.Wrap }
+      Text { id: stamp; objectName: "statusTimestamp"; anchors { left: body.left; top: body.bottom; topMargin: Style.space(4) } text: entry.row ? entry.row.time : ""; color: root.muted; font { family: root.fontFamily; pixelSize: Style.font.caption } }
     }
   }
 
@@ -177,11 +151,7 @@ Rectangle {
     readonly property color ink: stateName === "error" ? root.errorColor : stateName === "success" ? root.success : stateName === "audio" ? root.audioColor : root.muted
     width: Style.space(14); height: width
     Rectangle { anchors.fill: parent; visible: parent.stateName === "error" || parent.stateName === "success"; radius: width / 2; color: "transparent"; border { width: Style.space(1); color: parent.ink } antialiasing: true }
-    Text {
-      visible: ["fleet", "fleetPair", "apple", "caseClosed", "audio"].indexOf(parent.stateName) < 0
-      anchors.centerIn: parent; text: parent.stateName === "error" ? "!" : parent.stateName === "success" ? "✓" : parent.stateName === "retry" ? "↻" : "·"
-      color: parent.ink; font { family: "sans-serif"; pixelSize: Style.space(parent.stateName === "retry" ? 18 : 11) }
-    }
+    Text { visible: ["fleet", "fleetPair", "apple", "caseClosed", "audio"].indexOf(parent.stateName) < 0; anchors.centerIn: parent; text: parent.stateName === "error" ? "!" : parent.stateName === "success" ? "✓" : parent.stateName === "retry" ? "↻" : "·"; color: parent.ink; font { family: "sans-serif"; pixelSize: Style.space(parent.stateName === "retry" ? 18 : 11) } }
     Canvas {
       anchors.fill: parent; visible: statusSymbol.stateName === "apple"; readonly property color ink: root.foreground
       onInkChanged: requestPaint(); onWidthChanged: requestPaint(); onHeightChanged: requestPaint(); onVisibleChanged: if (visible) requestPaint()

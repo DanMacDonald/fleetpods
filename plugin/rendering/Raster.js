@@ -16,190 +16,163 @@ function turn(out, x, y, z, r) {
 }
 
 function projection(part, view, vertexTone) {
-  var a = part.angle, at = part.at
+  var a = part.angle, at = part.at, mesh = part.mesh, cache = mesh.projections
   var key = [a[0], a[1], a[2], at[0], at[1], at[2], part.mirror, part.scale, part.shade,
     view.pitch, view.yaw, view.roll || 0, view.columns, view.rows, view.scale].join(",")
-  var mesh = part.mesh, cache = mesh.projections
   if (!cache) { cache = []; Object.defineProperty(mesh, "projections", { value: cache, enumerable: false }) }
   for (var i = 0; i < cache.length; i++) if (cache[i].tone === vertexTone && cache[i].key === key) return cache[i]
   if (cache.length >= 6) cache.shift()
-  cache.push(projectPart(part, view, vertexTone, key))
-  return cache[cache.length - 1]
-}
-
-function projectPart(part, view, vertexTone, key) {
-  var columns = view.columns, rows = view.rows, scale = view.scale, a = part.angle
-  var local = turns(a[0], a[1], a[2]), camera = turns(view.pitch, view.yaw, 0)
-  var roll = view.roll || 0, rollCos = Math.cos(roll), rollSin = Math.sin(roll)
-  var pos = [0, 0, 0], n = [0, 0, 0], points = []
-  var vertices = part.mesh.vertices, matte = !!part.mesh.matte, cavity = part.mesh.cavity
-  for (var k = 0; k < vertices.length; k++) {
-    var v = vertices[k]
+  var local = turns(a[0], a[1], a[2]), cam = turns(view.pitch, view.yaw, 0), roll = view.roll || 0
+  var rc = Math.cos(roll), rs = Math.sin(roll), pos = [0, 0, 0], n = [0, 0, 0], points = []
+  var verts = mesh.vertices, matte = !!mesh.matte, cavity = mesh.cavity
+  for (var k = 0; k < verts.length; k++) {
+    var v = verts[k]
     turn(pos, v[0] * part.mirror * part.scale, v[1] * part.scale, v[2] * part.scale, local)
     turn(n, v[3] * part.mirror, v[4], v[5], local)
-    turn(pos, pos[0] + part.at[0], pos[1] + part.at[1], pos[2] + part.at[2], camera)
-    turn(n, n[0], n[1], n[2], camera)
+    turn(pos, pos[0] + at[0], pos[1] + at[1], pos[2] + at[2], cam)
+    turn(n, n[0], n[1], n[2], cam)
     if (roll) {
       var px = pos[0], nx = n[0]
-      pos[0] = px * rollCos - pos[1] * rollSin; pos[1] = px * rollSin + pos[1] * rollCos
-      n[0] = nx * rollCos - n[1] * rollSin; n[1] = nx * rollSin + n[1] * rollCos
+      pos[0] = px * rc - pos[1] * rs; pos[1] = px * rs + pos[1] * rc
+      n[0] = nx * rc - n[1] * rs; n[1] = nx * rs + n[1] * rc
     }
-    var perspective = 6 / (6 - pos[2])
-    var brightness = vertexTone([n[0], n[1], n[2]], part.shade, matte)
-    points.push([columns / 2 + pos[0] * scale * perspective, rows / 2 - pos[1] * scale * perspective,
-      pos[2], brightness, n[2], n[0], n[1], cavity ? cavity[k] : 0])
+    var persp = 6 / (6 - pos[2])
+    points.push([view.columns / 2 + pos[0] * view.scale * persp, view.rows / 2 - pos[1] * view.scale * persp,
+      pos[2], vertexTone([n[0], n[1], n[2]], part.shade, matte), n[2], n[0], n[1], cavity ? cavity[k] : 0])
   }
-  return { tone: vertexTone, key: key, points: points }
+  var entry = { tone: vertexTone, key: key, points: points }
+  cache.push(entry)
+  return entry
+}
+
+function makeBuf(len, surf) {
+  return {
+    depth: new Float32Array(len).fill(-100), light: new Float32Array(len),
+    surfaces: new Uint8Array(len), materials: new Float32Array(len),
+    facing: surf ? new Float32Array(len) : null, normals: surf ? new Float32Array(len * 3) : null,
+    cavities: surf ? new Float32Array(len) : null
+  }
 }
 
 function rasterize(scene, view, options) {
-  var columns = view.columns, rows = view.rows, len = columns * rows, captureSurfaces = !!options.surfaceData
-  var depth = new Float32Array(len).fill(-100), light = new Float32Array(len)
-  var facing = captureSurfaces ? new Float32Array(len) : null
-  var normals = captureSurfaces ? new Float32Array(len * 3) : null
-  var surfaces = new Uint8Array(len), materials = new Float32Array(len)
-  var cavities = captureSurfaces ? new Float32Array(len) : null
-  var fringe = {
-    depth: new Float32Array(len).fill(-100), light: new Float32Array(len),
-    surfaces: new Uint8Array(len), materials: new Float32Array(len),
-    facing: captureSurfaces ? new Float32Array(len) : null,
-    normals: captureSurfaces ? new Float32Array(len * 3) : null,
-    cavities: captureSurfaces ? new Float32Array(len) : null
-  }
-  var contours = [], layers = [], openingTriangles = [], shadingGroups = options.groups || []
+  var cols = view.columns, rows = view.rows, len = cols * rows, surf = !!options.surfaceData
+  var s = makeBuf(len, surf), fringe = makeBuf(len, surf)
+  var layers = [], openingTris = [], groups = options.groups || []
   for (var p = 0; p < scene.length; p++) {
-    var part = scene[p], layer = null, group = shadingGroups[part.surfaceId]
+    var part = scene[p], layer = null, group = groups[part.surfaceId]
     if (group !== undefined) {
-      if (!layers[group]) layers[group] = { depth: new Float32Array(len).fill(-100), normals: new Float32Array(len * 3), materials: new Float32Array(len) }
-      layer = layers[group]
+      layer = layers[group] || (layers[group] = { depth: new Float32Array(len).fill(-100), normals: new Float32Array(len * 3), materials: new Float32Array(len) })
     }
     var cached = projection(part, view, options.vertexTone).points
-    var offsetX = view.sampleX || 0, offsetY = view.sampleY || 0
-    var projected = offsetX === 0 && offsetY === 0 ? cached
-      : cached.map(function(b) { return [b[0] + offsetX, b[1] + offsetY, b[2], b[3], b[4], b[5], b[6], b[7]] })
-    if (captureSurfaces && part.mesh.contours) {
-      for (var c = 0; c < part.mesh.contours.length; c++)
-        contours.push({ points: part.mesh.contours[c].map(function(idx) { return projected[idx] }), surfaceId: part.surfaceId })
-    }
+    var ox = view.sampleX || 0, oy = view.sampleY || 0
+    var proj = !ox && !oy ? cached : cached.map(function(b) { return [b[0] + ox, b[1] + oy, b[2], b[3], b[4], b[5], b[6], b[7]] })
     for (var f = 0; f < part.mesh.triangles.length; f++) {
-      var face = part.mesh.triangles[f], v0 = projected[face[0]], v1 = projected[face[1]], v2 = projected[face[2]]
+      var face = part.mesh.triangles[f], v0 = proj[face[0]], v1 = proj[face[1]], v2 = proj[face[2]]
       if (v0[4] < 0 && v1[4] < 0 && v2[4] < 0) continue
       var area = (v1[1] - v2[1]) * (v0[0] - v2[0]) + (v2[0] - v1[0]) * (v0[1] - v2[1])
       if (Math.abs(area) < 0.00001) continue
       if (options.openingSurfaces && options.openingSurfaces[part.surfaceId] && part.shade <= 0.2)
-        openingTriangles.push({ vertices: [v0, v1, v2], surface: part.surfaceId })
+        openingTris.push({ vertices: [v0, v1, v2], surface: part.surfaceId })
       var a0 = Math.abs(area) / Math.hypot(v1[0] - v2[0], v1[1] - v2[1])
       var a1 = Math.abs(area) / Math.hypot(v2[0] - v0[0], v2[1] - v0[1])
       var a2 = Math.abs(area) / Math.hypot(v0[0] - v1[0], v0[1] - v1[1])
-      var x0 = Math.max(0, Math.floor(Math.min(v0[0], v1[0], v2[0]))), x1 = Math.min(columns - 1, Math.ceil(Math.max(v0[0], v1[0], v2[0])))
+      var x0 = Math.max(0, Math.floor(Math.min(v0[0], v1[0], v2[0]))), x1 = Math.min(cols - 1, Math.ceil(Math.max(v0[0], v1[0], v2[0])))
       var y0 = Math.max(0, Math.floor(Math.min(v0[1], v1[1], v2[1]))), y1 = Math.min(rows - 1, Math.ceil(Math.max(v0[1], v1[1], v2[1])))
       var x2 = v2[0], y2 = v2[1], du1 = v1[1] - v2[1], dv1 = v2[0] - v1[0], du2 = v2[1] - v0[1], dv2 = v0[0] - v2[0]
-      for (var y = y0; y <= y1; y++) {
-        var cy = y + 0.5 - y2
-        for (var x = x0; x <= x1; x++) {
-          var cx = x + 0.5 - x2, u = (du1 * cx + dv1 * cy) / area, w = (du2 * cx + dv2 * cy) / area, t = 1 - u - w
-          var outside = u < 0 || w < 0 || t < 0
-          if (outside) {
-            if (-u * a0 > 0.25 || -w * a1 > 0.25 || -t * a2 > 0.25) continue
-            u = Math.max(0, u); w = Math.max(0, w); t = Math.max(0, t)
-            var total = u + w + t; u /= total; w /= total; t /= total
-            if (Math.hypot(x + 0.5 - (u * v0[0] + w * v1[0] + t * v2[0]), y + 0.5 - (u * v0[1] + w * v1[1] + t * v2[1])) > 0.25) continue
-          }
-          var z = u * v0[2] + w * v1[2] + t * v2[2], index = y * columns + x
-          if (!outside && layer && z > layer.depth[index]) {
-            var lx = u * v0[5] + w * v1[5] + t * v2[5], ly = u * v0[6] + w * v1[6] + t * v2[6], lz = u * v0[4] + w * v1[4] + t * v2[4]
-            var ll = Math.sqrt(lx * lx + ly * ly + lz * lz) || 1
-            layer.depth[index] = z; layer.materials[index] = part.shade
-            layer.normals[index * 3] = lx / ll; layer.normals[index * 3 + 1] = ly / ll; layer.normals[index * 3 + 2] = lz / ll
-          }
-          var td = outside ? fringe.depth : depth
-          if (z <= td[index]) continue
-          td[index] = z
-          ;(outside ? fringe.light : light)[index] = u * v0[3] + w * v1[3] + t * v2[3]
-          ;(outside ? fringe.surfaces : surfaces)[index] = part.surfaceId
-          ;(outside ? fringe.materials : materials)[index] = part.shade
-          if (captureSurfaces) {
-            var nz = u * v0[4] + w * v1[4] + t * v2[4], nx = u * v0[5] + w * v1[5] + t * v2[5], ny = u * v0[6] + w * v1[6] + t * v2[6]
-            var nl = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1
-            ;(outside ? fringe.facing : facing)[index] = nz
-            var tn = outside ? fringe.normals : normals
-            tn[index * 3] = nx / nl; tn[index * 3 + 1] = ny / nl; tn[index * 3 + 2] = nz / nl
-            ;(outside ? fringe.cavities : cavities)[index] = u * v0[7] + w * v1[7] + t * v2[7]
-          }
+      for (var y = y0; y <= y1; y++) for (var x = x0; x <= x1; x++) {
+        var cx = x + 0.5 - x2, cy = y + 0.5 - y2, u = (du1 * cx + dv1 * cy) / area, w = (du2 * cx + dv2 * cy) / area, t = 1 - u - w
+        var outside = u < 0 || w < 0 || t < 0
+        if (outside) {
+          if (-u * a0 > 0.25 || -w * a1 > 0.25 || -t * a2 > 0.25) continue
+          u = Math.max(0, u); w = Math.max(0, w); t = Math.max(0, t)
+          var sum = u + w + t; u /= sum; w /= sum; t /= sum
+          if (Math.hypot(x + 0.5 - (u * v0[0] + w * v1[0] + t * v2[0]), y + 0.5 - (u * v0[1] + w * v1[1] + t * v2[1])) > 0.25) continue
+        }
+        var z = u * v0[2] + w * v1[2] + t * v2[2], idx = y * cols + x
+        if (!outside && layer && z > layer.depth[idx]) {
+          var lx = u * v0[5] + w * v1[5] + t * v2[5], ly = u * v0[6] + w * v1[6] + t * v2[6], lz = u * v0[4] + w * v1[4] + t * v2[4]
+          var ll = Math.sqrt(lx * lx + ly * ly + lz * lz) || 1
+          layer.depth[idx] = z; layer.materials[idx] = part.shade
+          layer.normals[idx * 3] = lx / ll; layer.normals[idx * 3 + 1] = ly / ll; layer.normals[idx * 3 + 2] = lz / ll
+        }
+        var dst = outside ? fringe : s
+        if (z <= dst.depth[idx]) continue
+        dst.depth[idx] = z; dst.light[idx] = u * v0[3] + w * v1[3] + t * v2[3]
+        dst.surfaces[idx] = part.surfaceId; dst.materials[idx] = part.shade
+        if (surf) {
+          var nz = u * v0[4] + w * v1[4] + t * v2[4], nx = u * v0[5] + w * v1[5] + t * v2[5], ny = u * v0[6] + w * v1[6] + t * v2[6]
+          var nl = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1
+          dst.facing[idx] = nz; dst.cavities[idx] = u * v0[7] + w * v1[7] + t * v2[7]
+          dst.normals[idx * 3] = nx / nl; dst.normals[idx * 3 + 1] = ny / nl; dst.normals[idx * 3 + 2] = nz / nl
         }
       }
     }
   }
-  var samples = { depth: depth, light: light, facing: facing, normals: normals, surfaces: surfaces,
-    materials: materials, cavities: cavities, contours: contours, layers: layers }
-  smoothSilhouette(samples, fringe, shadingGroups, columns, rows)
-  if (options.openingSurfaces) samples.openingCoverage = openingFootprints(openingTriangles, samples, columns, rows, 0.65)
-  return samples
+  s.layers = layers
+  smoothSilhouette(s, fringe, groups, cols, rows)
+  if (options.openingSurfaces) s.openingCoverage = openingFootprints(openingTris, s, cols, rows, 0.65)
+  return s
 }
 
-function openingFootprints(triangles, samples, columns, rows, radius) {
-  var coverage = new Float32Array(columns * rows)
-  for (var f = 0; f < triangles.length; f++) {
-    var triangle = triangles[f], v = triangle.vertices
-    var x0 = Math.max(0, Math.floor(Math.min(v[0][0], v[1][0], v[2][0]) - radius)), x1 = Math.min(columns - 1, Math.ceil(Math.max(v[0][0], v[1][0], v[2][0]) + radius))
+function openingFootprints(tris, s, cols, rows, radius) {
+  var cov = new Float32Array(cols * rows)
+  for (var f = 0; f < tris.length; f++) {
+    var tri = tris[f], v = tri.vertices
+    var x0 = Math.max(0, Math.floor(Math.min(v[0][0], v[1][0], v[2][0]) - radius)), x1 = Math.min(cols - 1, Math.ceil(Math.max(v[0][0], v[1][0], v[2][0]) + radius))
     var y0 = Math.max(0, Math.floor(Math.min(v[0][1], v[1][1], v[2][1]) - radius)), y1 = Math.min(rows - 1, Math.ceil(Math.max(v[0][1], v[1][1], v[2][1]) + radius))
     for (var y = y0; y <= y1; y++) for (var x = x0; x <= x1; x++) {
-      var i = y * columns + x
-      if (samples.surfaces[i] !== triangle.surface || samples.materials[i] < 0.95) continue
-      var distance = radius, z = -100
+      var i = y * cols + x
+      if (s.surfaces[i] !== tri.surface || s.materials[i] < 0.95) continue
+      var dist = radius, z = -100
       for (var e = 0; e < 3; e++) {
-        var a = v[e], b = v[(e + 1) % 3], dx = b[0] - a[0], dy = b[1] - a[1], length = dx * dx + dy * dy
-        var t = length ? Math.max(0, Math.min(1, ((x + 0.5 - a[0]) * dx + (y + 0.5 - a[1]) * dy) / length)) : 0
+        var a = v[e], b = v[(e + 1) % 3], dx = b[0] - a[0], dy = b[1] - a[1], len = dx * dx + dy * dy
+        var t = len ? Math.max(0, Math.min(1, ((x + 0.5 - a[0]) * dx + (y + 0.5 - a[1]) * dy) / len)) : 0
         var d = Math.hypot(x + 0.5 - a[0] - t * dx, y + 0.5 - a[1] - t * dy)
-        if (d < distance) { distance = d; z = a[2] + t * (b[2] - a[2]) }
+        if (d < dist) { dist = d; z = a[2] + t * (b[2] - a[2]) }
       }
-      if (z < samples.depth[i] - 0.03) continue
-      var weight = 1 - distance / radius
-      coverage[i] = Math.max(coverage[i], weight * weight * (3 - 2 * weight) * 0.85)
+      if (z < s.depth[i] - 0.03) continue
+      var w = 1 - dist / radius
+      cov[i] = Math.max(cov[i], w * w * (3 - 2 * w) * 0.85)
     }
   }
-  return coverage
+  return cov
 }
 
-function smoothSilhouette(samples, fringe, groups, columns, rows) {
-  var depth = samples.depth, exterior = new Uint8Array(depth.length), queue = new Int32Array(depth.length), head = 0, tail = 0
-  function visit(i) { if (depth[i] === -100 && !exterior[i]) { exterior[i] = 1; queue[tail++] = i } }
-  for (var x = 0; x < columns; x++) { visit(x); visit((rows - 1) * columns + x) }
-  for (var y = 0; y < rows; y++) { visit(y * columns); visit(y * columns + columns - 1) }
+function smoothSilhouette(s, fringe, groups, cols, rows) {
+  var depth = s.depth, ext = new Uint8Array(depth.length), q = new Int32Array(depth.length), head = 0, tail = 0
+  function visit(i) { if (depth[i] === -100 && !ext[i]) { ext[i] = 1; q[tail++] = i } }
+  for (var x = 0; x < cols; x++) { visit(x); visit((rows - 1) * cols + x) }
+  for (var y = 0; y < rows; y++) { visit(y * cols); visit(y * cols + cols - 1) }
   while (head < tail) {
-    var i = queue[head++], x = i % columns, y = Math.floor(i / columns)
-    if (x > 0) visit(i - 1); if (x + 1 < columns) visit(i + 1)
-    if (y > 0) visit(i - columns); if (y + 1 < rows) visit(i + columns)
+    var i = q[head++], x = i % cols, y = Math.floor(i / cols)
+    if (x > 0) visit(i - 1); if (x + 1 < cols) visit(i + 1)
+    if (y > 0) visit(i - cols); if (y + 1 < rows) visit(i + cols)
   }
-  function sameSurface(i, j) {
-    return depth[j] !== -100 && samples.surfaces[j] === fringe.surfaces[i]
-      && samples.materials[j] === fringe.materials[i] && Math.abs(depth[j] - fringe.depth[i]) < 0.12
+  function same(i, j) {
+    return depth[j] !== -100 && s.surfaces[j] === fringe.surfaces[i] && s.materials[j] === fringe.materials[i] && Math.abs(depth[j] - fringe.depth[i]) < 0.12
   }
   function supported(i, step, before, after, cross) {
     var a = 1, b = 1
     while (a <= 2 && a <= before && depth[i - a * step] === -100) a++
     while (b <= 2 && b <= after && depth[i + b * step] === -100) b++
-    return a <= before && b <= after && a + b <= 3 && sameSurface(i, i - a * step) && sameSurface(i, i + b * step)
-      && ((sameSurface(i, i + cross) && exterior[i - cross]) || (sameSurface(i, i - cross) && exterior[i + cross]))
+    return a <= before && b <= after && a + b <= 3 && same(i, i - a * step) && same(i, i + b * step)
+      && ((same(i, i + cross) && ext[i - cross]) || (same(i, i - cross) && ext[i + cross]))
   }
   var repairs = []
-  for (var y = 1; y < rows - 1; y++) for (var x = 1; x < columns - 1; x++) {
-    var i = y * columns + x
-    if (exterior[i] && fringe.depth[i] !== -100
-        && (supported(i, 1, x, columns - x - 1, columns) || supported(i, columns, y, rows - y - 1, 1))) repairs.push(i)
+  for (var y = 1; y < rows - 1; y++) for (var x = 1; x < cols - 1; x++) {
+    var i = y * cols + x
+    if (ext[i] && fringe.depth[i] !== -100 && (supported(i, 1, x, cols - x - 1, cols) || supported(i, cols, y, rows - y - 1, 1))) repairs.push(i)
   }
   for (var r = 0; r < repairs.length; r++) {
     var i = repairs[r]
-    depth[i] = fringe.depth[i]; samples.light[i] = fringe.light[i]
-    samples.surfaces[i] = fringe.surfaces[i]; samples.materials[i] = fringe.materials[i]
-    if (samples.normals) {
-      samples.facing[i] = fringe.facing[i]; samples.cavities[i] = fringe.cavities[i]
-      for (var n = 0; n < 3; n++) samples.normals[i * 3 + n] = fringe.normals[i * 3 + n]
-      var layer = samples.layers[groups[fringe.surfaces[i]]]
-      if (layer && fringe.depth[i] > layer.depth[i]) {
-        layer.depth[i] = fringe.depth[i]; layer.materials[i] = fringe.materials[i]
-        for (var n = 0; n < 3; n++) layer.normals[i * 3 + n] = fringe.normals[i * 3 + n]
-      }
+    depth[i] = fringe.depth[i]; s.light[i] = fringe.light[i]; s.surfaces[i] = fringe.surfaces[i]; s.materials[i] = fringe.materials[i]
+    if (!s.normals) continue
+    s.facing[i] = fringe.facing[i]; s.cavities[i] = fringe.cavities[i]
+    for (var n = 0; n < 3; n++) s.normals[i * 3 + n] = fringe.normals[i * 3 + n]
+    var layer = s.layers[groups[fringe.surfaces[i]]]
+    if (layer && fringe.depth[i] > layer.depth[i]) {
+      layer.depth[i] = fringe.depth[i]; layer.materials[i] = fringe.materials[i]
+      for (var n = 0; n < 3; n++) layer.normals[i * 3 + n] = fringe.normals[i * 3 + n]
     }
   }
 }

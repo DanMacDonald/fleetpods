@@ -4,33 +4,21 @@ import QtQuick.Layouts
 
 ColumnLayout {
   id: root
-  property var pairing: ({ phase: "idle" })
-  property color foreground: "#e6e6e6"
-  property color background: "#1a1a1e"
-  property color accent: foreground
-  property color urgent: "#f7768e"
-  property real nowMs: Date.now()
+  property var pairing: ({ phase: "idle" }); property color foreground: "#e6e6e6"; property color background: "#1a1a1e"
+  property color accent: foreground; property color urgent: "#f7768e"; property real nowMs: Date.now()
+  property string fontFamily: "sans-serif"; property string codeFontFamily: "monospace"; property bool busy: false; property bool submittingCode: false
+  property alias codeInput: codeInput
   readonly property int remainingSeconds: Math.max(0, Math.ceil((Number(pairing.expires_ms || 0) - nowMs) / 1000))
   readonly property string expiryText: "EXPIRES IN " + String(Math.floor(remainingSeconds / 60)).padStart(2, "0") + ":" + String(remainingSeconds % 60).padStart(2, "0")
-  property string fontFamily: "sans-serif"
-  property string codeFontFamily: "monospace"
-  property bool busy: false
-  property bool submittingCode: false
   readonly property int codeAttempt: Number(pairing.code_attempt || 0)
-  property alias codeInput: codeInput
-  readonly property string phase: String(pairing.phase || "idle")
-  readonly property bool incoming: phase === "incoming"
+  readonly property string phase: String(pairing.phase || "idle"); readonly property bool incoming: phase === "incoming"
   readonly property bool handshaking: ["exchanging", "waiting_ack", "waiting_commit", "waiting_done"].indexOf(phase) >= 0
-  readonly property bool active: ["connecting", "inviting", "incoming", "exchanging", "waiting_offer", "waiting_ack", "waiting_commit", "waiting_done"].indexOf(phase) >= 0
+  readonly property bool active: handshaking || ["connecting", "inviting", "incoming", "waiting_offer"].indexOf(phase) >= 0
   readonly property bool cancellable: active && !handshaking && !submittingCode
   function closeDialog() { if (cancellable) cancel(); else dismiss() }
-  Keys.onEscapePressed: closeDialog()
-  signal submit(string code)
-  signal cancel()
-  signal dismiss()
-  spacing: 16
   function submitCode() { if (incoming && !busy && !submittingCode && codeInput.text.length === 6) { submittingCode = true; submit(codeInput.text) } }
   function focusCode() { Qt.callLater(function() { if (root.visible && root.incoming) codeInput.forceActiveFocus() }) }
+  Keys.onEscapePressed: closeDialog(); signal submit(string code); signal cancel(); signal dismiss(); spacing: 16
   onPhaseChanged: { codeInput.text = ""; if (incoming) { submittingCode = false; focusCode() } }
   onBusyChanged: if (!busy) submitCode()
   onCodeAttemptChanged: { codeInput.text = ""; submittingCode = false; focusCode() }
@@ -44,9 +32,8 @@ ColumnLayout {
     Text {
       objectName: "fleetHeading"; Layout.fillWidth: true; textFormat: Text.PlainText; color: root.foreground; wrapMode: Text.WordWrap
       text: root.incoming || root.phase === "waiting_offer" ? "Join " + root.pairing.peer_name + "'s fleet"
-        : root.phase === "success" ? "Fleet joined" : root.phase === "error" ? "Could not join fleet"
-        : root.phase === "expired" ? "Invitation expired" : root.phase === "cancelled" ? "Invitation cancelled"
-        : root.pairing.initiator ? "Add to fleet" : "Joining fleet…"
+        : { success: "Fleet joined", error: "Could not join fleet", expired: "Invitation expired", cancelled: "Invitation cancelled" }[root.phase]
+        || (root.pairing.initiator ? "Add to fleet" : "Joining fleet…")
       font { family: root.incoming || root.phase === "waiting_offer" ? root.codeFontFamily : root.fontFamily; bold: root.incoming || root.phase === "waiting_offer"; pixelSize: 15 }
     }
     Button {
@@ -74,32 +61,17 @@ ColumnLayout {
     Column {
       anchors.centerIn: parent; spacing: 12
       Text { anchors.horizontalCenter: parent.horizontalCenter; text: "PAIRING CODE"; color: Qt.alpha(root.foreground, 0.6); font { family: root.fontFamily; pixelSize: 10 } }
-      Text {
-        objectName: "fleetDisplayCode"; anchors.horizontalCenter: parent.horizontalCenter
-        text: String(root.pairing.code || "").slice(0, 3) + " " + String(root.pairing.code || "").slice(3)
-        textFormat: Text.PlainText; color: root.foreground; font { family: root.fontFamily; pixelSize: 24; letterSpacing: 1 }
-      }
-      Text {
-        objectName: "fleetCodeExpiry"; anchors.horizontalCenter: parent.horizontalCenter
-        visible: Number(root.pairing.expires_ms || 0) > 0; text: root.expiryText
-        color: Qt.alpha(root.foreground, 0.7); font { family: root.fontFamily; pixelSize: 10 }
-      }
+      Text { objectName: "fleetDisplayCode"; anchors.horizontalCenter: parent.horizontalCenter; text: String(root.pairing.code || "").slice(0, 3) + " " + String(root.pairing.code || "").slice(3); textFormat: Text.PlainText; color: root.foreground; font { family: root.fontFamily; pixelSize: 24; letterSpacing: 1 } }
+      Text { objectName: "fleetCodeExpiry"; anchors.horizontalCenter: parent.horizontalCenter; visible: Number(root.pairing.expires_ms || 0) > 0; text: root.expiryText; color: Qt.alpha(root.foreground, 0.7); font { family: root.fontFamily; pixelSize: 10 } }
     }
   }
   RowLayout {
     Layout.fillWidth: true; visible: root.phase === "inviting" || root.handshaking; spacing: 10
+    Text { text: "↻"; color: root.accent; font.pixelSize: 16; RotationAnimator on rotation { from: 0; to: 360; duration: 1400; loops: Animation.Infinite; running: root.visible && (root.phase === "inviting" || root.handshaking) } }
     Text {
-      text: "↻"; color: root.accent; font.pixelSize: 16
-      RotationAnimator on rotation { from: 0; to: 360; duration: 1400; loops: Animation.Infinite; running: root.visible && (root.phase === "inviting" || root.handshaking) }
-    }
-    Text {
-      objectName: "fleetWaiting"; Layout.fillWidth: true; textFormat: Text.PlainText; color: Qt.alpha(root.foreground, 0.8); wrapMode: Text.WordWrap
-      font { family: root.fontFamily; pixelSize: 12 }
-      text: root.phase === "exchanging" ? "Performing fleet handshake…"
-        : root.phase === "waiting_ack" ? "Sharing fleet membership with " + root.pairing.peer_name + "…"
-        : root.phase === "waiting_commit" ? "Waiting for " + root.pairing.peer_name + " to confirm the fleet…"
-        : root.phase === "waiting_done" ? "Waiting for final confirmation from " + root.pairing.peer_name + "…"
-        : "Waiting for " + root.pairing.peer_name + "…"
+      objectName: "fleetWaiting"; Layout.fillWidth: true; textFormat: Text.PlainText; color: Qt.alpha(root.foreground, 0.8); wrapMode: Text.WordWrap; font { family: root.fontFamily; pixelSize: 12 }
+      text: ({ exchanging: "Performing fleet handshake…", waiting_ack: "Sharing fleet membership with " + root.pairing.peer_name + "…",
+        waiting_commit: "Waiting for " + root.pairing.peer_name + " to confirm the fleet…", waiting_done: "Waiting for final confirmation from " + root.pairing.peer_name + "…" })[root.phase] || "Waiting for " + root.pairing.peer_name + "…"
     }
   }
   TextField {
@@ -119,22 +91,13 @@ ColumnLayout {
           readonly property bool selected: index >= codeInput.selectionStart && index < codeInput.selectionEnd
           readonly property bool current: codeInput.activeFocus && (codeInput.selectionStart !== codeInput.selectionEnd ? selected : index === Math.min(codeInput.cursorPosition, 5))
           width: codeInput.digitSize; height: width; opacity: codeInput.enabled ? 1 : 0.4
-          color: selected ? Qt.alpha(root.foreground, 0.12) : root.background
-          border { color: current ? root.accent : Qt.alpha(root.foreground, 0.4); width: current ? 2 : 1 }
+          color: selected ? Qt.alpha(root.foreground, 0.12) : root.background; border { color: current ? root.accent : Qt.alpha(root.foreground, 0.4); width: current ? 2 : 1 }
           Text { anchors.centerIn: parent; text: parent.digit; color: root.foreground; font { family: root.codeFontFamily; pixelSize: 24 } }
           Rectangle {
-            anchors.centerIn: parent; width: 1; height: 22; color: root.foreground
-            visible: parent.current && parent.digit === "" && codeInput.selectionStart === codeInput.selectionEnd
-            SequentialAnimation on opacity {
-              running: parent.visible; loops: Animation.Infinite
-              NumberAnimation { to: 1; duration: 0 } PauseAnimation { duration: 500 }
-              NumberAnimation { to: 0; duration: 0 } PauseAnimation { duration: 500 }
-            }
+            anchors.centerIn: parent; width: 1; height: 22; color: root.foreground; visible: parent.current && parent.digit === "" && codeInput.selectionStart === codeInput.selectionEnd
+            SequentialAnimation on opacity { running: parent.visible; loops: Animation.Infinite; NumberAnimation { to: 1; duration: 0 } PauseAnimation { duration: 500 } NumberAnimation { to: 0; duration: 0 } PauseAnimation { duration: 500 } }
           }
-          MouseArea {
-            anchors.fill: parent; cursorShape: Qt.IBeamCursor
-            onClicked: { codeInput.forceActiveFocus(); if (index < codeInput.text.length) codeInput.select(index, index + 1); else codeInput.cursorPosition = codeInput.text.length }
-          }
+          MouseArea { anchors.fill: parent; cursorShape: Qt.IBeamCursor; onClicked: { codeInput.forceActiveFocus(); if (index < codeInput.text.length) codeInput.select(index, index + 1); else codeInput.cursorPosition = codeInput.text.length } }
         }
       }
     }
@@ -145,12 +108,12 @@ ColumnLayout {
   RowLayout {
     Layout.fillWidth: true; visible: !root.active || (root.cancellable && root.phase !== "inviting"); spacing: 12
     Item { Layout.fillWidth: true }
-    FleetButton { objectName: "fleetCancel"; text: root.active ? "Cancel" : "Done"; onClicked: root.closeDialog() }
-  }
-  component FleetButton: Button {
-    id: control; hoverEnabled: true; HoverHandler { cursorShape: Qt.PointingHandCursor }
-    implicitWidth: Math.max(72, label.implicitWidth + 24); implicitHeight: 32
-    contentItem: Text { id: label; text: control.text; color: root.foreground; opacity: control.enabled ? 1 : 0.4; font { family: root.incoming ? root.codeFontFamily : root.fontFamily; pixelSize: 12 } horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
-    background: Rectangle { color: control.down ? Qt.lighter(root.background, 1.6) : root.background; border.color: root.foreground; opacity: control.enabled ? 1 : 0.4 }
+    Button {
+      id: control; objectName: "fleetCancel"; text: root.active ? "Cancel" : "Done"; onClicked: root.closeDialog()
+      hoverEnabled: true; HoverHandler { cursorShape: Qt.PointingHandCursor }
+      implicitWidth: Math.max(72, label.implicitWidth + 24); implicitHeight: 32
+      contentItem: Text { id: label; text: control.text; color: root.foreground; opacity: control.enabled ? 1 : 0.4; font { family: root.incoming ? root.codeFontFamily : root.fontFamily; pixelSize: 12 } horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+      background: Rectangle { color: control.down ? Qt.lighter(root.background, 1.6) : root.background; border.color: root.foreground; opacity: control.enabled ? 1 : 0.4 }
+    }
   }
 }

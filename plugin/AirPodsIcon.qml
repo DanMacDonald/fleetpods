@@ -6,98 +6,49 @@ import qs.Commons as Commons
 
 Item {
   id: root
-  property real iconSize: 16
-  property color color: Commons.Color.foreground
-  property string variant: "buds"
-  property string caseState: ""
-  property string displayCaseState: ""
-  property bool initialized: false
-  property bool animatePlacement: true
-  property bool _animatePlacement: false
-  readonly property int podDepartureMs: 840
-  readonly property int emptyCaseConfirmMs: 250
-  readonly property int meshReturnMs: 500
-  property bool pairingMode: false
-  property bool pixelArt: false
-  property bool highlighted: true
-  property var headsetWorn: null
+  property real iconSize: 16; property color color: Commons.Color.foreground; property string variant: "buds"
+  property string caseState: ""; property string displayCaseState: ""; property bool initialized: false
+  property bool animatePlacement: true; property bool _animatePlacement: false
+  property bool pairingMode: false; property bool pixelArt: false; property bool highlighted: true; property var headsetWorn: null
+  width: iconSize; height: iconSize; implicitWidth: iconSize; implicitHeight: iconSize; clip: true
 
-  width: iconSize; height: iconSize
-  implicitWidth: iconSize; implicitHeight: iconSize
-  clip: true
-
-  readonly property bool isPro: variant === "pro"
-  readonly property bool isUnknown: variant === "unknown"
-  readonly property bool dotted: isPro || isUnknown
-  readonly property bool isMax: variant === "max"
-  readonly property bool isCase: !isMax && (caseExiting || displayCaseState === "open" || displayCaseState === "closed"
-    || displayCaseState === "open-left" || displayCaseState === "open-right" || displayCaseState === "open-empty")
+  readonly property bool isPro: variant === "pro"; readonly property bool isUnknown: variant === "unknown"
+  readonly property bool dotted: isPro || isUnknown; readonly property bool isMax: variant === "max"
+  readonly property bool isCase: !isMax && (caseExiting || ["open", "closed", "open-left", "open-right", "open-empty"].indexOf(displayCaseState) >= 0)
   readonly property bool hiResCase: iconSize >= 32
-  readonly property bool pixelCase: pixelArt && isCase && (dotted || displayCaseState === "closed")
-  readonly property bool usesMeshCase: pixelCase
+  readonly property bool usesMeshCase: pixelArt && isCase && (dotted || displayCaseState === "closed")
   readonly property bool usesMeshBuds: pixelArt && dotted && !isCase
   readonly property bool usesMeshMax: pixelArt && isMax
-  readonly property bool usesPixelArt: pixelCase || usesMeshBuds || usesMeshMax
-  readonly property real podsArtworkScale: 1.38
-  function restingPodsTop(size) {
-    return pixelArtwork.item && pixelArtwork.item.restingPodsTop ? pixelArtwork.item.restingPodsTop(size) : artworkTop
-  }
-  readonly property real artworkTop: usesPixelArt && pixelArtwork.item
-    ? pixelArtwork.item.artworkTop : isCase ? caseY + ink[1] * fit : (iconSize - ink[3] * fit) / 2
-
+  readonly property bool usesPixelArt: usesMeshCase || usesMeshBuds || usesMeshMax
+  function restingPodsTop(size) { return pixelArtwork.item && pixelArtwork.item.restingPodsTop ? pixelArtwork.item.restingPodsTop(size) : artworkTop }
+  readonly property real artworkTop: usesPixelArt && pixelArtwork.item ? pixelArtwork.item.artworkTop : isCase ? caseY + ink[1] * fit : (iconSize - ink[3] * fit) / 2
   readonly property var ink: isCase
-    ? (displayCaseState === "closed" ? (iconSize >= 32 ? [1.6, 15, 52.8, 36] : [4, 15, 48, 36])
-      : (hiResCase ? [1.6, 8.86, 52.8, 42.14] : [4, 7, 48, 44]))
+    ? (displayCaseState === "closed" ? (iconSize >= 32 ? [1.6, 15, 52.8, 36] : [4, 15, 48, 36]) : (hiResCase ? [1.6, 8.86, 52.8, 42.14] : [4, 7, 48, 44]))
     : isPro ? [0.25, 26.25, 37.5, 25.75] : isMax ? [0, 12, 34, 38] : [10.5, 26.5, 35, 25.5]
-  readonly property rect inkBox: Qt.rect(
-    isCase ? caseX + ink[0] * fit : (iconSize - ink[2] * fit) / 2,
-    (isCase ? caseY + ink[1] * fit : (iconSize - ink[3] * fit) / 2) + (isCase ? 0 : (1 - budsIn) * -iconSize),
-    ink[2] * fit, ink[3] * fit)
+  readonly property rect inkBox: Qt.rect(isCase ? caseX + ink[0] * fit : (iconSize - ink[2] * fit) / 2,
+    (isCase ? caseY + ink[1] * fit : (iconSize - ink[3] * fit) / 2) + (isCase ? 0 : (1 - budsIn) * -iconSize), ink[2] * fit, ink[3] * fit)
   readonly property real fit: iconSize / Math.max(ink[2], ink[3])
-  readonly property real caseBaseline: (iconSize + 44 * fit) / 2
   readonly property real caseX: (iconSize - ink[2] * fit) / 2 - ink[0] * fit
-  readonly property real caseY: caseBaseline - (ink[1] + ink[3]) * fit
+  readonly property real caseY: (iconSize + 44 * fit) / 2 - (ink[1] + ink[3]) * fit
 
-  property real leftSeat: 1
-  property real rightSeat: 1
-  property bool leftReturning: false
-  property bool rightReturning: false
-  property string seatedState: ""
-  property bool droppingIntoClosed: false
-  property bool caseExiting: false
-  property real caseOut: 0
-  property real budsIn: 1
-
-  function meshLift(seat, returning) { return (1 - seat) * (returning ? 0.72 : 1) }
+  property real leftSeat: 1; property real rightSeat: 1; property bool leftReturning: false; property bool rightReturning: false
+  property string seatedState: ""; property bool droppingIntoClosed: false; property bool caseExiting: false; property real caseOut: 0; property real budsIn: 1
+  function meshLift(seat, ret) { return (1 - seat) * (ret ? 0.72 : 1) }
   function returnTurn(lift) { return Math.max(0, Math.min(1, (lift - 0.12) / 0.24)) }
-  function startCaseExitWhenClear() {
-    if (caseExiting && leftSeat === 0 && rightSeat === 0 && !caseExit.running) caseExit.start()
-  }
-  onLeftSeatChanged: startCaseExitWhenClear()
-  onRightSeatChanged: startCaseExitWhenClear()
+  function startCaseExitWhenClear() { if (caseExiting && leftSeat === 0 && rightSeat === 0 && !caseExit.running) caseExit.start() }
+  onLeftSeatChanged: startCaseExitWhenClear(); onRightSeatChanged: startCaseExitWhenClear()
 
-  readonly property string leftPodPath: "M10 24l1.5-5.5c.8-3 3-4.5 5.5-3.5c2.3.9 3.6 2.7 4.5 4.5c2.5-.6 4 .6 4 2.5v2Z M15 21.5h5.4c.35 0 .55.4.45.85l-1.1 16.4c-.15.95-.95 1.6-1.9 1.6h-.3c-.95 0-1.75-.65-1.9-1.6l-1.1-16.4c-.1-.45.1-.85.45-.85Z"
-  readonly property string rightPodPath: "M46 24l-1.5-5.5c-.8-3-3-4.5-5.5-3.5c-2.3.9-3.6 2.7-4.5 4.5c-2.5-.6-4 .6-4 2.5v2Z M35.6 21.5h5.4c.35 0 .55.4.45.85l-1.1 16.4c-.15.95-.95 1.6-1.9 1.6h-.3c-.95 0-1.75-.65-1.9-1.6l-1.1-16.4c-.1-.45.1-.85.45-.85Z"
-
-  function snapSeats(l, r) {
-    leftLift.stop(); rightLift.stop()
-    leftSeat = l; rightSeat = r
-    leftReturning = false; rightReturning = false
-  }
-  function seatTargets(state) {
-    return state === "open-left" ? [1, 0] : state === "open-right" ? [0, 1] : state === "open-empty" ? [0, 0] : [1, 1]
-  }
+  function snapSeats(l, r) { leftLift.stop(); rightLift.stop(); leftSeat = l; rightSeat = r; leftReturning = false; rightReturning = false }
   function moveSeat(anim, value) {
     anim.stop()
     var isLeft = anim === leftLift, seat = isLeft ? leftSeat : rightSeat
     if (seat < 0.02 && value === 1) { if (isLeft) leftReturning = true; else rightReturning = true }
     else if (seat > 0.98 && value === 0) { if (isLeft) leftReturning = false; else rightReturning = false }
     if (Math.abs(seat - value) < 0.02) { if (isLeft) leftSeat = value; else rightSeat = value; return }
-    var meshCase = pixelArt && variant !== "max" && (variant === "pro" || variant === "unknown" || caseState === "closed")
-    anim.duration = meshCase ? (value === 0 ? podDepartureMs : meshReturnMs) : 420
+    var meshCase = pixelArt && !isMax && (dotted || caseState === "closed")
+    anim.duration = meshCase ? (value === 0 ? 840 : 500) : 420
     anim.easing.type = meshCase ? (value === 1 ? Easing.Linear : Easing.InOutCubic) : Easing.InOutQuad
-    anim.to = value
-    anim.start()
+    anim.to = value; anim.start()
   }
   function syncSeats(state, animate) {
     closeAfterDrop.stop()
@@ -108,74 +59,51 @@ Item {
         caseExiting = true
         if (!leftLift.running || leftLift.to !== 0) moveSeat(leftLift, 0)
         if (!rightLift.running || rightLift.to !== 0) moveSeat(rightLift, 0)
-        startCaseExitWhenClear()
-        return
+        startCaseExitWhenClear(); return
       }
       var fromCase = seatedState !== ""
-      seatedState = ""; droppingIntoClosed = false
-      snapSeats(0, 0)
+      seatedState = ""; droppingIntoClosed = false; snapSeats(0, 0)
       if (animate && fromCase) budsDrop.start(); else budsIn = 1
       return
     }
     budsDrop.stop(); budsIn = 1
     if (state === "closed") {
-      var lifted = leftSeat < 0.98 || rightSeat < 0.98
-      var wasOpen = seatedState !== "closed"
+      var lifted = leftSeat < 0.98 || rightSeat < 0.98, wasOpen = seatedState !== "closed"
       seatedState = "closed"
       if (animate && lifted && wasOpen) {
-        droppingIntoClosed = true
-        moveSeat(leftLift, 1); moveSeat(rightLift, 1)
-        closeAfterDrop.interval = Math.max(leftLift.duration, rightLift.duration) + 20
-        closeAfterDrop.restart()
-        return
+        droppingIntoClosed = true; moveSeat(leftLift, 1); moveSeat(rightLift, 1)
+        closeAfterDrop.interval = Math.max(leftLift.duration, rightLift.duration) + 20; closeAfterDrop.restart(); return
       }
-      droppingIntoClosed = false
-      snapSeats(1, 1)
-      return
+      droppingIntoClosed = false; snapSeats(1, 1); return
     }
-    droppingIntoClosed = false
-    var next = seatTargets(state)
-    seatedState = state
+    droppingIntoClosed = false; seatedState = state
+    var next = state === "open-left" ? [1, 0] : state === "open-right" ? [0, 1] : state === "open-empty" ? [0, 0] : [1, 1]
     if (!animate) { snapSeats(next[0], next[1]); return }
     moveSeat(leftLift, next[0]); moveSeat(rightLift, next[1])
   }
   function present(state, animate) { syncSeats(state, animate); displayCaseState = state }
   function requestPlacement(animate) {
-    if (!animate) {
-      confirmEmpty.stop(); confirmClosed.stop(); holdEmpty.stop(); budsDrop.stop()
-      present(caseState, false); return
-    }
-    if (caseState === "closed" && displayCaseState === "" && !isMax) {
-      if (!confirmClosed.running) confirmClosed.start(); return
-    }
-    if (caseState === "" && !isMax && (displayCaseState === "open" || displayCaseState === "open-left" || displayCaseState === "open-right")) {
-      if (!confirmEmpty.running) confirmEmpty.start(); return
-    }
+    if (!animate) { confirmEmpty.stop(); confirmClosed.stop(); holdEmpty.stop(); budsDrop.stop(); present(caseState, false); return }
+    if (caseState === "closed" && displayCaseState === "" && !isMax) { if (!confirmClosed.running) confirmClosed.start(); return }
+    if (caseState === "" && !isMax && (displayCaseState === "open" || displayCaseState === "open-left" || displayCaseState === "open-right")) { if (!confirmEmpty.running) confirmEmpty.start(); return }
     if (caseState === "" && holdEmpty.running) return
-    confirmEmpty.stop(); confirmClosed.stop(); holdEmpty.stop()
-    present(caseState, true)
+    confirmEmpty.stop(); confirmClosed.stop(); holdEmpty.stop(); present(caseState, true)
   }
-  function connectorTop(restingSize, restingOffset) {
-    return caseExiting ? restingOffset + restingPodsTop(restingSize) : artworkTop
-  }
-  function revealedConnectorTop(restingSize, restingOffset) {
-    var end = connectorTop(restingSize, restingOffset)
-    return caseExiting ? Math.min(end, artworkTop + caseOut * iconSize) : end
-  }
+  function connectorTop(sz, off) { return caseExiting ? off + restingPodsTop(sz) : artworkTop }
+  function revealedConnectorTop(sz, off) { var end = connectorTop(sz, off); return caseExiting ? Math.min(end, artworkTop + caseOut * iconSize) : end }
 
   onAnimatePlacementChanged: {
     if (!animatePlacement) { _animatePlacement = false; if (initialized) requestPlacement(false); return }
     if (!initialized) return
-    requestPlacement(false)
-    Qt.callLater(function() { if (root.animatePlacement) root._animatePlacement = true })
+    requestPlacement(false); Qt.callLater(function() { if (root.animatePlacement) root._animatePlacement = true })
   }
   onCaseStateChanged: if (initialized) requestPlacement(visible && _animatePlacement)
   onVisibleChanged: if (initialized && !visible) requestPlacement(false)
   Component.onCompleted: { _animatePlacement = animatePlacement; initialized = true; requestPlacement(false) }
 
-  Timer { id: confirmEmpty; interval: root.emptyCaseConfirmMs; onTriggered: { root.present("open-empty", true); holdEmpty.start() } }
-  Timer { id: confirmClosed; interval: root.emptyCaseConfirmMs; onTriggered: if (root.caseState === "closed") root.present("closed", true) }
-  Timer { id: holdEmpty; interval: root.podDepartureMs; onTriggered: root.present("", true) }
+  Timer { id: confirmEmpty; interval: 250; onTriggered: { root.present("open-empty", true); holdEmpty.start() } }
+  Timer { id: confirmClosed; interval: 250; onTriggered: if (root.caseState === "closed") root.present("closed", true) }
+  Timer { id: holdEmpty; interval: 840; onTriggered: root.present("", true) }
   Timer { id: closeAfterDrop; interval: 440; onTriggered: root.droppingIntoClosed = false }
 
   Rectangle { color: "transparent"; x: root.inkBox.x; y: root.inkBox.y; width: root.inkBox.width; height: root.inkBox.height }
@@ -183,65 +111,32 @@ Item {
   NumberAnimation { id: rightLift; target: root; property: "rightSeat"; duration: 420; easing.type: Easing.InOutQuad }
   NumberAnimation {
     id: caseExit; target: root; property: "caseOut"; from: 0; to: 1; duration: 350; easing.type: Easing.Linear
-    onFinished: {
-      root.caseExiting = false; root.caseOut = 0; root.seatedState = ""
-      root.syncSeats(root.displayCaseState, false)
-      if (root.visible && root.displayCaseState === "") budsDrop.restart()
-    }
+    onFinished: { root.caseExiting = false; root.caseOut = 0; root.seatedState = ""; root.syncSeats(root.displayCaseState, false); if (root.visible && root.displayCaseState === "") budsDrop.restart() }
   }
   ParallelAnimation {
-    id: budsDrop
-    readonly property int travelMs: root.pixelArt && root.dotted ? 494 : 414
-    onStopped: artworkMotion.y = 0
+    id: budsDrop; readonly property int travelMs: root.pixelArt && root.dotted ? 494 : 414; onStopped: artworkMotion.y = 0
     NumberAnimation { target: root; property: "budsIn"; from: 0; to: 1; duration: budsDrop.travelMs; easing.type: Easing.Linear }
     YAnimator { target: artworkMotion; from: -root.iconSize; to: 0; duration: budsDrop.travelMs; easing.type: Easing.Linear }
   }
 
   component TintedCaseImage: Image {
-    width: 56 * root.fit; height: width; x: root.caseX; y: root.caseY
-    sourceSize: Qt.size(width * 3, height * 3); smooth: true
-    layer.enabled: visible; layer.smooth: true
-    layer.textureSize: Qt.size(Math.ceil(width * 3), Math.ceil(height * 3))
+    width: 56 * root.fit; height: width; x: root.caseX; y: root.caseY; sourceSize: Qt.size(width * 3, height * 3); smooth: true
+    layer.enabled: visible; layer.smooth: true; layer.textureSize: Qt.size(Math.ceil(width * 3), Math.ceil(height * 3))
     layer.effect: ColorOverlay { color: root.color }
   }
+  TintedCaseImage { visible: root.isCase && root.displayCaseState === "closed" && !root.droppingIntoClosed && !root.usesMeshCase; source: root.isCase ? Qt.resolvedUrl(root.iconSize >= 32 ? "assets/airpods-case-closed-large.svg" : "assets/airpods-case-closed.svg") : "" }
   TintedCaseImage {
-    visible: root.isCase && root.displayCaseState === "closed" && !root.droppingIntoClosed && !root.pixelCase
-    source: root.isCase ? Qt.resolvedUrl(root.iconSize >= 32 ? "assets/airpods-case-closed-large.svg" : "assets/airpods-case-closed.svg") : ""
-  }
-  TintedCaseImage {
-    id: hiResCaseImage
-    visible: root.hiResCase && root.isCase && !root.pixelCase && (root.displayCaseState !== "closed" || root.droppingIntoClosed)
-    source: {
-      var file = "airpods-case-open.svg"
-      if (!root.droppingIntoClosed) {
-        if (root.displayCaseState === "open-left") file = "airpods-case-open-left-large.svg"
-        else if (root.displayCaseState === "open-right") file = "airpods-case-open-right-large.svg"
-        else if (root.displayCaseState === "open-empty") file = "airpods-case-open-empty-large.svg"
-      }
-      return Qt.resolvedUrl("assets/" + file)
-    }
+    id: hiResCaseImage; visible: root.hiResCase && root.isCase && !root.usesMeshCase && (root.displayCaseState !== "closed" || root.droppingIntoClosed)
+    source: Qt.resolvedUrl("assets/" + (!root.droppingIntoClosed && { "open-left": "airpods-case-open-left-large.svg", "open-right": "airpods-case-open-right-large.svg", "open-empty": "airpods-case-open-empty-large.svg" }[root.displayCaseState] || "airpods-case-open.svg"))
   }
   Image {
     visible: hiResCaseImage.visible && root.displayCaseState !== "open-empty"
-    source: {
-      var file = "airpods-case-open-seams.svg"
-      if (!root.droppingIntoClosed) {
-        if (root.displayCaseState === "open-left") file = "airpods-case-open-left-seams.svg"
-        else if (root.displayCaseState === "open-right") file = "airpods-case-open-right-seams.svg"
-        else if (root.displayCaseState === "open-empty") return ""
-      }
-      return Qt.resolvedUrl("assets/" + file)
-    }
-    x: hiResCaseImage.x; y: hiResCaseImage.y; width: hiResCaseImage.width; height: hiResCaseImage.height
-    sourceSize: hiResCaseImage.sourceSize; smooth: true
+    source: !root.droppingIntoClosed && root.displayCaseState === "open-empty" ? "" : Qt.resolvedUrl("assets/" + (!root.droppingIntoClosed && { "open-left": "airpods-case-open-left-seams.svg", "open-right": "airpods-case-open-right-seams.svg" }[root.displayCaseState] || "airpods-case-open-seams.svg"))
+    x: hiResCaseImage.x; y: hiResCaseImage.y; width: hiResCaseImage.width; height: hiResCaseImage.height; sourceSize: hiResCaseImage.sourceSize; smooth: true
   }
-
   component MiniPod: Shape {
-    required property real seat
-    required property string svgPath
-    visible: seat > 0.02; width: 56; height: 56
-    opacity: seat > 0.2 ? 1 : seat / 0.2
-    preferredRendererType: Shape.CurveRenderer
+    required property real seat; required property string svgPath
+    visible: seat > 0.02; width: 56; height: 56; opacity: seat > 0.2 ? 1 : seat / 0.2; preferredRendererType: Shape.CurveRenderer
     transform: [Scale { xScale: root.fit; yScale: root.fit }, Translate { y: (1 - seat) * -18 * root.fit }]
     ShapePath { fillColor: root.color; strokeWidth: -1; fillRule: ShapePath.WindingFill; PathSvg { path: svgPath } }
   }
@@ -251,72 +146,49 @@ Item {
     TintedCaseImage { x: 0; y: 0; width: parent.width; height: parent.height; layer.enabled: true; source: Qt.resolvedUrl("assets/airpods-case-open-empty.svg") }
     Item {
       width: parent.width; height: 27 * root.fit; clip: true
-      MiniPod { seat: root.leftSeat; svgPath: root.leftPodPath }
-      MiniPod { seat: root.rightSeat; svgPath: root.rightPodPath }
+      MiniPod { seat: root.leftSeat; svgPath: "M10 24l1.5-5.5c.8-3 3-4.5 5.5-3.5c2.3.9 3.6 2.7 4.5 4.5c2.5-.6 4 .6 4 2.5v2Z M15 21.5h5.4c.35 0 .55.4.45.85l-1.1 16.4c-.15.95-.95 1.6-1.9 1.6h-.3c-.95 0-1.75-.65-1.9-1.6l-1.1-16.4c-.1-.45.1-.85.45-.85Z" }
+      MiniPod { seat: root.rightSeat; svgPath: "M46 24l-1.5-5.5c-.8-3-3-4.5-5.5-3.5c-2.3.9-3.6 2.7-4.5 4.5c-2.5-.6 4 .6 4 2.5v2Z M35.6 21.5h5.4c.35 0 .55.4.45.85l-1.1 16.4c-.15.95-.95 1.6-1.9 1.6h-.3c-.95 0-1.75-.65-1.9-1.6l-1.1-16.4c-.1-.45.1-.85.45-.85Z" }
     }
   }
 
-  Loader { id: artworkPalette; active: root.usesPixelArt; sourceComponent: PopupPalette { foregroundColor: root.color } }
+  Item {
+    id: artworkPalette; visible: false; property var displayed: null
+    readonly property color fg: displayed ? displayed.fg : root.color
+    readonly property color bg: displayed ? displayed.bg : Commons.Color.popups.background
+    function refresh() { if (root.usesPixelArt) displayed = { fg: root.color, bg: Commons.Color.popups.background } }
+    Component.onCompleted: refresh()
+    Connections { target: root; function onColorChanged() { Qt.callLater(artworkPalette.refresh) } function onUsesPixelArtChanged() { Qt.callLater(artworkPalette.refresh) } }
+    Connections { target: Commons.Color.popups; function onBackgroundChanged() { Qt.callLater(artworkPalette.refresh) } }
+  }
   Item {
     id: artworkMotion; objectName: "artworkMotion"; width: root.iconSize; height: root.iconSize
     Loader {
-      id: pixelArtwork
-      active: root.usesPixelArt && artworkPalette.item !== null
-      width: root.iconSize; height: root.iconSize
-      y: root.isCase ? root.caseOut * root.iconSize : 0
+      id: pixelArtwork; active: root.usesPixelArt; width: root.iconSize; height: root.iconSize; y: root.isCase ? root.caseOut * root.iconSize : 0
       sourceComponent: root.usesMeshCase ? meshCaseComponent : root.usesMeshMax ? meshMaxComponent : meshBudsComponent
     }
   }
-  Component {
-    id: meshMaxComponent
-    MaxArtwork {
-      objectName: "maxMeshArtwork"; highlighted: root.highlighted
-      rest: root.headsetWorn === true ? 0 : 1; animatePose: root._animatePlacement
-      poseDuration: Motion.duration(Commons.Style, 240)
-      foregroundColor: artworkPalette.item.foreground; backgroundColor: artworkPalette.item.backgroundColor
-    }
-  }
+  Component { id: meshMaxComponent; MaxArtwork { objectName: "maxMeshArtwork"; highlighted: root.highlighted; rest: root.headsetWorn === true ? 0 : 1; animatePose: root._animatePlacement; poseDuration: Motion.duration(Commons.Style, 240); foregroundColor: artworkPalette.fg; backgroundColor: artworkPalette.bg } }
   Component {
     id: meshCaseComponent
     MeshArtwork {
-      objectName: "caseMeshArtwork"; highlighted: root.highlighted; artworkScale: root.podsArtworkScale
+      objectName: "caseMeshArtwork"; highlighted: root.highlighted; artworkScale: 1.38; pairingMode: root.pairingMode
       caseState: root.caseExiting ? "open-empty" : root.droppingIntoClosed ? "open" : root.displayCaseState
-      leftLift: root.meshLift(root.leftSeat, root.leftReturning)
-      rightLift: root.meshLift(root.rightSeat, root.rightReturning)
-      leftTurn: root.leftReturning ? root.returnTurn(leftLift) : 0
-      rightTurn: root.rightReturning ? root.returnTurn(rightLift) : 0
-      pairingMode: root.pairingMode
-      foregroundColor: artworkPalette.item.foreground; backgroundColor: artworkPalette.item.backgroundColor
+      leftLift: root.meshLift(root.leftSeat, root.leftReturning); rightLift: root.meshLift(root.rightSeat, root.rightReturning)
+      leftTurn: root.leftReturning ? root.returnTurn(leftLift) : 0; rightTurn: root.rightReturning ? root.returnTurn(rightLift) : 0
+      foregroundColor: artworkPalette.fg; backgroundColor: artworkPalette.bg
     }
   }
-  Component {
-    id: meshBudsComponent
-    MeshArtwork {
-      objectName: "budsMeshArtwork"; highlighted: root.highlighted; arrival: root.budsIn
-      artworkScale: root.podsArtworkScale
-      foregroundColor: artworkPalette.item.foreground; backgroundColor: artworkPalette.item.backgroundColor
-    }
-  }
+  Component { id: meshBudsComponent; MeshArtwork { objectName: "budsMeshArtwork"; highlighted: root.highlighted; arrival: root.budsIn; artworkScale: 1.38; foregroundColor: artworkPalette.fg; backgroundColor: artworkPalette.bg } }
 
   Shape {
     visible: !root.isCase && !root.usesPixelArt
-    width: root.isPro ? 38 : root.isMax ? 34 : 56
-    height: root.isPro ? 56 : root.isMax ? 54 : 56
+    width: root.isPro ? 38 : root.isMax ? 34 : 56; height: root.isMax ? 54 : 56
     transform: [
-      Translate { x: -root.ink[0]; y: -root.ink[1] },
-      Scale { xScale: root.fit; yScale: root.fit },
-      Translate {
-        x: (root.iconSize - root.ink[2] * root.fit) / 2
-        y: (root.iconSize - root.ink[3] * root.fit) / 2 + (1 - root.budsIn) * -root.iconSize
-      }
+      Translate { x: -root.ink[0]; y: -root.ink[1] }, Scale { xScale: root.fit; yScale: root.fit },
+      Translate { x: (root.iconSize - root.ink[2] * root.fit) / 2; y: (root.iconSize - root.ink[3] * root.fit) / 2 + (1 - root.budsIn) * -root.iconSize }
     ]
-    preferredRendererType: Shape.CurveRenderer
-    layer.enabled: true; layer.smooth: true
-    layer.textureSize: Qt.size(width * root.fit * 3, height * root.fit * 3)
-    ShapePath {
-      fillColor: root.color; strokeWidth: -1; fillRule: ShapePath.WindingFill
-      PathSvg { path: root.isPro ? root.proPath : root.isMax ? root.maxPath : root.budsPath }
-    }
+    preferredRendererType: Shape.CurveRenderer; layer.enabled: true; layer.smooth: true; layer.textureSize: Qt.size(width * root.fit * 3, height * root.fit * 3)
+    ShapePath { fillColor: root.color; strokeWidth: -1; fillRule: ShapePath.WindingFill; PathSvg { path: root.isPro ? root.proPath : root.isMax ? root.maxPath : root.budsPath } }
   }
 
   readonly property string budsPath: "m19.0472 41.6014c1.6961-.5435 2.9684-1.3377 3.919-2.056v10.4647c0 .9404-.6801 1.9622-1.8118 1.9622-.2141 0-.1549.0113-.3796.0174-.775.0211-1.1255.0034-1.5764.0034-.9556 0-1.7321-1.0078-1.7321-1.9777 0 0-.0016-7.9666 0-8.0062.4363-.0114.8535-.1424 1.2629-.331.1063-.0298.2115-.0428.3179-.0768zm18.0461.0339c-.0471-.0142-.0937-.019-.1409-.0341-1.7379-.5568-3.0299-1.3768-3.9874-2.1087v10.5175c0 .9404.6801 1.9622 1.8118 1.9622.2141 0 .1549.0113.3796.0174.775.0211 1.1255.0034 1.5764.0034.9556 0 1.7321-1.0078 1.7321-1.9777 0 0 .0016-7.9666 0-8.0062-.4745-.0125-.9279-.1561-1.3716-.3739zm-12.5212-12.5755c.9158 1.1893 1.5012 2.3614 1.3384 4.244-.1558 1.8013-1.3522 3.5998-2.239 4.3652-.9412.8124-2.4403 2.1826-4.929 2.9799-.7896.2527-1.5126.3544-2.1636.3544-2.2127 0-3.5976-1.174-3.9654-1.5866-1.0698-1.2002-1.8559-3.7706-1.9491-5.3096-.1656-2.7333 3.1243-5.1079 4.5956-6.0765 1.8171-1.1962 3.7536-1.4531 4.7993-1.4531.0432 0 .0848.0004.1248.0012.8009.0165 2.6014.1611 4.3879 2.481zm-10.8064 6.4711c-.6333-1.8826-1.3741-2.6064-1.6801-2.0209-.407.7787.085 4.116 1.5193 5.1174.478.3337.9317-.8051.1608-3.0966zm5.6478-2.6104-.0461-.0631c-.2833-.3875-.8322-.4728-1.2197-.1895l-.8845.5593c-.3875.2833-.4728.8321-.1895 1.2196l.0461.0631c.2833.3875.8322.4728 1.2197.1895l.8845-.5593c.3875-.2833.4728-.8321.1895-1.2196zm25.9221 1.1866c-.0932 1.5389-.8792 4.1094-1.949 5.3096-.3679.4126-1.7527 1.5866-3.9654 1.5866-.6511 0-1.374-.1017-2.1636-.3544-2.4887-.7974-3.9878-2.1675-4.929-2.9799-.8867-.7654-2.0832-2.564-2.239-4.3652-.1628-1.8826.4225-3.0547 1.3384-4.244 1.7866-2.3199 3.587-2.4645 4.388-2.481.04-.0008.0816-.0012.1248-.0012 1.0457 0 2.9822.2568 4.7993 1.4531 1.4714.9686 4.7612 3.3433 4.5956 6.0765zm-6.5988-.8799-.8845-.5593c-.3875-.2833-.9363-.198-1.2197.1895l-.0461.0631c-.2833.3875-.1981.9363.1895 1.2196l.8845.5593c.3875.2833.9363.1981 1.2197-.1895l.0461-.0631c.2833-.3875.198-.9363-.1895-1.2196zm5.1776.2828c-.306-.5855-1.0468.1383-1.6801 2.0209-.7709 2.2914-.3172 3.4302.1608 3.0966 1.4344-1.0014 1.9263-4.3387 1.5193-5.1174z"

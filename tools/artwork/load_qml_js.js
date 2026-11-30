@@ -10,7 +10,8 @@ export function loadQmlJs(url, cache = new Map()) {
       return ""
     },
   )
-  const names = [...source.matchAll(/^function (\w+)\(/gm)].map(match => match[1])
+  const names = [...source.matchAll(/^function (\w+)\(/gm)].map(m => m[1])
+  for (const m of source.matchAll(/^var (.+)$/gm)) for (const v of m[1].matchAll(/\b([A-Z_][A-Z0-9_]*)\s*=/g)) names.push(v[1])
   const module = new Function(...Object.keys(dependencies), source + "; return {" + names.join(",") + "}")(
     ...Object.values(dependencies),
   )

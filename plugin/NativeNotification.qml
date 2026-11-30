@@ -6,21 +6,11 @@ import "ConnectionToast.js" as Toast
 
 Item {
   id: root
-  property var shell: null
-  property var presentation: ({ visible: false, episode: 0 })
-  property int notificationId: 0
-  property real sentAt: 0
-  property string sentText: ""
-  property bool failed: false
-  property int publications: 0
-  property var overlays: []
-  property real scannedAt: 0
+  property var shell: null; property var presentation: ({ visible: false, episode: 0 })
+  property int notificationId: 0; property real sentAt: 0; property string sentText: ""; property bool failed: false
+  property int publications: 0; property var overlays: []; property real scannedAt: 0
   signal changed()
-  readonly property var nativeService: {
-    if (!shell) return null
-    var _ = shell.services
-    return shell.firstPartyServiceFor ? shell.firstPartyServiceFor("omarchy.notifications") : null
-  }
+  readonly property var nativeService: { if (!shell) return null; var _ = shell.services; return shell.firstPartyServiceFor ? shell.firstPartyServiceFor("omarchy.notifications") : null }
 
   function legacyIndex(id) {
     var model = nativeService ? nativeService.popupModel : null
@@ -28,22 +18,16 @@ Item {
     for (var i = 0; i < model.count; i++) { var row = model.get(i); if (row.app === "FleetPods" && Number(row.originalId) === id) return i }
     return -1
   }
-  function nativeKey(id) {
-    try { return nativeService && nativeService.keyForOriginal ? nativeService.keyForOriginal(id) : legacyIndex(id) >= 0 ? "legacy:" + id : "" }
-    catch (e) { return "" }
-  }
+  function nativeKey(id) { try { return nativeService && nativeService.keyForOriginal ? nativeService.keyForOriginal(id) : legacyIndex(id) >= 0 ? "legacy:" + id : "" } catch (e) { return "" } }
   function dismiss(id) {
     if (!id) return
     var key = nativeKey(id)
     if (key && nativeService.closeToast) nativeService.closeToast(key, "dismissed", false)
     else if (legacyIndex(id) >= 0 && nativeService.dismissPopup) nativeService.dismissPopup(legacyIndex(id))
-    else Quickshell.execDetached(["busctl", "--user", "--timeout=3s", "call",
-      "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "CloseNotification", "u", String(id)])
+    else Quickshell.execDetached(["busctl", "--user", "--timeout=3s", "call", "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "CloseNotification", "u", String(id)])
   }
   function clearOverlays(immediate) {
-    for (var i = 0; i < overlays.length; ++i) {
-      try { if (overlays[i]) { if (immediate) overlays[i].destroy(); else overlays[i].retire() } } catch (e) {}
-    }
+    for (var i = 0; i < overlays.length; ++i) try { if (overlays[i]) { if (immediate) overlays[i].destroy(); else overlays[i].retire() } } catch (e) {}
     overlays = []
   }
   function close(immediate) { var id = notificationId; notificationId = 0; sentText = ""; clearOverlays(immediate); dismiss(id) }
@@ -73,8 +57,7 @@ Item {
     }
     walk(nativeService, 0, false)
     var attached = found.length > 0 && overlays.length === 0
-    overlays = found
-    if (attached) changed()
+    overlays = found; if (attached) changed()
   }
   function observation(now) {
     var key = nativeKey(notificationId), canTrack = nativeService && (nativeService.keyForOriginal || nativeService.popupModel)
@@ -97,10 +80,7 @@ Item {
       sender.running = true; publications++
     }
   }
-  function diagnostics() {
-    return { id: notificationId, overlays: overlays.length, native: !!nativeService, publications: publications,
-      motion: overlays.map(function(item) { return item.motionState() }) }
-  }
+  function diagnostics() { return { id: notificationId, overlays: overlays.length, native: !!nativeService, publications: publications, motion: overlays.map(function(i) { return i.motionState() }) } }
 
   Component {
     id: overlay
@@ -113,11 +93,7 @@ Item {
       visible: legacy || !parent.redacted; z: 100
       function retire() { content.retire() }
       function motionState() { return content.motionState() }
-      NotificationOverlay {
-        id: content; anchors.fill: parent; source: root
-        iconSize: mount.legacy ? Style.space(40) : mount.nativeSlot.width
-        contentOpacity: mount.legacy ? 1 : mount.parent.contentOpacity
-      }
+      NotificationOverlay { id: content; anchors.fill: parent; source: root; iconSize: mount.legacy ? Style.space(40) : mount.nativeSlot.width; contentOpacity: mount.legacy ? 1 : mount.parent.contentOpacity }
     }
   }
   Process {

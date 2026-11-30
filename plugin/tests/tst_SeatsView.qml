@@ -9,7 +9,7 @@ TestCase {
   width: 440
   height: 520
 
-  Component { id: view; Pods.SeatsView { width: 400; fontFamily: "monospace"; podsVariant: "pro" } }
+  Component { id: view; Pods.SeatsView { width: 440; height: implicitHeight; fontFamily: "monospace"; podsVariant: "pro" } }
 
   function test_pairedConnectorsHaveEqualPaintedWidth_data() {
     return [
