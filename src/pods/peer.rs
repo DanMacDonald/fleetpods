@@ -10,12 +10,6 @@ pub struct Report {
     pub playing: Option<bool>,
 }
 
-#[cfg(test)]
-pub fn name(packet: &[u8]) -> Option<(Address, String)> {
-    let report = parse(packet)?;
-    Some((report.sender, report.name?))
-}
-
 pub fn parse(packet: &[u8]) -> Option<Report> {
     if packet.len() < 16 || packet.len() > MAX_PACKET || !packet.starts_with(&RELAY) {
         return None;
@@ -168,6 +162,11 @@ pub fn introduction(local: Address, peer: Address, host: &str, playing: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn name(packet: &[u8]) -> Option<(Address, String)> {
+        let report = parse(packet)?;
+        Some((report.sender, report.name?))
+    }
 
     pub fn report(sender: Address, label: &str) -> Vec<u8> {
         let mut body = vec![1, 0xe3];

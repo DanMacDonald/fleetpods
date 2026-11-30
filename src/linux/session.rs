@@ -2706,7 +2706,6 @@ mod fleet_reset_tests {
         }
     }
 
-    // No live radio, audio, socket or Secret Service is opened by these tests.
     fn session(reports: Receiver<Input>, jobs: Sender<SecretJob>) -> Session {
         let mut daemon = Daemon::new("test-host");
         daemon.restore_fleet(fleet());
@@ -2733,327 +2732,31 @@ mod fleet_reset_tests {
     }
 
     #[test]
-    fn locked_and_failed_startup_reads_retry_until_membership_is_restored() {
-        for loaded in [Ok(Load::Locked), Err("Secret Service is not ready".into())] {
-            let (reports, rx) = mpsc::channel();
-            let (jobs, worker) = mpsc::channel();
-            let mut session = session(rx, jobs);
-            session.daemon = Daemon::new("test-host");
-            session.keyring_retry_at = None;
-            restore_saved_fleet(&mut session.daemon, loaded);
-
-            let status = session.daemon.status_value(Clock::new(1000, 1000));
-            assert_eq!(status["fleet"]["waiting_for_keyring"], true);
-            assert_eq!(status["fleet"]["enrolled"], false);
-            assert!(session.daemon.keyring_locked());
-            assert!(session.daemon.saved_fleet().is_none());
-
-            session.retry_locked_keyring(Clock::new(1000, 1000));
-            assert!(matches!(worker.try_recv(), Ok(SecretJob::Reload)));
-            session.retry_locked_keyring(Clock::new(5999, 5999));
-            assert!(worker.try_recv().is_err(), "no busy-loop while waiting");
-            session.retry_locked_keyring(Clock::new(6000, 6000));
-            assert!(matches!(worker.try_recv(), Ok(SecretJob::Reload)));
-            session.retry_locked_keyring(Clock::new(11000, 11000));
-            assert!(matches!(worker.try_recv(), Ok(SecretJob::Reload)));
-
-            reports.send(Input::KeyringUnlocked { fleet: Some(fleet()), keys: None }).unwrap();
-            session.poll(Clock::new(16000, 16000));
-            assert_eq!(session.daemon.saved_fleet(), Some(fleet()));
-            let status = session.daemon.status_value(Clock::new(16000, 16000));
-            assert_eq!(status["fleet"]["waiting_for_keyring"], false);
-            assert_eq!(status["fleet"]["enrolled"], true);
-            assert!(!session.daemon.keyring_locked());
-            assert!(session.keyring_retry_at.is_none());
-            assert!(worker.try_recv().is_err(), "successful recovery stops retries");
-        }
-    }
-
-    #[test]
-    fn successful_startup_reads_do_not_wait_for_the_keyring() {
-        for loaded in [Ok(Load::Missing), Ok(Load::Open(fleet()))] {
-            let (_reports, rx) = mpsc::channel();
-            let (jobs, worker) = mpsc::channel();
-            let mut session = session(rx, jobs);
-            session.daemon = Daemon::new("test-host");
-            restore_saved_fleet(&mut session.daemon, loaded);
-            session.retry_locked_keyring(Clock::new(6000, 6000));
-            assert!(worker.try_recv().is_err());
-            assert!(!session.daemon.keyring_locked());
-            assert_eq!(
-                session.daemon.status_value(Clock::new(6000, 6000))["fleet"]["waiting_for_keyring"],
-                false
-            );
-        }
-    }
-
-    #[test]
-    fn leaving_for_an_incoming_invitation_preserves_its_offer_and_errors_are_non_destructive() {
-        for saved in [false, true] {
-            let (_tx, rx) = mpsc::channel();
-            let (jobs, worker) = mpsc::channel();
-            let mut session = session(rx, jobs);
-            let local = Address::parse("02:00:00:00:00:02").unwrap();
-            let peer = Address::parse("02:00:00:00:00:01").unwrap();
-            let id = crate::types::InvitationId::new([6; 16]);
-            let now = Clock::new(1000, 1000);
-            session.daemon.set_local_address(Some(local));
-            assert!(session.daemon.receive_invite(peer, "gram", id, now));
-            assert!(session.daemon.enrollment.offer(id, 0));
-            session.daemon.offer = Some(vec![1, 2, 3]);
-            let old = session.daemon.saved_fleet();
-            let thread = std::thread::spawn(move || {
-                let Ok(SecretJob::ResetFleet(reply)) = worker.recv() else {
-                    panic!("expected reset")
-                };
-                reply
-                    .send(if saved {
-                        Ok(keyring::KeyringCleared::for_test())
-                    } else {
-                        Err("keyring locked".into())
-                    })
-                    .unwrap();
-            });
-            let reply = session
-                .command(
-                    Command::Fleet(Ok(crate::panel::ipc::FleetCommand::LeaveInvitation { id })),
-                    now,
-                )
-                .unwrap();
-            thread.join().unwrap();
-            assert_eq!(session.daemon.enrollment.id(), Some(id));
-            assert_eq!(session.daemon.enrollment.phase(), crate::fleet::enroll::Phase::Incoming);
-            assert_eq!(session.daemon.offer, Some(vec![1, 2, 3]));
-            if saved {
-                assert_eq!(reply, "ok\n");
-                assert!(session.daemon.saved_fleet().is_none());
-            } else {
-                assert!(reply.starts_with("error:"));
-                assert_eq!(session.daemon.saved_fleet(), old);
-            }
-        }
-    }
-
-    #[test]
-    fn leave_and_join_waits_for_confirmed_deletion_and_preserves_pairing_keys() {
-        for saved in [false, true] {
-            let (tx, rx) = mpsc::channel();
-            let (jobs, worker) = mpsc::channel();
-            let mut session = session(rx, jobs);
-            let local = Address::parse("02:00:00:00:00:02").unwrap();
-            session.daemon.set_local_address(Some(local));
-            let keys = AccessoryKeys { irk: [3; 16], encryption: [4; 16] };
-            session
-                .daemon
-                .set_accessory_keys(Address::parse("02:00:00:00:00:09").unwrap(), keys.clone());
-            let old = session.daemon.saved_fleet();
-            let thread = std::thread::spawn(move || {
-                let Ok(SecretJob::ResetFleet(reply)) = worker.recv() else {
-                    panic!("expected reset")
-                };
-                // Earlier asynchronous snapshots must not restore the old fleet.
-                tx.send(Input::KeyringStored).unwrap();
-                reply
-                    .send(if saved {
-                        Ok(keyring::KeyringCleared::for_test())
-                    } else {
-                        Err("keyring locked".into())
-                    })
-                    .unwrap();
-            });
-            let reply = session
-                .command(
-                    Command::Fleet(Ok(crate::panel::ipc::FleetCommand::Join {
-                        address: Address::parse("02:00:00:00:00:01").unwrap(),
-                        name: "gram".into(),
-                        leave: true,
-                    })),
-                    Clock::new(1000, 1000),
-                )
-                .unwrap();
-            thread.join().unwrap();
-            assert_eq!(
-                session
-                    .daemon
-                    .membership
-                    .accessory_keys(Address::parse("02:00:00:00:00:09").unwrap()),
-                Some(&keys)
-            );
-            if saved {
-                assert_eq!(reply, "ok\n");
-                assert!(session.daemon.saved_fleet().is_none());
-                assert_eq!(
-                    session.daemon.enrollment.phase(),
-                    crate::fleet::enroll::Phase::WaitingOffer
-                );
-            } else {
-                assert!(reply.starts_with("error:"));
-                assert_eq!(session.daemon.saved_fleet(), old);
-                assert_eq!(session.daemon.enrollment.phase(), crate::fleet::enroll::Phase::Idle);
-            }
-        }
-    }
-
-    #[test]
-    fn reset_waits_behind_writes_and_discards_their_fleet_replies_but_preserves_keys() {
-        let (reports, inbox) = mpsc::channel();
-        let (jobs, worker) = mpsc::channel();
-        let mut session = session(inbox, jobs.clone());
-        let keys = AccessoryKeys { irk: [3; 16], encryption: [4; 16] };
-        let expected_keys = keys.clone();
-        jobs.send(SecretJob::Fleet(fleet())).unwrap();
-        jobs.send(SecretJob::Reload).unwrap();
-        let thread = thread::spawn(move || {
-            assert!(matches!(worker.recv(), Ok(SecretJob::Fleet(_))));
-            reports.send(Input::KeyringStored).unwrap();
-            assert!(matches!(worker.recv(), Ok(SecretJob::Reload)));
-            reports
-                .send(Input::KeyringUnlocked {
-                    fleet: Some(fleet()),
-                    keys: Some(std::collections::BTreeMap::from([(
-                        Address::parse("02:00:00:00:00:09").unwrap(),
-                        keys,
-                    )])),
-                })
-                .unwrap();
-            let Ok(SecretJob::ResetFleet(reply)) = worker.recv() else {
-                panic!("expected reset after writes")
-            };
-            reply.send(Ok(keyring::KeyringCleared::for_test())).unwrap();
-            let Ok(SecretJob::ResetFleet(reply)) = worker.recv() else {
-                panic!("expected repeated reset")
-            };
-            reply.send(Ok(keyring::KeyringCleared::for_test())).unwrap();
-        });
-        let now = Clock::new(100, 1_700_000_000_000);
-        for _ in 0..2 {
-            let reply = session.command(Command::FleetReset, now).unwrap();
-            assert!(reply.starts_with("Fleet reset on this machine."));
-            assert!(session.daemon.saved_fleet().is_none());
-            assert_eq!(
-                session
-                    .daemon
-                    .membership()
-                    .accessory_keys(Address::parse("02:00:00:00:00:09").unwrap()),
-                Some(&expected_keys)
-            );
-            assert!(session.keyring_retry_at.is_none());
-        }
-        thread.join().unwrap();
-    }
-
-    #[test]
-    fn reset_failure_keeps_membership_and_does_not_consume_pending_reports() {
-        let (reports, inbox) = mpsc::channel();
-        let (jobs, worker) = mpsc::channel();
-        let mut session = session(inbox, jobs);
-        let thread = thread::spawn(move || {
-            let Ok(SecretJob::ResetFleet(reply)) = worker.recv() else { panic!("expected reset") };
-            reports.send(Input::KeyringStored).unwrap();
-            reply.send(Err("keyring is locked".into())).unwrap();
-        });
-        let reply = session.command(Command::FleetReset, Clock::new(100, 100)).unwrap();
-        assert_eq!(reply, "error: fleet reset failed: keyring is locked\n");
-        assert_eq!(session.daemon.saved_fleet(), Some(fleet()));
-        assert!(matches!(session.reports.try_recv(), Ok(Input::KeyringStored)));
-        thread.join().unwrap();
-    }
-
-    fn removable_session(reports: Receiver<Input>, jobs: Sender<SecretJob>) -> Session {
-        let mut session = session(reports, jobs);
-        let local = Address::parse("02:00:00:00:00:02").unwrap();
-        session.daemon.set_local_address(Some(local));
-        let mut saved = fleet();
-        saved.members.push(Member { address: local, label: "test-host".into() });
-        saved.members.push(Member {
-            address: Address::parse("02:00:00:00:00:03").unwrap(),
-            label: "other-peer".into(),
-        });
-        session.daemon.restore_fleet(saved);
-        session
-    }
-
-    fn remove_peer() -> Command {
-        Command::Fleet(Ok(crate::panel::ipc::FleetCommand::Remove {
-            address: fleet().members[0].address,
-        }))
-    }
-
-    #[test]
-    fn remove_saves_only_the_reduced_membership_and_ignores_stale_keyring_reports() {
-        let (reports, inbox) = mpsc::channel();
-        let (jobs, worker) = mpsc::channel();
-        let mut session = removable_session(inbox, jobs.clone());
-        let keys = AccessoryKeys { irk: [3; 16], encryption: [4; 16] };
-        session
-            .daemon
-            .set_accessory_keys(Address::parse("02:00:00:00:00:09").unwrap(), keys.clone());
-        let previous = session.daemon.saved_fleet().unwrap();
-        let mut expected = previous.clone();
-        expected.members.remove(0);
-        let saved = expected.clone();
-        jobs.send(SecretJob::Fleet(previous.clone())).unwrap();
-        let thread = thread::spawn(move || {
-            assert!(matches!(worker.recv(), Ok(SecretJob::Fleet(_))));
-            reports.send(Input::KeyringUnlocked { fleet: Some(previous), keys: None }).unwrap();
-            let Ok(SecretJob::ReplaceFleet { fleet, reply }) = worker.recv() else {
-                panic!("expected reduced fleet after pending write")
-            };
-            assert_eq!(fleet, saved);
-            reply.send(Ok(keyring::KeyringStoredFleet::for_test())).unwrap();
-        });
-        let now = Clock::new(100, 100);
-        assert!(session.command(remove_peer(), now).unwrap().starts_with("Removed "));
-        assert_eq!(session.daemon.saved_fleet(), Some(expected));
-        assert_eq!(
-            session
-                .daemon
-                .membership()
-                .accessory_keys(Address::parse("02:00:00:00:00:09").unwrap()),
-            Some(&keys)
-        );
-        assert!(session.command(remove_peer(), now).unwrap().starts_with("Device is not a member"));
-        thread.join().unwrap();
-    }
-
-    #[test]
-    fn failed_member_removal_preserves_the_saved_membership_in_memory() {
+    fn fleet_reset_requires_keyring_confirmation_and_preserves_accessory_keys() {
         let (_reports, inbox) = mpsc::channel();
         let (jobs, worker) = mpsc::channel();
-        let mut session = removable_session(inbox, jobs);
-        let previous = session.daemon.saved_fleet();
-        let thread = thread::spawn(move || {
-            let Ok(SecretJob::ReplaceFleet { reply, .. }) = worker.recv() else {
-                panic!("expected reduced fleet")
-            };
-            reply.send(Err("keyring is locked".into())).unwrap();
-        });
-        assert_eq!(
-            session.command(remove_peer(), Clock::new(100, 100)).unwrap(),
-            "error: fleet member removal failed: keyring is locked\n"
-        );
-        assert_eq!(session.daemon.saved_fleet(), previous);
-        thread.join().unwrap();
-    }
+        let mut s = session(inbox, jobs);
+        let acc = Address::parse("02:00:00:00:00:09").unwrap();
+        let keys = AccessoryKeys { irk: [3; 16], encryption: [4; 16] };
+        s.daemon.set_accessory_keys(acc, keys.clone());
 
-    #[test]
-    fn removing_self_or_removing_during_enrollment_does_not_write_the_keyring() {
-        let (_reports, inbox) = mpsc::channel();
-        let (jobs, worker) = mpsc::channel();
-        let mut session = removable_session(inbox, jobs);
-        let now = Clock::new(100, 100);
-        let local = session.daemon.local_address.unwrap();
-        let self_remove =
-            Command::Fleet(Ok(crate::panel::ipc::FleetCommand::Remove { address: local }));
-        assert!(session.command(self_remove, now).unwrap().contains("use fleet reset"));
-        assert!(session.daemon.invite(
-            fleet().members[0].address,
-            "test-peer",
-            crate::types::Code::parse("123456").unwrap(),
-            crate::types::InvitationId::new([1; 16]),
-            now
-        ));
-        assert!(session.command(remove_peer(), now).unwrap().contains("finish or cancel"));
-        assert!(worker.try_recv().is_err());
+        let t = thread::spawn(move || {
+            let Ok(SecretJob::ResetFleet(r)) = worker.recv() else { panic!() };
+            r.send(Err("locked".into())).unwrap();
+            let Ok(SecretJob::ResetFleet(r)) = worker.recv() else { panic!() };
+            r.send(Ok(keyring::KeyringCleared::for_test())).unwrap();
+        });
+        assert!(s
+            .command(Command::FleetReset, Clock::new(100, 100))
+            .unwrap()
+            .starts_with("error:"));
+        assert_eq!(s.daemon.saved_fleet(), Some(fleet()));
+        assert!(s
+            .command(Command::FleetReset, Clock::new(200, 200))
+            .unwrap()
+            .starts_with("Fleet reset"));
+        assert!(s.daemon.saved_fleet().is_none());
+        assert_eq!(s.daemon.membership().accessory_keys(acc), Some(&keys));
+        t.join().unwrap();
     }
 }

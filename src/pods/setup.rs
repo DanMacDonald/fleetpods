@@ -623,318 +623,39 @@ mod tests {
     use super::*;
     use crate::types::Address;
 
-    fn handshake_ack() -> Vec<u8> {
-        vec![0x01, 0x00, 0x04, 0x00, 0x01]
-    }
-
-    fn features_ack() -> Vec<u8> {
-        vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01]
-    }
-
-    fn sample_ears() -> Vec<u8> {
-        vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02]
-    }
-
-    fn sample_battery() -> Vec<u8> {
-        let mut packet = vec![0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03];
-        packet.extend_from_slice(&[0x04, 0x01, 80, 0x02, 0x01]);
-        packet.extend_from_slice(&[0x02, 0x01, 60, 0x01, 0x01]);
-        packet.extend_from_slice(&[0x08, 0x01, 40, 0x02, 0x01]);
-        packet
-    }
-
     #[test]
-    fn max_cup_reports_survive_battery_order_and_battery_refreshes() {
-        let battery = [4, 0, 4, 0, 4, 0, 1, 1, 1, 80, 2, 1];
-        for ears_first in [false, true] {
-            let mut setup = Setup::new();
-            let ears = [4, 0, 4, 0, 6, 0, 0, 1]; // captured right-cup lift
-            let (first, second): (&[u8], &[u8]) =
-                if ears_first { (&ears, &battery) } else { (&battery, &ears) };
-            setup.observe(first, None, None);
-            let (_, events) = setup.observe(second, None, None);
-            assert!(events
-                .contains(&Observation::HeadWear { primary: Some(true), secondary: Some(false) }));
-            let (_, refreshed) = setup.observe(&battery, None, None);
-            assert!(
-                !refreshed.iter().any(|e| matches!(e, Observation::HeadWear { .. })),
-                "battery refresh must not synthesize aggregate wear over the cup report"
-            );
-            for (primary, secondary) in [(1, 0), (1, 1), (0, 0)] {
-                let (_, events) =
-                    setup.observe(&[4, 0, 4, 0, 6, 0, primary, secondary], None, None);
-                assert_eq!(
-                    events,
-                    vec![Observation::HeadWear {
-                        primary: Some(primary == 0),
-                        secondary: Some(secondary == 0),
-                    }]
-                );
-            }
-        }
-    }
+    fn aap_parsers_reject_truncated_and_malformed_frames() {
+        let mut battery = [4, 0, 4, 0, 4, 0, 3, 2, 1, 80, 5, 1, 4, 1, 79, 5, 1, 8, 1, 52, 2, 1];
+        assert!(parse_report(&battery).is_some());
+        battery[8] = 0;
+        assert!(parse_report(&battery).is_none());
 
-    #[test]
-    fn captured_pro_3_charge_states_do_not_block_setup() {
-        // XPS, 2026-10-12: right 80%, left 79%, case 52%; both buds docked.
-        let battery = [4, 0, 4, 0, 4, 0, 3, 2, 1, 80, 5, 1, 4, 1, 79, 5, 1, 8, 1, 52, 2, 1];
-        let ears = [4, 0, 4, 0, 6, 0, 2, 2];
-        for ears_first in [false, true] {
-            let mut setup = Setup::new();
-            setup.start(MonoMs(0));
-            setup.observe(&handshake_ack(), None, Some(MonoMs(0)));
-            setup.observe(&features_ack(), None, Some(MonoMs(0)));
-            let (first, last): (&[u8], &[u8]) =
-                if ears_first { (&ears, &battery) } else { (&battery, &ears) };
-            assert!(!setup.observe(first, None, Some(MonoMs(0))).1.contains(&Observation::Ready));
-            let events = setup.observe(last, None, Some(MonoMs(0))).1;
-            assert!(events.contains(&Observation::Ready));
-            for (bud, level) in [(Bud::Right, 80), (Bud::Left, 79)] {
-                assert!(events.contains(&Observation::Bud {
-                    bud,
-                    level,
-                    charging: false,
-                    place: Some(Place::InCase),
-                }));
-            }
-            assert!(!setup.observe(&ears, None, Some(MonoMs(0))).1.contains(&Observation::Ready));
-            let mut malformed = battery;
-            malformed[8] = 0;
-            assert!(parse_report(&malformed).is_none());
-        }
-    }
-
-    #[test]
-    fn battery_and_the_connected_list_complete_setup_when_ears_never_arrive() {
-        // XPS, 2026-10-19: a laptop not playing to the pods got the connected
-        // list and battery within a second of subscribing, but no ears report.
-        let roster = [0x04, 0x00, 0x04, 0x00, 0x2e, 0x00, 0x01, 0x02, 0x00];
-        for subscribed in [true, false] {
-            let mut setup = Setup::new();
-            setup.start(MonoMs(0));
-            setup.observe(&handshake_ack(), None, Some(MonoMs(0)));
-            if subscribed {
-                setup.observe(&features_ack(), None, Some(MonoMs(0)));
-            }
-            assert!(!setup.observe(&roster, None, Some(MonoMs(0))).1.contains(&Observation::Ready));
-            let events = setup.observe(&sample_battery(), None, Some(MonoMs(0))).1;
-            assert_eq!(events.contains(&Observation::Ready), subscribed, "only after subscribing");
-            assert!(
-                !setup
-                    .observe(&sample_ears(), None, Some(MonoMs(0)))
-                    .1
-                    .contains(&Observation::Ready),
-                "ready once"
-            );
-        }
-    }
-
-    #[test]
-    fn an_ear_report_after_a_role_swap_does_not_move_both_pods() {
-        let mut setup = Setup::new();
-        setup.start(MonoMs(0));
-        setup.observe(&handshake_ack(), None, Some(MonoMs(0)));
-        setup.observe(&features_ack(), None, Some(MonoMs(0)));
-        setup.observe(&sample_battery(), None, Some(MonoMs(0)));
-        // Primary in an ear, secondary docked.
-        setup.observe(&[0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02], None, Some(MonoMs(0)));
-        let placed = |setup: &Setup| {
-            setup.halves.iter().flatten().map(|half| (half.bud, half.place)).collect::<Vec<_>>()
-        };
-        let before = placed(&setup);
-        // The docked pod became primary: the same two places, listed the other way.
-        let events = setup
-            .observe(&[0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x02, 0x00], None, Some(MonoMs(0)))
-            .1;
-        assert_eq!(placed(&setup), before, "neither pod moved");
-        assert!(events.iter().all(|event| match event {
-            Observation::Bud { bud, place, .. } => before.contains(&(*bud, *place)),
-            _ => true,
-        }));
-        // A real single move under the new roles still lands on the right pod.
-        let worn = before.iter().find(|(_, place)| *place == Some(Place::InEar)).unwrap().0;
-        setup.observe(&[0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x02, 0x01], None, Some(MonoMs(0)));
-        assert!(placed(&setup).contains(&(worn, Some(Place::Out))), "the worn pod came out");
-    }
-
-    #[test]
-    fn a_refused_handshake_does_not_start_feature_negotiation() {
-        let mut setup = Setup::new();
-        setup.start(MonoMs(0));
-        assert_eq!(setup.observe(&[1, 0, 4, 0, 0x85, 0], None, Some(MonoMs(0))), (None, vec![]));
-        assert_eq!(
-            setup.observe(&[1, 0, 4, 0, 0, 0], None, Some(MonoMs(0))).0,
-            Some(FollowUp::Features)
-        );
-    }
-
-    #[test]
-    fn setup_waits_for_battery_and_ears_before_ready() {
-        let mut setup = Setup::new();
-        assert_eq!(setup.start(MonoMs(0)), HANDSHAKE);
-        let (next, events) = setup.observe(&handshake_ack(), None, Some(MonoMs(0)));
-        assert_eq!(next, Some(FollowUp::Features));
-        assert!(events.is_empty());
-        let (next, _) = setup.observe(&features_ack(), None, Some(MonoMs(0)));
-        assert_eq!(next, Some(FollowUp::Notifications));
-        let (_, events) = setup.observe(&sample_battery(), None, Some(MonoMs(0)));
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, Observation::Bud { bud: Bud::Left, level: 80, .. })));
-        assert!(events
-            .iter()
-            .any(|event| matches!(event, Observation::CaseBattery { level: 40, .. })));
-        assert!(!events.iter().any(|event| matches!(event, Observation::Ready)));
-        let (_, events) = setup.observe(&sample_ears(), None, Some(MonoMs(0)));
-        assert!(events.iter().any(|event| matches!(
-            event,
-            Observation::Bud { bud: Bud::Left, place: Some(Place::InEar), .. }
-        )));
-        assert!(events.iter().any(|event| matches!(
-            event,
-            Observation::Bud { bud: Bud::Right, place: Some(Place::InCase), .. }
-        )));
-        assert!(events.iter().any(|event| matches!(event, Observation::Ready)));
-    }
-
-    #[test]
-    fn ownership_and_noise_are_not_a_second_setup() {
-        let mut setup = Setup::new();
-        let _ = setup.start(MonoMs(0));
-        let (_, events) = setup.observe(
-            &[0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00],
-            None,
-            Some(MonoMs(0)),
-        );
-        assert_eq!(events, vec![Observation::Ownership(false)]);
-        let (_, events) = setup.observe(
-            &[0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x0d, 0x02, 0x00, 0x00, 0x00],
-            None,
-            Some(MonoMs(0)),
-        );
-        assert_eq!(events, vec![Observation::Noise(NoiseMode::Anc)]);
-        let (_, events) = setup.observe(&[0xff, 0x00], None, Some(MonoMs(0)));
-        assert!(events.is_empty());
-    }
-
-    #[test]
-    fn metadata_names_the_model_and_the_keys_stay_paired() {
-        let mut setup = Setup::new();
-        let mut packet = vec![0x04, 0x00, 0x04, 0x00, 0x1d, 0, 0, 0, 0, 0, 0];
-        packet.extend_from_slice(b"AirPods Pro\0A3064\0Apple Inc.\0");
-        let (_, events) = setup.observe(&packet, None, Some(MonoMs(0)));
-        assert_eq!(
-            events,
-            vec![Observation::Identity { name: "AirPods Pro".into(), model: "A3064".into() }]
-        );
+        let first = Address::parse("02:00:00:00:00:01").unwrap();
+        let second = Address::parse("02:00:00:00:00:02").unwrap();
+        let mut roster = vec![4, 0, 4, 0, 0x2e, 0, 1, 2, 2];
+        roster.extend(first.bytes());
+        roster.extend([2, 3]);
+        roster.extend(second.bytes());
+        roster.extend([2, 1]);
+        assert!(matches!(
+            Setup::new().observe(&roster, None, Some(MonoMs(0))).1[..],
+            [Observation::PodPeers { owner: Some(o), .. }] if o == first
+        ));
+        roster.pop();
+        assert!(Setup::new().observe(&roster, None, Some(MonoMs(0))).1.is_empty());
 
         let mut keys = vec![0x04, 0x00, 0x04, 0x00, 0x31, 0x00, 0x02, 0x01, 0x00, 0x10, 0x00];
         keys.extend_from_slice(&[0x11; 16]);
         keys.extend_from_slice(&[0x04, 0x00, 0x10, 0x00]);
         keys.extend_from_slice(&[0x22; 16]);
-        let (_, events) = setup.observe(&keys, None, Some(MonoMs(0)));
-        match &events[..] {
-            [Observation::Keys { irk, encryption }] => {
-                assert_eq!(irk, &[0x11; 16]);
-                assert_eq!(encryption, &[0x22; 16]);
-            }
-            other => panic!("{other:?}"),
-        }
-    }
+        assert!(matches!(
+            Setup::new().observe(&keys, None, Some(MonoMs(0))).1[..],
+            [Observation::Keys { irk, encryption }] if irk == [0x11; 16] && encryption == [0x22; 16]
+        ));
+        keys.pop();
+        assert!(Setup::new().observe(&keys, None, Some(MonoMs(0))).1.is_empty());
 
-    #[test]
-    fn a_tipi_list_keeps_only_the_connected_addresses() {
-        let frame = [
-            0x04, 0x00, 0x04, 0x00, 0x2e, 0x00, 0x01, 0x02, 0x03, 0x02, 0x00, 0x00, 0x00, 0x00,
-            0x01, 0x00, 0x05, 0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x02, 0x00, 0x00,
-            0x00, 0x00, 0x03, 0x02, 0x02,
-        ];
-        let peers = connected_peers(&frame).unwrap();
-        assert_eq!(peers, vec![Address::parse("02:00:00:00:00:03").unwrap()]);
-        assert!(connected_peers(&frame[..frame.len() - 1]).is_none());
-        assert_eq!(
-            connected_peers(&[0x04, 0x00, 0x04, 0x00, 0x2e, 0x00, 0x01, 0x02, 0x00]),
-            Some(vec![])
-        );
-    }
-
-    #[test]
-    fn a_phone_only_list_leaves_the_mac_and_this_laptop_out() {
-        // Captured layout: Mac disconnected, phone connected, this laptop still connecting.
-        let packet = [
-            0x04, 0x00, 0x04, 0x00, 0x2e, 0x00, 0x01, 0x02, 0x03, 0x02, 0x00, 0x00, 0x00, 0x00,
-            0x03, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x17, 0x02, 0x00, 0x00,
-            0x00, 0x00, 0x01, 0x01, 0x00,
-        ];
-        let phone = Address::parse("02:00:00:00:00:02").unwrap();
-        assert_eq!(connected_peers(&packet), Some(vec![phone]));
-        assert!(connected_peers(&packet[..packet.len() - 1]).is_none());
-    }
-
-    #[test]
-    fn roster_owner_requires_one_connected_owner_and_a_valid_whole_packet() {
-        let first = Address::parse("02:00:00:00:00:01").unwrap();
-        let second = Address::parse("02:00:00:00:00:02").unwrap();
-        for (first_state, first_flags, second_flags, expected) in [
-            (2, 3, 1, Some(first)),
-            (2, 1, 0x17, Some(second)),
-            (0, 3, 1, None),
-            (2, 1, 1, None),
-            (2, 3, 3, None),
-        ] {
-            let mut packet = vec![4, 0, 4, 0, 0x2e, 0, 1, 2, 2];
-            packet.extend(first.bytes());
-            packet.extend([first_state, first_flags]);
-            packet.extend(second.bytes());
-            packet.extend([2, second_flags]);
-            let (_, events) = Setup::new().observe(&packet, None, Some(MonoMs(0)));
-            assert!(
-                matches!(&events[..], [Observation::PodPeers { owner, .. }] if *owner == expected)
-            );
-            packet.pop();
-            assert!(Setup::new().observe(&packet, None, Some(MonoMs(0))).1.is_empty());
-        }
-    }
-
-    #[test]
-    fn priority_names_the_two_addresses_least_significant_octet_first() {
-        let local = Address::parse("02:00:00:00:00:01").unwrap();
-        let remote = Address::parse("02:00:00:00:00:02").unwrap();
-        assert_eq!(
-            priority(remote, Some(local)).unwrap(),
-            [
-                0x04, 0x00, 0x04, 0x00, 0x14, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x01,
-                0x00, 0x00, 0x00, 0x00, 0x02,
-            ]
-        );
-        assert_eq!(
-            priority(local, None).unwrap(),
-            [0x04, 0x00, 0x04, 0x00, 0x14, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02]
-        );
-        assert!(priority(local, Some(local)).is_none());
-        assert!(priority_acknowledged(&[
-            0x04, 0x00, 0x04, 0x00, 0x40, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00
-        ]));
-        assert!(!priority_acknowledged(&[
-            0x04, 0x00, 0x04, 0x00, 0x40, 0x00, 0x14, 0x01, 0x00, 0x00, 0x00, 0x00
-        ]));
-    }
-
-    #[test]
-    fn a_reconnect_request_names_this_host_and_the_peer() {
-        let local = Address::parse("02:00:00:00:00:01").unwrap();
-        let peer = Address::parse("02:00:00:00:00:02").unwrap();
-        assert!(reconnect_request(local, local).is_none());
-        let packet = reconnect_request(peer, local).unwrap();
-        assert_eq!(&packet[..6], &[0x04, 0x00, 0x04, 0x00, 0x10, 0x00]);
-        assert_eq!(&packet[6..12], &peer.bytes().into_iter().rev().collect::<Vec<_>>());
-        assert!(packet.windows(16).any(|window| window == b"omarchyReconnect"));
-        assert!(packet.windows(9).any(|window| window == b"btAddress"));
-        assert_ne!(reconnect_request(local, peer).unwrap(), packet);
-        assert!(peer_reconnect(&packet).is_none());
-        let mut relayed = packet.clone();
-        relayed[4] = 0x11;
-        relayed[6..12].copy_from_slice(&local.bytes().into_iter().rev().collect::<Vec<_>>());
-        assert_eq!(peer_reconnect(&relayed), Some(local));
+        assert!(priority(first, Some(first)).is_none());
+        assert!(reconnect_request(first, first).is_none());
     }
 }

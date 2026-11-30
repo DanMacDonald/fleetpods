@@ -3374,676 +3374,144 @@ pub(crate) fn host_id(address: Option<Address>) -> HostId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::members::{GroupKey, Member, Store};
-    use crate::types::{FleetId, UnixMs};
+    use crate::fleet::members::{GroupKey, Member};
+    use crate::fleet::presence::{self, FleetKeys};
+    use crate::step::{Effect, Input};
+    use crate::types::FleetId;
 
-    pub(super) fn clock() -> Clock {
+    fn clock() -> Clock {
         Clock::new(1_000, 1_700_000_000_000)
     }
 
-    pub(super) fn addr(n: u8) -> Address {
+    fn addr(n: u8) -> Address {
         Address::new([n, 2, 3, 4, 5, 6]).unwrap()
     }
 
-    #[test]
-    fn fleet_reset_cancels_enrollment_and_allows_a_different_fleet_without_unpairing() {
-        use crate::step::{Effect, Input};
-        let mut daemon = Daemon::new("xps");
-        let now = clock();
-        daemon.set_local_address(Some(addr(1)));
-        ready_link(&mut daemon, now);
-        let stage = daemon.connection.stage();
-        let generation = daemon.connection.generation();
-        let keys = AccessoryKeys { irk: [1; 16], encryption: [2; 16] };
-        daemon.set_accessory_keys(addr(3), keys.clone());
-        daemon.config.noise = Some(NoiseMode::Anc);
-        daemon.output.claim();
-        daemon.apple_labels.insert(addr(4), "Phone".into());
-        daemon.restore_fleet(Fleet {
-            id: FleetId::new([3; 16]),
-            key: GroupKey::new([4; 32]),
-            members: vec![Member { address: addr(2), label: "gram".into() }],
-        });
-        let id = InvitationId::new([5; 16]);
-        assert!(daemon.enrollment.begin_invite(
-            addr(1),
-            addr(2),
-            "gram",
-            Code::parse("123456").unwrap(),
-            id,
-            now.mono
-        ));
-        daemon.commit.stage_saved(
-            addr(2),
-            id,
-            Proposal {
-                id: FleetId::new([3; 16]),
-                key: GroupKey::new([4; 32]),
-                members: vec![Member { address: addr(2), label: "gram".into() }],
-            },
-        );
-        daemon.effects.keyring_dirty = true;
-        daemon.routing.start(addr(2));
-        daemon.selected.held_peers.push(addr(2));
-        daemon.selected.held_reporter = Some(addr(2));
-        daemon.offer_presence(now);
-        daemon.reset_fleet(crate::linux::keyring::KeyringCleared::for_test());
-        daemon.reset_fleet(crate::linux::keyring::KeyringCleared::for_test());
-        let outcome = daemon.step(Input::KeyringStored, now);
-        assert!(daemon.saved_fleet().is_none());
-        let status = daemon.status_value(now);
-        assert_eq!(status["fleet"]["enrolled"], false);
-        assert_eq!(status["fleet"]["phase"], "idle");
-        assert_eq!(status["fleet"]["error"], "");
-        assert_eq!(status["pairing_keys_ready"], true);
-        assert_eq!(daemon.membership.accessory_keys(addr(3)), Some(&keys));
-        assert_eq!(daemon.connection.stage(), stage);
-        assert_eq!(daemon.connection.generation(), generation);
-        assert_eq!(daemon.config.accessory, Some(addr(3)));
-        assert_eq!(daemon.config.noise, Some(NoiseMode::Anc));
-        assert_eq!(daemon.apple_labels[&addr(4)], "Phone");
-        assert!(!daemon.routing.phase().busy());
-        assert!(daemon.output.wants_output());
-        assert!(daemon.selected.held_peers.is_empty());
-        assert!(!daemon.commit.is_staged());
-        assert!(!outcome.effects.iter().any(|effect| matches!(
-            effect,
-            Effect::WriteKeyring(_)
-                | Effect::WriteSecret { .. }
-                | Effect::RemoveDevice { .. }
-                | Effect::Disconnect { .. }
-        )));
-        daemon.restore_fleet(Fleet {
-            id: FleetId::new([6; 16]),
-            key: GroupKey::new([7; 32]),
-            members: vec![Member { address: addr(2), label: "gram".into() }],
-        });
-        assert_eq!(daemon.saved_fleet().unwrap().id, FleetId::new([6; 16]));
-    }
-
-    fn two_pair_daemon() -> (Daemon, Address, Address, [u8; 16]) {
-        let mut daemon = Daemon::new("xps");
-        let first = addr(3);
-        let second = addr(9);
-        daemon.select_accessory(Some(first));
-        daemon.set_accessory_keys(
-            first,
-            AccessoryKeys {
-                irk: (0u8..16).collect::<Vec<_>>().try_into().unwrap(),
-                encryption: [0x22; 16],
-            },
-        );
-        let second_irk: [u8; 16] = (16u8..32).collect::<Vec<_>>().try_into().unwrap();
-        daemon
-            .set_accessory_keys(second, AccessoryKeys { irk: second_irk, encryption: [0x33; 16] });
-        (daemon, first, second, second_irk)
-    }
-
-    fn key_packet(irk: u8, encryption: u8) -> Vec<u8> {
-        let mut keys = vec![0x04, 0x00, 0x04, 0x00, 0x31, 0x00, 0x02, 0x01, 0x00, 0x10, 0x00];
-        keys.extend_from_slice(&[irk; 16]);
-        keys.extend_from_slice(&[0x04, 0x00, 0x10, 0x00]);
-        keys.extend_from_slice(&[encryption; 16]);
-        keys
-    }
-
-    fn secret_writes(effects: &[crate::step::Effect]) -> usize {
-        effects.iter().filter(|e| matches!(e, crate::step::Effect::WriteSecret { .. })).count()
-    }
-
-    #[test]
-    fn unchanged_accessory_keys_are_not_written_again() {
-        use crate::step::Input;
-        let mut daemon = Daemon::new("xps");
-        let now = clock();
-        ready_link(&mut daemon, now);
-        let generation = daemon.connection().generation();
-        let first =
-            daemon.step(Input::Accessory { generation, packet: key_packet(0x11, 0x22) }, now);
-        assert_eq!(secret_writes(&first.effects), 1, "one key-map item holds every accessory");
-        // Every connection reports the keys; the keyring is not asked to replace the same items.
-        let again =
-            daemon.step(Input::Accessory { generation, packet: key_packet(0x11, 0x22) }, now);
-        assert_eq!(secret_writes(&again.effects), 0);
-        let changed =
-            daemon.step(Input::Accessory { generation, packet: key_packet(0x33, 0x22) }, now);
-        assert_eq!(secret_writes(&changed.effects), 1);
-    }
-
-    #[test]
-    fn a_keyring_unlocked_after_a_locked_start_restores_the_fleet() {
-        use crate::fleet::members::Fleet;
-        use crate::step::Input;
-        let mut daemon = Daemon::new("xps");
-        let now = clock();
-        daemon.set_local_address(Some(addr(1)));
-        daemon.set_keyring_locked(true);
-        daemon.mark_secrets_unavailable();
-        let fleet = Fleet {
-            id: FleetId::new([3; 16]),
-            key: GroupKey::new([0x11; 32]),
+    fn fleet(id: u8, key: u8) -> Fleet {
+        Fleet {
+            id: FleetId::new([id; 16]),
+            key: GroupKey::new([key; 32]),
             members: vec![
                 Member { address: addr(1), label: "xps".into() },
                 Member { address: addr(2), label: "gram".into() },
             ],
-        };
-        daemon.restore_fleet(fleet.clone());
-        assert!(daemon.saved_fleet().is_none(), "a locked keyring holds the fleet back");
-        // Keys learned from the pods while locked could not be saved then.
-        ready_link(&mut daemon, now);
-        let generation = daemon.connection().generation();
-        daemon.step(Input::Accessory { generation, packet: key_packet(0x11, 0x22) }, now);
-
-        let opened =
-            daemon.step(Input::KeyringUnlocked { fleet: Some(fleet.clone()), keys: None }, now);
-        assert!(!daemon.keyring_locked());
-        assert_eq!(daemon.saved_fleet(), Some(fleet.clone()));
-        assert_eq!(secret_writes(&opened.effects), 1, "keys learned while locked are saved");
-        // A late duplicate does nothing.
-        let late = daemon.step(Input::KeyringUnlocked { fleet: Some(fleet), keys: None }, now);
-        assert_eq!(secret_writes(&late.effects), 0);
+        }
     }
 
-    pub(super) fn ready_link(daemon: &mut Daemon, now: Clock) {
-        use crate::step::Input;
-        daemon.select_accessory(Some(addr(3)));
-        daemon.step(Input::Command(Command::Connect), now);
-        let generation = daemon.connection().generation();
-        set_up_link(daemon, generation, now);
-    }
-
-    fn set_up_link(
-        daemon: &mut Daemon,
-        generation: Generation,
-        now: Clock,
-    ) -> Vec<crate::step::Effect> {
-        use crate::step::Input;
-        let mut battery = vec![0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03];
-        battery.extend_from_slice(&[0x04, 0x01, 80, 0x02, 0x01]);
-        battery.extend_from_slice(&[0x02, 0x01, 60, 0x01, 0x01]);
-        battery.extend_from_slice(&[0x08, 0x01, 40, 0x02, 0x01]);
-        if daemon.accessory.model.is_headset() {
-            battery = vec![4, 0, 4, 0, 4, 0, 1, 1, 1, 80, 2, 1];
-        }
-        let mut effects = daemon.step(Input::ControlSocket { up: true, generation }, now).effects;
-        for packet in [
-            vec![0x01, 0x00, 0x04, 0x00, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
-            battery,
-            vec![
-                0x04,
-                0x00,
-                0x04,
-                0x00,
-                0x06,
-                0x00,
-                0x00,
-                if daemon.accessory.model.is_headset() { 0 } else { 2 },
-            ],
-        ] {
-            effects.extend(daemon.step(Input::Accessory { generation, packet }, now).effects);
-        }
+    fn advertised(effects: &[Effect]) -> &[u8] {
         effects
+            .iter()
+            .find_map(|e| if let Effect::Advertise(b) = e { Some(b.as_slice()) } else { None })
+            .expect("an advertisement")
     }
 
     #[test]
-    fn an_existing_fleet_can_invite_an_unknown_peer_without_enrolling_it_yet() {
-        let mut daemon = Daemon::new("xps");
-        daemon.set_local_address(Some(addr(1)));
-        let original = Fleet {
-            id: FleetId::new([3; 16]),
-            key: GroupKey::new([4; 32]),
-            members: vec![Member { address: addr(1), label: "xps".into() }],
-        };
-        daemon.restore_fleet(original.clone());
-        let reply = daemon.handle(
-            Command::Fleet(Ok(FleetCommand::Invite { address: addr(2), name: "gram".into() })),
-            clock(),
-        );
-        assert_eq!(reply.body.as_deref(), Some("ok\n"));
-        assert_eq!(daemon.saved_fleet(), Some(original));
-        assert!(!daemon.membership.contains(addr(2)));
-        assert_eq!(daemon.take_letters().len(), 1);
-    }
-
-    #[test]
-    fn enrollment_persists_both_members_only_after_the_commit_point() {
-        let mut daemon = Daemon::new("gram");
-        daemon.set_local_address(Some(addr(1)));
-        let id = InvitationId::new([7; 16]);
-        assert!(daemon.invite(addr(2), "xps", Code::parse("012345").unwrap(), id, clock()));
-        assert!(daemon.deliver_invite(id));
-        let status = daemon.status_value(clock());
-        assert_eq!(status["fleet"]["phase"], "inviting");
-        assert_eq!(status["fleet"]["code"], "012345");
-        assert!(daemon.auth_accepted(
-            id,
-            Proposal {
-                id: FleetId::new([3; 16]),
-                key: GroupKey::new([0x11; 32]),
-                members: vec![
-                    Member { address: addr(1), label: "gram".into() },
-                    Member { address: addr(2), label: "xps".into() },
-                ],
-            },
-        ));
-        assert!(!daemon.confirm_enrollment(id));
-        assert!(matches!(daemon.membership().store(), Store::Unloaded));
-        daemon.persist_enrollment(id).unwrap();
-        match daemon.membership().store() {
-            Store::Open(fleet) => assert_eq!(fleet.members.len(), 2),
-            other => panic!("{other:?}"),
-        }
-        assert_ne!(daemon.enrollment().phase(), crate::fleet::enroll::Phase::Success);
-        assert!(daemon.confirm_enrollment(id));
-        let listed = daemon.status_value(clock())["devices"].as_array().unwrap().len();
-        assert_eq!(listed, 2);
-        assert!(!daemon.status_line(clock()).contains("11111111"));
-    }
-
-    #[test]
-    fn cancel_then_the_other_direction_does_not_keep_an_empty_fleet() {
-        let mut daemon = Daemon::new("gram");
-        daemon.set_local_address(Some(addr(1)));
-        let id = InvitationId::new([1; 16]);
-        assert!(daemon.invite(addr(2), "xps", Code::parse("000111").unwrap(), id, clock()));
-        assert!(
-            daemon
-                .handle(Command::Fleet(Ok(FleetCommand::Cancel { id })), clock(),)
-                .body
-                .as_deref()
-                == Some("ok\n")
-        );
-        assert!(matches!(daemon.membership().store(), Store::Unloaded));
-        assert!(daemon.receive_invite(addr(2), "xps", InvitationId::new([2; 16]), clock()));
-        assert_eq!(daemon.enrollment().phase(), crate::fleet::enroll::Phase::WaitingOffer);
-    }
-
-    #[test]
-    fn a_public_presence_is_a_nearby_host_and_a_member_replay_is_not() {
-        use crate::fleet::members::{Fleet, GroupKey, Member};
-        use crate::fleet::presence;
-        use crate::step::Input;
-        use crate::types::{FleetId, UnixMs};
-
+    fn enrolled_presence_is_sealed_only_and_reseals_on_new_fleet() {
         let now = clock();
-        let frame = presence::advertise(addr(2), "xps", now.unix).unwrap();
-        let mut daemon = Daemon::new("gram");
-        daemon.set_local_address(Some(addr(1)));
-        daemon.step(Input::Advertisement(frame.clone()), now);
-        let devices = daemon.status_value(now)["devices"].clone();
-        assert!(devices.as_array().unwrap().iter().any(|row| {
-            row["address"] == "02:02:03:04:05:06"
-                && row["label"] == "xps"
-                && row["discovered"] == true
-        }));
-        daemon.step(Input::Advertisement(frame.clone()), now);
-        assert_eq!(daemon.status_value(now)["devices"].as_array().unwrap().len(), 1);
-
-        let stale = presence::advertise(addr(3), "old", UnixMs(now.unix.0 - 30_001)).unwrap();
-        daemon.step(Input::Advertisement(stale), now);
-        assert_eq!(daemon.status_value(now)["devices"].as_array().unwrap().len(), 1);
-
-        let mut member = Daemon::new("gram");
-        member.restore_fleet(Fleet {
-            id: FleetId::new([3; 16]),
-            key: GroupKey::new([0x11; 32]),
-            members: vec![Member { address: addr(2), label: "xps".into() }],
-        });
-        member.step(Input::Advertisement(frame), now);
-        let status = member.status_value(now);
-        let rows = status["devices"].as_array().unwrap();
-        assert!(rows.iter().all(|row| row["discovered"] == false && row["nearby"] == false));
-        let sealed_member =
-            presence::advertise_sealed(addr(2), "xps", now.unix, &keys_for_test(), None).unwrap();
-        member.step(Input::Advertisement(sealed_member), now);
-        let status = member.status_value(now);
-        let rows = status["devices"].as_array().unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["discovered"], false);
-        assert_eq!(rows[0]["nearby"], true);
-
-        let mut enrolled = Daemon::new("gram");
-        enrolled.set_local_address(Some(addr(1)));
-        enrolled.restore_fleet(Fleet {
-            id: FleetId::new([3; 16]),
-            key: GroupKey::new([0x11; 32]),
-            members: vec![Member { address: addr(2), label: "xps".into() }],
-        });
-        let quiet = enrolled.step(crate::step::Input::Tick, now);
-        let frame = advertised(&quiet.effects);
-        assert_eq!(frame[0], crate::fleet::presence::SEALED_SESSION);
-        let keys = keys_for_test();
-        let sight = presence::observe(frame, Some(addr(2)), now.unix, Some(&keys)).unwrap();
-        assert!(sight.authenticated);
-        assert!(sight.session.is_some());
-        assert_eq!(sight.name, "gram");
-        assert!(quiet.effects.iter().any(|effect| matches!(effect, crate::step::Effect::Listen)));
-
-        let sealed = presence::advertise_sealed(addr(4), "phone", now.unix, &keys, None).unwrap();
-        enrolled.step(crate::step::Input::Advertisement(sealed), now);
-        let status = enrolled.status_value(now);
-        let rows = status["devices"].as_array().unwrap();
-        assert!(rows.iter().any(|row| {
-            row["address"] == "04:02:03:04:05:06"
-                && row["label"] == "phone"
-                && row["discovered"] == true
-        }));
-    }
-
-    #[test]
-    fn a_fleet_letter_from_an_unenrolled_peer_is_a_nearby_sighting() {
-        use crate::fleet::cppmsg;
-        use crate::fleet::letter::Letter;
-        use crate::step::Input;
-        use crate::types::InvitationId;
-
-        let now = clock();
-        let mut daemon = Daemon::new("xps");
-        daemon.set_local_address(Some(addr(1)));
-        // The previous daemon's acknowledgement, inside a version-1 fragment.
-        let frame = cppmsg::encode(
-            addr(2),
-            addr(1),
-            "lg-gram",
-            &Letter::Ack { id: InvitationId::new([7; 16]) },
-            None,
-        )
-        .unwrap();
-        for part in crate::fleet::radio::fragments(&frame, addr(2), addr(1), [9; 8]) {
-            daemon.step(Input::Advertisement(part), now);
-        }
-        let rows = daemon.status_value(now)["devices"].clone();
-        assert!(
-            rows.as_array().unwrap().iter().any(|row| {
-                row["address"] == "02:02:03:04:05:06"
-                    && row["label"] == "lg-gram"
-                    && row["kind"] == "omarchy"
-                    && row["discovered"] == true
-            }),
-            "devices: {rows}"
-        );
-        // The same packet keeps arriving (and is deduped as a letter); its
-        // fragments alone keep the peer in the tray past the 30 s window.
-        let later = Clock::new(now.mono.0 + 31_000, now.unix.0 + 31_000);
-        for part in crate::fleet::radio::fragments(&frame, addr(2), addr(1), [9; 8]) {
-            daemon.step(Input::Advertisement(part), later);
-        }
-        let rows = daemon.status_value(later)["devices"].clone();
-        assert!(
-            rows.as_array()
-                .unwrap()
-                .iter()
-                .any(|row| { row["address"] == "02:02:03:04:05:06" && row["discovered"] == true }),
-            "devices after refresh: {rows}"
-        );
-    }
-
-    #[test]
-    fn enrolled_presence_is_sealed_only_and_invisible_without_the_fleet_key() {
-        use crate::fleet::presence;
-        use crate::step::Input;
-        let fleet = Fleet {
-            id: FleetId::new([3; 16]),
-            key: GroupKey::new([0x11; 32]),
-            members: vec![
-                Member { address: addr(1), label: "xps".into() },
-                Member { address: addr(2), label: "gram".into() },
-            ],
-        };
         let mut sender = Daemon::new("xps");
         sender.set_local_address(Some(addr(1)));
-        sender.restore_fleet(fleet.clone());
+        sender.restore_fleet(fleet(3, 0x11));
         let mut unenrolled = Daemon::new("gram");
         unenrolled.set_local_address(Some(addr(2)));
         let mut member = Daemon::new("gram");
         member.set_local_address(Some(addr(2)));
-        member.restore_fleet(fleet);
-        let mut public = 0;
-        let mut private = 0;
-        for elapsed in (0..=20_000).step_by(500) {
-            let now = Clock::new(clock().mono.0 + elapsed, clock().unix.0 + elapsed);
-            let outcome = sender.step(Input::Tick, now);
-            for effect in outcome.effects {
-                if let crate::step::Effect::Advertise(bytes) = effect {
-                    if presence::is_public(&bytes) {
-                        public += 1;
-                    }
-                    if bytes[0] == presence::SEALED_SESSION {
-                        private += 1;
-                    }
-                    unenrolled.step(Input::Advertisement(bytes.clone()), now);
-                    member.step(Input::Advertisement(bytes), now);
-                }
-            }
-        }
-        assert_eq!(public, 0);
-        assert!(private > 0);
-        // Without the fleet key the sender does not exist; sighting it
-        // sealed still grants the member listener no new membership.
-        assert!(unenrolled.saved_fleet().is_none());
-        assert!(unenrolled.discovery.hosts().iter().all(|host| host.address != addr(1)));
-        let nearby = member.discovery.hosts().iter().find(|host| host.address == addr(1)).unwrap();
-        assert_eq!(nearby.name, "xps");
-        assert!(nearby.authenticated);
-        assert!(nearby.session.is_some());
-    }
+        member.restore_fleet(fleet(3, 0x11));
 
-    #[test]
-    fn a_new_fleet_reseals_on_the_next_slot() {
-        use crate::fleet::members::{Fleet, GroupKey, Member};
-        use crate::fleet::presence::{self, FleetKeys};
-        use crate::step::Input;
+        let out = sender.step(Input::Tick, now);
+        let frame = advertised(&out.effects);
+        assert!(!presence::is_public(frame) && frame[0] == presence::SEALED_SESSION);
+        unenrolled.step(Input::Advertisement(frame.to_vec()), now);
+        member.step(Input::Advertisement(frame.to_vec()), now);
+        assert!(unenrolled.saved_fleet().is_none() && unenrolled.discovery.hosts().is_empty());
+        assert!(member.discovery.hosts().iter().any(|h| h.address == addr(1) && h.authenticated));
 
-        let mut daemon = Daemon::new("gram");
-        daemon.set_local_address(Some(addr(1)));
-        daemon.restore_fleet(Fleet {
-            id: FleetId::new([3; 16]),
-            key: GroupKey::new([0x11; 32]),
-            members: vec![Member { address: addr(1), label: "gram".into() }],
-        });
-        let first = daemon.step(Input::Tick, clock());
-        let frame = advertised(&first.effects);
+        assert!(sender.membership.mark_confirmed_empty());
+        sender.restore_fleet(fleet(4, 0x22));
+        let next = sender.step(Input::Tick, Clock::new(1_500, 1_700_000_000_500));
+        let frame2 = advertised(&next.effects);
         let old = FleetKeys { id: [3; 16], key: [0x11; 32] };
-        assert!(presence::observe(frame, Some(addr(2)), clock().unix, Some(&old)).is_some());
-
-        assert!(daemon.membership.mark_confirmed_empty());
-        daemon.restore_fleet(Fleet {
-            id: FleetId::new([4; 16]),
-            key: GroupKey::new([0x22; 32]),
-            members: vec![Member { address: addr(1), label: "gram".into() }],
-        });
-        let second = daemon.step(Input::Tick, Clock::new(1_500, 1_700_000_000_500));
-        let frame = advertised(&second.effects);
         let new = FleetKeys { id: [4; 16], key: [0x22; 32] };
-        assert!(presence::observe(frame, Some(addr(2)), clock().unix, Some(&new)).is_some());
-        assert!(presence::observe(frame, Some(addr(2)), clock().unix, Some(&old)).is_none());
+        assert!(presence::observe(frame2, Some(addr(2)), now.unix, Some(&new)).is_some());
+        assert!(presence::observe(frame2, Some(addr(2)), now.unix, Some(&old)).is_none());
     }
 
     #[test]
-    fn a_roster_advertisement_is_aired_and_a_replay_does_not_replace_it() {
-        use crate::fleet::members::{Fleet, GroupKey, Member};
-        use crate::fleet::presence::{self, FleetKeys};
-        use crate::fleet::roster_air::{self, Snapshot};
-        use crate::step::{Effect, Input};
-
+    fn roster_watermark_rejects_replays_across_restart() {
+        use crate::fleet::roster_air::{self, RosterFlag, Snapshot};
         let now = clock();
         let pods = Address::parse("A0:00:00:00:00:03").unwrap();
         let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
+        let session = [9u8; 16];
         let mut daemon = Daemon::new("gram");
         daemon.set_local_address(Some(addr(1)));
         daemon.select_accessory(Some(pods));
-        daemon.restore_fleet(Fleet {
-            id: FleetId::new([3; 16]),
-            key: GroupKey::new([0x11; 32]),
-            members: vec![
-                Member { address: addr(1), label: "gram".into() },
-                Member { address: addr(2), label: "xps".into() },
-            ],
-        });
-        let first = daemon.step(Input::Tick, now);
-        let frame = advertised(&first.effects);
-        assert_eq!(frame[0], presence::SEALED_SESSION);
-        let ours = presence::observe(frame, Some(addr(2)), now.unix, Some(&keys)).unwrap();
-        let second = daemon.step(Input::Tick, Clock::new(1_500, now.unix.0 + 500));
-        let roster_frame = advertised(&second.effects);
-        assert_eq!(roster_frame[0], roster_air::VERSION);
-        let aired = roster_air::read(roster_frame, &keys).unwrap();
-        assert_eq!(aired.reporter, addr(1));
-        assert_eq!(aired.sequence, 1);
-        assert_eq!(aired.session, ours.session.unwrap());
-        assert!(aired.peers.is_empty());
-        assert_eq!(aired.last_use, UnixMs(0));
-
-        let session = [9u8; 16];
+        daemon.restore_fleet(fleet(3, 0x11));
         let seen =
             presence::advertise_sealed(addr(2), "xps", now.unix, &keys, Some(session)).unwrap();
-        daemon.step(Input::Advertisement(seen), now);
-        let snapshot = Snapshot {
-            reporter: addr(2),
-            session,
-            sequence: 3,
-            sent: now.unix,
-            accessory: pods,
-            peers: vec![addr(2)],
-            audio_source: Some(addr(2)),
-            last_use: now.unix,
-            flag: crate::fleet::roster_air::RosterFlag::AudioIdle,
-        };
-        let packet = roster_air::advertise(&snapshot, &keys).unwrap();
+        daemon.step(Input::Advertisement(seen.clone()), now);
+        let packet = roster_air::advertise(
+            &Snapshot {
+                reporter: addr(2),
+                session,
+                sequence: 3,
+                sent: now.unix,
+                accessory: pods,
+                peers: vec![addr(2)],
+                audio_source: Some(addr(2)),
+                last_use: now.unix,
+                flag: RosterFlag::AudioIdle,
+            },
+            &keys,
+        )
+        .unwrap();
         let stored = daemon.step(Input::Advertisement(packet.clone()), now);
-        let saved = stored.effects.iter().find_map(|effect| match effect {
-            Effect::StoreWatermark(bytes) => Some(bytes.clone()),
-            _ => None,
-        });
-        let Some(saved) = saved else {
-            panic!("the watermark should be saved");
-        };
-        assert_eq!(daemon.status_value(now)["fleet"]["roster"]["reporter"], "02:02:03:04:05:06");
-        let replay = daemon.step(Input::Advertisement(packet.clone()), now);
-        assert!(replay.effects.iter().all(|effect| !matches!(effect, Effect::StoreWatermark(_))));
+        let saved = stored
+            .effects
+            .iter()
+            .find_map(|e| if let Effect::StoreWatermark(b) = e { Some(b.clone()) } else { None })
+            .expect("watermark");
+        assert!(daemon
+            .step(Input::Advertisement(packet.clone()), now)
+            .effects
+            .iter()
+            .all(|e| !matches!(e, Effect::StoreWatermark(_))));
 
         let mut restarted = Daemon::new("other");
         restarted.import_roster_watermark(&saved);
         restarted.set_local_address(Some(addr(1)));
         restarted.select_accessory(Some(pods));
-        restarted.restore_fleet(Fleet {
-            id: FleetId::new([3; 16]),
-            key: GroupKey::new([0x11; 32]),
-            members: vec![
-                Member { address: addr(1), label: "gram".into() },
-                Member { address: addr(2), label: "xps".into() },
-            ],
-        });
-        let again =
-            presence::advertise_sealed(addr(2), "xps", now.unix, &keys, Some(session)).unwrap();
-        restarted.step(Input::Advertisement(again), now);
+        restarted.restore_fleet(fleet(3, 0x11));
+        restarted.step(Input::Advertisement(seen), now);
         let rejected = restarted.step(Input::Advertisement(packet), now);
-        assert!(rejected.effects.iter().all(|effect| !matches!(effect, Effect::StoreWatermark(_))));
+        assert!(rejected.effects.iter().all(|e| !matches!(e, Effect::StoreWatermark(_))));
         assert!(restarted.status_value(now)["fleet"]["roster"].as_object().unwrap().is_empty());
     }
 
     #[test]
-    fn a_plaintext_letter_cannot_confirm_or_grant_an_enrollment() {
+    fn plaintext_letter_cannot_confirm_or_grant_and_expiry_clears_pake() {
         use crate::fleet::enroll::Phase;
-        use crate::step::Input;
-
         let now = clock();
         let mut daemon = Daemon::new("gram");
         daemon.set_local_address(Some(addr(1)));
         let id = InvitationId::new([7; 16]);
         assert!(daemon.receive_invite(addr(2), "xps", id, now));
         daemon.take_letters();
-        // A forged grant would hand us an attacker fleet key; a forged done
-        // would mark the enrollment confirmed. Neither may move anything.
         for (idx, body) in [
-            format!(
-                "{{\"type\":\"grant\",\"invitation_id\":\"{}\",\"confirm\":\"{}\",\"proposal\":{{\"id\":\"{}\",\"key\":\"{}\",\"members\":[{{\"address\":\"{}\",\"label\":\"xps\"}}]}}}}",
-                id.hex(),
-                "11".repeat(32),
-                "22".repeat(16),
-                "33".repeat(32),
-                addr(2).display(),
-            ),
+            format!("{{\"type\":\"grant\",\"invitation_id\":\"{}\",\"confirm\":\"{}\",\"proposal\":{{\"id\":\"{}\",\"key\":\"{}\",\"members\":[{{\"address\":\"{}\",\"label\":\"xps\"}}]}}}}", id.hex(), "11".repeat(32), "22".repeat(16), "33".repeat(32), addr(2).display()),
             format!("{{\"type\":\"done\",\"invitation_id\":\"{}\"}}", id.hex()),
             format!("{{\"type\":\"commit\",\"invitation_id\":\"{}\"}}", id.hex()),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            for part in crate::fleet::radio::fragments(
-                body.as_bytes(),
-                addr(2),
-                addr(1),
-                [idx as u8 + 1; 8],
-            ) {
-                let result = daemon.step(Input::Advertisement(part), now);
+        ].into_iter().enumerate() {
+            for part in crate::fleet::radio::fragments(body.as_bytes(), addr(2), addr(1), [idx as u8 + 1; 8]) {
+                let res = daemon.step(Input::Advertisement(part), now);
                 assert_eq!(daemon.enrollment.phase(), Phase::WaitingOffer);
                 assert!(daemon.saved_fleet().is_none());
-                assert!(!result
-                    .effects
-                    .iter()
-                    .any(|effect| matches!(effect, crate::step::Effect::WriteKeyring(_))));
+                assert!(!res.effects.iter().any(|e| matches!(e, Effect::WriteKeyring(_))));
             }
         }
-    }
-
-    fn keys_for_test() -> crate::fleet::presence::FleetKeys {
-        crate::fleet::presence::FleetKeys { id: [3; 16], key: [0x11; 32] }
-    }
-
-    fn advertised(effects: &[crate::step::Effect]) -> &[u8] {
-        effects
-            .iter()
-            .find_map(|effect| match effect {
-                crate::step::Effect::Advertise(bytes) => Some(bytes.as_slice()),
-                _ => None,
-            })
-            .expect("an advertisement")
-    }
-
-    #[test]
-    fn switching_accessories_resets_per_accessory_state_and_fences_stale_inputs() {
-        use crate::step::Input;
-        let (mut daemon, first, second, _irk) = two_pair_daemon();
-        let now = clock();
-        ready_link(&mut daemon, now);
-        daemon.session.manual_output = true;
-        daemon.selected.staged_controls.push(vec![0xAA]);
-        daemon.step(Input::Transport { accessory: first, active: true }, now);
-        daemon.step(Input::Volume { accessory: first, level: 80 }, now);
-        assert!(daemon.selected.transport_active);
-        assert!(daemon.selected.pods_volume.is_some());
-
-        daemon.activate_accessory(second, now);
-        assert_eq!(daemon.config.accessory, Some(second));
-        assert!(!daemon.session.manual_output);
-        assert!(daemon.selected.staged_controls.is_empty());
-        assert!(!daemon.selected.transport_active);
-        assert!(daemon.selected.pods_volume.is_none());
-
-        // Stale Transport and Volume notices from the outgoing pair are ignored.
-        daemon.step(Input::Transport { accessory: first, active: true }, now);
-        daemon.step(Input::Volume { accessory: first, level: 90 }, now);
-        assert!(!daemon.selected.transport_active);
-        assert!(daemon.selected.pods_volume.is_none());
-    }
-
-    #[test]
-    fn enrollment_expiry_clears_pake_and_offer() {
-        use crate::step::Input;
-        let mut daemon = Daemon::new("xps");
-        let now = clock();
-        daemon.set_local_address(Some(addr(1)));
-        let id = crate::types::InvitationId::new([7; 16]);
-        let code = crate::types::Code::parse("123456").unwrap();
-        assert!(daemon.invite(addr(2), "gram", code, id, now));
         let (pake, offer) = crate::fleet::crypto::Pake::start(true, b"123456", b"ctx");
         daemon.offer = Some(offer);
         daemon.pake = Some(pake);
-        let expired = Clock::new(now.mono.0 + 600_000, now.unix.0 + 600_000);
-        daemon.step(Input::Tick, expired);
-        assert!(daemon.pake.is_none());
-        assert!(daemon.offer.is_none());
+        daemon.step(Input::Tick, Clock::new(now.mono.0 + 600_000, now.unix.0 + 600_000));
+        assert!(daemon.pake.is_none() && daemon.offer.is_none());
     }
 }

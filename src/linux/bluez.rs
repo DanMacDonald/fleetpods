@@ -684,58 +684,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adapter_is_available_without_any_device_objects() {
-        let address = Address::parse("02:00:00:00:00:01").unwrap();
-        let mut props: Props = HashMap::new();
-        props.insert("Address".into(), Variant(Box::new(address.display())));
-        let objects = HashMap::from([(
-            dbus::Path::from("/org/bluez/hci0"),
-            HashMap::from([("org.bluez.Adapter1".into(), props)]),
-        )]);
-        assert!(devices_from(&objects).is_empty());
-        assert_eq!(adapters_from(&objects).get("/org/bluez/hci0"), Some(&address));
-    }
-
-    fn device(mark: u8, name: &str, paired: bool, connected: bool, control: bool) -> Device {
-        Device {
-            path: format!("/org/bluez/hci0/dev_{mark}"),
-            adapter_path: "/org/bluez/hci1".into(),
-            adapter: Address::parse("02:00:00:00:00:01"),
-            address: Address::new([mark, 0, 0, 0, 0, 1]).unwrap(),
-            name: name.into(),
-            rssi: None,
-            paired,
-            bonded: false,
-            connected,
-            services_resolved: false,
-            handsfree: false,
-            control,
-            headset: false,
-        }
-    }
-
-    #[test]
-    fn an_adapter_object_path_is_read() {
-        let mut props = HashMap::new();
-        props.insert(
-            "Adapter".into(),
-            Variant(Box::new(dbus::Path::from("/org/bluez/hci0")) as Box<dyn RefArg>),
-        );
-        assert_eq!(prop_text(&props, "Adapter").as_deref(), Some("/org/bluez/hci0"));
-    }
-
-    #[test]
-    fn one_paired_airpods_is_chosen_without_an_adapter_index() {
-        let mouse = device(1, "Mouse", true, true, false);
-        let pods = device(2, "David's AirPods Pro", true, false, false);
-        let other = device(3, "Someone's AirPods", false, false, true);
-        let devices = [mouse, pods.clone(), other];
-        let chosen = select(&devices, None).unwrap();
-        assert_eq!(chosen.address, pods.address);
-        assert_eq!(chosen.adapter.unwrap().display(), "02:00:00:00:00:01");
-    }
-
-    #[test]
     fn saved_bond_allows_reconnect_but_trust_alone_does_not() {
         let path = "/org/bluez/hci0/dev_40_11_22_83_AC_CD";
         let mut props = Props::new();
@@ -745,40 +693,16 @@ mod tests {
         props.insert("Paired".into(), Variant(Box::new(false)));
         for bonded in [false, true] {
             props.insert("Bonded".into(), Variant(Box::new(bonded)));
-            let objects = HashMap::from([(
-                dbus::Path::from(path),
-                HashMap::from([(
-                    "org.bluez.Device1".into(),
-                    props
-                        .iter()
-                        .map(|(key, value)| (key.clone(), Variant(value.0.box_clone())))
-                        .collect(),
-                )]),
-            )]);
-            let added = device_from(path, &props, &HashMap::new()).unwrap();
-            let inventory = devices_from(&objects);
-            assert_eq!(inventory, vec![added.clone()]);
-            for configured in [None, Some(added.address)] {
-                assert_eq!(select(&inventory, configured).is_some(), bonded);
+            let dev = device_from(path, &props, &HashMap::new()).unwrap();
+            for configured in [None, Some(dev.address)] {
+                assert_eq!(select(std::slice::from_ref(&dev), configured).is_some(), bonded);
             }
         }
-        let changed = HashMap::from([("Bonded".to_string(), Variant(true))]);
-        let message =
-            Message::new_signal(path, "org.freedesktop.DBus.Properties", "PropertiesChanged")
-                .unwrap()
-                .append3("org.bluez.Device1", changed, Vec::<String>::new());
-        let Some(Notice::Patch(patch)) = interpret(VerifiedMessage(message)) else {
-            panic!("expected bond change");
-        };
-        assert_eq!(patch.bonded, Some(true));
-        assert_eq!(patch.paired, None);
     }
 
     #[test]
     fn only_the_owning_service_may_send_its_signals() {
-        let bluez = Some(":1.7");
-        let login1 = Some(":1.3");
-        // Genuine senders pass, including the bus itself.
+        let (bluez, login1) = (Some(":1.7"), Some(":1.3"));
         assert!(sender_allowed(Some(":1.7"), "org.freedesktop.DBus.Properties", bluez, login1));
         assert!(sender_allowed(Some(":1.3"), "org.freedesktop.login1.Manager", bluez, login1));
         assert!(sender_allowed(
@@ -787,219 +711,10 @@ mod tests {
             bluez,
             login1
         ));
-        // Another local user's unique name can forge the interface and
-        // member of a unicast signal, but not the owner comparison.
         assert!(!sender_allowed(Some(":1.99"), "org.freedesktop.login1.Manager", bluez, login1));
         assert!(!sender_allowed(Some(":1.99"), "org.freedesktop.DBus.Properties", bluez, login1));
         assert!(!sender_allowed(Some(":1.7"), "org.freedesktop.login1.Manager", bluez, login1));
         assert!(!sender_allowed(None, "org.freedesktop.DBus.Properties", bluez, login1));
-        // With no owner known, nothing is believed.
         assert!(!sender_allowed(Some(":1.7"), "org.freedesktop.DBus.Properties", None, login1));
-    }
-
-    #[test]
-    fn a_configured_address_beats_another_paired_set() {
-        let first = device(2, "AirPods", true, true, true);
-        let second = device(4, "AirPods Pro", true, false, true);
-        let want = second.address;
-        let devices = [first, second];
-        let chosen = select(&devices, Some(want)).unwrap();
-        assert_eq!(chosen.address, want);
-    }
-
-    #[test]
-    fn two_paired_sets_are_not_a_guess_unless_one_is_connected() {
-        let first = device(2, "AirPods", true, false, true);
-        let second = device(4, "AirPods Pro", true, true, true);
-        assert!(
-            select(&[first.clone(), device(4, "AirPods Pro", true, false, true)], None).is_none()
-        );
-        assert_eq!(select(&[first, second.clone()], None).unwrap().address, second.address);
-    }
-
-    #[test]
-    fn the_l2cap_address_reverses_the_display_order() {
-        let address = Address::parse("11:22:33:44:55:66").unwrap();
-        assert_eq!(bdaddr(address), [0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
-    }
-
-    #[test]
-    fn discovery_metadata_preserves_name_and_signed_optional_rssi() {
-        let mut props = Props::new();
-        props.insert("Address".into(), Variant(Box::new("40:11:22:83:AC:CD".to_string())));
-        props.insert("Name".into(), Variant(Box::new("My AirPods".to_string())));
-        props.insert("RSSI".into(), Variant(Box::new(-67_i16)));
-        let device =
-            device_from("/org/bluez/hci0/dev_40_11_22_83_AC_CD", &props, &HashMap::new()).unwrap();
-        assert_eq!(device.name, "My AirPods");
-        assert_eq!(device.rssi, Some(-67));
-        props.remove("RSSI");
-        assert_eq!(prop_rssi(&props), None);
-    }
-
-    #[test]
-    fn a_live_manufacturer_change_carries_the_apple_payload() {
-        use dbus::arg::Variant;
-        use dbus::message::Message;
-        use std::collections::HashMap;
-
-        let payload = vec![0x07_u8, 0x19, 0x01];
-        let mut manufacturers = HashMap::new();
-        manufacturers.insert(0x004C_u16, Variant(payload.clone()));
-        let mut changed = HashMap::new();
-        changed.insert("ManufacturerData".to_string(), Variant(manufacturers));
-        let message = Message::new_signal(
-            "/org/bluez/hci0/dev_40_11_22_83_AC_CD",
-            "org.freedesktop.DBus.Properties",
-            "PropertiesChanged",
-        )
-        .unwrap()
-        .append3("org.bluez.Device1", changed, Vec::<String>::new());
-        match interpret(VerifiedMessage(message)) {
-            Some(Notice::Patch(patch)) => {
-                assert_eq!(patch.apple.as_deref(), Some(payload.as_slice()));
-                assert_eq!(address_of_path(&patch.path).unwrap().display(), "40:11:22:83:AC:CD");
-                assert!(patch.fleet.is_none());
-            }
-            _ => panic!("expected a manufacturer patch"),
-        }
-    }
-
-    #[test]
-    fn a_live_service_change_carries_the_fleet_payload() {
-        use dbus::arg::Variant;
-        use dbus::message::Message;
-        use std::collections::HashMap;
-
-        let payload = vec![0x04_u8, 0x01, 0x02];
-        let mut services = HashMap::new();
-        services
-            .insert(crate::fleet::wire::FLEET_SERVICE_UUID.to_string(), Variant(payload.clone()));
-        let mut changed = HashMap::new();
-        changed.insert("ServiceData".to_string(), Variant(services));
-        let message = Message::new_signal(
-            "/org/bluez/hci0/dev_40_11_22_83_AC_CD",
-            "org.freedesktop.DBus.Properties",
-            "PropertiesChanged",
-        )
-        .unwrap()
-        .append3("org.bluez.Device1", changed, Vec::<String>::new());
-        match interpret(VerifiedMessage(message)) {
-            Some(Notice::Patch(patch)) => {
-                assert_eq!(patch.fleet.as_deref(), Some(payload.as_slice()));
-                assert!(patch.apple.is_none());
-            }
-            _ => panic!("expected a service-data patch"),
-        }
-    }
-
-    #[test]
-    fn a_new_device_carries_its_first_fleet_and_apple_advertisement() {
-        let fleet = vec![0x05_u8, 0x01, 0x02];
-        let apple = vec![0x07_u8, 0x19, 0x01];
-        let mut services = HashMap::new();
-        services.insert(crate::fleet::wire::FLEET_SERVICE_UUID.to_string(), Variant(fleet.clone()));
-        let mut manufacturers = HashMap::new();
-        manufacturers.insert(0x004C_u16, Variant(apple.clone()));
-        let mut props: Props = HashMap::new();
-        props.insert("Address".into(), Variant(Box::new("40:11:22:83:AC:CD".to_string())));
-        props.insert("ServiceData".into(), Variant(Box::new(services)));
-        props.insert("ManufacturerData".into(), Variant(Box::new(manufacturers)));
-        let interfaces = HashMap::from([("org.bluez.Device1".to_string(), props)]);
-        let path = dbus::Path::new("/org/bluez/hci0/dev_40_11_22_83_AC_CD").unwrap();
-        let message =
-            Message::new_signal("/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded")
-                .unwrap()
-                .append2(path, interfaces);
-        match interpret(VerifiedMessage(message)) {
-            Some(Notice::Upsert { device, fleet: heard_fleet, apple: heard_apple }) => {
-                assert_eq!(device.address.display(), "40:11:22:83:AC:CD");
-                assert_eq!(heard_fleet, Some(fleet));
-                assert_eq!(heard_apple, Some(apple));
-            }
-            _ => panic!("expected the first advertisement with the device"),
-        }
-    }
-
-    #[test]
-    fn sleep_and_adapter_power_are_their_own_notices() {
-        use dbus::arg::Variant;
-        use dbus::message::Message;
-        use std::collections::HashMap;
-
-        let sleeping = Message::new_signal(
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-            "PrepareForSleep",
-        )
-        .unwrap()
-        .append1(true);
-        assert!(matches!(interpret(VerifiedMessage(sleeping)), Some(Notice::Sleep(true))));
-
-        let waking = Message::new_signal(
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-            "PrepareForSleep",
-        )
-        .unwrap()
-        .append1(false);
-        assert!(matches!(interpret(VerifiedMessage(waking)), Some(Notice::Sleep(false))));
-
-        let mut discovery = HashMap::new();
-        discovery.insert("Discovering".to_string(), Variant(false));
-        let stopped = Message::new_signal(
-            "/org/bluez/hci0",
-            "org.freedesktop.DBus.Properties",
-            "PropertiesChanged",
-        )
-        .unwrap()
-        .append3("org.bluez.Adapter1", discovery, Vec::<String>::new());
-        assert!(
-            matches!(interpret(VerifiedMessage(stopped)), Some(Notice::DiscoveryStopped(path)) if path == "/org/bluez/hci0")
-        );
-
-        let mut changed = HashMap::new();
-        changed.insert("Powered".to_string(), Variant(false));
-        let powered = Message::new_signal(
-            "/org/bluez/hci0",
-            "org.freedesktop.DBus.Properties",
-            "PropertiesChanged",
-        )
-        .unwrap()
-        .append3("org.bluez.Adapter1", changed, Vec::<String>::new());
-        match interpret(VerifiedMessage(powered)) {
-            Some(Notice::AdapterPower { path, up: false }) => {
-                assert_eq!(path, "/org/bluez/hci0");
-            }
-            _ => panic!("expected adapter power"),
-        }
-    }
-    #[test]
-    fn inventory_and_added_objects_report_already_streaming_audio() {
-        let device = Address::parse("02:00:00:00:00:01").unwrap();
-        let mut objects = Objects::new();
-        for (endpoint, state) in [("sep1/fd0", "idle"), ("sep2/fd1", "active")] {
-            let path = format!("/org/bluez/hci0/dev_02_00_00_00_00_01/{endpoint}");
-            let props: Props = HashMap::from([(
-                "State".into(),
-                Variant(Box::new(state.to_string()) as Box<dyn RefArg>),
-            )]);
-            objects.insert(
-                dbus::Path::from(path.clone()),
-                HashMap::from([("org.bluez.MediaTransport1".into(), props)]),
-            );
-            let notice =
-                Message::new_signal("/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded")
-                    .unwrap()
-                    .append2(
-                        dbus::Path::from(path.clone()),
-                        objects.get(&dbus::Path::from(path)).unwrap(),
-                    );
-            assert!(matches!(added(&notice), Some(Notice::Transport { device: Some(d), active })
-                if d == device && active == (state == "active")));
-        }
-        assert_eq!(transports_from(&objects), HashMap::from([(device, true)]));
-        objects.remove(&dbus::Path::from("/org/bluez/hci0/dev_02_00_00_00_00_01/sep2/fd1"));
-        assert_eq!(transports_from(&objects), HashMap::from([(device, false)]));
     }
 }

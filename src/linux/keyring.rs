@@ -120,13 +120,6 @@ impl KeyringCleared {
     }
 }
 
-#[cfg(test)]
-impl KeyringStoredFleet {
-    pub(crate) fn for_test() -> Self {
-        Self(())
-    }
-}
-
 pub(super) fn store(fleet: &Fleet) -> Result<KeyringStoredFleet, String> {
     let bus = Connection::new_session().map_err(|err| err.to_string())?;
     let session = open_session(&bus)?;

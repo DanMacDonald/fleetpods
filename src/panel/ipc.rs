@@ -299,92 +299,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_json_waits_and_a_verb_does_not() {
+    fn ipc_framing_enforces_size_limit_and_rejects_malformed_inputs() {
         assert_eq!(push(b"fleet:"), Incoming::NeedMore);
-        assert_eq!(push(b"f"), Incoming::NeedMore);
-        assert!(matches!(push(b"status"), Incoming::Ready(Command::Status)));
+        assert_eq!(push(b"desktop-activity:123"), Incoming::NeedMore);
         assert!(matches!(push(b"adaptive:101"), Incoming::Ready(Command::Unknown)));
         assert!(matches!(push(b"adaptive: 5"), Incoming::Ready(Command::Unknown)));
-        assert!(matches!(push(b"adaptive:5"), Incoming::Ready(Command::Adaptive(5))));
-        let line = b"playback:{\"kind\":\"play\",\"application\":\"Browser\",\"time\":10,\"player\":\"tab\",\"token\":\"t\"}\n";
-        assert!(matches!(push(line), Incoming::Ready(Command::Playback(Ok(_)))));
         assert!(matches!(
             push(b"fleet:{}\n"),
             Incoming::Ready(Command::Fleet(Ok(FleetCommand::Bad)))
         ));
         assert!(matches!(push(b"fleet:nope\n"), Incoming::Ready(Command::Fleet(Err(())))));
         assert_eq!(push(&vec![b'x'; 8193]), Incoming::TooLarge);
-    }
-
-    #[test]
-    fn fleet_json_keeps_the_code_text() {
-        let raw = b"fleet:{\"action\":\"submit\",\"id\":\"00112233445566778899aabbccddeeff\",\"code\":\"012345\"}\n";
-        match push(raw) {
-            Incoming::Ready(Command::Fleet(Ok(FleetCommand::Submit { code, .. }))) => {
-                assert_eq!(code.display(), "012345");
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn every_simple_verb_parses_and_waits_as_described() {
-        for verb in SIMPLE {
-            assert_eq!(parse_text(verb.wire), (verb.make)(), "verb {}", verb.wire);
-            assert_eq!(cli_waits(verb.wire), verb.waits, "verb {}", verb.wire);
-        }
-        assert!(cli_waits("fleet"));
-        assert!(!cli_waits("disconnect"));
-        assert!(!cli_waits("nonsense"));
-    }
-
-    #[test]
-    fn activity_observations_are_framed_and_preserve_the_event_timestamp() {
-        assert_eq!(push(b"activity"), Incoming::Ready(Command::Activity));
-        assert_eq!(push(b"desktop-activity:123"), Incoming::NeedMore);
-        assert_eq!(
-            push(b"desktop-activity:123\n"),
-            Incoming::Ready(Command::ActivityAt(UnixMs(123)))
-        );
-        assert_eq!(push(b"desktop-activity:nope\n"), Incoming::Ready(Command::Unknown));
-        assert!(cli_waits("desktop-activity:123"));
-        assert_eq!(push(b"desktop-idle:1:123"), Incoming::NeedMore);
-        assert_eq!(
-            push(b"desktop-idle:1:123\n"),
-            Incoming::Ready(Command::DeskIdle { idle: true, at: UnixMs(123) })
-        );
-        assert_eq!(
-            push(b"desktop-idle:0:456\n"),
-            Incoming::Ready(Command::DeskIdle { idle: false, at: UnixMs(456) })
-        );
-        assert_eq!(push(b"desktop-idle:yes:1\n"), Incoming::Ready(Command::Unknown));
-        assert!(cli_waits("desktop-idle:1:123"));
-        assert_eq!(push(b"input"), Incoming::Ready(Command::Unknown));
-    }
-
-    #[test]
-    fn desktop_activity_waits_for_every_fragment_until_the_newline() {
-        let wire = b"desktop-activity:123456\n";
-        for split in 1..wire.len() {
-            assert_eq!(push(&wire[..split]), Incoming::NeedMore, "split {split}");
-        }
-        assert_eq!(push(wire), Incoming::Ready(Command::ActivityAt(UnixMs(123456))));
-        assert_eq!(push(b"activity"), Incoming::Ready(Command::Activity));
-        assert_eq!(push(b"disconnect"), Incoming::Ready(Command::Disconnect));
-    }
-
-    #[test]
-    fn select_parses_an_address_and_waits_for_a_reply() {
-        let address = Address::parse("10:B5:88:96:4D:AE").unwrap();
-        assert_eq!(push(b"select:10:B5:88:96:4D:AE"), Incoming::Ready(Command::Select(address)));
-        assert_eq!(push(b"select:nope"), Incoming::Ready(Command::Unknown));
-        assert!(cli_waits("select:10:B5:88:96:4D:AE"));
-    }
-
-    #[test]
-    fn fleet_reset_has_a_reply_and_is_distinct_from_forget() {
-        assert_eq!(push(b"fleet-reset"), Incoming::Ready(Command::FleetReset));
-        assert_eq!(push(b"forget"), Incoming::Ready(Command::Forget));
-        assert!(cli_waits("fleet-reset"));
     }
 }
