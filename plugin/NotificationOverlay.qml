@@ -58,7 +58,7 @@ Item {
       }
       FleetIcon {
         objectName: "notificationFleetIcon"; visible: root.invite; anchors.centerIn: parent
-        width: parent.width * 0.78; height: width; ink: Commons.Color.urgent; paired: true
+        width: parent.width * 0.78; height: width; ink: Commons.Color.notifications.text; paired: true
       }
     }
     Column {

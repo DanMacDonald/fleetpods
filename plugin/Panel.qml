@@ -180,11 +180,17 @@ Panel {
     id: button; anchors.fill: parent; bar: root.bar
     iconComponent: Component {
       Item {
-        readonly property real drop: Math.max(0, barPods.inkBox.width - barPods.inkBox.height) / 4
+        readonly property real drop: root.incomingInvitePending ? 0 : Math.max(0, barPods.inkBox.width - barPods.inkBox.height) / 4
         AirPodsIcon { id: barPods; visible: !root.incomingInvitePending; anchors.centerIn: parent; iconSize: Style.space(13); color: root.barIconColor; variant: root.podsVariant; caseState: root.barCaseState; animatePlacement: pods.caseIconReady; opacity: 0 }
         ShaderEffectSource { visible: !root.incomingInvitePending; x: barPods.x; y: barPods.y; width: barPods.width; height: barPods.height; sourceItem: barPods; textureSize: Qt.size(width * 8, height * 8); mipmap: true }
-        FleetIcon { objectName: "barFleetInviteIcon"; visible: root.incomingInvitePending; anchors.centerIn: parent; width: Style.space(13); height: width; ink: root.urgent }
-        Rectangle { color: "transparent"; width: barPods.inkBox.width / 1.1; height: barPods.inkBox.height / 1.1; x: barPods.x + barPods.inkBox.x + (barPods.inkBox.width - width) / 2; y: barPods.y + barPods.inkBox.y + (barPods.inkBox.height - height) / 2 - parent.drop }
+        FleetIcon { id: barFleet; objectName: "barFleetInviteIcon"; visible: root.incomingInvitePending; anchors.centerIn: parent; width: Style.space(13); height: width; ink: root.urgent }
+        Rectangle {
+          color: "transparent"
+          width: root.incomingInvitePending ? barFleet.width * 20 / 24 : barPods.inkBox.width / 1.1
+          height: root.incomingInvitePending ? barFleet.height * 22 / 24 : barPods.inkBox.height / 1.1
+          x: root.incomingInvitePending ? barFleet.x + (barFleet.width - width) / 2 : barPods.x + barPods.inkBox.x + (barPods.inkBox.width - width) / 2
+          y: root.incomingInvitePending ? barFleet.y + (barFleet.height - height) / 2 : barPods.y + barPods.inkBox.y + (barPods.inkBox.height - height) / 2 - parent.drop
+        }
       }
     }
     onPressed: function (code) { if (code === Qt.RightButton) pods.cycleNoiseMode(); else root.toggle() }
