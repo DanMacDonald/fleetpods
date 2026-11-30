@@ -173,18 +173,35 @@ impl Session {
         outcome.reply
     }
 
-    fn reset_fleet(&mut self, now: Clock) -> String {
+    fn secret_rpc<T>(
+        &self,
+        make: impl FnOnce(Sender<Result<T, String>>) -> SecretJob,
+        action: &str,
+        fail_prefix: &str,
+    ) -> Result<T, String> {
         let (reply, done) = mpsc::channel();
-        let Some(worker) = &self.secrets else {
-            return "error: keyring worker unavailable; fleet was not reset\n".into();
-        };
-        if worker.send(SecretJob::ResetFleet(reply)).is_err() {
-            return "error: keyring worker unavailable; fleet was not reset\n".into();
+        let worker = self
+            .secrets
+            .as_ref()
+            .ok_or_else(|| format!("error: keyring worker unavailable; {action}\n"))?;
+        worker
+            .send(make(reply))
+            .map_err(|_| format!("error: keyring worker unavailable; {action}\n"))?;
+        match done.recv() {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(err)) => Err(format!("error: {fail_prefix}: {err}\n")),
+            Err(_) => Err(format!("error: keyring worker stopped during {fail_prefix}\n")),
         }
-        let cleared = match done.recv() {
-            Ok(Ok(cleared)) => cleared,
-            Ok(Err(err)) => return format!("error: fleet reset failed: {err}\n"),
-            Err(_) => return "error: keyring worker stopped during fleet reset\n".into(),
+    }
+
+    fn reset_fleet(&mut self, now: Clock) -> String {
+        let cleared = match self.secret_rpc(
+            SecretJob::ResetFleet,
+            "fleet was not reset",
+            "fleet reset failed",
+        ) {
+            Ok(cleared) => cleared,
+            Err(err) => return err,
         };
         self.daemon.reset_fleet(cleared);
         self.keyring_retry_at = None;
@@ -201,17 +218,13 @@ impl Session {
             Ok(None) => return "Device is not a member of this machine's fleet.\n".into(),
             Err(error) => return format!("error: {error}\n"),
         };
-        let (reply, done) = mpsc::channel();
-        let Some(worker) = &self.secrets else {
-            return "error: keyring worker unavailable; member was not removed\n".into();
-        };
-        if worker.send(SecretJob::ReplaceFleet { fleet, reply }).is_err() {
-            return "error: keyring worker unavailable; member was not removed\n".into();
-        }
-        let stored = match done.recv() {
-            Ok(Ok(stored)) => stored,
-            Ok(Err(err)) => return format!("error: fleet member removal failed: {err}\n"),
-            Err(_) => return "error: keyring worker stopped during member removal\n".into(),
+        let stored = match self.secret_rpc(
+            |reply| SecretJob::ReplaceFleet { fleet, reply },
+            "member was not removed",
+            "fleet member removal failed",
+        ) {
+            Ok(stored) => stored,
+            Err(err) => return err,
         };
         self.daemon.remove_fleet_member(address, stored);
         self.drain_prior_keyring_reports(now);
@@ -775,6 +788,7 @@ fn worker(jobs: Receiver<Job>, reports: Sender<Input>, configured: Option<Addres
     live.link.close();
 }
 
+#[derive(Default)]
 struct Live {
     link: ControlLink,
     devices: Vec<Device>,
@@ -796,33 +810,6 @@ struct Live {
     reported_profiles: Option<Profiles>,
     air: Air,
     known_reported: HashMap<Address, (String, bool)>,
-}
-
-impl Default for Live {
-    fn default() -> Self {
-        Self {
-            link: ControlLink::new(),
-            devices: Vec::new(),
-            adapters: HashMap::new(),
-            paths: HashMap::new(),
-            adapter: None,
-            accessory: None,
-            bonded: None,
-            name: String::new(),
-            connected: None,
-            held: None,
-            generation: Generation(0),
-            socket_for: None,
-            calls: Vec::new(),
-            adapter_path: None,
-            defer_attach: false,
-            restoring_bluez: false,
-            bluez_back_pending: false,
-            reported_profiles: None,
-            air: Air::default(),
-            known_reported: HashMap::new(),
-        }
-    }
 }
 
 fn report_profiles(reports: &Sender<Input>, live: &mut Live) {
@@ -1053,10 +1040,6 @@ pub mod formal_air {
             self.air.advertisement.reset();
         }
 
-        pub fn set_pairing(&mut self, until: Option<MonoMs>) {
-            self.air.pairing_until = until.map(|t| self.at(t));
-        }
-
         pub fn registered(&self) -> bool {
             self.air.registered
         }
@@ -1065,30 +1048,12 @@ pub mod formal_air {
             self.air.wanted
         }
 
-        pub fn removal_pending(&self) -> bool {
-            self.air.removal.is_some()
-        }
-
-        pub fn update_settle_pending(&self, now: MonoMs) -> bool {
-            self.air.updates_settle_at(self.at(now)).is_some()
-        }
-
         pub fn budget(&self) -> u32 {
             self.air.advertisement.budget().0
         }
 
-        pub fn state(&self) -> TaskState {
-            self.air.advertisement.state()
-        }
-
         pub fn payload(&self) -> &[u8] {
             &self.air.current
-        }
-    }
-
-    impl Default for AdvMachine {
-        fn default() -> Self {
-            Self::new()
         }
     }
 }
@@ -1288,31 +1253,37 @@ impl Air {
     }
 }
 
+fn has_adv_call(calls: &[PendingCall]) -> bool {
+    calls
+        .iter()
+        .any(|c| matches!(c.kind, CallKind::Advertise { .. } | CallKind::Unadvertise { .. }))
+}
+
+fn has_scan_call(calls: &[PendingCall]) -> bool {
+    calls.iter().any(|c| {
+        matches!(
+            c.kind,
+            CallKind::StartDiscovery | CallKind::StopDiscovery | CallKind::ScanFilter { .. }
+        )
+    })
+}
+
 fn poll_timeout(live: &Live, now: Instant) -> i32 {
-    let mut timeout = (!live.calls.is_empty()).then_some(1_000);
-    if live.bluez_back_pending {
-        timeout = Some(timeout.map_or(1_000, |current| current.min(1_000)));
-    }
-    if live.link.connecting() {
-        timeout = Some(timeout.map_or(1_000, |current| current.min(1_000)));
+    let mut timeout: Option<i32> = None;
+    let mut cap = |ms: i32| timeout = Some(timeout.map_or(ms, |cur| cur.min(ms)));
+    if !live.calls.is_empty() || live.bluez_back_pending || live.link.connecting() {
+        cap(1_000);
     }
     if live.air.want_scan {
-        let scan = if live.air.scanned && live.air.scan_retry_at.is_none() {
+        cap(if live.air.scanned && live.air.scan_retry_at.is_none() {
             SCAN_CHECK.as_millis() as i32
         } else {
             1_000
-        };
-        timeout = Some(timeout.map_or(scan, |current| current.min(scan)));
+        });
     }
-    if live.adapter_path.is_some()
-        && !live.calls.iter().any(|call| {
-            matches!(call.kind, CallKind::Advertise { .. } | CallKind::Unadvertise { .. })
-        })
-    {
+    if live.adapter_path.is_some() && !has_adv_call(&live.calls) {
         if let Some(at) = live.air.advertisement_wake(now) {
-            let wait =
-                at.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32;
-            timeout = Some(timeout.map_or(wait, |current| current.min(wait)));
+            cap(at.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32);
         }
     }
     timeout.unwrap_or(-1)
@@ -1555,52 +1526,49 @@ fn enqueue(
 }
 
 fn expire_calls(reports: &Sender<Input>, live: &mut Live) {
+    let now = Instant::now();
     let pending = std::mem::take(&mut live.calls);
-    let mut keep = Vec::new();
     for call in pending {
         if call.sent.elapsed() < Duration::from_secs(25) {
-            keep.push(call);
+            live.calls.push(call);
             continue;
         }
         match call.kind {
             CallKind::ScanFilter { transport } => {
                 eprintln!("fleetpodsd: Bluetooth discovery filter timed out; retrying");
-                live.air.scan_filter_result(transport, false, Instant::now());
+                live.air.scan_filter_result(transport, false, now);
             }
             CallKind::Advertise { id } => {
-                live.air.advertisement_reply(id, false, Instant::now());
+                live.air.advertisement_reply(id, false, now);
                 live.air.retire_advertisement();
             }
-            CallKind::Unadvertise { id } => {
-                live.air.advertisement_removal_reply(id, false, Instant::now());
+            CallKind::Unadvertise { id } => live.air.advertisement_removal_reply(id, false, now),
+            CallKind::StopDiscovery => {
+                eprintln!("fleetpodsd: Bluetooth discovery stop timed out; retrying");
             }
-            _ => {}
-        }
-        if matches!(call.kind, CallKind::StopDiscovery) {
-            eprintln!("fleetpodsd: Bluetooth discovery stop timed out; retrying");
-        }
-        if matches!(call.kind, CallKind::StartDiscovery) {
-            eprintln!("fleetpodsd: Bluetooth discovery start timed out; retrying");
-            live.air.scan_result(false, Instant::now());
-        }
-        if let CallKind::Profile { id } = call.kind {
-            eprintln!("fleetpodsd: AirPods audio profile request went unanswered");
-            let _ = reports.send(Input::TransportReply { id, reply: TransportReply::TimedOut });
-        }
-        if let CallKind::Handsfree { id } = call.kind {
-            eprintln!("fleetpodsd: optional hands-free setup timed out");
-            let _ = reports.send(Input::HandsfreeReply { id, ok: false });
-        }
-        if let CallKind::RestartDisconnect { id, .. } | CallKind::RestartConnect { id } = call.kind
-        {
-            let _ = reports.send(Input::OutputRestarted { id, ok: false });
-        }
-        if let CallKind::Disconnect { address, generation } = call.kind {
-            eprintln!("fleetpodsd: Bluetooth release timed out address={address}");
-            let _ = reports.send(Input::LinkReleased { accessory: address, generation, ok: false });
+            CallKind::StartDiscovery => {
+                eprintln!("fleetpodsd: Bluetooth discovery start timed out; retrying");
+                live.air.scan_result(false, now);
+            }
+            CallKind::Profile { id } => {
+                eprintln!("fleetpodsd: AirPods audio profile request went unanswered");
+                let _ = reports.send(Input::TransportReply { id, reply: TransportReply::TimedOut });
+            }
+            CallKind::Handsfree { id } => {
+                eprintln!("fleetpodsd: optional hands-free setup timed out");
+                let _ = reports.send(Input::HandsfreeReply { id, ok: false });
+            }
+            CallKind::RestartDisconnect { id, .. } | CallKind::RestartConnect { id } => {
+                let _ = reports.send(Input::OutputRestarted { id, ok: false });
+            }
+            CallKind::Disconnect { address, generation } => {
+                eprintln!("fleetpodsd: Bluetooth release timed out address={address}");
+                let _ =
+                    reports.send(Input::LinkReleased { accessory: address, generation, ok: false });
+            }
+            CallKind::Remove => {}
         }
     }
-    live.calls = keep;
 }
 
 fn on_notice(
@@ -1943,40 +1911,33 @@ fn on_socket(reports: &Sender<Input>, live: &mut Live) {
     let _ = read_socket(live, reports);
 }
 
-fn note_bluez_left(reports: &Sender<Input>, live: &mut Live) {
-    live.restoring_bluez = true;
-    live.bluez_back_pending = false;
-    live.air.scan_result(false, Instant::now());
+fn reset_bluez_state(reports: &Sender<Input>, live: &mut Live) {
+    fail_restarted_calls(reports, live);
     live.air.advertisement_removed();
     live.air.advertisement.reset();
     live.air.scan_transport = None;
+    live.air.scan_result(false, Instant::now());
     live.air.foreign_pairing.clear();
     live.air.foreign_pairing_until = None;
-    fail_restarted_calls(reports, live);
-    live.defer_attach = true;
     live.devices.clear();
     live.paths.clear();
     live.adapters.clear();
     live.reported_profiles = None;
     report_known_accessories(reports, live);
+}
+
+fn note_bluez_left(reports: &Sender<Input>, live: &mut Live) {
+    live.restoring_bluez = true;
+    live.bluez_back_pending = false;
+    live.defer_attach = true;
+    reset_bluez_state(reports, live);
     let _ = reports.send(Input::BluezLost);
     note_connected(live, reports, false);
 }
 
 fn note_bluez_returned(reports: &Sender<Input>, live: &mut Live) {
-    fail_restarted_calls(reports, live);
-    live.air.advertisement_removed();
-    live.air.advertisement.reset();
-    live.air.scan_transport = None;
-    live.air.scan_result(false, Instant::now());
-    live.air.foreign_pairing.clear();
-    live.air.foreign_pairing_until = None;
     live.bluez_back_pending = true;
-    live.devices.clear();
-    live.paths.clear();
-    live.adapters.clear();
-    live.reported_profiles = None;
-    report_known_accessories(reports, live);
+    reset_bluez_state(reports, live);
     eprintln!("fleetpodsd: bluetoothd returned; resyncing inventory");
 }
 
@@ -2462,33 +2423,16 @@ fn set_scan_filter(bus: &Bus, live: &mut Live, transport: Option<&'static str>) 
     }
 }
 
-/// BlueZ can stop scanning while still holding this client's discovery
-/// session, without this client seeing a `Discovering` change. Another
-/// StartDiscovery then only answers InProgress, so trusting `scanned` left
-/// the daemon deaf to case and ear reports. Release the session and start
-/// a new one instead.
 fn verify_scan(bus: &Bus, live: &mut Live) {
     let now = Instant::now();
-    if !live.air.scan_check_due(now)
-        || live.air.pairing_paused(now)
-        || live.calls.iter().any(|call| {
-            matches!(
-                call.kind,
-                CallKind::StartDiscovery | CallKind::StopDiscovery | CallKind::ScanFilter { .. }
-            )
-        })
-    {
+    if !live.air.scan_check_due(now) || live.air.pairing_paused(now) || has_scan_call(&live.calls) {
         return;
     }
     let Some(path) = live.adapter_path.as_deref() else { return };
-    match bus.discovering(path) {
-        Ok(true) => live.air.scan_checked_at = Some(now),
-        Ok(false) => {
-            eprintln!("fleetpodsd: Bluetooth discovery stopped without notice; restarting");
-            live.air.scan_checked_at = Some(now);
-            stop_discovery(bus, live);
-        }
-        Err(_) => live.air.scan_checked_at = Some(now),
+    live.air.scan_checked_at = Some(now);
+    if matches!(bus.discovering(path), Ok(false)) {
+        eprintln!("fleetpodsd: Bluetooth discovery stopped without notice; restarting");
+        stop_discovery(bus, live);
     }
 }
 
@@ -2500,12 +2444,7 @@ fn ensure_scan(bus: &Bus, live: &mut Live) {
         }
         return;
     }
-    if live.calls.iter().any(|call| {
-        matches!(
-            call.kind,
-            CallKind::StartDiscovery | CallKind::StopDiscovery | CallKind::ScanFilter { .. }
-        )
-    }) {
+    if has_scan_call(&live.calls) {
         return;
     }
     let Some(path) = live.adapter_path.clone() else { return };
@@ -2680,36 +2619,10 @@ fn advertisement_property(
 fn advertisement_properties(
     payload: &[u8],
 ) -> HashMap<String, dbus::arg::Variant<Box<dyn dbus::arg::RefArg>>> {
-    let uuid = crate::fleet::wire::FLEET_SERVICE_UUID.to_string();
-    let mut services = HashMap::new();
-    services.insert(uuid.clone(), dbus::arg::Variant(payload.to_vec()));
-    let mut properties: HashMap<String, dbus::arg::Variant<Box<dyn dbus::arg::RefArg>>> =
-        HashMap::new();
-    properties.insert(
-        "Type".into(),
-        dbus::arg::Variant(Box::new("broadcast".to_string()) as Box<dyn dbus::arg::RefArg>),
-    );
-    properties.insert(
-        "SecondaryChannel".into(),
-        dbus::arg::Variant(Box::new("1M".to_string()) as Box<dyn dbus::arg::RefArg>),
-    );
-    properties.insert(
-        "MinInterval".into(),
-        dbus::arg::Variant(Box::new(ADV_MIN_MS) as Box<dyn dbus::arg::RefArg>),
-    );
-    properties.insert(
-        "MaxInterval".into(),
-        dbus::arg::Variant(Box::new(ADV_MAX_MS) as Box<dyn dbus::arg::RefArg>),
-    );
-    properties.insert(
-        "ServiceUUIDs".into(),
-        dbus::arg::Variant(Box::new(vec![uuid]) as Box<dyn dbus::arg::RefArg>),
-    );
-    properties.insert(
-        "ServiceData".into(),
-        dbus::arg::Variant(Box::new(services) as Box<dyn dbus::arg::RefArg>),
-    );
-    properties
+    ["Type", "SecondaryChannel", "MinInterval", "MaxInterval", "ServiceUUIDs", "ServiceData"]
+        .into_iter()
+        .filter_map(|name| Some((name.into(), advertisement_property(name, payload)?)))
+        .collect()
 }
 
 const ADVERTISEMENT_XML: &str = concat!(

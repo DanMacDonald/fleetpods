@@ -239,13 +239,6 @@ impl TemporaryMutes {
     }
 }
 
-/// Peak-level monitor for uncorked PipeWire playback streams.
-///
-/// Apps without MPRIS (such as Ladybird, games, or calls) can keep uncorked
-/// streams open outputting silence, and short sound effects briefly uncork.
-/// A 25 Hz `PA_STREAM_PEAK_DETECT` monitor per eligible stream requires
-/// sustained non-zero audio before reporting playback, and holds through brief
-/// silent pauses between speech or tracks.
 const PEAK_SAMPLE_RATE_HZ: u32 = 25;
 const PEAK_THRESHOLD: f32 = 0.001;
 const AUDIO_SUSTAIN_MS: u64 = 750;
@@ -271,13 +264,24 @@ impl MeterState {
         Self { startup_until, temporarily_muted, ..Self::default() }
     }
 
-    fn observe_peak(&mut self, peak: f32, now: MonoMs) {
+    fn expire_windows(&mut self, now: MonoMs) {
         if self.startup_until.is_some_and(|until| now > until) {
             self.startup_until = None;
         }
         if self.recheck_until.is_some_and(|until| now > until) {
             self.recheck_until = None;
         }
+    }
+
+    fn clear_burst(&mut self) {
+        self.audible = false;
+        self.initial = false;
+        self.burst_since = None;
+        self.last_sound = None;
+    }
+
+    fn observe_peak(&mut self, peak: f32, now: MonoMs) {
+        self.expire_windows(now);
         if peak >= PEAK_THRESHOLD {
             let start = match (self.burst_since, self.last_sound) {
                 (Some(start), Some(last)) if now.saturating_since(last) <= AUDIO_GAP_MS => start,
@@ -302,12 +306,7 @@ impl MeterState {
     }
 
     fn tick(&mut self, now: MonoMs) {
-        if self.startup_until.is_some_and(|until| now > until) {
-            self.startup_until = None;
-        }
-        if self.recheck_until.is_some_and(|until| now > until) {
-            self.recheck_until = None;
-        }
+        self.expire_windows(now);
         if self.audible {
             if self.temporarily_muted {
                 self.last_sound = Some(now);
@@ -315,10 +314,7 @@ impl MeterState {
                 .last_sound
                 .is_some_and(|last| now.saturating_since(last) >= AUDIO_SILENCE_HOLD_MS)
             {
-                self.audible = false;
-                self.initial = false;
-                self.burst_since = None;
-                self.last_sound = None;
+                self.clear_burst();
             }
         } else if self.last_sound.is_some_and(|last| now.saturating_since(last) > AUDIO_GAP_MS) {
             self.burst_since = None;
@@ -328,10 +324,7 @@ impl MeterState {
 
     fn begin_recheck(&mut self, now: MonoMs) {
         if self.audible {
-            self.audible = false;
-            self.initial = false;
-            self.burst_since = None;
-            self.last_sound = None;
+            self.clear_burst();
             self.recheck_until = Some(now.saturating_add(AUDIO_RECHECK_WINDOW_MS));
         }
     }
@@ -716,13 +709,6 @@ struct RawSink {
     level: SinkLevel,
 }
 
-struct RawCard {
-    name: String,
-    address: Option<Address>,
-    profiles: Vec<String>,
-    active: Option<String>,
-}
-
 enum Fetch<T> {
     Pending(T),
     Done(T),
@@ -733,32 +719,27 @@ impl<T> Fetch<T> {
     fn pending(value: T) -> Self {
         Self::Pending(value)
     }
-
     fn finished(&self) -> bool {
         !matches!(self, Self::Pending(_))
     }
-
     fn as_done(&self) -> Option<&T> {
         match self {
-            Self::Done(value) => Some(value),
-            Self::Pending(_) | Self::Failed => None,
+            Self::Done(v) => Some(v),
+            _ => None,
         }
     }
-
     fn complete(&mut self) {
-        if let Self::Pending(value) = std::mem::replace(self, Self::Failed) {
-            *self = Self::Done(value);
+        if let Self::Pending(v) = std::mem::replace(self, Self::Failed) {
+            *self = Self::Done(v);
         }
     }
-
     fn fail(&mut self) {
         *self = Self::Failed;
     }
-
     fn mut_pending(&mut self) -> Option<&mut T> {
         match self {
-            Self::Pending(value) => Some(value),
-            Self::Done(_) | Self::Failed => None,
+            Self::Pending(v) => Some(v),
+            _ => None,
         }
     }
 }
@@ -767,7 +748,7 @@ struct Picture {
     default_sink: Fetch<String>,
     sinks: Fetch<Vec<RawSink>>,
     streams: Fetch<Vec<RawStream>>,
-    cards: Fetch<Vec<RawCard>>,
+    cards: Fetch<Vec<Card>>,
 }
 
 impl Picture {
@@ -854,7 +835,7 @@ impl Query {
                 ListResult::Item(info) => {
                     if let Some(name) = info.name.as_deref() {
                         if let Some(list) = picture.cards.mut_pending() {
-                            list.push(RawCard {
+                            list.push(Card {
                                 name: name.to_string(),
                                 address: info
                                     .proplist
@@ -864,14 +845,13 @@ impl Query {
                                 profiles: info
                                     .profiles
                                     .iter()
-                                    .filter(|profile| profile.available)
-                                    .filter_map(|profile| {
-                                        profile.name.as_deref().map(str::to_string)
-                                    })
+                                    .filter(|p| p.available)
+                                    .filter_map(|p| p.name.as_deref().map(str::to_string))
                                     .collect(),
-                                active: info.active_profile.as_ref().and_then(|profile| {
-                                    profile.name.as_deref().map(str::to_string)
-                                }),
+                                active: info
+                                    .active_profile
+                                    .as_ref()
+                                    .and_then(|p| p.name.as_deref().map(str::to_string)),
                             });
                         }
                     }
@@ -901,7 +881,7 @@ impl Query {
         let raw_sinks = picture.sinks.as_done()?;
         let raw_streams = picture.streams.as_done()?;
         let default_sink = picture.default_sink.as_done()?.clone();
-        let raw_cards = picture.cards.as_done()?;
+        let cards = picture.cards.as_done()?.clone();
         let names: HashMap<u32, String> =
             raw_sinks.iter().map(|sink| (sink.index, sink.name.clone())).collect();
         let mut cache = HashMap::new();
@@ -933,15 +913,6 @@ impl Query {
                 name: sink.name.clone(),
                 address: sink.address,
                 profile: sink.profile.clone(),
-            })
-            .collect();
-        let cards = raw_cards
-            .iter()
-            .map(|card| Card {
-                name: card.name.clone(),
-                address: card.address,
-                profiles: card.profiles.clone(),
-                active: card.active.clone(),
             })
             .collect();
         Some(Sample {
@@ -1309,38 +1280,44 @@ fn apply(
     }
 }
 
-fn soft_mute_once(object_id: u32, muted: bool) -> bool {
+fn run_pw_cli(args: &[&str], timeout_ms: u64, poll_ms: u64) -> Option<bool> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
-    let value = if muted { "{ softMute: true }" } else { "{ softMute: false }" };
-    eprintln!("fleetpodsd: media command source=fleetpods node={object_id} soft_mute={muted} sent");
-    let Ok(mut child) = Command::new("pw-cli")
-        .args(["set-param", &object_id.to_string(), "Props", value])
+    let mut child = Command::new("pw-cli")
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        eprintln!("fleetpodsd: media command node={object_id} soft_mute={muted} spawn_failed");
-        return false;
-    };
-    let deadline = Instant::now() + Duration::from_millis(500);
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                eprintln!(
-                    "fleetpodsd: media command node={object_id} soft_mute={muted} success={}",
-                    status.success()
-                );
-                return status.success();
+            Ok(Some(status)) => return Some(status.success()),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(poll_ms));
             }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                eprintln!("fleetpodsd: temporary stream mute failed for node {object_id}");
-                return false;
+                return Some(false);
             }
+        }
+    }
+}
+
+fn soft_mute_once(object_id: u32, muted: bool) -> bool {
+    let value = if muted { "{ softMute: true }" } else { "{ softMute: false }" };
+    let id = object_id.to_string();
+    eprintln!("fleetpodsd: media command source=fleetpods node={object_id} soft_mute={muted} sent");
+    match run_pw_cli(&["set-param", &id, "Props", value], 500, 5) {
+        Some(ok) => {
+            eprintln!("fleetpodsd: media command node={object_id} soft_mute={muted} success={ok}");
+            ok
+        }
+        None => {
+            eprintln!("fleetpodsd: media command node={object_id} soft_mute={muted} spawn_failed");
+            false
         }
     }
 }
@@ -1417,46 +1394,21 @@ struct OutputStartWorker {
 
 impl OutputStartWorker {
     fn launch(&mut self, id: u64, name: String, reports: Sender<Input>) {
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
         self.threads.retain(|thread| !thread.is_finished());
         let failed = reports.clone();
         let result =
             std::thread::Builder::new().name("fleetpods-output-start".into()).spawn(move || {
-                let child = Command::new("pw-cli")
-                    .args(["send-command", &name, "Start", "{}"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-                let Ok(mut child) = child else {
-                    eprintln!("fleetpodsd: could not start PipeWire output command for {name}");
-                    let _ = reports.send(Input::OutputStarted { id, ok: false });
-                    return;
-                };
-                let deadline = Instant::now() + Duration::from_secs(1);
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            eprintln!(
-                                "fleetpodsd: PipeWire output Start completed (ok={})",
-                                status.success()
-                            );
-                            let _ = reports.send(Input::OutputStarted { id, ok: status.success() });
-                            return;
-                        }
-                        Ok(None) if Instant::now() < deadline => {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        _ => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            eprintln!("fleetpodsd: PipeWire output Start failed or timed out");
-                            let _ = reports.send(Input::OutputStarted { id, ok: false });
-                            return;
-                        }
+                let ok = match run_pw_cli(&["send-command", &name, "Start", "{}"], 1_000, 10) {
+                    Some(ok) => {
+                        eprintln!("fleetpodsd: PipeWire output Start completed (ok={ok})");
+                        ok
                     }
-                }
+                    None => {
+                        eprintln!("fleetpodsd: could not start PipeWire output command for {name}");
+                        false
+                    }
+                };
+                let _ = reports.send(Input::OutputStarted { id, ok });
             });
         match result {
             Ok(thread) => self.threads.push(thread),

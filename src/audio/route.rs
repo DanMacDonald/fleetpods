@@ -47,7 +47,7 @@ pub struct StreamTarget {
     pub generation: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct RouteState {
     want: bool,
     from: Option<String>,
@@ -109,12 +109,7 @@ impl Recovery {
     }
 
     fn reset_timed_out(&self, now: MonoMs) -> bool {
-        match self {
-            Self::Parking { started, .. } | Self::Resetting { started, .. } => {
-                now.saturating_since(*started) >= 1_500
-            }
-            _ => false,
-        }
+        matches!(self, Self::Parking { started, .. } | Self::Resetting { started, .. } if now.saturating_since(*started) >= 1_500)
     }
 }
 
@@ -124,7 +119,21 @@ pub struct Restart {
     pub name: String,
 }
 
+fn push_unique_snap(list: &mut Vec<StreamSnap>, item: StreamSnap) {
+    if !list.iter().any(|s| s.id == item.id && s.generation == item.generation) {
+        list.push(item);
+    }
+}
+
 impl RouteState {
+    fn prune_sets(&mut self) {
+        let held = &self.held;
+        let has = |key: &(u32, u64)| held.iter().any(|s| (s.id, s.generation) == *key);
+        self.missing_since.retain(|k, _| has(k));
+        self.quieted.retain(has);
+        self.restore_sent.retain(has);
+    }
+
     fn retire_missing(&mut self, graph: &Graph, now: MonoMs) {
         self.held.retain(|saved| {
             let key = (saved.id, saved.generation);
@@ -132,53 +141,18 @@ impl RouteState {
                 self.missing_since.remove(&key);
                 return true;
             }
-            let since = *self.missing_since.entry(key).or_insert(now);
-            now.saturating_since(since) < RETRY_MS
+            now.saturating_since(*self.missing_since.entry(key).or_insert(now)) < RETRY_MS
         });
-        self.missing_since.retain(|key, _| self.held.iter().any(|s| (s.id, s.generation) == *key));
-        self.quieted.retain(|key| self.held.iter().any(|s| (s.id, s.generation) == *key));
-        self.restore_sent.retain(|key| self.held.iter().any(|s| (s.id, s.generation) == *key));
+        self.prune_sets();
     }
 
     pub fn recovering(&self) -> bool {
         !matches!(self.recovery, Recovery::Idle)
     }
 
-    pub fn holding_takeover(&self) -> bool {
-        self.takeover_started.is_some()
-    }
-
     pub fn forget_server(&mut self) {
-        self.recovery = Recovery::Idle;
-        self.direct = false;
-        self.held.clear();
-        self.missing_since.clear();
-        self.quieted.clear();
-        self.quiet_at = None;
-        self.asked_default = None;
-        self.asked_move = None;
-        self.restore_sent.clear();
-        self.takeover_started = None;
-        self.from = None;
-    }
-
-    pub fn new() -> Self {
-        Self {
-            want: false,
-            from: None,
-            held: Vec::new(),
-            quieted: BTreeSet::new(),
-            quiet_at: None,
-            asked_default: None,
-            asked_move: None,
-            restore_sent: BTreeSet::new(),
-            takeover_started: None,
-            missing_since: BTreeMap::new(),
-            recovery: Recovery::Idle,
-            direct: false,
-            returning: false,
-            asked_return: None,
-        }
+        let (want, returning, asked_return) = (self.want, self.returning, self.asked_return);
+        *self = Self { want, returning, asked_return, ..Self::default() };
     }
 
     pub fn begin_direct(
@@ -191,9 +165,7 @@ impl RouteState {
         if self.recovering() || !self.want {
             return false;
         }
-        let Some(sink) = sink_for(graph, accessory) else {
-            return false;
-        };
+        let Some(sink) = sink_for(graph, accessory) else { return false };
         self.recovery = Recovery::Settling {
             output: Restart { id, name: sink.name.clone() },
             since: now,
@@ -217,9 +189,7 @@ impl RouteState {
         if self.recovering() || !self.want {
             return false;
         }
-        let Some(sink) = sink_for(graph, accessory) else {
-            return false;
-        };
+        let Some(sink) = sink_for(graph, accessory) else { return false };
         let via = self
             .from
             .as_ref()
@@ -242,12 +212,12 @@ impl RouteState {
             return false;
         };
         self.from = Some(via.name.clone());
-        for stream in graph.streams.iter().filter(|stream| {
-            stream.sink == sink.name || (stream.sink == via.name && managed(stream))
-        }) {
-            if !self.held.iter().any(|s| s.id == stream.id && s.generation == stream.generation) {
-                self.held.push(snap(stream));
-            }
+        for stream in graph
+            .streams
+            .iter()
+            .filter(|s| s.sink == sink.name || (s.sink == via.name && managed(s)))
+        {
+            push_unique_snap(&mut self.held, snap(stream));
             self.quieted.insert((stream.id, stream.generation));
         }
         self.quiet_at = None;
@@ -299,29 +269,23 @@ impl RouteState {
     }
 }
 
-impl Default for RouteState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Move {
     pub sink: String,
     pub streams: Vec<StreamTarget>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct RouteAction {
-    pub routed: bool,
-    pub quiet: Vec<StreamTarget>,
-    pub set_default: Option<String>,
-    pub move_streams: Option<Move>,
-    pub restore: Vec<StreamSnap>,
-    pub state: RouteState,
-    pub restart_output: Option<Restart>,
-    pub start_output: Option<Restart>,
-    pub failure: Option<&'static str>,
+    routed: bool,
+    quiet: Vec<StreamTarget>,
+    set_default: Option<String>,
+    move_streams: Option<Move>,
+    restore: Vec<StreamSnap>,
+    state: RouteState,
+    restart_output: Option<Restart>,
+    start_output: Option<Restart>,
+    failure: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -340,7 +304,7 @@ pub struct Outcome {
     pub failure: Option<&'static str>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Router {
     state: RouteState,
     pending: Vec<Work>,
@@ -360,15 +324,7 @@ struct Handoff {
 
 impl Router {
     pub fn new() -> Self {
-        Self {
-            state: RouteState::new(),
-            pending: Vec::new(),
-            restores: Vec::new(),
-            handoff: None,
-            handoff_quiet: Vec::new(),
-            asked_sink: None,
-            traced: String::new(),
-        }
+        Self::default()
     }
 
     pub fn trace_unrouted(&mut self, routed: bool, context: &str) {
@@ -413,11 +369,8 @@ impl Router {
         self.state.takeover_started = None;
     }
     pub fn return_to_speakers(&mut self) {
-        self.state.want = false;
+        self.release();
         self.state.returning = true;
-        self.state.recovery = Recovery::Idle;
-        self.state.direct = false;
-        self.state.takeover_started = None;
     }
     pub fn wants_output(&self) -> bool {
         self.state.want
@@ -432,23 +385,20 @@ impl Router {
         self.state.recovering()
     }
     pub fn holding_takeover(&self) -> bool {
-        self.state.holding_takeover()
+        self.state.takeover_started.is_some()
     }
     pub fn extend_takeover(&mut self, now: MonoMs) {
         if let Some(started) = self.state.takeover_started.as_mut() {
             *started = now;
         }
     }
-
     pub fn hold_streams(&mut self, streams: &[StreamSnap]) {
         self.state.adopt_quieted(streams.to_vec());
     }
-
     pub fn fail_acquisition(&mut self) {
         self.restores.extend(std::mem::take(&mut self.state.held));
         self.state.quieted.clear();
     }
-
     pub fn forget_server(&mut self) {
         self.state.forget_server();
         self.pending.clear();
@@ -457,7 +407,6 @@ impl Router {
         self.handoff_quiet.clear();
         self.asked_sink = None;
     }
-
     pub fn begin_recovery(
         &mut self,
         id: u64,
@@ -469,15 +418,10 @@ impl Router {
             return false;
         }
         self.restores.retain(|saved| {
-            !self
-                .state
-                .held
-                .iter()
-                .any(|held| held.id == saved.id && held.generation == saved.generation)
+            !self.state.held.iter().any(|h| h.id == saved.id && h.generation == saved.generation)
         });
         true
     }
-
     pub fn begin_output(
         &mut self,
         id: u64,
@@ -487,15 +431,14 @@ impl Router {
         now: MonoMs,
     ) -> bool {
         if direct {
-            return self.state.begin_direct(id, accessory, graph, now);
+            self.state.begin_direct(id, accessory, graph, now)
+        } else {
+            self.begin_recovery(id, accessory, graph, now)
         }
-        self.begin_recovery(id, accessory, graph, now)
     }
-
     pub fn finish_recovery(&mut self, id: u64, ok: bool) -> bool {
         self.state.finish_recovery(id, ok)
     }
-
     pub fn finish_start(&mut self, id: u64, ok: bool) -> bool {
         self.state.finish_start(id, ok)
     }
@@ -512,14 +455,8 @@ impl Router {
                     muted_at: now,
                     quiet_since: None,
                 });
-                if !handoff
-                    .streams
-                    .iter()
-                    .any(|s| s.id == saved.id && s.generation == saved.generation)
-                {
-                    handoff.streams.push(saved);
-                }
                 let target = StreamTarget { id: saved.id, generation: saved.generation };
+                push_unique_snap(&mut handoff.streams, saved);
                 if !self.handoff_quiet.contains(&target) {
                     self.handoff_quiet.push(target);
                 }
@@ -539,24 +476,18 @@ impl Router {
                 muted_at: now,
                 quiet_since: None,
             });
-            if !handoff.streams.iter().any(|s| s.id == saved.id && s.generation == saved.generation)
-            {
-                handoff.streams.push(saved);
-            }
+            push_unique_snap(&mut handoff.streams, saved);
         }
     }
 
     fn pace_handoff(&mut self, now: MonoMs, playing: bool) {
-        let Some(handoff) = &mut self.handoff else {
-            return;
-        };
+        let Some(handoff) = &mut self.handoff else { return };
         if !self.state.want {
             let quiet = if playing {
                 handoff.quiet_since = None;
                 false
             } else {
-                let since = *handoff.quiet_since.get_or_insert(now);
-                now.saturating_since(since) >= HANDOFF_DRAIN_MS
+                now.saturating_since(*handoff.quiet_since.get_or_insert(now)) >= HANDOFF_DRAIN_MS
             };
             if !quiet && now.saturating_since(handoff.muted_at) < HANDOFF_MUTE_MS {
                 return;
@@ -587,11 +518,11 @@ impl Router {
         if !action.quiet.is_empty() {
             work.push(Work::Quiet(action.quiet));
         }
-        if let Some(restart) = action.restart_output {
-            work.push(Work::Restart(restart));
+        if let Some(r) = action.restart_output {
+            work.push(Work::Restart(r));
         }
-        if let Some(start) = action.start_output {
-            work.push(Work::Start(start));
+        if let Some(s) = action.start_output {
+            work.push(Work::Start(s));
         }
         if let Some(name) = action.set_default {
             self.asked_sink = Some((name.clone(), now));
@@ -619,14 +550,8 @@ impl Router {
             work.push(Work::Restore(std::mem::take(&mut self.restores)));
         }
         work.append(&mut self.pending);
-        work.sort_by_key(|item| if matches!(item, Work::Quiet(_)) { 0 } else { 1 });
+        work.sort_by_key(|item| u8::from(!matches!(item, Work::Quiet(_))));
         work
-    }
-}
-
-impl Default for Router {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -787,36 +712,20 @@ fn plan(
     }
     let restore = take_arrived(&mut state, graph, &sink.name);
     if graph.default_sink != sink.name {
-        let set_default = if due(&state.asked_default, now) {
+        let set_default = due(&state.asked_default, now).then(|| {
             state.asked_default = Some(now);
-            Some(sink.name.clone())
-        } else {
-            None
-        };
-        return RouteAction {
-            routed: false,
-            quiet: Vec::new(),
-            set_default,
-            move_streams: None,
-            restore,
-            state,
-            restart_output: None,
-            start_output: None,
-            failure: None,
-        };
+            sink.name.clone()
+        });
+        return RouteAction { set_default, restore, state, ..RouteAction::default() };
     }
     state.asked_default = None;
     let moving = streams_to_move(&state, graph, &sink.name);
-    let move_streams = if moving.is_empty() {
-        None
-    } else if due(&state.asked_move, now) {
+    let move_streams = (!moving.is_empty() && due(&state.asked_move, now)).then(|| {
         state.asked_move = Some(now);
-        Some(Move { sink: sink.name.clone(), streams: moving })
-    } else {
-        None
-    };
+        Move { sink: sink.name.clone(), streams: moving.clone() }
+    });
     let mut start_output = None;
-    let complete = state.held.is_empty() && moving_is_complete(&state, graph, &sink.name);
+    let complete = state.held.is_empty() && moving.is_empty();
     state.recovery = match state.recovery {
         Recovery::Relinking { output, until } if complete => {
             Recovery::Settling { output, until, since: now }
@@ -836,19 +745,12 @@ fn plan(
     };
     RouteAction {
         routed: true,
-        quiet: Vec::new(),
-        set_default: None,
         move_streams,
         restore,
         state,
-        restart_output: None,
         start_output,
-        failure: None,
+        ..RouteAction::default()
     }
-}
-
-fn moving_is_complete(state: &RouteState, graph: &Graph, sink: &str) -> bool {
-    streams_to_move(state, graph, sink).is_empty()
 }
 
 fn release(
@@ -871,15 +773,15 @@ fn release(
         graph
             .sinks
             .iter()
-            .find(|sink| !on_accessory && sink.name == graph.default_sink)
-            .map(|sink| sink.name.clone())
+            .find(|s| !on_accessory && s.name == graph.default_sink)
+            .map(|s| s.name.clone())
             .or_else(|| {
                 state
                     .from
                     .as_ref()
-                    .filter(|name| {
-                        graph.sinks.iter().any(|sink| &sink.name == *name)
-                            && !accessory_sink.is_some_and(|sink| &sink.name == *name)
+                    .filter(|n| {
+                        graph.sinks.iter().any(|s| &s.name == *n)
+                            && !accessory_sink.is_some_and(|s| &s.name == *n)
                     })
                     .cloned()
             })
@@ -888,63 +790,38 @@ fn release(
         state.from.clone()
     };
     let returning: Vec<StreamTarget> = match accessory_sink {
-        Some(sink) if state.returning => graph
-            .streams
-            .iter()
-            .filter(|stream| stream.sink == sink.name && returnable(stream))
-            .map(target)
-            .collect(),
+        Some(sink) if state.returning => {
+            graph.streams.iter().filter(|s| s.sink == sink.name && !fixed(s)).map(target).collect()
+        }
         _ => Vec::new(),
     };
     if !on_accessory && restore.is_empty() && returning.is_empty() {
-        return RouteAction {
-            routed: false,
-            quiet: Vec::new(),
-            set_default: None,
-            move_streams: None,
-            restore,
-            state: RouteState::new(),
-            restart_output: None,
-            start_output: None,
-            failure: None,
-        };
+        return RouteAction { restore, ..RouteAction::default() };
     }
-    let move_streams = match speakers.clone() {
-        Some(sink) if !returning.is_empty() && due(&state.asked_return, now) => {
+    let move_streams = speakers
+        .clone()
+        .filter(|_| !returning.is_empty() && due(&state.asked_return, now))
+        .map(|sink| {
             state.asked_return = Some(now);
-            Some(Move { sink, streams: returning })
-        }
-        _ => None,
-    };
+            Move { sink, streams: returning }
+        });
     let set_default = if on_accessory {
         speakers.and_then(|from| {
-            if due(&state.asked_default, now) {
+            due(&state.asked_default, now).then(|| {
                 state.asked_default = Some(now);
-                Some(from)
-            } else {
-                None
-            }
+                from
+            })
         })
     } else {
         state.from = None;
         state.asked_default = None;
         None
     };
-    RouteAction {
-        routed: false,
-        quiet: Vec::new(),
-        set_default,
-        move_streams,
-        restore,
-        state,
-        restart_output: None,
-        start_output: None,
-        failure: None,
-    }
+    RouteAction { set_default, move_streams, restore, state, ..RouteAction::default() }
 }
 
 fn waiting(state: RouteState) -> RouteAction {
-    waiting_with(state, Vec::new(), Vec::new())
+    RouteAction { state, ..RouteAction::default() }
 }
 
 fn waiting_with(
@@ -952,17 +829,7 @@ fn waiting_with(
     quiet: Vec<StreamTarget>,
     restore: Vec<StreamSnap>,
 ) -> RouteAction {
-    RouteAction {
-        routed: false,
-        quiet,
-        set_default: None,
-        move_streams: None,
-        restore,
-        state,
-        restart_output: None,
-        start_output: None,
-        failure: None,
-    }
+    RouteAction { quiet, restore, state, ..RouteAction::default() }
 }
 
 fn due(asked: &Option<MonoMs>, now: MonoMs) -> bool {
@@ -970,14 +837,8 @@ fn due(asked: &Option<MonoMs>, now: MonoMs) -> bool {
 }
 
 fn on_sink<'a>(graph: &'a Graph, sink: Option<&str>) -> Vec<&'a LiveStream> {
-    let Some(sink) = sink else {
-        return Vec::new();
-    };
-    graph
-        .streams
-        .iter()
-        .filter(|stream| stream.sink == sink && managed(stream) && !fixed(stream))
-        .collect()
+    let Some(sink) = sink else { return Vec::new() };
+    graph.streams.iter().filter(|s| s.sink == sink && managed(s) && !fixed(s)).collect()
 }
 
 fn take_arrived(state: &mut RouteState, graph: &Graph, accessory: &str) -> Vec<StreamSnap> {
@@ -989,12 +850,7 @@ fn take_arrived(state: &mut RouteState, graph: &Graph, accessory: &str) -> Vec<S
             keep.push(saved);
             continue;
         };
-        let saved = StreamSnap {
-            id: live.id,
-            generation: live.generation,
-            mute: saved.mute,
-            volume: saved.volume,
-        };
+        let saved = StreamSnap { id: live.id, generation: live.generation, ..saved };
         if from.as_deref().is_some_and(|from| live.sink == from) && live.sink != accessory {
             keep.push(saved);
             continue;
@@ -1010,12 +866,7 @@ fn take_arrived(state: &mut RouteState, graph: &Graph, accessory: &str) -> Vec<S
         keep.push(saved);
     }
     state.held = keep;
-    state.quieted.retain(|&(id, generation)| {
-        state.held.iter().any(|saved| saved.id == id && saved.generation == generation)
-    });
-    state.restore_sent.retain(|&(id, generation)| {
-        state.held.iter().any(|saved| saved.id == id && saved.generation == generation)
-    });
+    state.prune_sets();
     restore
 }
 
@@ -1086,10 +937,6 @@ pub fn playing_on_speakers(graph: &Graph, from: Option<&str>) -> bool {
         .streams
         .iter()
         .any(|stream| managed(stream) && !fixed(stream) && follows_seat(&stream.sink, from))
-}
-
-fn returnable(stream: &LiveStream) -> bool {
-    !fixed(stream)
 }
 
 fn speaker_sink(graph: &Graph, accessory: Option<&Sink>) -> Option<String> {
