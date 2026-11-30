@@ -1,4 +1,3 @@
-// Run with: deno run --allow-read plugin/tests/lid-face.test.js
 import { loadQmlJs } from '../../tools/artwork/load_qml_js.js'
 const Mesh = loadQmlJs(new URL('../DotMesh.js', import.meta.url))
 const Raster = loadQmlJs(new URL('../rendering/Raster.js', import.meta.url))
@@ -9,8 +8,6 @@ const source = Deno.readTextFileSync(new URL('../artwork/AirPodsMesh.js', import
 const geometry = new Function(source.replace(/^\.pragma library\s*/, '') + '; return geometry')()
 function check(condition, message) { if (!condition) throw new Error(message) }
 
-// Thin samples of the inner deck can survive depth testing at the closed
-// seam. Match the adjacent shell, avoiding both white specks and dark pinholes.
 let shadowedDeck = 0
 for (const size of [64, 71, 80, 96, 128]) for (const yaw of [-0.1, 0, 0.1]) {
   const view = { state: 'closed', lid: 0, columns: size, rows: size,
@@ -36,8 +33,6 @@ for (const size of [64, 71, 80, 96, 128]) for (const yaw of [-0.1, 0, 0.1]) {
 }
 check(shadowedDeck > 10, 'exercise visible deck slivers at multiple grid sizes and angles')
 
-// Lid coverage fades the correction; actual openings and other parts keep
-// their own tone. Exercise both light and dark starting values.
 for (const ink of [false, true]) for (const lid of [0, 0.075, 0.15, 1]) {
   const deck = ink ? 0.9 : 0.8, shell = ink ? 0.25 : 0.4
   const values = new Float32Array([deck, deck, deck, shell, shell, shell])
@@ -50,8 +45,6 @@ for (const ink of [false, true]) for (const lid of [0, 0.075, 0.15, 1]) {
     'lid and pod surfaces must not receive case-deck correction')
 }
 
-// At popup density, the socket wall used to run directly into the top outline.
-// Keep the white plastic lip readable without bleaching the socket below it.
 for (const size of [80, 96, 128]) {
   const frame = Mesh.frame(geometry, 'open', 1, 0, 0, 0.24, size, size, true)
   for (const fraction of [0.35, 0.40, 0.60, 0.65]) {
@@ -66,16 +59,12 @@ for (const size of [80, 96, 128]) {
   }
 }
 
-// This actual rim location previously exposed the dark backing between two
-// illuminated dots. It must shade as the continuous flat face around it.
 for (const yaw of [-0.01, 0, 0.01]) {
   const frame = Mesh.frame(geometry, 'open', 1, 0, yaw, 0.24, 96, 96, false)
   check(Math.abs(frame[21 * 96 + 21] - frame[20 * 96 + 21]) < 1e-6,
     'the flat lid rim must not reveal a dark speck as it rotates')
 }
 
-// Validate the visible reference face over the animation range. A plane can
-// brighten as a whole with rotation, but its samples must agree spatially.
 for (const yaw of [-0.01, 0, 0.01]) {
   const frame = Mesh.frame(geometry, 'open', 1, 0, yaw, 0.24, 80, 80, false, 0, 0.98)
   for (const y of [21, 22]) for (const [edge, inside] of [[17, 18], [62, 61]]) {
@@ -112,8 +101,6 @@ for (const size of [64, 96, 132]) for (let step = 0; step <= 20; step++) {
 check(checked > 1000, 'the flat face must retain meaningful coverage at all preview scales')
 console.log(`Flat lid lighting and backing occlusion passed across 63 animated views (${checked} samples)`)
 
-// Secondary cases retain a complete bright lid contour at small dot grids,
-// including grids whose first samples land in the dark sockets instead of the lip.
 for (const size of [40, 43, 44, 45, 46, 48, 50]) for (const state of ['open', 'open-left', 'open-right', 'open-empty', 'closed', '']) {
   const lid = state === 'closed' ? 0 : 1
   const view = { state, lid, columns: size, rows: size, scale: size / 3.6 * 0.98, yaw: 0, pitch: 0.24 }

@@ -1,7 +1,9 @@
+use std::collections::HashMap;
+
 use fleetpods::audio::route::{
     playback_started, Card, Graph, LiveStream, Router, Sink, StreamTarget, Work,
 };
-use fleetpods::linux::pipewire::formal_mutes::MutesMachine;
+use fleetpods::linux::pipewire::TemporaryMutes;
 use fleetpods::types::MonoMs;
 use stateright::{Model, Property};
 
@@ -42,7 +44,7 @@ impl Gen {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct AudioState {
     router: Router,
-    mutes: MutesMachine,
+    mutes: TemporaryMutes,
     now: MonoMs,
     default_on_pods: bool,
     loc: Loc,
@@ -125,11 +127,11 @@ fn build_graph(s: &AudioState) -> Graph {
     }
 }
 
-fn live_mutes(s: &AudioState) -> Vec<(u32, u64, Option<u32>)> {
+fn live_mutes(s: &AudioState) -> HashMap<u32, (u64, Option<u32>)> {
     (s.loc != Loc::Gone)
         .then(|| {
             let (id, g) = s.gen.pair();
-            (id, g, Some(42))
+            (id, (g, Some(42)))
         })
         .into_iter()
         .collect()
@@ -149,9 +151,8 @@ impl AudioRecoveryModel {
             match item {
                 Work::Quiet(targets) => {
                     for t in targets {
-                        if let Some(&(_, gen, Some(obj))) = live_mutes(next)
-                            .iter()
-                            .find(|&&(id, g, _)| id == t.id && g == t.generation)
+                        if let Some(&(gen, Some(obj))) =
+                            live_mutes(next).get(&t.id).filter(|&&(g, _)| g == t.generation)
                         {
                             let mut muted = false;
                             next.mutes.hold(t, obj, |_, m| {

@@ -49,10 +49,21 @@ pub enum Op {
 
 pub type Handle = Worker<Vec<Op>>;
 
+type StreamIdentity = (u64, Option<u32>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct StreamIdentity {
-    generation: u64,
-    object_id: Option<u32>,
+struct Origin(Instant);
+
+impl Default for Origin {
+    fn default() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Origin {
+    fn ms(self) -> MonoMs {
+        MonoMs(self.0.elapsed().as_millis() as u64)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -62,70 +73,19 @@ struct TemporaryMute {
     release: Option<Task>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct TemporaryMutes {
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TemporaryMutes {
     held: BTreeMap<u64, TemporaryMute>,
     requests: Requests,
-    origin: Instant,
-}
-
-impl Default for TemporaryMutes {
-    fn default() -> Self {
-        Self { held: BTreeMap::new(), requests: Requests::default(), origin: Instant::now() }
-    }
-}
-
-#[cfg(feature = "formal")]
-pub mod formal_mutes {
-    use super::*;
-
-    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-    pub struct MutesMachine {
-        inner: TemporaryMutes,
-    }
-
-    fn to_map(live: &[(u32, u64, Option<u32>)]) -> HashMap<u32, StreamIdentity> {
-        live.iter()
-            .map(|&(id, generation, object_id)| (id, StreamIdentity { generation, object_id }))
-            .collect()
-    }
-
-    impl MutesMachine {
-        pub fn new() -> Self {
-            Self::default()
-        }
-        pub fn hold(&mut self, s: StreamTarget, obj: u32, set: impl FnMut(u32, bool) -> bool) {
-            self.inner.hold(s, obj, set);
-        }
-        pub fn release(&mut self, s: StreamTarget) {
-            self.inner.release(s);
-        }
-        pub fn release_all(&mut self) {
-            self.inner.release_all();
-        }
-        pub fn observe(&mut self, live: &[(u32, u64, Option<u32>)]) {
-            self.inner.observe(&to_map(live));
-        }
-        pub fn clean_up(
-            &mut self,
-            live: &[(u32, u64, Option<u32>)],
-            now: MonoMs,
-            set: impl FnMut(u32, bool) -> bool,
-        ) {
-            self.inner.clean_up(&to_map(live), now, set);
-        }
-        pub fn is_empty(&self) -> bool {
-            self.inner.held.is_empty()
-        }
-    }
+    origin: Origin,
 }
 
 impl TemporaryMutes {
-    fn now(&self) -> MonoMs {
-        MonoMs(self.origin.elapsed().as_millis() as u64)
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
     }
 
-    fn hold(
+    pub fn hold(
         &mut self,
         stream: StreamTarget,
         object_id: u32,
@@ -140,7 +100,7 @@ impl TemporaryMutes {
         held.confirmed |= set(object_id, true);
     }
 
-    fn release(&mut self, stream: StreamTarget) {
+    pub fn release(&mut self, stream: StreamTarget) {
         if let Some(held) = self.held.get_mut(&stream.generation) {
             held.release.get_or_insert_with(|| {
                 Task::new(Policy {
@@ -153,21 +113,21 @@ impl TemporaryMutes {
         }
     }
 
-    fn release_all(&mut self) {
+    pub fn release_all(&mut self) {
         for generation in self.held.keys().copied().collect::<Vec<_>>() {
             self.release(StreamTarget { id: 0, generation });
         }
     }
 
     fn live_match(cached: &HashMap<u32, StreamIdentity>, gen: u64, obj: u32) -> bool {
-        cached.values().any(|s| s.generation == gen && s.object_id == Some(obj))
+        cached.values().any(|&(g, o)| g == gen && o == Some(obj))
     }
 
-    fn observe(&mut self, cached: &HashMap<u32, StreamIdentity>) {
+    pub fn observe(&mut self, cached: &HashMap<u32, StreamIdentity>) {
         self.held.retain(|&gen, held| Self::live_match(cached, gen, held.object_id));
     }
 
-    fn clean_up(
+    pub fn clean_up(
         &mut self,
         cached: &HashMap<u32, StreamIdentity>,
         now: MonoMs,
@@ -201,19 +161,13 @@ struct MeterState {
 
 impl MeterState {
     fn expire_windows(&mut self, now: MonoMs) {
-        if self.startup_until.is_some_and(|u| now > u) {
-            self.startup_until = None;
-        }
-        if self.recheck_until.is_some_and(|u| now > u) {
-            self.recheck_until = None;
-        }
+        self.startup_until.take_if(|u| now > *u);
+        self.recheck_until.take_if(|u| now > *u);
     }
 
     fn clear_burst(&mut self) {
-        self.audible = false;
-        self.initial = false;
-        self.burst_since = None;
-        self.last_sound = None;
+        (self.audible, self.initial, self.burst_since, self.last_sound) =
+            (false, false, None, None);
     }
 
     fn observe_peak(&mut self, peak: f32, now: MonoMs) {
@@ -403,29 +357,15 @@ fn monitorable_stream(s: &LiveStream) -> bool {
         )
 }
 
+#[derive(Default)]
 struct StreamMeters {
     primed: bool,
     meters: HashMap<StreamTarget, (MeterState, PeakStream)>,
     published: Vec<AudibleStream>,
-    origin: Instant,
-}
-
-impl Default for StreamMeters {
-    fn default() -> Self {
-        Self {
-            primed: false,
-            meters: HashMap::new(),
-            published: Vec::new(),
-            origin: Instant::now(),
-        }
-    }
+    origin: Origin,
 }
 
 impl StreamMeters {
-    fn now(&self) -> MonoMs {
-        MonoMs(self.origin.elapsed().as_millis() as u64)
-    }
-
     fn clear(&mut self) {
         self.meters.clear();
         self.published.clear();
@@ -433,7 +373,7 @@ impl StreamMeters {
     }
 
     fn reconcile(&mut self, graph: &Graph, context: *mut pa::pa_context) {
-        let now = self.now();
+        let now = self.origin.ms();
         let startup_until = (!std::mem::replace(&mut self.primed, true))
             .then(|| now.saturating_add(STARTUP_PROBE_MS));
         let live: HashMap<StreamTarget, bool> = graph
@@ -463,7 +403,7 @@ impl StreamMeters {
     }
 
     fn recheck(&mut self) {
-        let now = self.now();
+        let now = self.origin.ms();
         for (state, _) in self.meters.values_mut() {
             if state.audible {
                 state.clear_burst();
@@ -474,7 +414,7 @@ impl StreamMeters {
     }
 
     fn poll(&mut self) -> Option<Vec<AudibleStream>> {
-        let now = self.now();
+        let now = self.origin.ms();
         for (state, stream) in self.meters.values_mut() {
             if let Some(peak) = unsafe { (&*stream.sink).take() } {
                 state.observe_peak(peak, now);
@@ -495,12 +435,6 @@ impl StreamMeters {
         self.published.clone_from(&cur);
         Some(cur)
     }
-}
-
-struct Sample {
-    graph: Graph,
-    outputs: Vec<Output>,
-    cache: HashMap<u32, StreamIdentity>,
 }
 
 type RawStream = (LiveStream, u32, Option<u32>);
@@ -543,7 +477,6 @@ struct Picture {
 
 type StreamQuery = Operation<dyn FnMut(ListResult<&SinkInputInfo>)>;
 type CardQuery = Operation<dyn FnMut(ListResult<&CardInfo>)>;
-type ProfileOp = Operation<dyn FnMut(bool)>;
 
 struct Query {
     picture: Arc<Mutex<Picture>>,
@@ -580,7 +513,17 @@ impl Query {
             streams: Fetch::Pending(Vec::new()),
             cards: Fetch::Pending(Vec::new()),
         }));
-        let sink_op = SinkList::start(raw, &picture);
+        let watch = Box::into_raw(Box::new(Arc::clone(&picture)));
+        let op = unsafe { pa::pa_context_get_sink_info_list(raw, Some(on_sink), watch.cast()) };
+        let sink_op = if op.is_null() {
+            drop(unsafe { Box::from_raw(watch) });
+            if let Ok(mut p) = picture.lock() {
+                p.sinks.complete();
+            }
+            None
+        } else {
+            Some(SinkList { op, userdata: watch })
+        };
         let (st, cd, sv) = (Arc::clone(&picture), Arc::clone(&picture), Arc::clone(&picture));
         let stream_op = context.introspect().get_sink_input_info_list(move |item| {
             let Ok(mut p) = st.lock() else { return };
@@ -645,7 +588,7 @@ impl Query {
         })
     }
 
-    fn finish(self) -> Option<Sample> {
+    fn finish(self) -> Option<(Graph, Vec<Output>, HashMap<u32, StreamIdentity>)> {
         let p = self.picture.lock().ok()?;
         let (raw_sinks, raw_streams) = (p.sinks.as_done()?, p.streams.as_done()?);
         let (default_sink, cards) = (p.default_sink.as_done()?.clone(), p.cards.as_done()?.clone());
@@ -655,10 +598,7 @@ impl Query {
         let streams = raw_streams
             .iter()
             .filter_map(|(s, sink_index, object_id)| {
-                cache.insert(
-                    s.id,
-                    StreamIdentity { generation: s.generation, object_id: *object_id },
-                );
+                cache.insert(s.id, (s.generation, *object_id));
                 Some(LiveStream { sink: names.get(sink_index)?.clone(), ..s.clone() })
             })
             .collect();
@@ -666,11 +606,7 @@ impl Query {
             .iter()
             .map(|s| Sink { name: s.name.clone(), address: s.address, profile: s.profile.clone() })
             .collect();
-        Some(Sample {
-            graph: Graph { default_sink, sinks, streams, cards },
-            outputs: raw_sinks.clone(),
-            cache,
-        })
+        Some((Graph { default_sink, sinks, streams, cards }, raw_sinks.clone(), cache))
     }
 }
 
@@ -682,7 +618,7 @@ pub fn spawn(reports: Sender<Input>) -> Option<Handle> {
 // drop before the contexts they borrow.
 struct PipeWireSession {
     query: Option<Query>,
-    profile_op: Option<ProfileOp>,
+    profile_op: Option<Operation<dyn FnMut(bool)>>,
     stream_meters: StreamMeters,
     context: Context,
     sinks: SinkContext,
@@ -691,8 +627,16 @@ struct PipeWireSession {
 impl PipeWireSession {
     fn open(mainloop: &Mainloop, dirty: &Arc<AtomicBool>) -> Option<Self> {
         let mut context = Context::new(mainloop, "FleetPods")?;
-        let mut sinks = SinkContext::new(mainloop)?;
-        if !sinks.connect() {
+        let sinks = SinkContext::new(mainloop)?;
+        let ok = unsafe {
+            pa::pa_context_connect(
+                sinks.raw,
+                std::ptr::null(),
+                pa::PA_CONTEXT_NOFLAGS,
+                std::ptr::null(),
+            ) >= 0
+        };
+        if !ok {
             return None;
         }
         context.connect(None, ContextFlagSet::NOFLAGS, None).ok()?;
@@ -710,6 +654,7 @@ impl PipeWireSession {
     }
 }
 
+#[derive(Default)]
 struct WorkerState {
     cached: HashMap<u32, StreamIdentity>,
     soft_mutes: TemporaryMutes,
@@ -728,22 +673,24 @@ fn run(jobs: Receiver<Option<Vec<Op>>>, reports: Sender<Input>, wake: Wake) {
         eprintln!("fleetpodsd: PipeWire is not available");
         return;
     };
-    let mut st = WorkerState {
-        cached: HashMap::new(),
-        soft_mutes: TemporaryMutes::default(),
-        pw_cli: PwCli::open(),
-        output_starts: Vec::new(),
-    };
+    let mut st = WorkerState::default();
     let (mut subscribed, mut server_up) = (false, true);
     let (mut last, mut last_outputs) = (None::<Graph>, Vec::<Output>::new());
     let mut refreshed = Instant::now();
 
-    loop {
+    'outer: loop {
         wake.drain();
-        match drain(&jobs, &mut pw, &mut st, &reports) {
-            None => break,
-            Some(true) => dirty.store(true, Ordering::Relaxed),
-            Some(false) => {}
+        loop {
+            match jobs.try_recv() {
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => break 'outer,
+                Ok(Some(ops)) => {
+                    if ops.iter().any(|op| !matches!(op, Op::RecheckAudio)) {
+                        dirty.store(true, Ordering::Relaxed);
+                    }
+                    apply(&mut pw, &mut st, &reports, &ops);
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
         }
         match (pw.context.get_state(), pw.sinks.state()) {
             (State::Ready, pa::pa_context_state_t::Ready) => {
@@ -786,26 +733,26 @@ fn run(jobs: Receiver<Option<Vec<Op>>>, reports: Sender<Input>, wake: Wake) {
             _ => {}
         }
         if pw.query.as_ref().is_some_and(Query::ready) {
-            if let Some(mut sample) = pw.query.take().and_then(Query::finish) {
-                if last_outputs != sample.outputs {
-                    last_outputs.clone_from(&sample.outputs);
-                    let _ = reports.send(Input::Outputs(sample.outputs));
+            if let Some((mut graph, outputs, cache)) = pw.query.take().and_then(Query::finish) {
+                if last_outputs != outputs {
+                    last_outputs.clone_from(&outputs);
+                    let _ = reports.send(Input::Outputs(outputs));
                 }
-                st.cached = sample.cache;
+                st.cached = cache;
                 st.soft_mutes.observe(&st.cached);
-                st.soft_mutes.clean_up(&st.cached, st.soft_mutes.now(), |id, m| {
+                st.soft_mutes.clean_up(&st.cached, st.soft_mutes.origin.ms(), |id, m| {
                     st.pw_cli.set_soft_mute(id, m)
                 });
-                for s in &mut sample.graph.streams {
+                for s in &mut graph.streams {
                     s.temporarily_muted =
                         st.soft_mutes.held.get(&s.generation).is_some_and(|h| h.confirmed);
                 }
                 if pw.sinks.state() == pa::pa_context_state_t::Ready {
-                    pw.stream_meters.reconcile(&sample.graph, pw.sinks.raw);
+                    pw.stream_meters.reconcile(&graph, pw.sinks.raw);
                 }
-                if last.as_ref() != Some(&sample.graph) {
-                    last = Some(sample.graph.clone());
-                    let _ = reports.send(Input::Audio(sample.graph));
+                if last.as_ref() != Some(&graph) {
+                    last = Some(graph.clone());
+                    let _ = reports.send(Input::Audio(graph));
                 }
             }
         }
@@ -837,7 +784,7 @@ fn run(jobs: Receiver<Option<Vec<Op>>>, reports: Sender<Input>, wake: Wake) {
     drop(st.pw_cli);
     let until = Instant::now() + Duration::from_secs(7);
     while !st.soft_mutes.held.is_empty() && Instant::now() < until {
-        st.soft_mutes.clean_up(&st.cached, st.soft_mutes.now(), soft_mute_once);
+        st.soft_mutes.clean_up(&st.cached, st.soft_mutes.origin.ms(), soft_mute_once);
         if !st.soft_mutes.held.is_empty() {
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -868,25 +815,6 @@ extern "C" fn poll_with_wake(
         unsafe { std::ptr::copy_nonoverlapping(fds.as_ptr(), ufds, count) };
     }
     res
-}
-
-fn drain(
-    jobs: &Receiver<Option<Vec<Op>>>,
-    pw: &mut PipeWireSession,
-    st: &mut WorkerState,
-    reports: &Sender<Input>,
-) -> Option<bool> {
-    let mut needs_refresh = false;
-    loop {
-        match jobs.try_recv() {
-            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => return None,
-            Ok(Some(ops)) => {
-                needs_refresh |= ops.iter().any(|op| !matches!(op, Op::RecheckAudio));
-                apply(pw, st, reports, &ops);
-            }
-            Err(mpsc::TryRecvError::Empty) => return Some(needs_refresh),
-        }
-    }
 }
 
 fn apply(pw: &mut PipeWireSession, st: &mut WorkerState, reports: &Sender<Input>, ops: &[Op]) {
@@ -929,16 +857,14 @@ fn apply(pw: &mut PipeWireSession, st: &mut WorkerState, reports: &Sender<Input>
             }
             Op::Default(_) => {}
             Op::Mute(s) => {
-                if s.generation != 0
-                    && st.cached.get(&s.id).is_some_and(|c| c.generation == s.generation)
-                {
-                    if let Some(obj) = st.cached.get(&s.id).and_then(|c| c.object_id) {
+                if let Some(&(g, Some(obj))) = st.cached.get(&s.id) {
+                    if s.generation != 0 && g == s.generation {
                         st.soft_mutes.hold(*s, obj, |id, m| st.pw_cli.set_soft_mute(id, m));
                     }
                 }
             }
             Op::Move { sink, stream } => {
-                if st.cached.get(&stream.id).is_some_and(|c| c.generation == stream.generation) {
+                if st.cached.get(&stream.id).is_some_and(|&(g, _)| g == stream.generation) {
                     let _ = intro.move_sink_input_by_name(stream.id, sink, None);
                 }
             }
@@ -983,7 +909,7 @@ fn apply(pw: &mut PipeWireSession, st: &mut WorkerState, reports: &Sender<Input>
             }
             Op::Restore(s) => {
                 st.soft_mutes.release(StreamTarget { id: s.id, generation: s.generation });
-                st.soft_mutes.clean_up(&st.cached, st.soft_mutes.now(), |id, m| {
+                st.soft_mutes.clean_up(&st.cached, st.soft_mutes.origin.ms(), |id, m| {
                     st.pw_cli.set_soft_mute(id, m)
                 });
             }
@@ -1023,9 +949,19 @@ fn soft_mute_once(object_id: u32, muted: bool) -> bool {
 
 struct PwCli(Option<(Child, ChildStdin)>);
 
+impl Default for PwCli {
+    fn default() -> Self {
+        Self(Self::spawn())
+    }
+}
+
 impl Drop for PwCli {
     fn drop(&mut self) {
-        self.close();
+        if let Some((mut child, stdin)) = self.0.take() {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -1041,20 +977,12 @@ impl PwCli {
         Some((child, stdin))
     }
 
-    fn open() -> Self {
-        Self(Self::spawn())
-    }
-
-    fn close(&mut self) {
+    fn reset(&mut self) {
         if let Some((mut child, stdin)) = self.0.take() {
             drop(stdin);
             let _ = child.kill();
             let _ = child.wait();
         }
-    }
-
-    fn reset(&mut self) {
-        self.close();
         self.0 = Self::spawn();
     }
 
@@ -1083,17 +1011,6 @@ impl SinkContext {
         (!raw.is_null()).then_some(Self { raw })
     }
 
-    fn connect(&mut self) -> bool {
-        unsafe {
-            pa::pa_context_connect(
-                self.raw,
-                std::ptr::null(),
-                pa::PA_CONTEXT_NOFLAGS,
-                std::ptr::null(),
-            ) >= 0
-        }
-    }
-
     fn state(&self) -> pa::pa_context_state_t {
         unsafe { pa::pa_context_get_state(self.raw) }
     }
@@ -1105,21 +1022,6 @@ impl Drop for SinkContext {
             pa::pa_context_disconnect(self.raw);
             pa::pa_context_unref(self.raw);
         }
-    }
-}
-
-impl SinkList {
-    fn start(raw: *mut pa::pa_context, picture: &Arc<Mutex<Picture>>) -> Option<Self> {
-        let watch = Box::into_raw(Box::new(Arc::clone(picture)));
-        let op = unsafe { pa::pa_context_get_sink_info_list(raw, Some(on_sink), watch.cast()) };
-        if op.is_null() {
-            drop(unsafe { Box::from_raw(watch) });
-            if let Ok(mut p) = picture.lock() {
-                p.sinks.complete();
-            }
-            return None;
-        }
-        Some(Self { op, userdata: watch })
     }
 }
 

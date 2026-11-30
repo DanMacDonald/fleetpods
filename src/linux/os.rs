@@ -123,7 +123,9 @@ impl<J: Send + 'static> Worker<J> {
         let _ = self.jobs.send(Some(job));
         self.wake.poke();
     }
+}
 
+impl<J> Worker<J> {
     pub fn signal_stop(&self) {
         let _ = self.jobs.send(None);
         self.wake.poke();
@@ -139,10 +141,6 @@ impl<J: Send + 'static> Worker<J> {
 
 impl<J> Drop for Worker<J> {
     fn drop(&mut self) {
-        let _ = self.jobs.send(None);
-        self.wake.poke();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.stop();
     }
 }

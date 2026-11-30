@@ -81,31 +81,24 @@ fn main() {
     let _ = fs::remove_file(&paths.socket);
 }
 
-struct Boot {
-    started: Instant,
-    offset: std::cell::Cell<Option<i64>>,
-}
-
-const OFFSET_TOLERANCE_MS: i64 = 20;
+struct Boot(Instant, std::cell::Cell<Option<i64>>);
 
 impl Boot {
     fn now() -> Self {
-        Self { started: Instant::now(), offset: std::cell::Cell::new(None) }
+        Self(Instant::now(), std::cell::Cell::new(None))
     }
 
     fn clock(&self) -> Clock {
-        let mono_us = self.started.elapsed().as_micros() as i64;
-        let unix_us = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_micros() as i64)
-            .unwrap_or(0);
+        let mono_us = self.0.elapsed().as_micros() as i64;
+        let unix_us =
+            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0);
         let mono = mono_us / 1_000;
         let measured = (unix_us - mono_us + 500) / 1_000;
-        let offset = match self.offset.get() {
-            Some(held) if (measured - held).abs() <= OFFSET_TOLERANCE_MS => held,
+        let offset = match self.1.get() {
+            Some(held) if (measured - held).abs() <= 20 => held,
             _ => measured,
         };
-        self.offset.set(Some(offset));
+        self.1.set(Some(offset));
         Clock::new(mono as u64, (mono + offset).max(0) as u64)
     }
 }
@@ -176,8 +169,7 @@ fn same_user(stream: &UnixStream) -> bool {
 
 fn read_command(stream: &mut UnixStream) -> Option<fleetpods::panel::ipc::Command> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 1024];
+    let (mut buf, mut tmp) = (Vec::new(), [0u8; 1024]);
     loop {
         if buf.len() > ipc::MAX_BYTES {
             return None;
@@ -185,17 +177,14 @@ fn read_command(stream: &mut UnixStream) -> Option<fleetpods::panel::ipc::Comman
         match stream.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err)
-                if err.kind() == io::ErrorKind::WouldBlock
-                    || err.kind() == io::ErrorKind::TimedOut =>
-            {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
                 break
             }
             Err(_) => return None,
         }
         match ipc::push(&buf) {
-            Incoming::NeedMore => continue,
+            Incoming::NeedMore => {}
             Incoming::TooLarge => return None,
             Incoming::Ready(command) => return Some(command),
         }

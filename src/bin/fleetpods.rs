@@ -6,108 +6,102 @@ use std::time::Duration;
 
 use fleetpods::linux::paths::SOCKET_NAME;
 use fleetpods::panel::ipc;
+use fleetpods::types::Address;
+
+fn die(msg: &str) -> ! {
+    eprintln!("{msg}");
+    std::process::exit(1);
+}
 
 fn main() {
     let mut args = env::args();
     let argv0 = args.next().unwrap_or_else(|| "fleetpods".to_string());
     let name = PathBuf::from(&argv0)
         .file_name()
-        .and_then(|text| text.to_str())
+        .and_then(|t| t.to_str())
         .unwrap_or("fleetpods")
         .to_string();
-    let Some(command) = args.next() else {
+    let Some(cmd) = args.next() else {
         usage(&name);
         std::process::exit(1);
     };
-    if command == "--help" || command == "-h" {
+    if matches!(cmd.as_str(), "--help" | "-h") {
         usage(&name);
         return;
     }
-    if command == "--version" || command == "-V" {
+    if matches!(cmd.as_str(), "--version" | "-V") {
         println!("{name} {}", env!("CARGO_PKG_VERSION"));
         return;
     }
 
-    let rest: Vec<_> = args.collect();
-    let remove = if command == "fleet" && rest.first().map(String::as_str) == Some("remove") {
-        let address = rest.get(1).and_then(|text| fleetpods::types::Address::parse(text));
-        if rest.len() != 2 || address.is_none() {
-            eprintln!("Usage: {name} fleet remove <Bluetooth address>");
+    let rest: Vec<String> = args.collect();
+    let rest_str: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let (command, wire) = match (cmd.as_str(), rest_str.as_slice()) {
+        ("fleet", ["remove", addr]) => {
+            let Some(address) = Address::parse(addr) else {
+                die(&format!("Usage: {name} fleet remove <Bluetooth address>"));
+            };
+            let wire = format!(
+                "fleet:{}\n",
+                serde_json::json!({"action": "remove", "address": address.display()})
+            );
+            (cmd, wire)
+        }
+        ("fleet", ["remove", ..]) => {
+            die(&format!("Usage: {name} fleet remove <Bluetooth address>"))
+        }
+        ("fleet", ["reset"]) => ("fleet-reset".to_string(), "fleet-reset".to_string()),
+        ("audio", ["reset"]) => ("audio-reset".to_string(), "audio-reset".to_string()),
+        ("select", [addr]) => {
+            let Some(address) = Address::parse(addr) else {
+                die(&format!("Usage: {name} select <Bluetooth address>"));
+            };
+            let s = format!("select:{}", address.display());
+            (s.clone(), s)
+        }
+        ("select", _) => die(&format!("Usage: {name} select <Bluetooth address>")),
+        ("fleet", []) => {
+            let mut line = String::new();
+            if io::stdin().read_line(&mut line).is_err()
+                || !line.ends_with('\n')
+                || line.len() > ipc::MAX_BYTES
+            {
+                die("Fleet expects one JSON line on stdin");
+            }
+            (cmd, format!("fleet:{line}"))
+        }
+        (_, []) => {
+            let mut wire = cmd.clone();
+            if cmd.starts_with("desktop-activity:") || cmd.starts_with("desktop-idle:") {
+                wire.push('\n');
+            }
+            (cmd, wire)
+        }
+        _ => {
+            usage(&name);
             std::process::exit(1);
         }
-        address
-    } else {
-        None
     };
-    let select = if command == "select" {
-        let address = rest.first().and_then(|text| fleetpods::types::Address::parse(text));
-        if rest.len() != 1 || address.is_none() {
-            eprintln!("Usage: {name} select <Bluetooth address>");
-            std::process::exit(1);
-        }
-        address
-    } else {
-        None
-    };
-    let command = if command == "fleet" && rest == ["reset"] {
-        "fleet-reset".to_string()
-    } else if command == "audio" && rest == ["reset"] {
-        "audio-reset".to_string()
-    } else if let Some(address) = select {
-        format!("select:{}", address.display())
-    } else if rest.is_empty() || remove.is_some() {
-        command
-    } else {
-        usage(&name);
-        std::process::exit(1);
-    };
-    let mut wire = command.clone();
-    if command.starts_with("desktop-activity:") || command.starts_with("desktop-idle:") {
-        wire.push('\n');
-    }
-    if let Some(address) = remove {
-        wire = format!(
-            "fleet:{}\n",
-            serde_json::json!({"action": "remove", "address": address.display()})
-        );
-    } else if command == "fleet" {
-        let mut line = String::new();
-        if io::stdin().read_line(&mut line).is_err()
-            || !line.ends_with('\n')
-            || line.len() > ipc::MAX_BYTES
-        {
-            eprintln!("Fleet expects one JSON line on stdin");
-            std::process::exit(1);
-        }
-        wire = format!("fleet:{line}");
-    }
 
-    let Some(runtime) = env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) else {
-        eprintln!("XDG_RUNTIME_DIR is unset; cannot locate the daemon socket");
-        std::process::exit(1);
+    let Some(runtime) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) else {
+        die("XDG_RUNTIME_DIR is unset; cannot locate the daemon socket");
     };
     let path = PathBuf::from(runtime).join(SOCKET_NAME);
-    let mut stream = match UnixStream::connect(&path) {
-        Ok(stream) => stream,
-        Err(_) => {
-            eprintln!(
-                "Could not connect to FleetPods daemon at {} (is it running?)",
-                path.display()
-            );
-            std::process::exit(1);
-        }
-    };
+    let mut stream = UnixStream::connect(&path).unwrap_or_else(|_| {
+        die(&format!(
+            "Could not connect to FleetPods daemon at {} (is it running?)",
+            path.display()
+        ))
+    });
     if stream.write_all(wire.as_bytes()).is_err() {
-        eprintln!("Could not write to the daemon socket");
-        std::process::exit(1);
+        die("Could not write to the daemon socket");
     }
     if !ipc::cli_waits(&command) {
         return;
     }
-    let timeout = if command == "fleet-reset" || command == "fleet" { 120 } else { 1 };
+    let timeout = if matches!(command.as_str(), "fleet-reset" | "fleet") { 120 } else { 1 };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout)));
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
+    let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
     loop {
         match stream.read(&mut tmp) {
             Ok(0) => break,
@@ -120,8 +114,7 @@ fn main() {
         }
     }
     if buf.is_empty() {
-        eprintln!("Timed out waiting for a reply to {command}");
-        std::process::exit(1);
+        die(&format!("Timed out waiting for a reply to {command}"));
     }
     if buf.starts_with(b"error:") {
         let _ = io::stderr().write_all(&buf);

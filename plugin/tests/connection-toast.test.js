@@ -1,4 +1,3 @@
-// deno run --allow-read plugin/tests/connection-toast.test.js
 const source = Deno.readTextFileSync(new URL('../ConnectionToast.js', import.meta.url)).replace(/^\.(?:pragma|import)[^\n]*\n/gm, '')
 const modelSource = Deno.readTextFileSync(new URL('../Model.js', import.meta.url))
 const Model = new Function(modelSource + '; return {parseStatus,routeRequesting,acquiringPlayback,playingOn,peerInfo}')()
@@ -11,16 +10,13 @@ const playing = {...linking, connectionLifecycle: {state: 'streaming'}, audioTra
 const waiting = {...linking, connectionLifecycle: {state: 'routing', waiting_for: 'output_running'}}
 const p = (s, now = 1000) => T.project(s, true, now), att = {attached: true}
 
-// Security: untrusted device/model names must never become native markup or entities.
 const evilText = T.text(p({...linking, modelName: '<img src="https://example.invalid"> &lt;b&gt; --exec\n'}))
 eq(/[<>&\n]/.test(evilText.summary), false, 'Dynamic names cannot become native markup or entities')
 
-// Single-owner publisher coordination across monitors.
 eq([T.acquire('a'), T.acquire('b')], [true, false], 'Only first panel owns publisher')
 T.release('b'); eq(T.acquire('b'), false, 'Nonowner cannot release publisher')
 T.release('a'); eq(T.acquire('b'), true, 'Next monitor takes over after release')
 
-// Core lifecycle: quiet idle/startup, single toast across retries/recovery, expiry, dismissal, battery bounds.
 let s = T.step(T.initial(), p(idle), 1000)
 eq(s.visible, false, 'Background connection stays quiet')
 s = T.step(s, p(linking), 2000); eq(s.visible, true, 'Playback attempt opens toast')
@@ -38,7 +34,6 @@ eq([s.visible, T.step(s, p(linking), 36000).visible], [false, false], 'Stalled a
 eq(p({...playing, audioTransportActive: false}).phase === 'playing', false, 'Connected != playing')
 eq([p({...idle, connected: false, lastAdvertisementMs: 1}, 400000).battery, p({...idle, isHeadset: false, left: {level: 70}, right: {level: 60}}).battery], [-1, 60], 'Battery freshness & min bud')
 
-// Daemon loss & in-place recovery keep one episode; artwork clock gates dismissal and reduced motion.
 s = T.step(T.step(T.initial(), p(linking), 1000), T.project(linking, false, 2000), 2000)
 eq([s.phase, T.step(s, T.project(linking, false, 5000), 5000).visible], ['offline', false], 'Daemon loss interrupts then dismisses')
 s = T.step(T.initial(), p(linking), 1000)
@@ -53,7 +48,6 @@ s = T.step(T.initial(), p(linking), 1000)
 eq(T.step(s, p(linking), 2000, {episode: 500, failed: true, dismissed: true}).visible, true, 'Stale feedback ignored')
 eq(T.step(s, p(linking), 2100, {episode: 1000, failed: true}).visible, false, 'Current failure closes')
 
-// Fast takeover, background fleet admission exclusion, and queued claim.
 s = T.step(T.step(T.initial(), p(idle), 1000), p(playing), 1100, att)
 eq([s.visible, s.phase, T.step(s, p(playing), 3600, att).visible], [true, 'playing', false], 'Fast takeover notifies then dismisses')
 const bg = {...idle, connected: false, ownershipIntent: 'none', wantOmarchySeat: false, connectionLifecycle: {state: 'availability', waiting_for: 'link_admission'}, fleet: {routing: {phase: 'waiting_admission', busy: true}}}
@@ -65,7 +59,6 @@ eq(T.step(T.initial(), p({...adm, fleet: {routing: {phase: 'admitting', busy: tr
 eq(T.step(T.step(T.initial(), p(adm), 1000), p({...adm, fleet: {routing: {phase: 'failed', busy: false}}}), 2000).phase, 'failed', 'Admission failure shown')
 eq(Model.parseStatus(JSON.stringify({schema_version: 1, want_omarchy_seat: true, connection_lifecycle: {state: 'streaming', waiting_for: ''}})).wantOmarchySeat, true, 'Status parse contract')
 
-// Preview, disabled setting, volume adjustments, and reclaim naming.
 T.preview(2000); let shown = T.advance(p(idle), 2000, {}, 1000)
 eq([shown.visible, shown.phase, shown.preview], [true, 'connecting', true], 'Preview starts')
 eq(T.advance(p(idle), 5000, {}, 1000).phase, 'preparing', 'Preview advances')

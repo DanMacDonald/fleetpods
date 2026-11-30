@@ -22,16 +22,12 @@ pub enum PathError {
 
 impl std::fmt::Display for PathError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::RuntimeMissing => {
-                write!(f, "XDG_RUNTIME_DIR is unset; refusing to use /tmp")
-            }
-            Self::RuntimeRelative => write!(f, "runtime directory is not absolute"),
-            Self::RuntimeUnsafe => {
-                write!(f, "runtime directory is unsafe; refusing a shared socket")
-            }
-            Self::StateMissing => write!(f, "state directory is not set"),
-        }
+        f.write_str(match self {
+            Self::RuntimeMissing => "XDG_RUNTIME_DIR is unset; refusing to use /tmp",
+            Self::RuntimeRelative => "runtime directory is not absolute",
+            Self::RuntimeUnsafe => "runtime directory is unsafe; refusing a shared socket",
+            Self::StateMissing => "state directory is not set",
+        })
     }
 }
 
@@ -69,15 +65,10 @@ pub fn validate_runtime(path: &Path, meta: &Metadata) -> Result<(), PathError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-
-    fn meta_of(path: &Path) -> Metadata {
-        fs::metadata(path).unwrap()
-    }
 
     #[test]
     fn rejects_tmp_and_a_writable_directory() {
-        let tmp = meta_of(Path::new("/tmp"));
+        let tmp = std::fs::metadata("/tmp").unwrap();
         assert_eq!(validate_runtime(Path::new("/tmp"), &tmp), Err(PathError::RuntimeUnsafe));
         assert!(validate_runtime(Path::new("run/user/1000"), &tmp).is_err());
     }

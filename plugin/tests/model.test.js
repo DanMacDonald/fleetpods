@@ -9,7 +9,6 @@ function check(name, actual, expected) {
 
 const wire = (o = {}) => JSON.stringify({ schema_version: 1, ...o })
 
-// 1. Schema parsing, malformed/empty/future-schema handling, accessories
 check("empty status fails gracefully", Model.parseStatus("").ok, false)
 check("malformed json fails gracefully", Model.parseStatus("{").ok, false)
 check("missing schema_version fails", Model.parseStatus("{}").ok, false)
@@ -41,7 +40,6 @@ check("invalid accessory MACs rejected", parsed.accessories.length, 2)
 check("nearbyAccessory selects fresh unselected headset", Model.nearbyAccessory(parsed.accessories, 10000).label, "AirPods Max")
 check("nearbyAccessory expires stale headset", Model.nearbyAccessory(parsed.accessories, 200000), null)
 
-// 2. Modes, variants, guidance, warnings, markup escaping
 check("Pro 3 available modes omit Off", Model.availableModes(true, false, true), [Model.NOISE_TRANSPARENCY, Model.NOISE_ADAPTIVE, Model.NOISE_ANC])
 check("non-ANC models have no modes", Model.availableModes(false, true, false), [])
 check("noiseModeVerb maps valid modes", [Model.noiseModeVerb(1), Model.noiseModeVerb(99)], ["noise:anc", ""])
@@ -58,7 +56,6 @@ check("deviceNameMarkup escapes HTML and highlights names and bolds accessory",
   '<font color="#7aa2f7">&lt;script&gt;iPhone&lt;/script&gt;</font> on <b>AirPods Pro 3</b>')
 check("elideError collapses whitespace and caps length", Model.elideError("a\n  " + "x".repeat(200)).length, Model.MAX_ERROR_CHARS - 2)
 
-// 3. Physical placement and telemetry expiry
 const inEar = { level: 80, charging: false, inEar: true, inCase: false, outOfCase: true }
 const docked = { level: 90, charging: true, inEar: false, inCase: true, outOfCase: false }
 check("both buds out -> standalone empty caseState", Model.caseIconState(false, Model.LID_OPEN, inEar, inEar, "open", false, 5000, 6000, 20000, true, true, false), "")
@@ -68,7 +65,6 @@ check("headset never shows case", Model.caseIconState(true, Model.LID_CLOSED, do
 check("displayedBatteryLevel hides expired telemetry", Model.displayedBatteryLevel(80, true, false, 1000, 200000), Model.LEVEL_UNKNOWN)
 check("displayedBatteryLevel keeps connected reading", Model.displayedBatteryLevel(80, true, true, 1000, 200000), 80)
 
-// 4. Seat presentation, fleet roster view, audio owner, and statusLog lifecycle
 const localAddr = "02:00:00:00:00:01", peerAddr = "02:00:00:00:00:02", iphoneAddr = "02:00:00:00:00:03"
 const devices = [
   { address: peerAddr, label: "lg-gram", kind: "omarchy", fleet_enrolled: true, nearby: true },
@@ -85,7 +81,6 @@ let log = Model.statusLog(null, {
 check("remote iPhone playing lights Apple seat", [log.seat.appleOwnsAudio, log.seat.omarchyOwnsAudio, log.seat.audioPlaying], [true, false, true])
 check("subtitle names playing Apple device", log.subtitle, "Apple fleet · iPhone · Playing")
 
-// Optimistic claim click -> local playback confirmed
 log = Model.statusLog(log, { t: 1100, ev: "click" })
 log = Model.statusLog(log, { t: 1100, ev: "send", verb: "connect" })
 check("optimistic click claims Omarchy seat", [log.taking, log.view.ownershipIntent, log.view.wantOmarchySeat], [true, "claim", true])
@@ -102,7 +97,6 @@ log = Model.statusLog(log, {
 check("local playback lights Omarchy seat", [log.seat.omarchyOwnsAudio, log.seat.appleOwnsAudio, log.seat.audioPlaying], [true, false, true])
 check("subtitle names playing Omarchy laptop", log.subtitle, "Omarchy fleet · omarchy-xps · Playing")
 
-// Off-pods fleet broadcast observation
 const offPods = Model.statusLog(null, {
   t: 2000, ev: "status", status: Model.parseStatus(wire({
     connected: false, local_address: localAddr, local_name: "omarchy-xps", devices,
@@ -111,17 +105,14 @@ const offPods = Model.statusLog(null, {
 })
 check("fleet broadcast populates remote Omarchy seat and subtitle", [offPods.seat.omarchyOwnsAudio, offPods.subtitle], [true, "Omarchy fleet · lg-gram · Playing"])
 
-// Daemon gone clears state cleanly
 const gone = Model.statusLog(log, { t: 3000, ev: "gone" })
 check("gone marks daemon offline", [gone.daemonReachable, gone.subtitle], [false, "Daemon offline"])
 
-// Pairing mode suppresses diagram
 const unpaired = Model.statusLog(null, {
   t: 4000, ev: "status", status: Model.parseStatus(wire({ connected: false, bluetooth_paired: false, pairing_keys_ready: false, devices }))
 })
 check("unpaired suppresses populated seats and sets guidance", [unpaired.pairingRequired, unpaired.guidanceVisible, unpaired.seat.seats.apple.length], [true, true, 0])
 
-// Seat pair hold preserves positions during reconnect
 const pair = [{ address: localAddr, label: "xps", onAcl: true }, { address: peerAddr, label: "gram", onAcl: true }]
 let hold = Model.seatPairHold({ pair: [], emptied: false }, pair, true)
 hold = Model.seatPairHold(hold, [pair[1]], true)

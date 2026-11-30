@@ -1,21 +1,10 @@
-// Run with: deno run --allow-read plugin/tests/replay.test.js
-// Replays recorded panel sessions through the status log and requires the rows the live shell produced.
-// Fixtures come from a recorder build of the plugin, scrubbed by replays/scrub.js; see replays/README.md.
 const dir = new URL("./replays/", import.meta.url)
 const source = Deno.readTextFileSync(new URL("../Model.js", import.meta.url))
 const writeSeats = Deno.args.includes("--write-seats")
 const exported = new Function(source +
   "; return { parseStatus, statusLog: typeof statusLog === 'function' ? statusLog : null }")()
 
-// The rows the shell showed, rebuilt from its recorded appends, rewrites, closes and clears, less the rows a
-// <name>.changes.json beside the recording drops or rewords on purpose: "drop" and "replace" name one row by time and
-// message ("replace" may also change its "kind"), "add" inserts a row the shell missed ({ "t", "kind", "message", "why" }),
-// "clear" empties the log where the shell now hides it ({ "t", "why" }), and "rewrite" applies a pattern to every row
-// ({ "pattern", "with", "why" }); "amend" updates the latest matching row when a later confirmation arrives.
-// "add" and "amend" may set "live"; "start" moves a recorded connection row earlier ({ "t", "message", "at",
-// "with", "why" }) while preserving its recorded index for later completion rewrites.
 function goldenAfter(events, upTo, changes) {
-  // rows is the log as shown; recorded holds only the shell's own rows, which its rewrites and closes index.
   const rows = [], recorded = []
   const dropped = (e) => (changes.drop || []).some((d) => d.t === e.t && d.message === e.message)
   const added = (changes.add || []).map((a) => ({ t: a.t, ev: "added", kind: a.kind, message: a.message, live: a.live === true }))
@@ -49,13 +38,11 @@ function goldenAfter(events, upTo, changes) {
     else if (e.ev === "rewrite" && recorded[e.index]) Object.assign(recorded[e.index], { message, live: e.live })
     else if (e.ev === "close" && recorded[e.index]) recorded[e.index].live = false
     else if (e.ev === "clear") { rows.length = 0; recorded.length = 0 }
-    // A clear the shell did not make leaves its recorded rows indexable for later rewrites.
     else if (e.ev === "cleared") for (const row of rows) row.dropped = true
   }
   return rows.filter((r) => !r.dropped).map(({ kind, message, live }) => ({ kind, message, live }))
 }
 
-// The seats as the panel draws them; recorded only when they change, as <name>.seats.jsonl.
 function seatSnapshot(state) {
   const seat = state.seat
   if (!seat) return null
@@ -78,7 +65,6 @@ for (const name of fixtures) {
   const events = (await Deno.readTextFile(new URL(name, dir))).split("\n").filter(Boolean).map((l) => JSON.parse(l))
   const changesUrl = new URL(name.replace(/\.jsonl$/, ".changes.json"), dir)
   const changes = await Deno.readTextFile(changesUrl).then(JSON.parse, () => ({}))
-  // Rebuild each full status line from the first one and the changed fields after it.
   let full = null
   for (const e of events) {
     if (e.ev !== "status") continue
@@ -94,7 +80,6 @@ for (const name of fixtures) {
     failures++
     continue
   }
-  // Compare at each status boundary: the rows just before the next status must match.
   let state = null
   let statusIndex = -1
   const seats = []
@@ -108,7 +93,6 @@ for (const name of fixtures) {
   for (let i = 0; i < events.length; ++i) {
     const e = events[i]
     if (e.ev === "status") ++statusIndex
-    // The panel's timers fire on their own, between recorded events.
     while (state && state.wakeAt && state.wakeAt <= e.t) step({ t: state.wakeAt, ev: "tick" })
     step(e.ev === "status" ? { ...e, status: exported.parseStatus(e.raw) } : e)
     if (logFailed) continue
