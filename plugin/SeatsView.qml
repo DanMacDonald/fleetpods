@@ -171,7 +171,7 @@ Item {
     NumberAnimation { id: slideIn; target: secondaryAccessory; property: "entrance"; from: 0; to: 1; duration: Motion.duration(Style, 260); easing.type: Easing.OutCubic }
     MeshArtwork {
       id: secondaryCaseMesh; objectName: "nearbyCaseMesh"; visible: !secondaryAccessory.displayedAccessory || !secondaryAccessory.displayedAccessory.isHeadset
-      brightLidEdge: true; anchors.centerIn: parent; width: parent.width * 0.9; height: parent.height * 0.9
+      brightLidEdge: true; animatePodLifts: root.animatePlacement && Motion.duration(Style, 1) > 0; anchors.centerIn: parent; width: parent.width * 0.9; height: parent.height * 0.9
       foregroundColor: root.foreground; backgroundColor: root.screenFill; caseState: secondaryAccessory.displayedAccessory ? secondaryAccessory.displayedAccessory.caseState : "closed"
     }
     MaxArtwork {
