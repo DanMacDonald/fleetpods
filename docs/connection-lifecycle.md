@@ -101,6 +101,28 @@ when the pods directly confirm local ownership and playback has not been yielded
 The same owner handles newly observed streams. Explicit Play and insertion retain
 their existing claim paths; snapshots cannot reclaim a released or remote seat.
 
+Non-MPRIS playback is observed by the Linux PipeWire worker (`StreamMeters` in
+`src/linux/pipewire.rs`) using passive 25 Hz `PA_STREAM_PEAK_DETECT` monitor
+streams on eligible uncorked, unmuted playback streams (excluding event,
+notification, pinned, speaker-tuning, and one-shot chime nodes such as `paplay`).
+Because apps such as Ladybird can leave idle uncorked streams open sending zeros
+and short effects briefly uncork, a stream must sustain non-zero peaks
+(`>= 0.001`) for 750 ms before reporting audible, and holds through brief silent
+pauses for 2 s while dropping immediately on cork, mute or removal. Raw uncork
+edges without observed playback do not open A2DP when no AirPods sink exists,
+and releasing FleetPods's own temporary `softMute` is never treated as a new
+playback start. FleetPods's own temporary `softMute` freezes the silence
+countdown during takeovers. Streams already audible during the initial
+audio-server graph probe are tagged `initial` and supply observations without
+claiming. Yielding marks continuing non-MPRIS streams
+inactive so ongoing speaker playback neither advertises local playback nor
+reclaims the seat; stepping aside on removal keeps `local_playing` available for
+re-insertion. When the last playing MPRIS player pauses, `Audio` clears cached
+stream holds immediately and requests `Effect::RecheckAudio` so ownership
+re-assertion does not lag behind the silence window while any genuinely active
+non-MPRIS stream re-confirms in 120 ms as `initial`. Audio-server loss clears
+all monitored streams and resets startup probing.
+
 Losing an idle control connection while sharing the pods with an Apple device
 retains the existing displacement wait. The five-second settling delay does not
 authorize passive reconnection: repeated worn advertisements and ACL attachment

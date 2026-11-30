@@ -1,7 +1,7 @@
 //! One input, one clock, a list of effects. Adapters run the effects.
 //! They do not decide when a link opens, who owns playback, or what a letter means.
 
-use crate::audio::play::{PlayerSeen, Profile, StreamSnap};
+use crate::audio::play::{AudibleStream, PlayerSeen, Profile, StreamSnap};
 use crate::audio::route::{Graph, Move, StreamTarget};
 use crate::fleet::members::Fleet;
 use crate::fleet::postcard::{self, Postcard};
@@ -164,6 +164,8 @@ pub enum Input {
     },
     /// Sinks and playback streams from PipeWire.
     Audio(Graph),
+    /// PipeWire playback streams currently producing sustained non-zero audio.
+    AudibleStreams(Vec<AudibleStream>),
 }
 
 /// Which pod a battery report belongs to.
@@ -293,6 +295,9 @@ pub enum Effect {
     /// Move these streams onto a sink: the accessory, or the speakers when
     /// docked pods hand playback back. The serial must still match.
     MoveStreams(Move),
+    /// An MPRIS player paused; drop any cached PipeWire silence hold so only
+    /// streams still producing real audio re-confirm.
+    RecheckAudio,
 }
 
 pub struct StepOutcome {
@@ -583,6 +588,10 @@ impl Daemon {
             }
             Input::Audio(graph) => {
                 self.observe_audio_graph(&graph, now);
+                None
+            }
+            Input::AudibleStreams(streams) => {
+                self.audible_streams_changed(streams, now);
                 None
             }
         }

@@ -82,6 +82,8 @@ pub(crate) struct PendingEffects {
     pub pause_players: Vec<String>,
     /// Players to resume on the speakers, outside the pods' queued resumes.
     pub resume_players: Vec<String>,
+    /// Drop cached PipeWire silence holds after the last MPRIS player pauses.
+    pub recheck_audio: bool,
     pub keyring_dirty: bool,
     pub follow_link: bool,
     pub announce_dirty: bool,

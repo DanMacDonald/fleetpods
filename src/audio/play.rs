@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::audio::route::StreamTarget;
 use crate::types::{EarBehavior, MonoMs, PlayKind, PlaybackEvent, UnixMs};
 
 const TOKEN_LIMIT: usize = 64;
@@ -148,6 +149,15 @@ pub struct Audio {
     ears: Ears,
     conversation_suspended: Option<bool>,
     known_players: BTreeMap<String, bool>,
+    /// PipeWire streams currently producing sustained non-zero audio.
+    /// `true` contributes to `local_playing`; `false` was already playing when
+    /// this host yielded and must not advertise playback or re-claim while it
+    /// keeps running on the speakers.
+    audible_streams: BTreeMap<StreamTarget, bool>,
+    /// At least one audible PipeWire stream has been observed since audio
+    /// connected, so a later silence counts as an explicit local pause even
+    /// without an MPRIS player.
+    stream_observed: bool,
     /// Playback reported by a socket command, kept separate from MPRIS.
     socket_playing: bool,
     /// The startup picture has been seen. Players already playing then do not claim.
@@ -161,6 +171,15 @@ pub struct Audio {
 pub struct PlayerSeen {
     pub service: String,
     pub playing: bool,
+}
+
+/// One PipeWire playback stream currently producing sustained non-zero audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudibleStream {
+    pub target: StreamTarget,
+    /// Already playing at audio-server startup or re-confirmed after an MPRIS
+    /// pause: observe playback without inventing a fresh takeover claim.
+    pub initial: bool,
 }
 
 impl Audio {
@@ -183,6 +202,8 @@ impl Audio {
             },
             conversation_suspended: None,
             known_players: BTreeMap::new(),
+            audible_streams: BTreeMap::new(),
+            stream_observed: false,
             socket_playing: false,
             players_primed: false,
             yielded: false,
@@ -193,6 +214,12 @@ impl Audio {
     pub fn yield_playback(&mut self) -> Vec<String> {
         // Another device has the pods now; putting a bud back must not resume here.
         self.forget_ear_pause();
+        // Non-MPRIS streams cannot be paused remotely, so mark currently audible
+        // streams as yielded so continuing speaker audio neither advertises
+        // local playback nor steals the seat back.
+        for active in self.audible_streams.values_mut() {
+            *active = false;
+        }
         self.step_aside()
     }
 
@@ -217,6 +244,9 @@ impl Audio {
     /// A new claim may treat players as playing again. It does not invent a play edge.
     pub fn clear_yield(&mut self) {
         self.yielded = false;
+        for active in self.audible_streams.values_mut() {
+            *active = true;
+        }
         self.recompute_local();
     }
 
@@ -233,6 +263,14 @@ impl Audio {
         self.known_players.get(service).copied().unwrap_or(false)
     }
 
+    pub fn any_mpris_playing(&self) -> bool {
+        self.known_players.values().any(|playing| *playing)
+    }
+
+    pub fn has_audible_streams(&self) -> bool {
+        !self.audible_streams.is_empty()
+    }
+
     pub fn local_playing(&self) -> bool {
         self.local_playing
     }
@@ -240,7 +278,11 @@ impl Audio {
     /// An observed desktop player can explicitly pause even while the accessory
     /// retains its previous nonzero source category. Absence alone is not a pause.
     pub fn observed_playback(&self) -> Option<bool> {
-        (!self.known_players.is_empty() || self.socket_playing).then_some(self.local_playing)
+        (!self.known_players.is_empty()
+            || !self.audible_streams.is_empty()
+            || self.stream_observed
+            || self.socket_playing)
+            .then_some(self.local_playing)
     }
 
     pub fn routed(&self) -> bool {
@@ -381,12 +423,53 @@ impl Audio {
         }
     }
 
+    /// Replace the set of currently audible PipeWire streams.
+    ///
+    /// Returns `true` when a newly audible, non-initial stream should claim
+    /// playback (while no MPRIS player already owns the claim).
+    pub fn update_audible_streams(&mut self, seen: &[AudibleStream]) -> bool {
+        let was_playing = self.local_playing;
+        let was_yielded = self.yielded;
+        let was_mpris = self.any_mpris_playing();
+        let mut fresh = false;
+        let mut next = BTreeMap::new();
+        for stream in seen {
+            self.stream_observed = true;
+            if let Some(&prev_active) = self.audible_streams.get(&stream.target) {
+                next.insert(stream.target, prev_active);
+            } else if stream.initial {
+                next.insert(stream.target, !self.yielded);
+            } else {
+                fresh = true;
+                next.insert(stream.target, true);
+            }
+        }
+        if fresh {
+            self.forget_ear_pause();
+            self.yielded = false;
+        }
+        self.audible_streams = next;
+        self.recompute_local();
+        fresh && !was_mpris && (!was_playing || was_yielded)
+    }
+
+    /// Drop tracked PipeWire stream audibility. `forget_observed` clears the
+    /// pause-observation latch too (used on audio-server loss).
+    pub fn clear_audible_streams(&mut self, forget_observed: bool) {
+        self.audible_streams.clear();
+        if forget_observed {
+            self.stream_observed = false;
+        }
+        self.recompute_local();
+    }
+
     fn recompute_local(&mut self) {
         if self.ears.paused_by_us {
             return;
         }
         let mpris = self.known_players.values().any(|playing| *playing);
-        self.local_playing = self.socket_playing || mpris;
+        let streams = self.audible_streams.values().any(|active| *active);
+        self.local_playing = self.socket_playing || mpris || streams;
     }
 
     pub fn observer_fresh(&self, application: &str, now: UnixMs) -> bool {
@@ -867,5 +950,70 @@ mod tests {
         assert!(!audio.local_playing());
         assert!(audio.update_player("org.mpris.MediaPlayer2.spotify", Some(true)));
         assert!(audio.local_playing());
+    }
+
+    #[test]
+    fn audible_non_mpris_streams_claim_override_paused_mpris_and_respect_yield_and_startup() {
+        let ladybird = StreamTarget { id: 33, generation: 33 };
+        let other = StreamTarget { id: 44, generation: 44 };
+
+        // Startup audio observes playback without claiming.
+        let mut audio = Audio::new();
+        audio.startup_players(&[PlayerSeen { service: BRAVE.into(), playing: false }]);
+        assert_eq!(audio.observed_playback(), Some(false));
+        assert!(!audio.update_audible_streams(&[AudibleStream { target: ladybird, initial: true }]));
+        assert!(audio.local_playing());
+        assert_eq!(
+            audio.observed_playback(),
+            Some(true),
+            "paused MPRIS must not hide active non-MPRIS playback"
+        );
+
+        // Stopping clears local playback, and a fresh start claims.
+        assert!(!audio.update_audible_streams(&[]));
+        assert!(!audio.local_playing());
+        assert_eq!(audio.observed_playback(), Some(false));
+        assert!(audio.update_audible_streams(&[AudibleStream { target: ladybird, initial: false }]));
+        assert!(audio.local_playing());
+
+        // Yielding to another device silences the continuing non-MPRIS stream
+        // so ongoing speaker playback neither advertises playing nor re-claims.
+        audio.yield_playback();
+        assert!(!audio.local_playing());
+        assert!(
+            !audio.update_audible_streams(&[AudibleStream { target: ladybird, initial: false }])
+        );
+        assert!(!audio.local_playing());
+
+        // A brand-new stream after yield claims normally.
+        assert!(audio.update_audible_streams(&[
+            AudibleStream { target: ladybird, initial: false },
+            AudibleStream { target: other, initial: false },
+        ]));
+        assert!(audio.local_playing());
+
+        // Stepping aside to speakers (pods taken off) keeps local_playing set for re-insertion.
+        audio.step_aside();
+        assert!(audio.local_playing());
+        audio.clear_yield();
+        assert!(audio.local_playing());
+
+        // A stream becoming audible while MPRIS already plays must not double-claim.
+        let mut with_mpris = Audio::new();
+        with_mpris.startup_players(&[]);
+        assert!(with_mpris.update_player(BRAVE, Some(true)));
+        assert!(!with_mpris
+            .update_audible_streams(&[AudibleStream { target: ladybird, initial: false }]));
+        assert!(with_mpris.local_playing());
+
+        // Audio-server loss clears stream state and observation latch.
+        let mut no_mpris = Audio::new();
+        assert!(
+            no_mpris.update_audible_streams(&[AudibleStream { target: ladybird, initial: false }])
+        );
+        assert_eq!(no_mpris.observed_playback(), Some(true));
+        no_mpris.clear_audible_streams(true);
+        assert!(!no_mpris.local_playing());
+        assert_eq!(no_mpris.observed_playback(), None);
     }
 }

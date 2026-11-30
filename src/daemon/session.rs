@@ -1786,7 +1786,16 @@ impl Daemon {
                 self.output.source_sink(),
             )
         });
-        self.route_owned_playback(started, now);
+        let has_pods_sink = self.config.accessory.is_some_and(|accessory| {
+            graph.sinks.iter().any(|sink| sink.address == Some(accessory))
+        });
+        // Unverified uncork edges (such as a silent Ladybird stream) may move
+        // onto an already-present AirPods sink or bounce back to speakers when
+        // off-head, but must not open A2DP (`preparing_paths`) without real
+        // playback observed via MPRIS or `AudibleStreams`.
+        let route_stream = started
+            && (has_pods_sink || self.audio.local_playing() || self.accessory.playback_blocked());
+        self.route_owned_playback(route_stream, now);
         self.last_graph = Some(graph.clone());
     }
 
@@ -1888,6 +1897,24 @@ impl Daemon {
         self.session.retire_player_work();
         self.output_health.forget_server();
         self.audio.set_routed(false);
+        self.audio.clear_audible_streams(true);
+    }
+
+    pub(crate) fn audible_streams_changed(
+        &mut self,
+        streams: Vec<crate::audio::play::AudibleStream>,
+        now: Clock,
+    ) {
+        let was_playing = self.audio.local_playing();
+        let after_yield = self.audio.yielded();
+        if self.audio.update_audible_streams(&streams) {
+            eprintln!("fleetpodsd: audible non-MPRIS playback started (after_yield={after_yield})");
+            self.remember_activity(now);
+            self.claim_playback(now);
+            self.effects.announce_dirty = true;
+        } else if self.audio.local_playing() != was_playing {
+            self.effects.announce_dirty = true;
+        }
     }
 
     pub(crate) fn player_changed(&mut self, service: String, playing: Option<bool>, now: Clock) {
@@ -1920,6 +1947,15 @@ impl Daemon {
             self.remember_activity(now);
             self.claim_playback(now);
             self.note_unworn_play(&service, now);
+            self.effects.announce_dirty = true;
+        }
+        if playing == Some(false)
+            && was_playing
+            && !self.audio.any_mpris_playing()
+            && self.audio.has_audible_streams()
+        {
+            self.audio.clear_audible_streams(false);
+            self.effects.recheck_audio = true;
             self.effects.announce_dirty = true;
         }
         if playing == Some(false) && was_playing && !self.audio.local_playing() {
@@ -2151,6 +2187,10 @@ impl Daemon {
             // Pausing is the daemon's own decision; do not undo it.
             self.session.resume_players.clear();
             effects.push(Effect::PausePlayers(players));
+        }
+        if self.effects.recheck_audio {
+            self.effects.recheck_audio = false;
+            effects.push(Effect::RecheckAudio);
         }
         if let Some(until) = self.session.release_output_until {
             if self.output.wants_output() || !self.transport_active || now.mono.0 >= until.0 {
@@ -4967,5 +5007,148 @@ mod tests {
         let granted = daemon
             .step(Input::Observation(crate::pods::observe::Observation::Ownership(true)), now);
         assert!(!granted.effects.iter().any(|e| matches!(e, Effect::ConnectTransport { .. })));
+    }
+
+    #[test]
+    fn non_mpris_audible_stream_claims_overrides_paused_mpris_and_rechecks_on_mpris_pause() {
+        use crate::audio::play::{AudibleStream, PlayerSeen};
+        use crate::audio::route::StreamTarget;
+        use crate::audio::seat::Holder;
+        use crate::step::{Effect, Input};
+
+        let now = clock();
+        let mut daemon = Daemon::new("xps");
+        daemon.set_identity("AirPods Max", "A3184");
+        daemon.select_accessory(Some(addr(9)));
+        daemon.set_local_address(Some(addr(1)));
+        ready(&mut daemon, now.mono);
+        // Wear both cups so Max 2 allows playback.
+        daemon.step(
+            Input::Observation(crate::pods::observe::Observation::HeadWear {
+                primary: Some(true),
+                secondary: Some(true),
+            }),
+            now,
+        );
+        daemon.note_ownership(false, now.mono);
+        // Brave is open and paused on MPRIS.
+        daemon.step(
+            Input::Players(vec![PlayerSeen {
+                service: "org.mpris.MediaPlayer2.brave".into(),
+                playing: false,
+            }]),
+            now,
+        );
+        assert!(!daemon.audio.local_playing());
+
+        // Startup non-MPRIS audio (initial = true) does not claim.
+        let ladybird = StreamTarget { id: 33, generation: 33 };
+        let initial = daemon.step(
+            Input::AudibleStreams(vec![AudibleStream { target: ladybird, initial: true }]),
+            Clock::new(now.mono.0 + 100, now.unix.0 + 100),
+        );
+        assert!(daemon.audio.local_playing());
+        assert!(!initial.effects.iter().any(|e| matches!(e, Effect::ConnectTransport { .. })));
+
+        // After going silent, a fresh non-MPRIS play claims playback even though Brave is paused.
+        daemon.step(
+            Input::AudibleStreams(Vec::new()),
+            Clock::new(now.mono.0 + 200, now.unix.0 + 200),
+        );
+        assert!(!daemon.audio.local_playing());
+        let claimed = daemon.step(
+            Input::AudibleStreams(vec![AudibleStream { target: ladybird, initial: false }]),
+            Clock::new(now.mono.0 + 300, now.unix.0 + 300),
+        );
+        assert!(claimed.effects.iter().any(
+            |e| matches!(e, Effect::ConnectTransport { accessory, .. } if *accessory == addr(9))
+        ));
+        // Once owned and routed, paused Brave does not hide Ladybird in seat resolution.
+        daemon.note_ownership(true, MonoMs(now.mono.0 + 350));
+        daemon.audio.set_routed(true);
+        assert!(matches!(
+            daemon.resolved(Clock::new(now.mono.0 + 350, now.unix.0 + 350)).holder,
+            Holder::Local { playing: true }
+        ));
+
+        // When Brave starts and pauses via MPRIS, cached stream holds clear immediately
+        // and request RecheckAudio; if Ladybird re-confirms as initial, playing returns
+        // without issuing a second claim.
+        daemon.step(
+            Input::Player { service: "org.mpris.MediaPlayer2.brave".into(), playing: Some(true) },
+            Clock::new(now.mono.0 + 400, now.unix.0 + 400),
+        );
+        let paused = daemon.step(
+            Input::Player { service: "org.mpris.MediaPlayer2.brave".into(), playing: Some(false) },
+            Clock::new(now.mono.0 + 500, now.unix.0 + 500),
+        );
+        assert!(!daemon.audio.local_playing(), "MPRIS pause must not lag behind silence hold");
+        assert!(paused.effects.iter().any(|e| matches!(e, Effect::RecheckAudio)));
+        let reconfirmed = daemon.step(
+            Input::AudibleStreams(vec![AudibleStream { target: ladybird, initial: true }]),
+            Clock::new(now.mono.0 + 620, now.unix.0 + 620),
+        );
+        assert!(daemon.audio.local_playing());
+        assert!(!reconfirmed.effects.iter().any(|e| matches!(e, Effect::ConnectTransport { .. })));
+
+        // AudioLost clears non-MPRIS playback cleanly.
+        daemon.step(Input::AudioLost, Clock::new(now.mono.0 + 700, now.unix.0 + 700));
+        assert!(!daemon.audio.local_playing());
+    }
+
+    #[test]
+    fn silent_uncork_without_a2dp_sink_does_not_prepare_paths() {
+        use crate::audio::route::{Graph, LiveStream, Sink};
+        use crate::pods::observe::Observation;
+        use crate::step::{Effect, Input};
+
+        let now = clock();
+        let mut daemon = Daemon::new("xps");
+        daemon.set_identity("AirPods Max", "A3184");
+        daemon.select_accessory(Some(addr(9)));
+        daemon.set_local_address(Some(addr(1)));
+        ready(&mut daemon, now.mono);
+        daemon.step(
+            Input::Observation(Observation::HeadWear {
+                primary: Some(true),
+                secondary: Some(true),
+            }),
+            now,
+        );
+        daemon.step(Input::Observation(Observation::Ownership(true)), now);
+        let mut graph = Graph {
+            default_sink: "omarchy_speaker_tuning".into(),
+            sinks: vec![Sink {
+                name: "omarchy_speaker_tuning".into(),
+                address: None,
+                profile: None,
+            }],
+            cards: Vec::new(),
+            streams: vec![LiveStream {
+                id: 487,
+                generation: 487,
+                sink: "omarchy_speaker_tuning".into(),
+                role: String::new(),
+                node: "Ladybird".into(),
+                mute: false,
+                temporarily_muted: false,
+                volume: 1.0,
+                corked: true,
+                pinned: false,
+            }],
+        };
+        daemon.step(Input::Audio(graph.clone()), now);
+        // Silent Ladybird stream uncorks without any AudibleStreams or MPRIS Playing.
+        graph.streams[0].corked = false;
+        let uncorked =
+            daemon.step(Input::Audio(graph), Clock::new(now.mono.0 + 100, now.unix.0 + 100));
+        assert!(
+            !daemon.output.wants_output(),
+            "silent uncork must not enter preparing_paths when A2DP sink is absent"
+        );
+        assert!(!uncorked
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::ConnectTransport { .. } | Effect::MuteStreams(_))));
     }
 }

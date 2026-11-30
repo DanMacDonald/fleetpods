@@ -365,6 +365,7 @@ impl Session {
                 Effect::Restore(streams) => {
                     ops.extend(streams.iter().cloned().map(Op::Restore));
                 }
+                Effect::RecheckAudio => ops.push(Op::RecheckAudio),
                 other => {
                     self.flush_audio(&mut ops);
                     self.perform_one(other);
@@ -469,7 +470,8 @@ impl Session {
             | Effect::StartOutput { .. }
             | Effect::SetDefaultSink { .. }
             | Effect::MoveStreams(_)
-            | Effect::Restore(_) => {}
+            | Effect::Restore(_)
+            | Effect::RecheckAudio => {}
         }
     }
 

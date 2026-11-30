@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::os::raw::{c_ulong, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -22,7 +22,7 @@ use libpulse_binding::operation::Operation;
 use libpulse_binding::volume::{Volume, VolumeLinear};
 
 use crate::audio::health::Output;
-use crate::audio::play::StreamSnap;
+use crate::audio::play::{AudibleStream, StreamSnap};
 use crate::audio::route::{Card, Graph, LiveStream, Sink, StreamTarget};
 use crate::linux::wake::Wake;
 use crate::retry::{Delay, Limit, Policy, Requests, Task};
@@ -58,6 +58,9 @@ pub enum Op {
         name: String,
         restart: u64,
     },
+    /// An MPRIS player paused; drop any cached silence hold on active peak
+    /// monitors so only streams still producing real audio re-confirm.
+    RecheckAudio,
 }
 
 enum Job {
@@ -194,6 +197,413 @@ impl TemporaryMutes {
             release.reply(id, ok, now);
             !ok
         });
+    }
+}
+
+/// Peak-level monitor for uncorked PipeWire playback streams.
+///
+/// Apps without MPRIS (such as Ladybird, games, or calls) can keep uncorked
+/// streams open outputting silence, and short sound effects briefly uncork.
+/// A 25 Hz `PA_STREAM_PEAK_DETECT` monitor per eligible stream requires
+/// sustained non-zero audio before reporting playback, and holds through brief
+/// silent pauses between speech or tracks.
+const PEAK_SAMPLE_RATE_HZ: u32 = 25;
+const PEAK_THRESHOLD: f32 = 0.001;
+const AUDIO_SUSTAIN_MS: u64 = 750;
+const AUDIO_RECHECK_MS: u64 = 120;
+const AUDIO_RECHECK_WINDOW_MS: u64 = 500;
+const AUDIO_GAP_MS: u64 = 160;
+const AUDIO_SILENCE_HOLD_MS: u64 = 2_000;
+const STARTUP_PROBE_MS: u64 = 1_500;
+
+#[derive(Default)]
+struct MeterState {
+    startup_until: Option<MonoMs>,
+    recheck_until: Option<MonoMs>,
+    audible: bool,
+    initial: bool,
+    burst_since: Option<MonoMs>,
+    last_sound: Option<MonoMs>,
+    temporarily_muted: bool,
+}
+
+impl MeterState {
+    fn new(startup_until: Option<MonoMs>, temporarily_muted: bool) -> Self {
+        Self { startup_until, temporarily_muted, ..Self::default() }
+    }
+
+    fn observe_peak(&mut self, peak: f32, now: MonoMs) {
+        if self.startup_until.is_some_and(|until| now > until) {
+            self.startup_until = None;
+        }
+        if self.recheck_until.is_some_and(|until| now > until) {
+            self.recheck_until = None;
+        }
+        if peak >= PEAK_THRESHOLD {
+            let start = match (self.burst_since, self.last_sound) {
+                (Some(start), Some(last)) if now.saturating_since(last) <= AUDIO_GAP_MS => start,
+                _ => now,
+            };
+            self.burst_since = Some(start);
+            self.last_sound = Some(now);
+            if !self.audible {
+                let rechecking = self.recheck_until.is_some_and(|until| now <= until);
+                let needed = if rechecking { AUDIO_RECHECK_MS } else { AUDIO_SUSTAIN_MS };
+                if now.saturating_since(start) >= needed {
+                    self.audible = true;
+                    self.initial =
+                        rechecking || self.startup_until.is_some_and(|until| now <= until);
+                    self.startup_until = None;
+                    self.recheck_until = None;
+                }
+            }
+        } else {
+            self.tick(now);
+        }
+    }
+
+    fn tick(&mut self, now: MonoMs) {
+        if self.startup_until.is_some_and(|until| now > until) {
+            self.startup_until = None;
+        }
+        if self.recheck_until.is_some_and(|until| now > until) {
+            self.recheck_until = None;
+        }
+        if self.audible {
+            if self.temporarily_muted {
+                self.last_sound = Some(now);
+            } else if self
+                .last_sound
+                .is_some_and(|last| now.saturating_since(last) >= AUDIO_SILENCE_HOLD_MS)
+            {
+                self.audible = false;
+                self.initial = false;
+                self.burst_since = None;
+                self.last_sound = None;
+            }
+        } else if self.last_sound.is_some_and(|last| now.saturating_since(last) > AUDIO_GAP_MS) {
+            self.burst_since = None;
+            self.last_sound = None;
+        }
+    }
+
+    fn begin_recheck(&mut self, now: MonoMs) {
+        if self.audible {
+            self.audible = false;
+            self.initial = false;
+            self.burst_since = None;
+            self.last_sound = None;
+            self.recheck_until = Some(now.saturating_add(AUDIO_RECHECK_WINDOW_MS));
+        }
+    }
+}
+
+struct PeakSink {
+    max_peak: AtomicU32,
+    saw_sample: AtomicBool,
+}
+
+impl PeakSink {
+    fn new() -> Self {
+        Self { max_peak: AtomicU32::new(0), saw_sample: AtomicBool::new(false) }
+    }
+
+    fn record(&self, peak: f32) {
+        let mut current = self.max_peak.load(Ordering::Relaxed);
+        while peak > f32::from_bits(current) {
+            match self.max_peak.compare_exchange_weak(
+                current,
+                peak.to_bits(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        self.saw_sample.store(true, Ordering::Release);
+    }
+
+    fn take(&self) -> Option<f32> {
+        if !self.saw_sample.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        Some(f32::from_bits(self.max_peak.swap(0, Ordering::Relaxed)))
+    }
+}
+
+struct PeakStream {
+    raw: *mut libpulse_sys::pa_stream,
+    sink: *mut PeakSink,
+}
+
+impl PeakStream {
+    fn open(context: *mut libpulse_sys::pa_context, sink_input_id: u32) -> Option<Self> {
+        if context.is_null() {
+            return None;
+        }
+        let spec = libpulse_sys::pa_sample_spec {
+            format: libpulse_sys::PA_SAMPLE_FLOAT32NE,
+            rate: PEAK_SAMPLE_RATE_HZ,
+            channels: 1,
+        };
+        unsafe {
+            let proplist = libpulse_sys::pa_proplist_new();
+            if !proplist.is_null() {
+                libpulse_sys::pa_proplist_sets(
+                    proplist,
+                    c"application.id".as_ptr(),
+                    c"org.fleetpods.daemon".as_ptr(),
+                );
+                libpulse_sys::pa_proplist_sets(
+                    proplist,
+                    c"node.passive".as_ptr(),
+                    c"true".as_ptr(),
+                );
+            }
+            let raw = libpulse_sys::pa_stream_new_with_proplist(
+                context,
+                c"FleetPods Peak Monitor".as_ptr(),
+                &spec,
+                std::ptr::null(),
+                proplist,
+            );
+            if !proplist.is_null() {
+                libpulse_sys::pa_proplist_free(proplist);
+            }
+            if raw.is_null() {
+                return None;
+            }
+            if libpulse_sys::pa_stream_set_monitor_stream(raw, sink_input_id) < 0 {
+                libpulse_sys::pa_stream_unref(raw);
+                return None;
+            }
+            let sink = Box::into_raw(Box::new(PeakSink::new()));
+            libpulse_sys::pa_stream_set_read_callback(
+                raw,
+                Some(on_peak_read),
+                sink.cast::<c_void>(),
+            );
+            let attr = libpulse_sys::pa_buffer_attr {
+                maxlength: u32::MAX,
+                tlength: u32::MAX,
+                prebuf: u32::MAX,
+                minreq: u32::MAX,
+                fragsize: std::mem::size_of::<f32>() as u32,
+            };
+            let flags = libpulse_sys::PA_STREAM_PEAK_DETECT
+                | libpulse_sys::PA_STREAM_DONT_MOVE
+                | libpulse_sys::PA_STREAM_DONT_INHIBIT_AUTO_SUSPEND
+                | libpulse_sys::PA_STREAM_ADJUST_LATENCY;
+            if libpulse_sys::pa_stream_connect_record(raw, std::ptr::null(), &attr, flags) < 0 {
+                libpulse_sys::pa_stream_set_read_callback(raw, None, std::ptr::null_mut());
+                libpulse_sys::pa_stream_unref(raw);
+                drop(Box::from_raw(sink));
+                return None;
+            }
+            Some(Self { raw, sink })
+        }
+    }
+
+    fn take_peak(&self) -> Option<f32> {
+        unsafe { (&*self.sink).take() }
+    }
+}
+
+impl Drop for PeakStream {
+    fn drop(&mut self) {
+        unsafe {
+            libpulse_sys::pa_stream_set_read_callback(self.raw, None, std::ptr::null_mut());
+            libpulse_sys::pa_stream_disconnect(self.raw);
+            libpulse_sys::pa_stream_unref(self.raw);
+            drop(Box::from_raw(self.sink));
+        }
+    }
+}
+
+extern "C" fn on_peak_read(
+    stream: *mut libpulse_sys::pa_stream,
+    _nbytes: usize,
+    userdata: *mut c_void,
+) {
+    if stream.is_null() || userdata.is_null() {
+        return;
+    }
+    let mut data: *const c_void = std::ptr::null();
+    let mut len: usize = 0;
+    if unsafe { libpulse_sys::pa_stream_peek(stream, &mut data, &mut len) } < 0 {
+        return;
+    }
+    if !data.is_null() && len >= std::mem::size_of::<f32>() {
+        let count = len / std::mem::size_of::<f32>();
+        let mut max_abs: f32 = 0.0;
+        let bytes = data.cast::<u8>();
+        for i in 0..count {
+            let sample =
+                unsafe { bytes.add(i * std::mem::size_of::<f32>()).cast::<f32>().read_unaligned() };
+            if sample.is_finite() {
+                max_abs = max_abs.max(sample.abs());
+            }
+        }
+        let sink = unsafe { &*userdata.cast::<PeakSink>() };
+        sink.record(max_abs);
+    }
+    if len > 0 {
+        unsafe {
+            libpulse_sys::pa_stream_drop(stream);
+        }
+    }
+}
+
+fn monitorable_stream(stream: &LiveStream) -> bool {
+    if stream.corked || stream.mute {
+        return false;
+    }
+    if stream.pinned || stream.node.contains("omarchy_speaker_tuning") {
+        return false;
+    }
+    let role = stream.role.to_ascii_lowercase();
+    if role == "event" || role == "notification" {
+        return false;
+    }
+    let node = stream.node.to_ascii_lowercase();
+    !matches!(node.as_str(), "paplay" | "pw-play" | "canberra-gtk-play" | "libcanberra")
+}
+
+struct MeterEntry {
+    node: String,
+    state: MeterState,
+    stream: Option<PeakStream>,
+}
+
+/// Owns all PipeWire peak monitors and publishes changes to the audible set.
+struct StreamMeters {
+    primed: bool,
+    meters: HashMap<StreamTarget, MeterEntry>,
+    published: Vec<AudibleStream>,
+    origin: std::time::Instant,
+}
+
+impl Default for StreamMeters {
+    fn default() -> Self {
+        Self {
+            primed: false,
+            meters: HashMap::new(),
+            published: Vec::new(),
+            origin: std::time::Instant::now(),
+        }
+    }
+}
+
+impl StreamMeters {
+    fn now(&self) -> MonoMs {
+        MonoMs(self.origin.elapsed().as_millis() as u64)
+    }
+
+    fn clear(&mut self) {
+        self.meters.clear();
+        self.published.clear();
+        self.primed = false;
+    }
+
+    fn reconcile(&mut self, graph: &Graph, context: *mut libpulse_sys::pa_context) {
+        let now = self.now();
+        self.reconcile_at(graph, now, |target| PeakStream::open(context, target.id));
+    }
+
+    fn reconcile_at(
+        &mut self,
+        graph: &Graph,
+        now: MonoMs,
+        mut open: impl FnMut(StreamTarget) -> Option<PeakStream>,
+    ) {
+        let initial_graph = !self.primed;
+        self.primed = true;
+        let startup_until = initial_graph.then(|| now.saturating_add(STARTUP_PROBE_MS));
+        let mut live: HashMap<StreamTarget, (&str, bool)> = HashMap::new();
+        for stream in &graph.streams {
+            if monitorable_stream(stream) {
+                live.insert(
+                    StreamTarget { id: stream.id, generation: stream.generation },
+                    (&stream.node, stream.temporarily_muted),
+                );
+            }
+        }
+        self.meters.retain(|target, entry| {
+            let keep = live.contains_key(target);
+            if !keep && entry.state.audible {
+                eprintln!(
+                    "fleetpodsd: media audio source=pipewire id={} generation={} node={:?} audible=false reason=gone_or_corked",
+                    target.id, target.generation, entry.node
+                );
+            }
+            keep
+        });
+        for (target, (node, temporarily_muted)) in live {
+            if let Some(entry) = self.meters.get_mut(&target) {
+                entry.state.temporarily_muted = temporarily_muted;
+            } else {
+                let stream = open(target);
+                self.meters.insert(
+                    target,
+                    MeterEntry {
+                        node: node.to_string(),
+                        state: MeterState::new(startup_until, temporarily_muted),
+                        stream,
+                    },
+                );
+            }
+        }
+    }
+
+    fn recheck(&mut self) {
+        let now = self.now();
+        self.recheck_at(now);
+    }
+
+    fn recheck_at(&mut self, now: MonoMs) {
+        for entry in self.meters.values_mut() {
+            entry.state.begin_recheck(now);
+        }
+        self.published.clear();
+    }
+
+    fn poll(&mut self) -> Option<Vec<AudibleStream>> {
+        let now = self.now();
+        self.poll_at(now)
+    }
+
+    fn poll_at(&mut self, now: MonoMs) -> Option<Vec<AudibleStream>> {
+        for (target, entry) in &mut self.meters {
+            let was = entry.state.audible;
+            if let Some(peak) = entry.stream.as_ref().and_then(PeakStream::take_peak) {
+                entry.state.observe_peak(peak, now);
+            } else {
+                entry.state.tick(now);
+            }
+            if entry.state.audible != was {
+                eprintln!(
+                    "fleetpodsd: media audio source=pipewire id={} generation={} node={:?} audible={} initial={}",
+                    target.id, target.generation, entry.node, entry.state.audible, entry.state.initial
+                );
+            }
+        }
+        self.collect_change()
+    }
+
+    fn collect_change(&mut self) -> Option<Vec<AudibleStream>> {
+        let mut current: Vec<AudibleStream> = self
+            .meters
+            .iter()
+            .filter(|(_, entry)| entry.state.audible)
+            .map(|(target, entry)| AudibleStream { target: *target, initial: entry.state.initial })
+            .collect();
+        current.sort_by_key(|stream| stream.target);
+        if current == self.published {
+            return None;
+        }
+        self.published.clone_from(&current);
+        Some(current)
     }
 }
 
@@ -530,6 +940,7 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
     let mut server_up = true;
     let mut cached: HashMap<u32, StreamIdentity> = HashMap::new();
     let mut soft_mutes = TemporaryMutes::default();
+    let mut stream_meters = StreamMeters::default();
     let mut last: Option<Graph> = None;
     let mut last_outputs: Vec<Output> = Vec::new();
     let mut refreshed = std::time::Instant::now();
@@ -539,16 +950,18 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
 
     loop {
         wake.drain();
-        if !drain(
+        match drain(
             &jobs,
             &mut pulse.context,
             &cached,
             &reports,
             &mut profile_op,
             &mut soft_mutes,
-            &dirty,
+            &mut stream_meters,
         ) {
-            break;
+            None => break,
+            Some(true) => dirty.store(true, Ordering::Relaxed),
+            Some(false) => {}
         }
         match (pulse.context.get_state(), pulse.sinks.state()) {
             (State::Ready, libpulse_sys::pa_context_state_t::Ready) => {
@@ -576,6 +989,7 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
                     let _ = reports.send(Input::AudioLost);
                 }
                 subscribed = false;
+                stream_meters.clear();
                 soft_mutes.release_all();
                 cached.clear();
                 last_outputs.clear();
@@ -617,10 +1031,18 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
                 for stream in &mut sample.graph.streams {
                     stream.temporarily_muted = soft_mutes.confirmed(stream);
                 }
+                if pulse.sinks.state() == libpulse_sys::pa_context_state_t::Ready {
+                    stream_meters.reconcile(&sample.graph, pulse.sinks.raw);
+                }
                 if last.as_ref() != Some(&sample.graph) {
                     last = Some(sample.graph.clone());
                     let _ = reports.send(Input::Audio(sample.graph));
                 }
+            }
+        }
+        if pulse.sinks.state() == libpulse_sys::pa_context_state_t::Ready {
+            if let Some(audible) = stream_meters.poll() {
+                let _ = reports.send(Input::AudibleStreams(audible));
             }
         }
         if refreshed.elapsed() >= std::time::Duration::from_secs(1) {
@@ -642,6 +1064,7 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
             break;
         }
     }
+    stream_meters.clear();
     soft_mutes.release_all();
     // Normal shutdown gives failed releases a bounded chance to recover. Stop
     // the fast writer first so no buffered mute can arrive after cleanup.
@@ -690,16 +1113,17 @@ fn drain(
     reports: &Sender<Input>,
     profile_op: &mut Option<ProfileOp>,
     soft_mutes: &mut TemporaryMutes,
-    dirty: &AtomicBool,
-) -> bool {
+    stream_meters: &mut StreamMeters,
+) -> Option<bool> {
+    let mut needs_refresh = false;
     loop {
         match jobs.try_recv() {
-            Ok(Job::Stop) | Err(mpsc::TryRecvError::Disconnected) => return false,
+            Ok(Job::Stop) | Err(mpsc::TryRecvError::Disconnected) => return None,
             Ok(Job::Ops(ops)) => {
-                apply(context, cached, reports, profile_op, soft_mutes, &ops);
-                dirty.store(true, Ordering::Relaxed);
+                needs_refresh |= ops.iter().any(|op| !matches!(op, Op::RecheckAudio));
+                apply(context, cached, reports, profile_op, soft_mutes, stream_meters, &ops);
             }
-            Err(mpsc::TryRecvError::Empty) => return true,
+            Err(mpsc::TryRecvError::Empty) => return Some(needs_refresh),
         }
     }
 }
@@ -710,14 +1134,19 @@ fn apply(
     reports: &Sender<Input>,
     profile_op: &mut Option<ProfileOp>,
     soft_mutes: &mut TemporaryMutes,
+    stream_meters: &mut StreamMeters,
     ops: &[Op],
 ) {
     // Cleanup intent survives a lost Pulse connection and a one-shot release
     // from a cancelled route. It never writes the user's persistent mute/gain.
     if context.get_state() != State::Ready {
         for op in ops {
-            if let Op::Restore(snap) = op {
-                soft_mutes.release(StreamTarget { id: snap.id, generation: snap.generation });
+            match op {
+                Op::Restore(snap) => {
+                    soft_mutes.release(StreamTarget { id: snap.id, generation: snap.generation });
+                }
+                Op::RecheckAudio => stream_meters.recheck(),
+                _ => {}
             }
         }
         return;
@@ -794,6 +1223,9 @@ fn apply(
             Op::Restore(snap) => {
                 soft_mutes.release(StreamTarget { id: snap.id, generation: snap.generation });
                 soft_mutes.clean_up(cached, soft_mutes.now(), set_soft_mute);
+            }
+            Op::RecheckAudio => {
+                stream_meters.recheck();
             }
         }
     }
@@ -1236,6 +1668,7 @@ mod tests {
         let mut context = Context::new(&mainloop, "mute-test").unwrap();
         let (tx, _rx) = mpsc::channel();
         let mut mutes = TemporaryMutes::default();
+        let mut meters = StreamMeters::default();
         mutes.hold(mute_target(), 17, |_, _| true);
         apply(
             &mut context,
@@ -1243,6 +1676,7 @@ mod tests {
             &tx,
             &mut None,
             &mut mutes,
+            &mut meters,
             &[Op::Restore(StreamSnap { id: 7, generation: 70, mute: false, volume: 1.0 })],
         );
         let current = mute_inventory();
@@ -1314,5 +1748,188 @@ mod tests {
         let volume = Volume::from(VolumeLinear(1.4));
         let back = VolumeLinear::from(volume).0;
         assert!((back - 1.4).abs() < 0.02);
+    }
+
+    fn live_stream(id: u32, generation: u64, node: &str) -> LiveStream {
+        LiveStream {
+            id,
+            generation,
+            sink: "pods".into(),
+            role: String::new(),
+            node: node.into(),
+            mute: false,
+            temporarily_muted: false,
+            volume: 1.0,
+            corked: false,
+            pinned: false,
+        }
+    }
+
+    fn graph_with(streams: Vec<LiveStream>) -> Graph {
+        Graph { default_sink: "pods".into(), sinks: Vec::new(), streams, cards: Vec::new() }
+    }
+
+    #[test]
+    fn peak_meter_filters_silence_and_short_beeps_and_holds_brief_pauses() {
+        let mut meter = MeterState::new(None, false);
+        // Silent uncorked stream never becomes audible.
+        for t in (0..=2_000).step_by(40) {
+            meter.observe_peak(0.0, MonoMs(t));
+            assert!(!meter.audible);
+        }
+        // A 520 ms notification sound (e.g. Slack ping) is shorter than AUDIO_SUSTAIN_MS.
+        for t in (2_100..=2_620).step_by(40) {
+            meter.observe_peak(0.5, MonoMs(t));
+            assert!(!meter.audible);
+        }
+        meter.observe_peak(0.0, MonoMs(2_800));
+        assert!(!meter.audible);
+        // Sustained audio becomes audible at AUDIO_SUSTAIN_MS.
+        for t in (3_000..3_750).step_by(40) {
+            meter.observe_peak(0.4, MonoMs(t));
+            assert!(!meter.audible);
+        }
+        meter.observe_peak(0.4, MonoMs(3_750));
+        assert!(meter.audible);
+        assert!(!meter.initial);
+        // A 1.5 s silent gap between sentences stays audible.
+        meter.observe_peak(0.0, MonoMs(5_250));
+        assert!(meter.audible);
+        meter.observe_peak(0.3, MonoMs(5_350));
+        assert!(meter.audible);
+        // Continuous silence past AUDIO_SILENCE_HOLD_MS clears audibility.
+        meter.observe_peak(0.0, MonoMs(7_349));
+        assert!(meter.audible);
+        meter.observe_peak(0.0, MonoMs(7_350));
+        assert!(!meter.audible);
+    }
+
+    #[test]
+    fn startup_probe_tags_already_playing_streams_as_initial_but_not_later_plays() {
+        let mut playing_at_start = MeterState::new(Some(MonoMs(STARTUP_PROBE_MS)), false);
+        for t in (0..=800).step_by(40) {
+            playing_at_start.observe_peak(0.4, MonoMs(t));
+        }
+        assert!(playing_at_start.audible);
+        assert!(playing_at_start.initial, "already-playing stream at startup must not claim");
+        // After going silent and restarting, it becomes a fresh play.
+        playing_at_start.observe_peak(0.0, MonoMs(2_800));
+        assert!(!playing_at_start.audible);
+        for t in (3_000..=3_800).step_by(40) {
+            playing_at_start.observe_peak(0.4, MonoMs(t));
+        }
+        assert!(playing_at_start.audible);
+        assert!(!playing_at_start.initial);
+
+        // An uncorked silent tab present at startup that starts playing later is fresh.
+        let mut silent_at_start = MeterState::new(Some(MonoMs(STARTUP_PROBE_MS)), false);
+        silent_at_start.observe_peak(0.0, MonoMs(2_000));
+        for t in (5_000..=5_800).step_by(40) {
+            silent_at_start.observe_peak(0.4, MonoMs(t));
+        }
+        assert!(silent_at_start.audible);
+        assert!(!silent_at_start.initial);
+    }
+
+    #[test]
+    fn temporary_soft_mute_freezes_silence_expiration_and_cork_or_removal_drops_immediately() {
+        let mut meters = StreamMeters::default();
+        let target = StreamTarget { id: 33, generation: 33 };
+        // Prime with an empty graph so the next stream is not a startup stream.
+        meters.reconcile_at(&graph_with(Vec::new()), MonoMs(0), |_| None);
+        meters.reconcile_at(
+            &graph_with(vec![live_stream(33, 33, "Ladybird")]),
+            MonoMs(100),
+            |_| None,
+        );
+        for t in (100..=860).step_by(40) {
+            meters.meters.get_mut(&target).unwrap().state.observe_peak(0.5, MonoMs(t));
+        }
+        assert_eq!(
+            meters.poll_at(MonoMs(860)),
+            Some(vec![AudibleStream { target, initial: false }])
+        );
+
+        // FleetPods soft-mutes the stream during a takeover; silence must not drop it.
+        let mut soft_muted = live_stream(33, 33, "Ladybird");
+        soft_muted.temporarily_muted = true;
+        meters.reconcile_at(&graph_with(vec![soft_muted]), MonoMs(900), |_| None);
+        meters.meters.get_mut(&target).unwrap().state.observe_peak(0.0, MonoMs(5_000));
+        assert_eq!(meters.poll_at(MonoMs(5_000)), None, "softMute must hold audibility");
+        assert!(meters.meters[&target].state.audible);
+
+        // Corking drops the stream from audible immediately, without waiting for silence hold.
+        let mut corked = live_stream(33, 33, "Ladybird");
+        corked.corked = true;
+        meters.reconcile_at(&graph_with(vec![corked]), MonoMs(5_100), |_| None);
+        assert_eq!(meters.poll_at(MonoMs(5_100)), Some(Vec::new()));
+    }
+
+    #[test]
+    fn recheck_drops_silent_mpris_stream_and_quickly_reconfirms_active_non_mpris_stream() {
+        let mut meters = StreamMeters::default();
+        let brave = StreamTarget { id: 10, generation: 10 };
+        let ladybird = StreamTarget { id: 20, generation: 20 };
+        meters.reconcile_at(&graph_with(Vec::new()), MonoMs(0), |_| None);
+        meters.reconcile_at(
+            &graph_with(vec![live_stream(10, 10, "Brave"), live_stream(20, 20, "Ladybird")]),
+            MonoMs(100),
+            |_| None,
+        );
+        for t in (100..=860).step_by(40) {
+            meters.meters.get_mut(&brave).unwrap().state.observe_peak(0.4, MonoMs(t));
+            meters.meters.get_mut(&ladybird).unwrap().state.observe_peak(0.4, MonoMs(t));
+        }
+        assert_eq!(
+            meters.poll_at(MonoMs(860)),
+            Some(vec![
+                AudibleStream { target: brave, initial: false },
+                AudibleStream { target: ladybird, initial: false },
+            ])
+        );
+
+        // Brave pauses via MPRIS: recheck clears cached silence holds.
+        meters.recheck_at(MonoMs(1_000));
+        // Brave now outputs 0.0; Ladybird keeps playing.
+        for t in (1_040..=1_160).step_by(40) {
+            meters.meters.get_mut(&brave).unwrap().state.observe_peak(0.0, MonoMs(t));
+            meters.meters.get_mut(&ladybird).unwrap().state.observe_peak(0.4, MonoMs(t));
+        }
+        assert_eq!(
+            meters.poll_at(MonoMs(1_160)),
+            Some(vec![AudibleStream { target: ladybird, initial: true }]),
+            "only the still-playing non-MPRIS stream re-confirms, tagged initial"
+        );
+        // Once the recheck window expires, later audio on Brave is treated as fresh.
+        meters.meters.get_mut(&brave).unwrap().state.observe_peak(0.0, MonoMs(2_000));
+        for t in (3_000..=3_800).step_by(40) {
+            meters.meters.get_mut(&brave).unwrap().state.observe_peak(0.4, MonoMs(t));
+        }
+        assert!(meters.meters[&brave].state.audible);
+        assert!(!meters.meters[&brave].state.initial);
+    }
+
+    #[test]
+    fn monitorable_stream_excludes_notifications_muted_corked_pinned_and_speaker_tuning() {
+        assert!(monitorable_stream(&live_stream(1, 1, "Ladybird")));
+        assert!(!monitorable_stream(&live_stream(8, 8, "paplay")));
+        assert!(!monitorable_stream(&live_stream(9, 9, "pw-play")));
+        assert!(!monitorable_stream(&live_stream(10, 10, "canberra-gtk-play")));
+        let mut event = live_stream(2, 2, "paplay");
+        event.role = "event".into();
+        assert!(!monitorable_stream(&event));
+        let mut notif = live_stream(3, 3, "notify");
+        notif.role = "Notification".into();
+        assert!(!monitorable_stream(&notif));
+        let mut muted = live_stream(4, 4, "Ladybird");
+        muted.mute = true;
+        assert!(!monitorable_stream(&muted));
+        let mut corked = live_stream(5, 5, "Ladybird");
+        corked.corked = true;
+        assert!(!monitorable_stream(&corked));
+        let mut pinned = live_stream(6, 6, "Ladybird");
+        pinned.pinned = true;
+        assert!(!monitorable_stream(&pinned));
+        assert!(!monitorable_stream(&live_stream(7, 7, "omarchy_speaker_tuning_output")));
     }
 }

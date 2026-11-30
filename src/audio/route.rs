@@ -55,7 +55,7 @@ pub struct Graph {
 }
 
 /// A stream index plus the serial that makes the index meaningful.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StreamTarget {
     pub id: u32,
     pub generation: u64,
@@ -1173,7 +1173,7 @@ pub fn playback_started(
             && !previous.streams.iter().any(|old| {
                 old.generation == stream.generation
                     && (stream.generation != 0 || old.id == stream.id)
-                    && managed(old)
+                    && managed_ignoring_soft_mute(old)
             })
     })
 }
@@ -1254,14 +1254,18 @@ fn sink_for(graph: &Graph, address: Address) -> Option<&Sink> {
     found.or_else(|| graph.sinks.iter().find(|sink| sink.address == Some(address)))
 }
 
-/// A stream the user is hearing. Event sounds, notifications, muted streams,
-/// and corked streams are not moved.
-pub fn managed(stream: &LiveStream) -> bool {
-    if stream.corked || stream.mute || stream.temporarily_muted {
+fn managed_ignoring_soft_mute(stream: &LiveStream) -> bool {
+    if stream.corked || stream.mute {
         return false;
     }
     let role = stream.role.to_ascii_lowercase();
     role != "event" && role != "notification"
+}
+
+/// A stream the user is hearing. Event sounds, notifications, muted streams,
+/// and corked streams are not moved.
+pub fn managed(stream: &LiveStream) -> bool {
+    !stream.temporarily_muted && managed_ignoring_soft_mute(stream)
 }
 
 /// Audible playback streams on the accessory's output.
@@ -1939,6 +1943,12 @@ mod tests {
         let paused = current.clone();
         current.streams[0].corked = false;
         assert!(playback_started(Some(&paused), &current, pods, None));
+        let mut soft_muted = current.clone();
+        soft_muted.streams[0].temporarily_muted = true;
+        assert!(
+            !playback_started(Some(&soft_muted), &current, pods, None),
+            "releasing FleetPods's own temporary softMute is not a new playback start"
+        );
         current.streams[0].node = "omarchy_speaker_tuning_output".into();
         assert!(!playback_started(Some(&empty), &current, pods, None));
     }

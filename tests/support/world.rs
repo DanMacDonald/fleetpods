@@ -635,7 +635,8 @@ impl World {
             | Effect::FollowLink
             | Effect::StoreDevices(_)
             | Effect::StoreWatermark(_)
-            | Effect::StoreActivity(_) => {}
+            | Effect::StoreActivity(_)
+            | Effect::RecheckAudio => {}
         }
     }
 
