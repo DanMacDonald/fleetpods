@@ -1,4 +1,4 @@
-use super::crypto::{open_fleet, seal_fleet};
+use super::crypto::{address_at, fresh_within, open_fixed_frame, seal_frame, u64_be_at};
 use super::presence::{FleetKeys, SKEW_MS};
 use crate::types::{Address, MonoMs, UnixMs};
 
@@ -103,8 +103,7 @@ impl Preference {
         body.extend(record.owner.bytes());
         body.extend(record.at.0.to_be_bytes());
         body.extend(now.unix.0.to_be_bytes());
-        let mut frame = vec![VERSION];
-        frame.extend(seal_fleet(DOMAIN, &keys.id, &keys.key, &body)?);
+        let frame = seal_frame(VERSION, DOMAIN, &keys.id, &keys.key, &body)?;
         let changed = self.offered_at.is_none();
         self.offered_at = Some(now.mono);
         Some(Offer { frame, changed })
@@ -118,29 +117,24 @@ impl Preference {
         now: UnixMs,
         member: impl Fn(Address) -> bool,
     ) -> bool {
-        if bytes.len() != 63 || bytes.first() != Some(&VERSION) {
-            return false;
-        }
-        let Some(body) = open_fleet(DOMAIN, &keys.id, &keys.key, &bytes[1..]) else {
+        let Some(body) = open_fixed_frame(VERSION, 34, DOMAIN, &keys.id, &keys.key, bytes) else {
             return false;
         };
-        if body.len() != 34 {
-            return false;
-        }
-        let address = |offset| Address::new(body[offset..offset + 6].try_into().unwrap());
-        let (Some(sender), Some(pods), Some(owner)) = (address(0), address(6), address(12)) else {
+        let (Some(sender), Some(pods), Some(owner)) =
+            (address_at(&body, 0), address_at(&body, 6), address_at(&body, 12))
+        else {
             return false;
         };
-        let at = UnixMs(u64::from_be_bytes(body[18..26].try_into().unwrap()));
-        let sent = u64::from_be_bytes(body[26..34].try_into().unwrap());
+        let (Some(at), Some(sent)) = (u64_be_at(&body, 18).map(UnixMs), u64_be_at(&body, 26))
+        else {
+            return false;
+        };
         if pods != accessory
             || sender == pods
             || owner == pods
             || !member(sender)
             || !member(owner)
-            || sent == 0
-            || sent > now.0.saturating_add(SKEW_MS)
-            || sent.saturating_add(LIFETIME_MS) <= now.0
+            || !fresh_within(UnixMs(sent), now, SKEW_MS, LIFETIME_MS, false)
             || at.0 == 0
             || at.0 > sent.saturating_add(SKEW_MS)
             || at.0 > now.0.saturating_add(SKEW_MS)

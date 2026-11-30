@@ -1,5 +1,5 @@
 use fleetpods::daemon::formal_reopen::{ReopenHold, OUTSIDE_PLAYING_HOLD_MS, REOPEN_HOLD_MS};
-use fleetpods::fleet::roster::{Ingest, Peers, ReportOrigin, RosterReport};
+use fleetpods::fleet::roster::{Ingest, Peers, RosterReport};
 use fleetpods::fleet::roster_air::RosterFlag;
 use fleetpods::types::{Address, Clock, HostId, MonoMs, SessionId, UnixMs};
 use stateright::{Checker, Model, Property};
@@ -83,7 +83,7 @@ fn make_report(session: u8, seq: u64, sent: UnixMs, now: MonoMs) -> RosterReport
         peers: vec![peer_addr()],
         audio_source: Some(peer_addr()),
         flag: RosterFlag::Intent,
-        origin: ReportOrigin::Air(air_session),
+        air_session,
         last_use: sent,
     }
 }

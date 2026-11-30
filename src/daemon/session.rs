@@ -307,7 +307,6 @@ impl Daemon {
         self.expire_intent_hold(now, &mut effects);
         self.fire_stem_resume(now, &mut effects);
         self.finish_session(now, &mut effects);
-        self.announce_session(now, &mut effects);
         effects
     }
 
@@ -1473,7 +1472,6 @@ impl Daemon {
             self.session.setup_claim_at = Some(now.mono);
         }
         self.flush_settings();
-        self.effects.announce_dirty = true;
     }
 
     pub(crate) fn observe_ownership(&mut self, local: bool, now: Clock) {
@@ -1497,7 +1495,6 @@ impl Daemon {
             self.session.stem_resume_at = None;
             self.yield_to_remote_report(now);
         }
-        self.effects.announce_dirty = true;
     }
 
     fn outside_owner(&self, now: Clock) -> Option<Address> {
@@ -1571,7 +1568,6 @@ impl Daemon {
         if !local && kind > 0 {
             self.yield_to_remote_report(now);
         }
-        self.effects.announce_dirty = true;
     }
 
     fn yield_to_remote_report(&mut self, now: Clock) {
@@ -1779,9 +1775,7 @@ impl Daemon {
             eprintln!("fleetpodsd: audible non-MPRIS playback started (after_yield={after_yield})");
             self.remember_activity(now);
             self.claim_playback(now);
-            self.effects.announce_dirty = true;
         } else if self.audio.local_playing() != was_playing {
-            self.effects.announce_dirty = true;
         }
     }
 
@@ -1800,14 +1794,12 @@ impl Daemon {
         let resumed = playing == Some(true) && self.session.take_resumed(&service, now.mono);
         if self.audio.update_player(&service, playing) && !resumed {
             if self.replay_after_yield(&service, now) {
-                self.effects.announce_dirty = true;
                 return;
             }
             eprintln!("fleetpodsd: player {service:?} reported new Playing state (after_yield={after_yield})");
             self.remember_activity(now);
             self.claim_playback(now);
             self.note_unworn_play(&service, now);
-            self.effects.announce_dirty = true;
         }
         if playing == Some(false)
             && was_playing
@@ -1816,7 +1808,6 @@ impl Daemon {
         {
             self.audio.clear_audible_streams(false);
             self.effects.recheck_audio = true;
-            self.effects.announce_dirty = true;
         }
         if playing == Some(false) && was_playing && !self.audio.local_playing() {
             self.reassert_ownership_on_pause(&service, now);
@@ -1950,22 +1941,6 @@ impl Daemon {
             }
         }
     }
-    fn announce_session(&mut self, now: Clock, effects: &mut Vec<Effect>) {
-        if self.effects.announce_dirty {
-            self.effects.announce_dirty = false;
-            if let Some(address) = self.local_address {
-                let seated = self.connection.stage() == Stage::Ready;
-                let roster = self.audio_roster(now);
-                effects.push(Effect::Announce(crate::fleet::postcard::encode_announce(
-                    address,
-                    &self.local_name,
-                    seated,
-                    roster.as_ref(),
-                )));
-            }
-        }
-    }
-
     pub(super) fn can_repair_output(&self) -> bool {
         self.connection.stage() == Stage::Ready
             && !self.suspending

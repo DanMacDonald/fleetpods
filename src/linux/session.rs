@@ -424,7 +424,7 @@ impl Session {
                 self.secret(SecretJob::Item { name: name.clone(), bytes: bytes.clone() });
             }
             Effect::WriteKeyring(fleet) => self.secret(SecretJob::Fleet(fleet.clone())),
-            Effect::Send { .. } | Effect::Announce(_) => {}
+            Effect::Send { .. } => {}
             Effect::Advertise(bytes) => self.radio(Job::Advertise(bytes.clone())),
             Effect::ReleaseAir => self.radio(Job::ReleaseAir),
             Effect::Listen => self.radio(Job::Listen),

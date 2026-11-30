@@ -609,7 +609,6 @@ impl World {
                     self.step_host(&other, Input::Advertisement(bytes.clone()));
                 }
             }
-            Effect::Announce(_) => {}
             Effect::Restore(streams) => {
                 self.hosts.get_mut(name).expect("host").restorations.extend(streams);
             }

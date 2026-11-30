@@ -1,14 +1,13 @@
 use crate::audio::play::{AudibleStream, PlayerSeen, Profile, StreamSnap};
 use crate::audio::route::{Graph, Move, StreamTarget};
 use crate::fleet::members::Fleet;
-use crate::fleet::postcard::{self, Postcard};
 use crate::panel::ipc::Command;
 use crate::pods::link::{InterruptReason, Stage};
 use crate::pods::reports::Pod;
 use crate::pods::setup::{self, Place};
 use crate::types::{Address, Battery, Clock, Generation, MonoMs};
 
-use crate::daemon::{host_id, AvrcpVolume, Daemon, PodsVolume};
+use crate::daemon::{AvrcpVolume, Daemon, PodsVolume};
 
 pub enum Input {
     Outputs(Vec<crate::audio::health::Output>),
@@ -81,7 +80,6 @@ pub enum Input {
     Observation(crate::pods::observe::Observation),
     Profiles(Vec<Profile>),
     ActivateAudio,
-    Radio(Vec<u8>),
     Advertisement(Vec<u8>),
     Proximity {
         address: Address,
@@ -153,7 +151,6 @@ pub enum Effect {
     StoreWatermark(Vec<u8>),
     StoreActivity(Vec<u8>),
     StoreDevices(std::collections::HashMap<Address, String>),
-    Announce(Vec<u8>),
     Restore(Vec<StreamSnap>),
     WriteKeyring(Fleet),
     WriteControl { accessory: Address, generation: Generation, bytes: Vec<u8> },
@@ -239,10 +236,7 @@ impl Daemon {
                 None
             }
             Input::Command(command) => self.handle(command, now).body,
-            Input::Tick => {
-                self.effects.announce_dirty = true;
-                None
-            }
+            Input::Tick => None,
             Input::Lid { open } => {
                 self.note_lid(open, now.mono);
                 None
@@ -351,10 +345,6 @@ impl Daemon {
                 self.activate_profile();
                 None
             }
-            Input::Radio(bytes) => {
-                self.hear_radio(&bytes, None, now);
-                None
-            }
             Input::Proximity { address, payload } => {
                 self.hear_proximity(address, &payload, now);
                 None
@@ -379,7 +369,15 @@ impl Daemon {
                 if let Some((source, frame)) =
                     self.radio_inbox.accept(&bytes, self.local_address, now.mono)
                 {
-                    self.hear_radio(&frame, Some(source), now);
+                    if let Some(letter) = crate::fleet::cppmsg::decode(&frame, self.pake.as_ref()) {
+                        eprintln!("fleetpodsd: fleet letter from {source}");
+                        self.note_letter_peer(
+                            source,
+                            crate::fleet::cppmsg::sender_name(&frame),
+                            now,
+                        );
+                        self.deliver(source, letter, now);
+                    }
                 } else if bytes.first() == Some(&crate::fleet::pod_state::VERSION) {
                     self.hear_pod_state(&bytes, now);
                 } else if bytes.first() == Some(&crate::fleet::activity::VERSION) {
@@ -456,7 +454,6 @@ impl Daemon {
             }
             Input::Players(players) => {
                 self.audio.startup_players(&players);
-                self.effects.announce_dirty = true;
                 None
             }
             Input::Player { service, playing } => {
@@ -541,7 +538,6 @@ impl Daemon {
                 self.accessory.note_control_head_wear(primary, secondary, now.mono);
                 self.note_ears(now.mono);
                 if previous != self.accessory.wear_state() {
-                    self.effects.announce_dirty = true;
                     eprintln!("fleetpodsd: {} control head wear primary={primary:?} secondary={secondary:?}",
                         self.accessory.model.display_name());
                 }
@@ -618,36 +614,6 @@ impl Daemon {
                 self.note_pod(true, Pod { battery, in_ear: None, in_case: None }, now)
             }
         }
-    }
-
-    fn hear_radio(&mut self, bytes: &[u8], source: Option<Address>, now: Clock) {
-        match postcard::decode(bytes) {
-            Some(Postcard::Announce { from, name, .. }) => {
-                self.hear_announce(from, name, now);
-            }
-            None => {
-                if let (Some(from), Some(letter)) =
-                    (source, crate::fleet::cppmsg::decode(bytes, self.pake.as_ref()))
-                {
-                    eprintln!("fleetpodsd: fleet letter from {from}");
-                    self.note_letter_peer(from, crate::fleet::cppmsg::sender_name(bytes), now);
-                    self.deliver(from, letter, now);
-                } else {
-                    self.observe_radio(bytes);
-                }
-            }
-        }
-    }
-
-    fn hear_announce(&mut self, from: Address, name: String, now: Clock) {
-        if self.local_address == Some(from) {
-            return;
-        }
-        // A plaintext announcement is only a nearby hint. It carries no
-        // fleet-key proof, so neither its embedded roster nor its seated
-        // flag can alter connection state: rosters and seated peers are
-        // accepted only from authenticated roster and pod-list paths.
-        self.observe_nearby(host_id(Some(from)), from, name, now.unix, false, None);
     }
 
     pub(crate) fn collect_background_effects(&mut self, now: Clock) -> Vec<Effect> {

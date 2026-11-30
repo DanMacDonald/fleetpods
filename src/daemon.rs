@@ -77,7 +77,6 @@ pub(crate) struct PendingEffects {
     pub recheck_audio: bool,
     pub keyring_dirty: bool,
     pub follow_link: bool,
-    pub announce_dirty: bool,
 }
 
 mod reopen;
@@ -346,7 +345,7 @@ impl Daemon {
             offer: None,
             keyring_locked: false,
             roster_seq: 0,
-            effects: PendingEffects { announce_dirty: true, ..Default::default() },
+            effects: PendingEffects::default(),
             commit: crate::fleet::commit::Commit::new(),
             priority_generation: 0,
             seat: Seat::new(),
@@ -768,7 +767,6 @@ impl Daemon {
         {
             self.pod_peers = reported.to_vec();
             self.roster_dirty = true;
-            self.effects.announce_dirty = true;
         }
     }
 
@@ -874,11 +872,7 @@ impl Daemon {
     }
 
     pub fn note_pod(&mut self, right: bool, pod: Pod, at: MonoMs) {
-        let was_docked = self.accessory.both_docked();
         self.accessory.note_pod(right, pod, at);
-        if self.accessory.both_docked() != was_docked {
-            self.effects.announce_dirty = true;
-        }
         self.note_ears(at);
         self.enforce_connection_admission(at);
     }
@@ -909,10 +903,6 @@ impl Daemon {
 
     pub fn note_noise_report(&mut self, mode: NoiseMode, at: MonoMs) {
         self.accessory.note_noise(mode, at);
-    }
-
-    pub fn note_roster(&mut self, report: RosterReport) -> Ingest {
-        self.peers.ingest(report, self.config.accessory)
     }
 
     pub fn observe_nearby(
@@ -1223,7 +1213,7 @@ impl Daemon {
                 peers: snapshot.peers,
                 audio_source: snapshot.audio_source,
                 flag: snapshot.flag,
-                origin: crate::fleet::roster::ReportOrigin::Air(snapshot.session),
+                air_session: snapshot.session,
                 last_use: snapshot.last_use,
             },
             self.config.accessory,
@@ -1570,7 +1560,6 @@ impl Daemon {
         self.peer_playback.insert(peer, (playing, now.mono));
         self.contest_started_outside_playback(peer, playing, now);
         self.note_peer_stem_relay(peer, playing, now);
-        self.effects.announce_dirty = true;
     }
 
     /// A peer's own playback state can update an older accessory source report.
@@ -2385,7 +2374,6 @@ impl Daemon {
         self.selected.peer_media_sent.remove(&peer);
         self.selected.introduced_peers.1.retain(|address| *address != peer);
         self.roster_dirty = true;
-        self.effects.announce_dirty = true;
     }
 
     /// An incoming invitation the adapter is holding aside across a local
@@ -2468,51 +2456,12 @@ impl Daemon {
         self.roster_air.reset();
         self.roster_change_queued = None;
         self.presence_air.reset();
-        self.effects.announce_dirty = true;
         eprintln!("fleetpodsd: local fleet reset; AirPods pairing preserved");
     }
 
     pub fn restore_fleet(&mut self, fleet: Fleet) {
         let proposal = Proposal { id: fleet.id, key: fleet.key, members: fleet.members };
         let _ = self.membership.apply(proposal);
-    }
-
-    pub fn announcement(&self) -> Announcement {
-        Announcement {
-            host: host_id(self.local_address),
-            address: self.local_address,
-            name: self.local_name.clone(),
-            seated: self.connection.stage() == Stage::Ready,
-        }
-    }
-
-    pub fn audio_roster(&mut self, now: Clock) -> Option<RosterReport> {
-        self.accessory.source.as_fresh()?;
-        let (audio_source, audio_idle) = self.roster_audio(now);
-        let reporter = self.local_address?;
-        let accessory = self.config.accessory?;
-        self.roster_seq = self.roster_seq.saturating_add(1);
-        let flag = if self.roster_intent(now) && audio_source != Some(reporter) {
-            crate::fleet::roster_air::RosterFlag::Intent
-        } else if audio_idle {
-            crate::fleet::roster_air::RosterFlag::AudioIdle
-        } else {
-            crate::fleet::roster_air::RosterFlag::Plain
-        };
-        Some(RosterReport {
-            reporter: host_id(Some(reporter)),
-            reporter_address: reporter,
-            accessory,
-            session: self.routing.session(),
-            seq: self.roster_seq,
-            at: now.mono,
-            sent: now.unix,
-            peers: self.roster_peers(now),
-            audio_source,
-            flag,
-            origin: crate::fleet::roster::ReportOrigin::InProcess,
-            last_use: UnixMs(0),
-        })
     }
 
     pub fn note_lid(&mut self, open: bool, now: MonoMs) {
@@ -3105,10 +3054,6 @@ impl Daemon {
         Some(effect)
     }
 
-    /// Bytes that are not a `pf1` postcard are ignored.
-    /// A replay or a malformed fragment must not change membership.
-    pub fn observe_radio(&mut self, _bytes: &[u8]) {}
-
     /// A physical input or new Play records activity even while stowed. A
     /// notification, idle tick, radio packet or reconnection never counts.
     pub(crate) fn remember_activity(&mut self, now: Clock) {
@@ -3249,7 +3194,7 @@ impl Daemon {
             crate::fleet::pod_state::Identity {
                 reporter: address,
                 accessory,
-                session: report.origin.air_session()?,
+                session: report.air_session,
             },
             now,
         )
@@ -3359,8 +3304,7 @@ impl Daemon {
             }
             if self.config.accessory.is_some_and(|accessory| {
                 self.peers.fresh_from(now, accessory, host.address).is_some_and(|report| {
-                    let air = report.origin.air_session();
-                    (air.is_none() || air == host.session)
+                    Some(report.air_session) == host.session
                         && !report.flag.is_pending()
                         && !report.peers.contains(&host.address)
                 })
@@ -3870,13 +3814,6 @@ impl Daemon {
             apple_labels: &self.apple_labels,
         }
     }
-}
-
-pub struct Announcement {
-    pub host: HostId,
-    pub address: Option<Address>,
-    pub name: String,
-    pub seated: bool,
 }
 
 pub(crate) fn host_id(address: Option<Address>) -> HostId {
@@ -4460,50 +4397,6 @@ mod tests {
     }
 
     #[test]
-    fn a_plaintext_announcement_cannot_supply_a_roster_or_seat() {
-        use crate::fleet::members::{Fleet, GroupKey, Member};
-        use crate::fleet::postcard;
-        use crate::step::Input;
-
-        let now = clock();
-        let pods = Address::parse("A0:00:00:00:00:03").unwrap();
-        let mut daemon = Daemon::new("xps");
-        daemon.set_local_address(Some(addr(1)));
-        daemon.select_accessory(Some(pods));
-        daemon.restore_fleet(Fleet {
-            id: FleetId::new([3; 16]),
-            key: GroupKey::new([0x11; 32]),
-            members: vec![
-                Member { address: addr(1), label: "xps".into() },
-                Member { address: addr(2), label: "gram".into() },
-            ],
-        });
-        let forged = RosterReport {
-            reporter: host_id(Some(addr(2))),
-            reporter_address: addr(2),
-            accessory: pods,
-            session: crate::types::SessionId(99),
-            seq: 999,
-            at: crate::types::MonoMs(u64::MAX / 2),
-            sent: now.unix,
-            peers: vec![addr(2)],
-            audio_source: Some(addr(2)),
-            flag: crate::fleet::roster_air::RosterFlag::Plain,
-            origin: crate::fleet::roster::ReportOrigin::InProcess,
-            last_use: UnixMs(0),
-        };
-        let frame = postcard::encode_announce(addr(2), "gram", true, Some(&forged));
-        daemon.step(Input::Radio(frame), now);
-        assert!(daemon.peers.fresh(now, pods).is_none());
-        assert!(daemon.status_value(now)["fleet"]["roster"].as_object().unwrap().is_empty());
-        assert!(!daemon.selected.peers_seated.contains(&addr(2)));
-        daemon.selected.peers_seated.push(addr(2));
-        let frame = postcard::encode_announce(addr(2), "gram", false, None);
-        daemon.step(Input::Radio(frame), now);
-        assert!(daemon.selected.peers_seated.contains(&addr(2)));
-    }
-
-    #[test]
     fn a_plaintext_letter_cannot_confirm_or_grant_an_enrollment() {
         use crate::fleet::enroll::Phase;
         use crate::step::Input;
@@ -4516,30 +4409,35 @@ mod tests {
         daemon.take_letters();
         // A forged grant would hand us an attacker fleet key; a forged done
         // would mark the enrollment confirmed. Neither may move anything.
-        for body in [
+        for (idx, body) in [
             format!(
-                "{{\"t\":\"grant\",\"id\":\"{}\",\"confirm\":\"{}\",\"proposal\":{{\"id\":\"{}\",\"key\":\"{}\",\"members\":[{{\"address\":\"{}\",\"label\":\"xps\"}}]}}}}",
+                "{{\"type\":\"grant\",\"invitation_id\":\"{}\",\"confirm\":\"{}\",\"proposal\":{{\"id\":\"{}\",\"key\":\"{}\",\"members\":[{{\"address\":\"{}\",\"label\":\"xps\"}}]}}}}",
                 id.hex(),
                 "11".repeat(32),
                 "22".repeat(16),
                 "33".repeat(32),
                 addr(2).display(),
             ),
-            format!("{{\"t\":\"done\",\"id\":\"{}\"}}", id.hex()),
-            format!("{{\"t\":\"commit\",\"id\":\"{}\"}}", id.hex()),
-        ] {
-            let frame = format!(
-                "pf1\n{{\"k\":\"letter\",\"from\":\"{}\",\"to\":\"{}\",\"body\":{body}}}",
-                addr(2).display(),
-                addr(1).display(),
-            );
-            let result = daemon.step(Input::Radio(frame.into_bytes()), now);
-            assert_eq!(daemon.enrollment.phase(), Phase::WaitingOffer);
-            assert!(daemon.saved_fleet().is_none());
-            assert!(!result
-                .effects
-                .iter()
-                .any(|effect| matches!(effect, crate::step::Effect::WriteKeyring(_))));
+            format!("{{\"type\":\"done\",\"invitation_id\":\"{}\"}}", id.hex()),
+            format!("{{\"type\":\"commit\",\"invitation_id\":\"{}\"}}", id.hex()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for part in crate::fleet::radio::fragments(
+                body.as_bytes(),
+                addr(2),
+                addr(1),
+                [idx as u8 + 1; 8],
+            ) {
+                let result = daemon.step(Input::Advertisement(part), now);
+                assert_eq!(daemon.enrollment.phase(), Phase::WaitingOffer);
+                assert!(daemon.saved_fleet().is_none());
+                assert!(!result
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, crate::step::Effect::WriteKeyring(_))));
+            }
         }
     }
 

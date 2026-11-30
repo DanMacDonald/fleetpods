@@ -1,4 +1,6 @@
-use super::crypto::{open_fleet, seal_fleet};
+use super::crypto::{
+    address_at, fresh_within, open_fleet, optional_address, seal_frame, u64_be_at,
+};
 use super::presence::{FleetKeys, SKEW_MS};
 use super::wire::ROSTER_DOMAIN;
 use crate::types::{Address, UnixMs};
@@ -79,12 +81,8 @@ pub struct Snapshot {
 
 pub fn advertise(snapshot: &Snapshot, keys: &FleetKeys) -> Option<Vec<u8>> {
     let body = encode_body(snapshot)?;
-    let sealed = seal_fleet(ROSTER_DOMAIN, &keys.id, &keys.key, &body)?;
     let version = if snapshot.flag == RosterFlag::Plain { VERSION } else { FLAGGED };
-    let mut frame = Vec::with_capacity(1 + sealed.len());
-    frame.push(version);
-    frame.extend(sealed);
-    Some(frame)
+    seal_frame(version, ROSTER_DOMAIN, &keys.id, &keys.key, &body)
 }
 
 pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Snapshot> {
@@ -102,25 +100,19 @@ pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Snapshot> {
     let snapshot = Snapshot {
         reporter: address_at(&body, 0)?,
         session: body.get(6..22)?.try_into().ok()?,
-        sequence: u64::from_be_bytes(body.get(22..30)?.try_into().ok()?),
-        sent: UnixMs(u64::from_be_bytes(body.get(30..38)?.try_into().ok()?)),
+        sequence: u64_be_at(&body, 22)?,
+        sent: UnixMs(u64_be_at(&body, 30)?),
         accessory: address_at(&body, 38)?,
         peers: peers_at(&body)?,
         audio_source: optional_address(&body, 57)?,
-        last_use: if legacy {
-            UnixMs(0)
-        } else {
-            UnixMs(u64::from_be_bytes(body.get(63..71)?.try_into().ok()?))
-        },
+        last_use: if legacy { UnixMs(0) } else { UnixMs(u64_be_at(&body, 63)?) },
         flag,
     };
     valid(&snapshot).then_some(snapshot)
 }
 
 pub fn fresh(sent: UnixMs, now: UnixMs) -> bool {
-    sent.0 != 0
-        && sent.0 <= now.0.saturating_add(SKEW_MS)
-        && sent.0.saturating_add(LIFETIME_MS) > now.0
+    fresh_within(sent, now, SKEW_MS, LIFETIME_MS, false)
 }
 
 fn encode_body(snapshot: &Snapshot) -> Option<Vec<u8>> {
@@ -187,19 +179,6 @@ fn valid(snapshot: &Snapshot) -> bool {
         seen.push(*peer);
     }
     snapshot.audio_source.is_none_or(|source| snapshot.peers.contains(&source))
-}
-
-fn address_at(body: &[u8], at: usize) -> Option<Address> {
-    Address::new(body.get(at..at + 6)?.try_into().ok()?)
-}
-
-fn optional_address(body: &[u8], at: usize) -> Option<Option<Address>> {
-    let bytes: [u8; 6] = body.get(at..at + 6)?.try_into().ok()?;
-    if bytes == [0; 6] {
-        Some(None)
-    } else {
-        Some(Some(Address::new(bytes)?))
-    }
 }
 
 fn peers_at(body: &[u8]) -> Option<Vec<Address>> {

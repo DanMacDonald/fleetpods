@@ -1,4 +1,6 @@
-use super::crypto::{open_fleet, seal_fleet};
+use super::crypto::{
+    address_at, fresh_within, open_fixed_frame, optional_address, seal_frame, u64_be_at,
+};
 use super::presence::{FleetKeys, SKEW_MS};
 use super::wire::ROUTE_DOMAIN;
 use crate::types::{Address, UnixMs};
@@ -62,21 +64,13 @@ pub struct Message {
 
 pub fn advertise(message: &Message, keys: &FleetKeys) -> Option<Vec<u8>> {
     let body = encode_body(message)?;
-    let sealed = seal_fleet(ROUTE_DOMAIN, &keys.id, &keys.key, &body)?;
-    let mut frame = Vec::with_capacity(1 + sealed.len());
-    frame.push(VERSION);
-    frame.extend(sealed);
+    let frame = seal_frame(VERSION, ROUTE_DOMAIN, &keys.id, &keys.key, &body)?;
     (frame.len() == PACKET_LEN).then_some(frame)
 }
 
 pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Message> {
-    if packet.len() != PACKET_LEN || packet.first() != Some(&VERSION) {
-        return None;
-    }
-    let body = open_fleet(ROUTE_DOMAIN, &keys.id, &keys.key, &packet[1..])?;
-    if body.len() != PACKET_LEN - 29 {
-        return None;
-    }
+    let body =
+        open_fixed_frame(VERSION, PACKET_LEN - 29, ROUTE_DOMAIN, &keys.id, &keys.key, packet)?;
     let message = Message {
         kind: kind_at(body.first().copied()?)?,
         result: answer_at(body.get(1).copied()?)?,
@@ -84,9 +78,9 @@ pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Message> {
         target: address_at(&body, 8)?,
         source_session: body.get(14..30)?.try_into().ok()?,
         target_session: body.get(30..46)?.try_into().ok()?,
-        sequence: u64::from_be_bytes(body.get(46..54)?.try_into().ok()?),
+        sequence: u64_be_at(&body, 46)?,
         transaction: body.get(54..62)?.try_into().ok()?,
-        sent: UnixMs(u64::from_be_bytes(body.get(62..70)?.try_into().ok()?)),
+        sent: UnixMs(u64_be_at(&body, 62)?),
         accessory: address_at(&body, 70)?,
         retain: optional_address(&body, 76)?,
     };
@@ -94,9 +88,7 @@ pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Message> {
 }
 
 pub fn fresh(sent: UnixMs, now: UnixMs) -> bool {
-    sent.0 != 0
-        && sent.0 <= now.0.saturating_add(SKEW_MS)
-        && sent.0.saturating_add(LIFETIME_MS) >= now.0
+    fresh_within(sent, now, SKEW_MS, LIFETIME_MS, true)
 }
 
 fn encode_body(message: &Message) -> Option<Vec<u8>> {
@@ -179,19 +171,6 @@ fn answer_at(byte: u8) -> Option<Answer> {
         7 => Answer::VerifyConnection,
         _ => return None,
     })
-}
-
-fn address_at(body: &[u8], at: usize) -> Option<Address> {
-    Address::new(body.get(at..at + 6)?.try_into().ok()?)
-}
-
-fn optional_address(body: &[u8], at: usize) -> Option<Option<Address>> {
-    let bytes: [u8; 6] = body.get(at..at + 6)?.try_into().ok()?;
-    if bytes == [0; 6] {
-        Some(None)
-    } else {
-        Some(Some(Address::new(bytes)?))
-    }
 }
 
 #[cfg(test)]

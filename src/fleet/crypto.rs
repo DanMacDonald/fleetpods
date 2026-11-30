@@ -123,6 +123,64 @@ impl Pake {
     }
 }
 
+use crate::types::{Address, UnixMs};
+
+pub fn seal_frame(
+    version: u8,
+    domain: &[u8],
+    id: &[u8; 16],
+    key: &[u8; 32],
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    let sealed = seal_fleet(domain, id, key, body)?;
+    let mut frame = Vec::with_capacity(1 + sealed.len());
+    frame.push(version);
+    frame.extend_from_slice(&sealed);
+    Some(frame)
+}
+
+pub fn open_fixed_frame(
+    version: u8,
+    body_len: usize,
+    domain: &[u8],
+    id: &[u8; 16],
+    key: &[u8; 32],
+    packet: &[u8],
+) -> Option<Vec<u8>> {
+    if packet.len() != body_len + 29 || packet.first() != Some(&version) {
+        return None;
+    }
+    let body = open_fleet(domain, id, key, &packet[1..])?;
+    (body.len() == body_len).then_some(body)
+}
+
+pub fn address_at(body: &[u8], at: usize) -> Option<Address> {
+    Address::new(body.get(at..at + 6)?.try_into().ok()?)
+}
+
+pub fn optional_address(body: &[u8], at: usize) -> Option<Option<Address>> {
+    let bytes: [u8; 6] = body.get(at..at + 6)?.try_into().ok()?;
+    if bytes == [0; 6] {
+        Some(None)
+    } else {
+        Some(Some(Address::new(bytes)?))
+    }
+}
+
+pub fn u64_be_at(body: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_be_bytes(body.get(at..at + 8)?.try_into().ok()?))
+}
+
+pub fn fresh_within(sent: UnixMs, now: UnixMs, skew_ms: u64, ttl_ms: u64, inclusive: bool) -> bool {
+    sent.0 != 0
+        && sent.0 <= now.0.saturating_add(skew_ms)
+        && if inclusive {
+            sent.0.saturating_add(ttl_ms) >= now.0
+        } else {
+            sent.0.saturating_add(ttl_ms) > now.0
+        }
+}
+
 pub fn seal_fleet(domain: &[u8], id: &[u8; 16], key: &[u8; 32], clear: &[u8]) -> Option<Vec<u8>> {
     let (cipher, context) = fleet_cipher(domain, id, key)?;
     let mut nonce = [0u8; 12];

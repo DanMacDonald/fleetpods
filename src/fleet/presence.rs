@@ -1,6 +1,6 @@
 use zeroize::Zeroize;
 
-use super::crypto::{open_fleet, seal_fleet};
+use super::crypto::{address_at, open_fleet, seal_frame, u64_be_at};
 use super::nearby::FRESH_MS;
 use super::wire::PRESENCE_DOMAIN;
 use crate::types::{valid_name, Address, UnixMs};
@@ -72,10 +72,8 @@ pub fn advertise_sealed(
     session: Option<[u8; 16]>,
 ) -> Option<Vec<u8>> {
     let body = clear_body(address, name, sent, session)?;
-    let sealed = seal_fleet(PRESENCE_DOMAIN, &keys.id, &keys.key, &body)?;
-    let mut frame = Vec::with_capacity(1 + sealed.len());
-    frame.push(if session.is_some() { SEALED_SESSION } else { SEALED });
-    frame.extend(sealed);
+    let version = if session.is_some() { SEALED_SESSION } else { SEALED };
+    let frame = seal_frame(version, PRESENCE_DOMAIN, &keys.id, &keys.key, &body)?;
     (frame.len() <= MAX_ADVERTISEMENT).then_some(frame)
 }
 
@@ -115,11 +113,11 @@ pub fn observe(
     if body.len() < name_at + 1 || body.len() > name_at + MAX_NAME {
         return None;
     }
-    let sent = UnixMs(u64::from_be_bytes(body[..8].try_into().ok()?));
+    let sent = UnixMs(u64_be_at(&body, 0)?);
     if sent.0 > now.0.saturating_add(SKEW_MS) || sent.0.saturating_add(FRESH_MS) < now.0 {
         return None;
     }
-    let address = Address::new(body[8..14].try_into().ok()?)?;
+    let address = address_at(&body, 8)?;
     if local == Some(address) {
         return None;
     }

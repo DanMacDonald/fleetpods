@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::crypto::{open_fleet, seal_fleet};
+use super::crypto::{address_at, fresh_within, open_fixed_frame, seal_frame, u64_be_at};
 use super::presence::{FleetKeys, SKEW_MS};
 use crate::pods::reports::{Accessory, Placement, Pod, REPORT_TTL_MS};
 use crate::types::{Address, Battery, Clock, Evidence, LidState, MonoMs, UnixMs};
@@ -169,9 +169,7 @@ fn seal(packet: &Packet, keys: &FleetKeys) -> Option<Vec<u8>> {
     push(&mut body, s.right_place, placement);
     push(&mut body, s.case, battery);
     push(&mut body, s.lid, |v| [v.wire() as u8, 255]);
-    let mut frame = vec![VERSION];
-    frame.extend(seal_fleet(DOMAIN, &keys.id, &keys.key, &body)?);
-    Some(frame)
+    seal_frame(VERSION, DOMAIN, &keys.id, &keys.key, &body)
 }
 
 fn parse_reading<T>(
@@ -180,7 +178,7 @@ fn parse_reading<T>(
     decode: impl Fn([u8; 2]) -> Option<T>,
 ) -> Option<Option<Reading<T>>> {
     let value = [bytes[0], bytes[1]];
-    let at = u64::from_be_bytes(bytes[2..10].try_into().ok()?);
+    let at = u64_be_at(bytes, 2)?;
     if at == 0 {
         return (value == [255; 2]).then_some(None);
     }
@@ -191,24 +189,18 @@ fn parse_reading<T>(
 }
 
 fn read(bytes: &[u8], keys: &FleetKeys, now: UnixMs) -> Option<Packet> {
-    if bytes.len() != BODY_LEN + 29 || bytes.first() != Some(&VERSION) {
-        return None;
-    }
-    let b = open_fleet(DOMAIN, &keys.id, &keys.key, &bytes[1..])?;
-    if b.len() != BODY_LEN {
-        return None;
-    }
+    let b = open_fixed_frame(VERSION, BODY_LEN, DOMAIN, &keys.id, &keys.key, bytes)?;
     let identity = Identity {
-        reporter: Address::new(b[0..6].try_into().ok()?)?,
-        accessory: Address::new(b[6..12].try_into().ok()?)?,
+        reporter: address_at(&b, 0)?,
+        accessory: address_at(&b, 6)?,
         session: b[12..28].try_into().ok()?,
     };
-    let sequence = u64::from_be_bytes(b[28..36].try_into().ok()?);
-    let sent = UnixMs(u64::from_be_bytes(b[36..44].try_into().ok()?));
+    let sequence = u64_be_at(&b, 28)?;
+    let sent = UnixMs(u64_be_at(&b, 36)?);
     if identity.reporter == identity.accessory
         || identity.session == [0; 16]
         || sequence == 0
-        || !fresh(sent, now)
+        || !fresh_within(sent, now, SKEW_MS, TTL_MS, false)
     {
         return None;
     }
@@ -241,7 +233,7 @@ fn read(bytes: &[u8], keys: &FleetKeys, now: UnixMs) -> Option<Packet> {
 }
 
 fn fresh(sent: UnixMs, now: UnixMs) -> bool {
-    sent.0 != 0 && sent.0 <= now.0.saturating_add(SKEW_MS) && now.0 < sent.0.saturating_add(TTL_MS)
+    fresh_within(sent, now, SKEW_MS, TTL_MS, false)
 }
 
 #[derive(Default)]
@@ -342,6 +334,7 @@ impl Sharing {
 
 #[cfg(test)]
 mod tests {
+    use super::super::crypto::{open_fleet, seal_fleet};
     use super::*;
 
     fn addr(n: u8) -> Address {
