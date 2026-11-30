@@ -116,30 +116,27 @@ pub mod formal_mutes {
         inner: TemporaryMutes,
     }
 
+    fn to_map(live: &[(u32, u64, Option<u32>)]) -> HashMap<u32, StreamIdentity> {
+        live.iter()
+            .map(|&(id, generation, object_id)| (id, StreamIdentity { generation, object_id }))
+            .collect()
+    }
+
     impl MutesMachine {
         pub fn new() -> Self {
             Self::default()
         }
-        pub fn hold(
-            &mut self,
-            stream: StreamTarget,
-            object_id: u32,
-            set: impl FnMut(u32, bool) -> bool,
-        ) {
-            self.inner.hold(stream, object_id, set);
+        pub fn hold(&mut self, s: StreamTarget, obj: u32, set: impl FnMut(u32, bool) -> bool) {
+            self.inner.hold(s, obj, set);
         }
-        pub fn release(&mut self, stream: StreamTarget) {
-            self.inner.release(stream);
+        pub fn release(&mut self, s: StreamTarget) {
+            self.inner.release(s);
         }
         pub fn release_all(&mut self) {
             self.inner.release_all();
         }
         pub fn observe(&mut self, live: &[(u32, u64, Option<u32>)]) {
-            let map = live
-                .iter()
-                .map(|&(id, generation, object_id)| (id, StreamIdentity { generation, object_id }))
-                .collect();
-            self.inner.observe(&map);
+            self.inner.observe(&to_map(live));
         }
         pub fn clean_up(
             &mut self,
@@ -147,11 +144,7 @@ pub mod formal_mutes {
             now: MonoMs,
             set: impl FnMut(u32, bool) -> bool,
         ) {
-            let map = live
-                .iter()
-                .map(|&(id, generation, object_id)| (id, StreamIdentity { generation, object_id }))
-                .collect();
-            self.inner.clean_up(&map, now, set);
+            self.inner.clean_up(&to_map(live), now, set);
         }
         pub fn is_empty(&self) -> bool {
             self.inner.held.is_empty()
@@ -568,47 +561,12 @@ struct Sample {
     graph: Graph,
     outputs: Vec<Output>,
     cache: HashMap<u32, StreamIdentity>,
-    levels: HashMap<String, SinkLevel>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct SinkLevel {
     mute: bool,
     volume_percent: Vec<f64>,
-}
-
-#[derive(Default)]
-struct MediaTrace {
-    levels: HashMap<String, SinkLevel>,
-    streams: HashMap<(u32, u64), LiveStream>,
-}
-
-impl MediaTrace {
-    fn observe(&mut self, sample: &Sample) {
-        for (name, level) in &sample.levels {
-            let prev = self.levels.get(name);
-            if prev != Some(level) {
-                eprintln!("fleetpodsd: media output source=pulse sink={name:?} previous={prev:?} observed={level:?}");
-            }
-        }
-        for name in self.levels.keys().filter(|n| !sample.levels.contains_key(*n)) {
-            eprintln!("fleetpodsd: media output source=pulse sink={name:?} removed");
-        }
-        self.levels.clone_from(&sample.levels);
-        let mut streams = HashMap::new();
-        for s in &sample.graph.streams {
-            let key = (s.id, s.generation);
-            let prev = self.streams.get(&key);
-            if prev != Some(s) {
-                eprintln!("fleetpodsd: media stream source=pulse previous={prev:?} observed={s:?}");
-            }
-            streams.insert(key, s.clone());
-        }
-        for (id, gen) in self.streams.keys().filter(|k| !streams.contains_key(*k)) {
-            eprintln!("fleetpodsd: media stream source=pulse id={id} generation={gen} removed");
-        }
-        self.streams = streams;
-    }
 }
 
 struct RawStream {
@@ -817,13 +775,7 @@ impl Query {
                 volume_percent: s.level.volume_percent.iter().copied().fold(0.0, f64::max),
             })
             .collect();
-        let levels = raw_sinks.iter().map(|s| (s.name.clone(), s.level.clone())).collect();
-        Some(Sample {
-            graph: Graph { default_sink, sinks, streams, cards },
-            outputs,
-            cache,
-            levels,
-        })
+        Some(Sample { graph: Graph { default_sink, sinks, streams, cards }, outputs, cache })
     }
 }
 
@@ -892,8 +844,7 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
         output_start: OutputStartWorker::default(),
     };
     let (mut subscribed, mut server_up) = (false, true);
-    let (mut last, mut last_outputs, mut media_trace) =
-        (None::<Graph>, Vec::<Output>::new(), MediaTrace::default());
+    let (mut last, mut last_outputs) = (None::<Graph>, Vec::<Output>::new());
     let mut refreshed = Instant::now();
 
     loop {
@@ -933,7 +884,6 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
                 st.cached.clear();
                 last_outputs.clear();
                 last = None;
-                media_trace = MediaTrace::default();
                 if let Some(next) = PipeWireSession::open(&mainloop, &dirty) {
                     pw = next;
                     dirty.store(true, Ordering::Relaxed);
@@ -951,7 +901,6 @@ fn run(jobs: Receiver<Job>, reports: Sender<Input>, wake: Wake) {
         }
         if pw.query.as_ref().is_some_and(Query::ready) {
             if let Some(mut sample) = pw.query.take().and_then(Query::finish) {
-                media_trace.observe(&sample);
                 if last_outputs != sample.outputs {
                     for o in &sample.outputs {
                         if o.address.is_some() && !last_outputs.contains(o) {

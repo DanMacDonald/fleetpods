@@ -141,11 +141,9 @@ impl Daemon {
                     .iter()
                     .find(|o| o.address == Some(accessory))
                     .is_some_and(|o| (o.volume_percent * 1.27).round() != f64::from(level.raw()));
-                let adjusted = if on_accessory {
-                    Some(now.unix)
-                } else {
-                    self.selected.pods_volume.and_then(|v| v.adjusted)
-                };
+                let adjusted = on_accessory
+                    .then_some(now.unix)
+                    .or_else(|| self.selected.pods_volume.and_then(|v| v.adjusted));
                 self.selected.pods_volume = Some(PodsVolume { level, adjusted });
             }
             Input::Transport { .. } | Input::Volume { .. } | Input::Command(_) | Input::Tick => {}
@@ -195,7 +193,7 @@ impl Daemon {
             }
             Input::AttachAvailable { generation } => self.attach_available(generation, now.mono),
             Input::ControlSocket { up, generation } => {
-                self.control_socket_changed(up, generation, now);
+                self.control_socket_changed(up, generation, now)
             }
             Input::Accessory { generation, packet }
                 if generation == self.connection.generation() =>
@@ -206,13 +204,13 @@ impl Daemon {
             Input::KeyringStored => self.commit_keyring(),
             Input::KeyringUnlocked { fleet, keys } => self.keyring_unlocked(fleet, keys),
             Input::KeyringFailed => {
-                if let Some(pending) = self.commit.take() {
-                    self.enrollment.note_store_failed(pending.id());
+                if let Some(p) = self.commit.take() {
+                    self.enrollment.note_store_failed(p.id());
                 }
             }
             Input::ProfilePending(pending) => self.connection.note_profile_pending(pending),
             Input::Observation(obs) => {
-                self.apply_observation(obs, self.connection.generation(), now);
+                self.apply_observation(obs, self.connection.generation(), now)
             }
             Input::Profiles(profiles) => self.audio.set_offers(profiles),
             Input::ActivateAudio => {
@@ -360,11 +358,13 @@ impl Daemon {
             }
             Observation::Keys { irk, encryption } => {
                 let keys = AccessoryKeys { irk, encryption };
-                if let Some(address) = self.config.accessory {
-                    if self.membership.accessory_keys(address) != Some(&keys) {
-                        self.set_accessory_keys(address, keys);
-                        self.queue_accessory_keys();
-                    }
+                if let Some(a) = self
+                    .config
+                    .accessory
+                    .filter(|a| self.membership.accessory_keys(*a) != Some(&keys))
+                {
+                    self.set_accessory_keys(a, keys);
+                    self.queue_accessory_keys();
                 }
             }
             Observation::PodPeers { peers, owner } => {
@@ -384,7 +384,7 @@ impl Daemon {
             }
             Observation::PeerName { address, label } => self.learn_apple_name(address, &label),
             Observation::PeerPlaying { address, playing } => {
-                self.note_peer_playback(address, playing, now);
+                self.note_peer_playback(address, playing, now)
             }
             Observation::PriorityAcknowledged => {
                 self.selected.priority_until = None;
@@ -430,8 +430,7 @@ impl Daemon {
         }
         self.note_radio_source();
         if self.radio_quiet() {
-            if !self.radio_silenced {
-                self.radio_silenced = true;
+            if !std::mem::replace(&mut self.radio_silenced, true) {
                 effects.push(Effect::ReleaseAir);
             }
         } else {
@@ -500,16 +499,19 @@ impl Daemon {
         if let Some(accessory) = self.effects.select_accessory.take() {
             effects.push(Effect::SelectAccessory { accessory });
         }
+        let controls = std::mem::take(&mut self.effects.control_out);
         if let Some(accessory) = self.config.accessory {
-            for (generation, bytes) in std::mem::take(&mut self.effects.control_out) {
-                effects.push(Effect::WriteControl { accessory, generation, bytes });
-            }
-        } else {
-            self.effects.control_out.clear();
+            effects.extend(controls.into_iter().map(|(generation, bytes)| Effect::WriteControl {
+                accessory,
+                generation,
+                bytes,
+            }));
         }
-        for (name, bytes) in std::mem::take(&mut self.effects.secret_out) {
-            effects.push(Effect::WriteSecret { name, bytes });
-        }
+        effects.extend(
+            std::mem::take(&mut self.effects.secret_out)
+                .into_iter()
+                .map(|(name, bytes)| Effect::WriteSecret { name, bytes }),
+        );
         effects
     }
 
@@ -520,15 +522,13 @@ impl Daemon {
             self.reject_enrollment(id, reject);
             return;
         }
+        use crate::fleet::{commit::Pending, letter::Letter};
         match pending {
-            crate::fleet::commit::Pending::Grant { to, id, confirm, proposal } => {
-                self.send(to, crate::fleet::letter::Letter::Grant { id, confirm, proposal });
+            Pending::Grant { to, id, confirm, proposal } => {
+                self.send(to, Letter::Grant { id, confirm, proposal });
             }
-            crate::fleet::commit::Pending::Saved { to, id, proposal } => {
-                self.send(
-                    to,
-                    crate::fleet::letter::Letter::Saved { id, members: proposal.members.clone() },
-                );
+            Pending::Saved { to, id, proposal } => {
+                self.send(to, Letter::Saved { id, members: proposal.members });
             }
         }
     }
