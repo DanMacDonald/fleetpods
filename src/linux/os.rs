@@ -4,6 +4,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::types::MonoMs;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -93,6 +96,31 @@ impl Wake {
     }
     pub fn raw(&self) -> RawFd {
         self.0.as_raw_fd()
+    }
+    pub fn wait(&self, timeout_ms: i32) {
+        let mut pfd = [libc::pollfd { fd: self.raw(), events: libc::POLLIN, revents: 0 }];
+        unsafe { libc::poll(pfd.as_mut_ptr(), 1, timeout_ms) };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MonoOrigin(Instant);
+
+impl Default for MonoOrigin {
+    fn default() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl MonoOrigin {
+    pub(crate) fn ms(self) -> MonoMs {
+        MonoMs(self.0.elapsed().as_millis() as u64)
+    }
+    pub(crate) fn monotonic(self, now: Instant) -> MonoMs {
+        MonoMs(now.saturating_duration_since(self.0).as_millis() as u64)
+    }
+    pub(crate) fn instant(self, at: MonoMs) -> Instant {
+        self.0 + Duration::from_millis(at.0)
     }
 }
 

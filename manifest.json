@@ -2,11 +2,11 @@
   "schemaVersion": 1,
   "id": "io.github.danmacdonald.fleetpods",
   "name": "FleetPods",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "author": "DMac",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://github.com/DanMacDonald/fleetpods",
-  "description": "Native Apple-style AirPods switching for Omarchy. Press play on any machine in your fleet and your AirPods follow automatically over encrypted BLE—working cleanly alongside iPhone and Mac without leaking audio to speakers. Shows live multi-device connections, active playback, and battery in the bar, tracks multiple AirPods pairs with ear detection, and unlocks the 64 kHz AirPods microphone while keeping full stereo playback. Includes a companion user daemon; tested on AirPods Pro 3, Max 2, and Pro 2.",
+  "description": "Native Apple-style AirPods switching for Omarchy. Press play on any machine in your fleet and your AirPods follow automatically over encrypted BLE alongside iPhone and Mac, without leaking audio to speakers. Shows live multi-device seats, playback, and battery in the bar, tracks multiple AirPods pairs with ear detection, and unlocks the 64 kHz microphone with full stereo playback. Includes a user daemon; tested on AirPods Pro 3, Max 2, and Pro 2.",
   "kinds": [
     "bar-widget"
   ],
@@ -51,7 +51,7 @@
         "key": "connectionNotifications",
         "type": "boolean",
         "label": "Show connection notifications",
-        "description": "Native notification with FleetPods progress artwork while connecting audio.",
+        "description": "Show FleetPods overlay notifications with live artwork while connecting audio, adjusting volume, or receiving fleet invitations.",
         "defaultValue": true
       }
     ]

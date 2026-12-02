@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::audio::route::StreamTarget;
 use crate::types::{EarBehavior, MonoMs, PlayKind, PlaybackEvent, UnixMs};
@@ -124,7 +124,6 @@ pub struct Audio {
     pub local_playing: bool,
     pub routed: bool,
     tokens: VecDeque<String>,
-    token_set: BTreeSet<String>,
     ears: Ears,
     pub(crate) conversation_suspended: Option<bool>,
     known_players: BTreeMap<String, bool>,
@@ -187,18 +186,15 @@ impl Audio {
                 {
                     return PlayReply::InvalidEvent;
                 }
-                if !self.token_set.insert(event.token.clone()) {
+                if self.tokens.iter().any(|t| t == &event.token) {
                     return PlayReply::Duplicate;
                 }
                 self.tokens.push_back(event.token.clone());
                 if self.tokens.len() > TOKEN_LIMIT {
-                    if let Some(old) = self.tokens.pop_front() {
-                        self.token_set.remove(&old);
-                    }
+                    self.tokens.pop_front();
                 }
                 if event.kind == PlayKind::Play {
-                    self.yielded = false;
-                    let _ = self.release_ear_pause();
+                    self.note_fresh_play();
                 }
                 self.socket_playing = match event.kind {
                     PlayKind::Play => true,
@@ -238,8 +234,7 @@ impl Audio {
                 let fresh = now_playing && was != Some(true);
                 self.known_players.insert(service.to_string(), now_playing);
                 if fresh {
-                    let _ = self.release_ear_pause();
-                    self.yielded = false;
+                    self.note_fresh_play();
                 }
                 fresh
             }
@@ -251,7 +246,7 @@ impl Audio {
         self.recompute_local();
         claim
     }
-    pub fn update_audible_streams(&mut self, seen: &[AudibleStream]) -> bool {
+    pub fn update_audible_streams(&mut self, seen: &[AudibleStream], allow_claim: bool) -> bool {
         let (was_playing, was_yielded, was_mpris) =
             (self.local_playing, self.yielded, self.any_mpris_playing());
         let mut fresh = false;
@@ -260,6 +255,7 @@ impl Audio {
             self.stream_observed = true;
             let active = match self.audible_streams.get(&s.target) {
                 Some(&prev) => prev,
+                None if !allow_claim => false,
                 None if s.initial => !self.yielded,
                 None => {
                     fresh = true;
@@ -269,8 +265,7 @@ impl Audio {
             next.insert(s.target, active);
         }
         if fresh {
-            let _ = self.release_ear_pause();
-            self.yielded = false;
+            self.note_fresh_play();
         }
         self.audible_streams = next;
         self.recompute_local();
@@ -282,6 +277,10 @@ impl Audio {
             self.stream_observed = false;
         }
         self.recompute_local();
+    }
+    fn note_fresh_play(&mut self) {
+        self.yielded = false;
+        let _ = self.release_ear_pause();
     }
     fn recompute_local(&mut self) {
         if !self.ears.paused_by_us {

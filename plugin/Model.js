@@ -16,12 +16,10 @@ function defaultStatus() {
     ok: false, lastError: "", schemaVersion: 0, schemaTooNew: false, connected: false, earReported: false,
     nativeHandoff: null, controlConnection: null, connectionLifecycle: null, reportedOwnership: -1,
     audioSourceLocal: -1, audioSourceType: -1, audioOwner: { holder: "", playing: false }, remotePlaying: false,
-    audioTransportActive: false, volume: { percent: -1, adjustedMs: 0 }, ownershipIntent: "none", remotePeerCount: -1,
-    handoffResult: "none", ownershipUpdated: 0, sourceUpdated: 0, peerListUpdated: 0, deviceName: "", modelName: "",
-    modelInt: -1, isProSeries: false, isHeadset: false, supportsNoiseOff: true, supportsNoiseControl: true,
-    supportsAdaptive: false, supportsConversationalAwareness: false, supportsOneBudANC: false,
-    noiseMode: NOISE_UNKNOWN, adaptiveNoiseLevel: 0, oneBudANC: false, conversationalAwareness: false,
-    earDetectionBehavior: EAR_PAUSE_ONE_OUT, lidState: LID_UNKNOWN, bleConnectionState: 255,
+    audioTransportActive: false, volume: { percent: -1, adjustedMs: 0 }, ownershipIntent: "none",
+    sourceUpdated: 0, peerListUpdated: 0, deviceName: "", modelName: "", modelInt: -1,
+    isProSeries: false, isHeadset: false, supportsNoiseOff: true, supportsNoiseControl: true, supportsAdaptive: false,
+    noiseMode: NOISE_UNKNOWN, earDetectionBehavior: EAR_PAUSE_ONE_OUT, lidState: LID_UNKNOWN, bleConnectionState: 255,
     caseConfirmedDocked: false, waitingForPlayback: false, caseLidState: LID_UNKNOWN, lidUpdatedMs: 0,
     devices: {}, accessories: [], fleetOutcome: null, fleetWaitingForKeyring: false,
     left: defaultPod(), right: defaultPod(), caseBattery: { level: LEVEL_UNKNOWN, charging: false },
@@ -121,6 +119,10 @@ function accessoriesList(raw) {
   }
   return out
 }
+function selectedAccessoryAddress(accessories) {
+  var sel = (accessories || []).find(function (e) { return e.selected })
+  return sel ? sel.address : ""
+}
 function nearbyAccessory(accessories, nowMs) {
   var pri = function (e) { return e.isHeadset ? 1 : e.lidState === LID_OPEN ? 0 : 2 }
   var list = (accessories || []).filter(function (e) {
@@ -156,18 +158,13 @@ function parseStatus(raw) {
     audioOwner: { holder: ["local", "remote"].indexOf(owner.holder) >= 0 ? owner.holder : "", playing: owner.playing === true },
     audioTransportActive: p.audio_transport_active === true, volume: { percent: intOr(vol.percent, -1), adjustedMs: Number(vol.adjusted_ms) || 0 },
     remotePlaying: p.remote_playing === true, nativeHandoff: p.native_handoff && p.native_handoff.enabled === true ? p.native_handoff : null,
-    ownershipIntent: String(p.ownership_intent || "none"), remotePeerCount: intOr(p.remote_peer_count, -1),
-    handoffResult: String(p.handoff_result || "none"), ownershipUpdated: Number(p.ownership_updated_ms || 0),
-    sourceUpdated: Number(p.source_updated_ms || 0), peerListUpdated: Number(p.peer_list_updated_ms || 0),
-    deviceName: String(p.device_name || ""), modelName: String(p.model_name || ""), modelInt: intOr(p.model_int, -1),
-    isProSeries: p.is_pro_series === true, isHeadset: p.is_headset === true, supportsNoiseOff: p.supports_noise_off !== false,
+    ownershipIntent: String(p.ownership_intent || "none"), sourceUpdated: Number(p.source_updated_ms || 0),
+    peerListUpdated: Number(p.peer_list_updated_ms || 0), deviceName: String(p.device_name || ""),
+    modelName: String(p.model_name || ""), modelInt: intOr(p.model_int, -1), isProSeries: p.is_pro_series === true,
+    isHeadset: p.is_headset === true, supportsNoiseOff: p.supports_noise_off !== false,
     supportsNoiseControl: boolOr(p.supports_noise_control, true), supportsAdaptive: boolOr(p.supports_adaptive, p.is_pro_series === true),
-    supportsConversationalAwareness: boolOr(p.supports_conversational_awareness, p.is_pro_series === true),
-    supportsOneBudANC: boolOr(p.supports_one_bud_anc, p.is_pro_series === true),
-    noiseMode: intOr(p.noise_mode, NOISE_UNKNOWN), adaptiveNoiseLevel: intOr(p.adaptive_noise_level, 0),
-    oneBudANC: p.one_bud_anc_mode === true, conversationalAwareness: p.conversational_awareness === true,
-    earDetectionBehavior: intOr(p.ear_detection_behavior, EAR_PAUSE_ONE_OUT), lidState: intOr(p.lid_state, LID_UNKNOWN),
-    bleConnectionState: intOr(p.ble_connection_state, 255), caseConfirmedDocked: p.case_confirmed_docked === true,
+    noiseMode: intOr(p.noise_mode, NOISE_UNKNOWN), earDetectionBehavior: intOr(p.ear_detection_behavior, EAR_PAUSE_ONE_OUT),
+    lidState: intOr(p.lid_state, LID_UNKNOWN), bleConnectionState: intOr(p.ble_connection_state, 255), caseConfirmedDocked: p.case_confirmed_docked === true,
     waitingForPlayback: p.waiting_for_playback === true, lastAdvertisementMs: Number(p.last_advertisement_ms || 0),
     connectedPeers: addressList(p.connected_peers), localAddress: normalizeAddress(p.local_address),
     localName: String(p.local_name || ""), remoteSourceAddress: normalizeAddress(p.remote_source_address),
@@ -201,10 +198,11 @@ function displayedBatteryLevel(level, reachable, connected, lastMs, nowMs) {
 function confirmedInCase(lid, left, right) {
   return lid === LID_CLOSED && !!left && !!right && !left.inEar && !right.inEar && !!((left.charging || left.inCase) && (right.charging || right.inCase))
 }
+function caseDocked(s, lid) { return s.caseConfirmedDocked === true || confirmedInCase(lid, s.left, s.right) }
 function podsInClosedCase(s) {
-  var l = s.left || s.leftPod || {}, r = s.right || s.rightPod || {}
+  var l = s.left || {}, r = s.right || {}
   var lid = s.iconLidState !== undefined ? s.iconLidState : s.caseLidState !== undefined && s.caseLidState !== LID_UNKNOWN ? s.caseLidState : s.lidState
-  return !s.isHeadset && lid === LID_CLOSED && !l.inEar && !r.inEar && (s.caseConfirmedDocked === true || confirmedInCase(lid, l, r))
+  return !s.isHeadset && lid === LID_CLOSED && !l.inEar && !r.inEar && caseDocked(s, lid)
 }
 function elsewhereDevice(pods) {
   var addr = normalizeAddress(pods.remoteSourceAddress), peer = addr && pods.devices && pods.devices[addr]
@@ -347,12 +345,12 @@ function connectingLine(detail, dots, connected, device, acc) {
   var marks = ".".repeat(dots)
   return "Connecting " + (device ? device + " " : "") + "to " + acc + (detail ? (marks + "   ").slice(0, 3) + " " + detail : marks)
 }
-function connectionLog(c, refreshing, caption, phase, acc) {
+function connectionLog(c, refreshing, caption, acc) {
   var progress = controlConnectionLabel(c), ready = c && c.stage === "ready" && !c.peer_reconnect
   var hidden = c && !c.peer_reconnect && ["waiting", "failed", "interrupted"].indexOf(c.stage) >= 0
   var connEv = accessoryEvent(ready ? { kind: "connected" } : progress && !hidden ? { kind: "connection", connection: c } : null, acc)
   var statEv = accessoryEvent(progress || refreshing || (ready && caption && caption.kind === "inCase") ? null : caption, acc)
-  return { connection: statusText(connEv), connectionEvent: connEv, status: statusText(statEv), statusEvent: statEv, phase: progress ? "" : phase }
+  return { connection: statusText(connEv), connectionEvent: connEv, status: statusText(statEv), statusEvent: statEv }
 }
 
 function audioOwner(s) {
@@ -451,7 +449,7 @@ function joinReleased(s) {
 function connectionPresentation(s, prev, nowMs) {
   prev = prev || {}
   var rem = prev.lastKnown && nowMs - prev.lastKnown.seenMs < 120000 ? prev.lastKnown : null
-  var docked = s.caseConfirmedDocked || confirmedInCase(s.caseLidState, s.left, s.right)
+  var docked = caseDocked(s, s.caseLidState)
   if (docked) rem = null
   var directRoster = s.connected && s.peerListUpdated > 0
   var rosterUnknown = !directRoster && (prev.rosterUnknown === true || (!s.connected && !!prev.lastKnown))
@@ -591,13 +589,12 @@ function seatPresentation(s, taking, held) {
   var fSub = fleet && !fleet.pending ? (!fleet.omarchyOwnsAudio && !fleet.appleOwnsAudio ? "Connected nearby"
     : (fleet.sourcePlaying ? playingLabel : function (m, fl) { return fleetLabel(fl, m) })(fleet.sourceLabel, fleet.omarchyOwnsAudio ? "Omarchy" : "Apple")) : ""
   return {
-    fleetView: fleet, previousConnection: prev, refreshingConnection: refreshing, seatMap: seatMap, seats: seats,
-    localWaiting: localWaiting, ownershipUnknown: appleSeatUnknown || ownerUnknown, omarchyRosterOwner: omO,
-    appleRosterOwner: apO, appleOwnsAudio: owner.apple, omarchyOwnsAudio: owner.omarchy, audioDeviceAddress: owner.address,
+    fleetView: fleet, previousConnection: prev, refreshingConnection: refreshing, seats: seats,
+    ownershipUnknown: appleSeatUnknown || ownerUnknown, omarchyRosterOwner: omO,
+    appleOwnsAudio: owner.apple, omarchyOwnsAudio: owner.omarchy, audioDeviceAddress: owner.address,
     audioPeer: peer, audioSubtitle: fleet && !fleet.pending ? fSub : seatAudioSubtitle(owner.omarchy, owner.apple, peer.label, peer.kind, owner.playing),
-    switching: switching, takingOverOmarchy: takingOver, attempt: { kind: attemptKind, label: attemptLabel },
-    omarchyTransitionLabel: attemptLabel, appleSeatUnknown: appleSeatUnknown,
-    appleTrayRemembered: appleSeatUnknown || (!localConn && !fleet && docked),
+    switching: switching, attempt: { kind: attemptKind }, omarchyTransitionLabel: attemptLabel,
+    appleSeatUnknown: appleSeatUnknown, appleTrayRemembered: appleSeatUnknown || (!localConn && !fleet && docked),
     availableApple: availApple, appleTrayAvailable: trayAvail, availableOmarchy: waiting,
     linuxHeld: !!(fleet ? fleet.omarchyOwnsAudio : prev ? prev.linuxHeld && seats.omarchy.length > 0 : (localConn && held) || s.remoteOmarchyAudio),
     viewOwnershipUnknown: appleSeatUnknown || (fleet ? !fleet.omarchyOwnsAudio && !fleet.appleOwnsAudio : prev ? !!prev.unconfirmed : ownerUnknown),
@@ -610,7 +607,7 @@ function localConnectionLabel(s) {
   var c = s.controlConnection || {}
   if (c.stage === "interrupted") return "Disconnected · waiting for activity or Play"
   if (s.connected || bluetoothSetupPending(s)) return c.stage && c.stage !== "ready" ? "This laptop is waiting for the AirPods to confirm" : ""
-  if (s.caseConfirmedDocked || confirmedInCase(s.caseLidState, s.left, s.right)) return "AirPods in case"
+  if (caseDocked(s, s.caseLidState)) return "AirPods in case"
   if (c.recovering || c.stage === "retrying") return "This laptop is reconnecting"
   return controlOpening(c) ? "This laptop is connecting" : c.stage === "failed" ? "This laptop could not connect" : ""
 }
@@ -661,7 +658,7 @@ function statusLogDaemonState() {
     status: defaultStatus(), fleet: { phase: "idle" }, presentation: { refreshing: false, snapshot: null }, presentationUntil: 0,
     audioRoute: {}, joined: null, joinSuccess: null, joinedUntil: 0, pendingIntent: null, pendingUntil: 0, ownershipIntent: "none",
     wantOmarchySeat: false, nativeHandoff: false, connecting: false, connectionUpdatedMs: 0, connected: false,
-    seatHold: false, seatHoldUntil: 0, lastInEarMs: -1, iconLidState: LID_UNKNOWN, localSeatHeld: false,
+    seatHold: false, seatHoldUntil: 0, lastInEarMs: -1, iconLidState: LID_UNKNOWN,
     connectionFailed: false, caseRecoveryQuiet: false, audioRecoveryPending: false, busyPeer: "", waitingForPeer: null,
     routeEnded: null, seatHandoff: false, handedOver: null, handedOverAddress: "", handedOverUntil: 0
   }
@@ -699,8 +696,9 @@ function statusLog(previous, event) {
     if (event.verb === "connect") s.wantOmarchySeat = true
     s.pendingUntil = now + 4000
   } else if (event.ev === "reply") { s.pendingIntent = null; s.pendingUntil = 0; s.action = event.error; s.actionUntil = now + 2200 }
-  if (s.started) { statusLogPanel(s, now); statusLogRecord(s, statusLogInputs(s, now)) }
-  s.view = statusLogPods(s)
+  var pods = statusLogPods(s)
+  if (s.started) { statusLogPanel(s, pods, now); statusLogRecord(s, statusLogInputs(s, pods, now)) }
+  s.view = pods
   var wake = [s.joinedUntil, s.actionUntil, s.pendingUntil, s.seatHoldUntil, s.presentationUntil, s.leaveAt, s.handedOverUntil,
     s.presentation.audio ? s.presentation.audio.seenMs + AUDIO_CARRY_MS : 0].filter(function (at) { return at > 0 })
   s.wakeAt = wake.length ? Math.min.apply(null, wake) : 0
@@ -708,14 +706,14 @@ function statusLog(previous, event) {
 }
 
 function statusLogApply(s, status, now) {
-  var idOf = function (v) { var sel = (v.accessories || []).find(function (e) { return e.selected }); return sel ? sel.address : v.deviceName || v.modelName || "" }
+  var idOf = function (v) { return selectedAccessoryAddress(v.accessories) || v.deviceName || v.modelName || "" }
   if (status.ok && idOf(s.status) && idOf(status) && idOf(s.status) !== idOf(status)) {
     s.rows.forEach(function (r) { r.live = false }); Object.assign(s, statusLogDaemonState(), { previous: {}, errors: [] })
   }
   var pairJoined = observedFleetJoin(s.status, status), ended = fleetOutcome(s.status, status)
   s.statusLoaded = true; s.daemonReachable = true
   if (!status.ok) { Object.assign(s, statusLogDaemonState(), { lastError: status.lastError, started: true }); return }
-  s.lastError = ""; s.started = true; s.localSeatHeld = localSeatConnected(status)
+  s.lastError = ""; s.started = true
   var pres = connectionPresentation(status, s.presentation, now), nextFleet = status.fleet || { phase: "idle" }, r = nextFleet.routing
   var giving = r && r.busy && (r.phase === "admitting" || r.phase === "waiting_connection")
   if (routeRequesting(r) || (ended && ended.result === "admit_failed") || (giving && s.handedOverAddress && normalizeAddress(r.peer) !== s.handedOverAddress)) clearHandedOver(s)
@@ -754,16 +752,16 @@ function statusLogPods(s) {
   var st = s.status, nat = st.nativeHandoff, transport = transportPlaybackConfirmed(st)
   var pods = Object.assign({}, st, {
     daemonReachable: s.daemonReachable, statusLoaded: s.statusLoaded, lastError: s.lastError,
-    connectionPresentation: s.presentation, localSeatHeld: s.localSeatHeld, fleet: s.fleet, audioRoute: s.audioRoute,
+    connectionPresentation: s.presentation, fleet: s.fleet, audioRoute: s.audioRoute,
     idleAudioReady: idleAudioReady(st), localPlaybackConfirmed: confirmedLocalPlayback(st), transportPlaybackConfirmed: transport,
     localAudioState: nat ? nat.audio_state || "" : "", localAudioFailure: nat ? nat.failure || "" : "", nativeHandoff: s.nativeHandoff,
     connecting: !transport && (s.connecting || openingControlLink(s.connected === true, st.controlConnection, s.fleet && s.fleet.routing)),
-    connectionCompleted: !!nat && nat.completed === true, connected: s.connected, ownershipIntent: s.ownershipIntent,
-    wantOmarchySeat: s.wantOmarchySeat, bluezConnected: st.bluezConnected === true, holdingOmarchySeat: !transport && st.holdingOmarchySeat === true,
+    connected: s.connected, ownershipIntent: s.ownershipIntent, wantOmarchySeat: s.wantOmarchySeat,
+    bluezConnected: st.bluezConnected === true, holdingOmarchySeat: !transport && st.holdingOmarchySeat === true,
     connectedPeers: st.connectedPeers || [], localAddress: st.localAddress || "", localName: st.localName || "",
     lastAdvertisementMs: Number(st.lastAdvertisementMs || 0), remoteSourceAddress: st.remoteSourceAddress || "",
-    rosterAudioOwner: st.rosterAudioOwner || "", devices: st.devices || {}, leftPod: st.left, rightPod: st.right,
-    headsetBattery: st.headset, iconLidState: s.iconLidState, seatHold: s.seatHold, disconnectedMs: s.disconnectedMs
+    rosterAudioOwner: st.rosterAudioOwner || "", devices: st.devices || {},
+    iconLidState: s.iconLidState, seatHold: s.seatHold, disconnectedMs: s.disconnectedMs
   })
   pods.audioHere = pods.localPlaybackConfirmed || (pods.ownershipIntent !== "release" && audioOwner(pods).holder === "local")
   pods.remoteOmarchyAudio = remoteOmarchyAudio(pods); pods.hasAirPods = pods.daemonReachable && pods.connected
@@ -771,8 +769,8 @@ function statusLogPods(s) {
   return pods
 }
 
-function statusLogPanel(s, now) {
-  var pods = statusLogPods(s), live = audioOwner(pods).holder === "local", seen = Object.assign({}, s.seen)
+function statusLogPanel(s, pods, now) {
+  var live = audioOwner(pods).holder === "local", seen = Object.assign({}, s.seen)
   s.seen = seen
   var ch = function (k, v) { var w = seen[k]; seen[k] = v; return w !== undefined && w !== v }
   var settle = function () { if (live || !pods.wantOmarchySeat || (s.claimSeen && !pods.connecting && !pods.holdingOmarchySeat && appleOwnsAudio(pods))) { s.claimHold = false; s.claimSeen = false } }
@@ -825,7 +823,6 @@ function statusText(e) {
     case "audioOn": return acc + " audio is on " + e.device + "."
     case "claiming": return e.device + " claims ownership."
     case "reclaiming": return "Reclaiming Omarchy seat. Apple keeps audio."
-    case "connectedHere": return "Connected to " + e.device + "."
     case "controlPending": return "Bluetooth connected. Waiting for " + e.device + " to finish " + acc + " setup."
     case "notConnected": return e.device + " is not connected to " + (e.accessory || "the AirPods") + "."
     case "appleHasAudio": return "Apple fleet has the audio. " + (!e.device ? "No Omarchy seat connection is confirmed." : e.device + (e.seated ? " keeps the Omarchy seat." : " is not confirmed in the Omarchy seat."))
@@ -834,11 +831,6 @@ function statusText(e) {
     case "connected": return e.fromAttempt ? connectingLine("", 3, true, "", acc) : acc + " connected."
     case "connectingAgain": return "Trying to connect again..."
     case "peerBusy": return "Waiting for " + e.peer + "..."
-    case "retryScheduled": return "Waiting for " + e.peer + "."
-    case "retriesExhausted": return "Waiting for " + e.peer + ". Automatic retries stopped."
-    case "retryCancelled": return acc + " connection retry cancelled."
-    case "retryRequested": return "Requested " + (e.accessory ? "a connection to " + acc : "an AirPods connection") + " via " + e.peer + "."
-    case "retryStopped": return "Connection via " + e.peer + " stopped: " + e.reason
     case "switchFailed": return e.device + " couldn't connect to " + (e.accessory || "the AirPods") + "."
     case "audioRestored": return e.device + " audio connection restored."
   }
@@ -854,10 +846,10 @@ function subtitleText(e) {
   throw new Error("subtitleText: unknown subtitle kind " + e.kind)
 }
 
-function statusLogInputs(s, now) {
-  var pods = statusLogPods(s), taking = s.taking, seat = seatPresentation(pods, taking, s.linuxHeld)
+function statusLogInputs(s, pods, now) {
+  var taking = s.taking, seat = seatPresentation(pods, taking, s.linuxHeld)
   var fleetView = seat.fleetView, prev = seat.previousConnection
-  var inCase = pods.caseConfirmedDocked || confirmedInCase(pods.iconLidState, pods.leftPod, pods.rightPod), caseClosed = podsInClosedCase(pods)
+  var inCase = caseDocked(pods, pods.iconLidState), caseClosed = podsInClosedCase(pods)
   var c = pods.controlConnection
   if (inCase && pods.iconLidState !== LID_OPEN && c && !c.peer_reconnect && (c.recovering || c.stage === "retrying" || c.stage === "interrupted"))
     c = Object.assign({}, c, { stage: "idle", recovering: false })
@@ -867,14 +859,14 @@ function statusLogInputs(s, now) {
   var elsewhere = pods.daemonReachable && connectionElsewhere(pods.connected, pods.bleConnectionState, pods.lastAdvertisementMs, now, pods.disconnectedMs, pods.bluezConnected)
   var opening = openingControlLink(pods.connected, c, pods.fleet && pods.fleet.routing), nearby = podsNearby(pods.lastAdvertisementMs, pods.lidState, now)
   var connVis = !!prev || !!fleetView || !!(c && c.peer_reconnect) || pods.connecting || pods.holdingOmarchySeat || taking
-    || (!telem && (pods.hasAirPods || nearby || pods.seatHold || pods.leftPod.inEar || pods.rightPod.inEar || pods.connectedPeers.length > 0))
+    || (!telem && (pods.hasAirPods || nearby || pods.seatHold || pods.left.inEar || pods.right.inEar || pods.connectedPeers.length > 0))
   var pairReq = pods.daemonReachable && (pods.bluetoothPaired === false || (!pods.pairingKeysReady && !pods.connected && !pods.bluezConnected && !opening && !pods.connecting && !taking))
   var guidVis = pairReq || (caseClosed ? !pods.connected && !pods.bluezConnected : !connVis), idle = !taking && !pods.connecting && !pods.holdingOmarchySeat
-  var localAud = localAudio(pods.localAudioState, pods.localAudioFailure, pods.isHeadset ? pods.headset.worn : pods.leftPod.inEar || pods.rightPod.inEar,
+  var localAud = localAudio(pods.localAudioState, pods.localAudioFailure, pods.isHeadset ? pods.headset.worn : pods.left.inEar || pods.right.inEar,
     pods.localPlaybackConfirmed, hostLabel(pods.localName), audioOwner(pods).holder === "local" && !audioOwner(pods).playing)
   var unavailHandoff = pods.localAudioState === "unavailable" && !audioFailure(pods.localAudioFailure) && !!seat.audioSubtitle
   var waitPlay = !s.seatHandoff && pods.waitingForPlayback && !pods.connected && !pods.bluezConnected && !connectionAttempt(c)
-    && !(c && (c.peer_reconnect || (c.fleet_retry && c.fleet_retry.peer))) && !(pods.fleet && pods.fleet.routing && pods.fleet.routing.busy)
+    && !(c && c.peer_reconnect) && !(pods.fleet && pods.fleet.routing && pods.fleet.routing.busy)
   var connHold = c && !c.peer_reconnect && c.stage === "interrupted" ? { kind: "connection", connection: c } : waitPlay ? { kind: "waitingForPlayback", device: hostLabel(pods.localName) } : null
   var omName = hostLabel(pods.localName), omSeated = pods.connected || pods.bluezConnected
   var domainEv = taking ? { kind: "claiming", device: omName } : pods.holdingOmarchySeat ? { kind: "reclaiming" }
@@ -910,11 +902,11 @@ function statusLogInputs(s, now) {
   s.caption = caption; s.description = statusText(caption); s.subtitle = subtitleText(sub)
   s.showSeats = pods.daemonReachable || connVis; s.guidanceVisible = guidVis; s.pairingRequired = pairReq
   s.seat = pairReq ? Object.assign({}, seat, {
-    seats: { apple: [], omarchy: [] }, seatMap: { apple: [], omarchy: [] }, availableApple: [], availableOmarchy: [],
+    seats: { apple: [], omarchy: [] }, availableApple: [], availableOmarchy: [],
     appleTrayAvailable: false, appleTrayRemembered: false, appleSeatUnknown: false, appleOwnsAudio: false, omarchyOwnsAudio: false,
     linuxHeld: false, connectedToOmarchy: false, viewOwnershipUnknown: true, audioPlaying: false, audioDeviceAddress: "",
-    audioSubtitle: "", audioPeer: { label: "", address: "", kind: "" }, switching: false, takingOverOmarchy: false,
-    omarchyTransitionLabel: "", attempt: { kind: "none", label: "" }
+    audioSubtitle: "", audioPeer: { label: "", address: "", kind: "" }, switching: false,
+    omarchyTransitionLabel: "", attempt: { kind: "none" }
   }) : seat
   var alongside = connectedFleetPeer(s.status), r = pods.fleet && pods.fleet.routing, roster = pods.fleet && pods.fleet.roster
   var pLabel = function (a) { return peerInfo(a, pods.localAddress, pods.localName, pods.devices).label }
@@ -922,14 +914,12 @@ function statusLogInputs(s, now) {
     ? { phase: r.phase, peer: pLabel(r.peer), disconnect: joinReleased(pods) && ((roster && roster.audio_source && roster.audio_idle !== true) || (seat.appleOwnsAudio && seat.audioPlaying)) } : null
   return {
     admission: admission, controlConnection: pods.daemonReachable ? c : null, connectedAlongside: alongside ? pLabel(alongside) : "",
-    connectionHold: pods.daemonReachable ? connHold : null,
-    fleetRetry: c && c.fleet_retry && c.fleet_retry.peer ? { peer: pLabel(c.fleet_retry.peer), at_ms: c.fleet_retry.at_ms, exhausted: c.fleet_retry.exhausted } : null,
-    fleetRetryStop: c && c.fleet_retry_stop && c.fleet_retry_stop.peer ? { peer: pLabel(c.fleet_retry_stop.peer), reason: c.fleet_retry_stop.reason } : null,
-    localDevice: omName, audioFailure: audioFailure(pods.localAudioFailure), audioReady: pods.daemonReachable && (pods.localPlaybackConfirmed || pods.idleAudioReady),
+    connectionHold: pods.daemonReachable ? connHold : null, localDevice: omName,
+    audioFailure: audioFailure(pods.localAudioFailure), audioReady: pods.daemonReachable && (pods.localPlaybackConfirmed || pods.idleAudioReady),
     refreshing: seat.refreshingConnection, inCaseOnly: !pods.nativeHandoff && !cDesc && (sub.kind === "inCase" || (caption !== null && caption.kind === "inCase")),
     suppress: guidVis === true && ["inCase", "caseClosed", "waiting", "pairingRequired"].indexOf(sub.kind) >= 0,
     caption: pods.statusLoaded && !(pods.nativeHandoff && caption && ["appleHasAudio", "audioTaken", "audioOn"].indexOf(caption.kind) >= 0) ? caption : null,
-    audio: pods.daemonReachable ? pods.audioRoute.message || "" : "", audioEvent: pods.daemonReachable ? pods.audioRoute.event || null : null, phase: "",
+    audio: pods.daemonReachable ? pods.audioRoute.message || "" : "", audioEvent: pods.daemonReachable ? pods.audioRoute.event || null : null,
     error: s.action || (pods.daemonReachable && c ? c.peer_reconnect_error || "" : "") || pods.localAudioFailure || (pods.daemonReachable ? pods.lastError : "")
   }
 }
@@ -937,12 +927,12 @@ function statusLogInputs(s, now) {
 function statusLogAppend(s, message, kind, live, detail, event) {
   var acc = accessoryLabel(s.status); event = accessoryEvent(event, acc)
   s.rows.push({ id: s.nextId++, at: s.now, kind: kind, message: event ? statusText(event) : message,
-    accessory: acc, event: event || null, live: live === true, detail: detail || "", retryPeer: "", retryAt: 0 })
+    accessory: acc, event: event || null, live: live === true, detail: detail || "" })
   if (s.rows.length > LOG_CAPACITY) s.rows.splice(0, s.rows.length - LOG_CAPACITY)
 }
 function statusLogReword(row, ev, fields) { ev = accessoryEvent(ev, fields && fields.accessory || row.accessory); Object.assign(row, fields, { message: statusText(ev), event: ev }) }
 
-function statusLogConnection(s, c, current, retry, hold, alongside, adm, localDev) {
+function statusLogConnection(s, c, current, hold, alongside, adm, localDev) {
   var attempt = connectionAttempt(c)
   if (c && c.stage === "failed" && !c.peer_reconnect && !s.caseRecoveryQuiet) s.connectionFailed = true
   var open = -1
@@ -953,20 +943,9 @@ function statusLogConnection(s, c, current, retry, hold, alongside, adm, localDe
   if (!attempt && adm && adm.phase === "waiting_admission" && (adm.disconnect || (openEv && openEv.kind === "waitingDisconnect" && openEv.peer === adm.peer))) {
     var wait = { kind: "waitingDisconnect", peer: adm.peer }
     if (open < 0) statusLogAppend(s, "", "connection", true, "", wait)
-    else statusLogReword(s.rows[open], wait, { detail: "", retryPeer: "", retryAt: 0 })
+    else statusLogReword(s.rows[open], wait, { detail: "" })
     return "open"
   }
-  if (retry && retry.peer && !attempt) {
-    s.waitingForPeer = null
-    if (retry.exhausted) { if (open >= 0) statusLogReword(s.rows[open], { kind: "retriesExhausted", peer: retry.peer }, { live: false, retryPeer: "", retryAt: 0, kind: "status" }); return "ended" }
-    if (open < 0) {
-      var last = s.rows[s.rows.length - 1], sched = { kind: "retryScheduled", peer: retry.peer }
-      if (last && last.event && last.event.kind === "peerBusy" && last.event.peer === retry.peer) { open = s.rows.length - 1; statusLogReword(last, sched, { kind: "connection", live: true }) }
-      else { statusLogAppend(s, "", "connection", true, "", sched); open = s.rows.length - 1 }
-    }
-    Object.assign(s.rows[open], { retryPeer: retry.peer, retryAt: Number(retry.at_ms || 0) }); return "open"
-  }
-  if (open >= 0 && s.rows[open].retryPeer) statusLogReword(s.rows[open], { kind: "retryCancelled" }, { retryPeer: "", retryAt: 0 })
   if (attempt) {
     s.caseRecoveryQuiet = false
     var conn = { kind: "connecting", detail: attempt.detail, device: localDev || "" }
@@ -987,30 +966,26 @@ function statusLogConnection(s, c, current, retry, hold, alongside, adm, localDe
 }
 
 function statusLogRecord(s, input) {
-  var acc = accessoryLabel(s.status), cur = connectionLog(input.controlConnection, input.refreshing, input.caption, input.phase, acc)
+  var acc = accessoryLabel(s.status), cur = connectionLog(input.controlConnection, input.refreshing, input.caption, acc)
   var setStatus = function (ev) { cur.statusEvent = accessoryEvent(ev, acc); cur.status = statusText(cur.statusEvent) }
   var lastStatus = function () { for (var i = s.rows.length - 1; i >= 0; --i) if (s.rows[i].kind === "status") return s.rows[i].message; return "" }
   var isAlongside = function (ev, peer) { return !!ev && ev.kind === "joinedAlongside" && ev.peer === peer }
   if (input.connectionHold) setStatus(input.connectionHold)
-  if (input.fleetRetryStop && input.fleetRetryStop.reason) {
-    setStatus({ kind: "retryStopped", peer: input.fleetRetryStop.peer, reason: input.fleetRetryStop.reason })
-    for (var row of s.rows) if (row.live && row.retryPeer) statusLogReword(row, { kind: "retryRequested", peer: row.retryPeer }, { live: false, retryPeer: "", retryAt: 0 })
-  }
   var c = input.controlConnection
   cur.error = c && c.stage === "failed" ? (s.caseRecoveryQuiet ? "" : c.reason || "AirPods connection unavailable")
     : audioFailureMessage(input.error, c && c.stage === "ready", input.localDevice)
-  if ((input.fleetRetry && input.fleetRetry.peer && !input.fleetRetry.exhausted) || (c && c.peer_reconnect && cur.error === "priority_connection_lost")) cur.error = ""
+  if (c && c.peer_reconnect && cur.error === "priority_connection_lost") cur.error = ""
   cur.audio = input.audio
-  for (var k of ["connection", "status", "audio", "phase", "error"]) cur[k] = String(cur[k] || "").trim()
+  for (var k of ["connection", "status", "audio", "error"]) cur[k] = String(cur[k] || "").trim()
   if (input.suppress) { s.rows = []; s.connectionFailed = false; s.caseRecoveryQuiet = true; s.audioRecoveryPending = false; s.previous = cur; return }
   if (input.inCaseOnly && !cur.connection) {
     var ic = { kind: "inCase" }
     s.connectionFailed = false; s.caseRecoveryQuiet = true; s.audioRecoveryPending = false
     if (!(s.rows.length === 1 && s.rows[0].kind === "status" && s.rows[0].event && s.rows[0].event.kind === "inCase")) { s.rows = []; statusLogAppend(s, "", "status", false, "", ic) }
-    s.previous = { connection: cur.connection, status: statusText(ic), phase: "", error: "" }; return
+    s.previous = { connection: cur.connection, status: statusText(ic), error: "" }; return
   }
   s.previous = Object.assign({}, s.previous)
-  var outcome = statusLogConnection(s, c, cur, input.fleetRetry, input.connectionHold, input.connectedAlongside, input.admission, input.localDevice)
+  var outcome = statusLogConnection(s, c, cur, input.connectionHold, input.connectedAlongside, input.admission, input.localDevice)
   if (s.joinSuccess) {
     for (var i = s.rows.length - 1; i >= 0; --i) {
       var shown = s.rows[i].event
@@ -1030,9 +1005,8 @@ function statusLogRecord(s, input) {
     if (cur.error && s.errors.indexOf(cur.error) < 0) s.errors = s.errors.concat([cur.error])
     s.switchFailed = null
   }
-  if (input.fleetRetry && input.fleetRetry.peer) setStatus(null)
   s.previous.connection = cur.connection
-  for (var k of ["status", "audio", "phase", "error"]) {
+  for (var k of ["status", "audio", "error"]) {
     var msg = cur[k], shownErr = k === "error" && s.errors.indexOf(msg) >= 0
     if (msg && msg !== s.previous[k] && !shownErr && (k !== "status" || msg !== String(lastStatus() || "").trim()))
       statusLogAppend(s, msg, k, false, k === "error" ? input.error : "", k === "status" ? cur.statusEvent : k === "audio" ? input.audioEvent : null)

@@ -7,7 +7,7 @@ use rand::RngCore;
 use serde_json::{json, Value};
 use sha2::Sha256;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::types::{Address, InvitationId, UnixMs};
 
@@ -47,12 +47,16 @@ pub fn enrollment_context(
     serde_json::to_vec(&Value::Array(items)).unwrap_or_default()
 }
 
+enum PakeState {
+    Pending(Spake2<Ed25519Group>),
+    Ready(Zeroizing<[u8; 32]>),
+    Failed,
+}
+
 pub struct Pake {
-    pending: Option<Spake2<Ed25519Group>>,
-    key: Zeroizing<[u8; 32]>,
+    state: PakeState,
     context: Vec<u8>,
     initiator: bool,
-    ready: bool,
 }
 
 impl Pake {
@@ -66,38 +70,37 @@ impl Pake {
         } else {
             Spake2::start_b(&pw, &inviter, &joiner)
         };
-        (
-            Self {
-                pending: Some(pending),
-                key: Zeroizing::new([0; 32]),
-                context: context.to_vec(),
-                initiator,
-                ready: false,
-            },
-            message,
-        )
+        (Self { state: PakeState::Pending(pending), context: context.to_vec(), initiator }, message)
     }
     pub fn finish(&mut self, message: &[u8]) -> bool {
-        let Some(Ok(shared)) = self.pending.take().map(|p| p.finish(message)) else { return false };
+        let PakeState::Pending(pending) = std::mem::replace(&mut self.state, PakeState::Failed)
+        else {
+            return false;
+        };
+        let Ok(shared) = pending.finish(message) else { return false };
         let shared = Zeroizing::new(shared);
         let label = [ENROLLMENT_CONTEXT.as_bytes(), b"/session"].concat();
-        self.ready = Hkdf::<Sha256>::new(Some(&self.context), &shared)
-            .expand(&label, self.key.as_mut())
-            .is_ok();
-        self.ready
+        let mut key = Zeroizing::new([0u8; 32]);
+        if Hkdf::<Sha256>::new(Some(&self.context), &shared).expand(&label, key.as_mut()).is_err() {
+            return false;
+        }
+        self.state = PakeState::Ready(key);
+        true
+    }
+    fn key(&self) -> Option<&[u8; 32]> {
+        match &self.state {
+            PakeState::Ready(key) => Some(key),
+            _ => None,
+        }
     }
     pub fn confirm(&self) -> Option<[u8; 32]> {
-        let bytes = self.mac(self.initiator)?.finalize().into_bytes();
-        bytes.as_slice().try_into().ok()
+        self.mac(self.initiator)?.finalize().into_bytes().as_slice().try_into().ok()
     }
     pub fn verify(&self, tag: &[u8]) -> bool {
         self.mac(!self.initiator).is_some_and(|mac| mac.verify_slice(tag).is_ok())
     }
     fn mac(&self, initiator: bool) -> Option<Hmac<Sha256>> {
-        if !self.ready {
-            return None;
-        }
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.key.as_ref()).ok()?;
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.key()?).ok()?;
         mac.update(if initiator { b"inviter-confirm" } else { b"joiner-confirm" });
         mac.update(&self.context);
         Some(mac)
@@ -109,69 +112,73 @@ impl Pake {
         self.crypt(false, sealed)
     }
     fn crypt(&self, encrypt: bool, input: &[u8]) -> Option<Vec<u8>> {
-        if !self.ready {
+        let label: &[u8] = if encrypt == self.initiator { b"inviter-data" } else { b"joiner-data" };
+        hkdf_aead(None, self.key()?, label, &self.context, encrypt, input)
+    }
+}
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct FleetKeys {
+    pub id: [u8; 16],
+    pub key: [u8; 32],
+}
+
+impl FleetKeys {
+    pub fn seal(&self, version: u8, domain: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+        let ctx = [domain, self.id.as_slice()].concat();
+        Some(
+            [&[version][..], &hkdf_aead(Some(&self.id), &self.key, &ctx, &ctx, true, body)?]
+                .concat(),
+        )
+    }
+    pub fn open(&self, domain: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+        let ctx = [domain, self.id.as_slice()].concat();
+        hkdf_aead(Some(&self.id), &self.key, &ctx, &ctx, false, sealed)
+    }
+    pub fn open_fixed(
+        &self,
+        version: u8,
+        body_len: usize,
+        domain: &[u8],
+        packet: &[u8],
+    ) -> Option<Vec<u8>> {
+        if packet.len() != body_len + 29 || packet.first() != Some(&version) {
             return None;
         }
-        let mut key = Zeroizing::new([0u8; 32]);
-        let label: &[u8] = if encrypt == self.initiator { b"inviter-data" } else { b"joiner-data" };
-        Hkdf::<Sha256>::new(None, self.key.as_ref()).expand(label, key.as_mut()).ok()?;
-        let cipher = ChaCha20Poly1305::new_from_slice(key.as_ref()).ok()?;
-        if encrypt {
-            let mut nonce = [0u8; 12];
-            OsRng.fill_bytes(&mut nonce);
-            let body = cipher
-                .encrypt(Nonce::from_slice(&nonce), Payload { msg: input, aad: &self.context })
-                .ok()?;
-            Some([nonce.as_slice(), &body].concat())
-        } else {
-            if input.len() < 28 {
-                return None;
-            }
-            cipher
-                .decrypt(
-                    Nonce::from_slice(&input[..12]),
-                    Payload { msg: &input[12..], aad: &self.context },
-                )
-                .ok()
-        }
+        self.open(domain, &packet[1..]).filter(|b| b.len() == body_len)
     }
 }
 
-pub fn seal_frame(
-    version: u8,
-    domain: &[u8],
-    id: &[u8; 16],
-    key: &[u8; 32],
-    body: &[u8],
-) -> Option<Vec<u8>> {
-    Some([&[version][..], &seal_fleet(domain, id, key, body)?].concat())
-}
+pub struct Reader<'a>(&'a [u8]);
 
-pub fn open_fixed_frame(
-    version: u8,
-    body_len: usize,
-    domain: &[u8],
-    id: &[u8; 16],
-    key: &[u8; 32],
-    packet: &[u8],
-) -> Option<Vec<u8>> {
-    if packet.len() != body_len + 29 || packet.first() != Some(&version) {
-        return None;
+impl<'a> Reader<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self(bytes)
     }
-    open_fleet(domain, id, key, &packet[1..]).filter(|b| b.len() == body_len)
-}
-
-pub fn address_at(body: &[u8], at: usize) -> Option<Address> {
-    Address::new(body.get(at..at + 6)?.try_into().ok()?)
-}
-
-pub fn optional_address(body: &[u8], at: usize) -> Option<Option<Address>> {
-    let bytes: [u8; 6] = body.get(at..at + 6)?.try_into().ok()?;
-    Some(if bytes == [0; 6] { None } else { Some(Address::new(bytes)?) })
-}
-
-pub fn u64_be_at(body: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_be_bytes(body.get(at..at + 8)?.try_into().ok()?))
+    pub fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (head, tail) = self.0.split_first_chunk::<N>()?;
+        self.0 = tail;
+        Some(*head)
+    }
+    pub fn u8(&mut self) -> Option<u8> {
+        Some(self.take::<1>()?[0])
+    }
+    pub fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_be_bytes(self.take::<8>()?))
+    }
+    pub fn unix(&mut self) -> Option<UnixMs> {
+        Some(UnixMs(self.u64()?))
+    }
+    pub fn addr(&mut self) -> Option<Address> {
+        Address::new(self.take::<6>()?)
+    }
+    pub fn opt_addr(&mut self) -> Option<Option<Address>> {
+        let bytes = self.take::<6>()?;
+        Some(if bytes == [0; 6] { None } else { Some(Address::new(bytes)?) })
+    }
+    pub fn rest(self) -> &'a [u8] {
+        self.0
+    }
 }
 
 pub fn fresh_within(sent: UnixMs, now: UnixMs, skew_ms: u64, ttl_ms: u64, inclusive: bool) -> bool {
@@ -184,34 +191,29 @@ pub fn fresh_within(sent: UnixMs, now: UnixMs, skew_ms: u64, ttl_ms: u64, inclus
         }
 }
 
-pub fn seal_fleet(domain: &[u8], id: &[u8; 16], key: &[u8; 32], clear: &[u8]) -> Option<Vec<u8>> {
-    let (cipher, context) = fleet_cipher(domain, id, key)?;
-    let mut nonce = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce);
-    let body =
-        cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: clear, aad: &context }).ok()?;
-    Some([nonce.as_slice(), &body].concat())
-}
-
-pub fn open_fleet(domain: &[u8], id: &[u8; 16], key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
-    if sealed.len() < 28 {
-        return None;
+fn hkdf_aead(
+    salt: Option<&[u8]>,
+    ikm: &[u8],
+    info: &[u8],
+    aad: &[u8],
+    encrypt: bool,
+    input: &[u8],
+) -> Option<Vec<u8>> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(salt, ikm).expand(info, key.as_mut()).ok()?;
+    let cipher = ChaCha20Poly1305::new_from_slice(key.as_ref()).ok()?;
+    if encrypt {
+        let mut nonce = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce);
+        let body = cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: input, aad }).ok()?;
+        Some([nonce.as_slice(), &body].concat())
+    } else {
+        let (nonce, body) = input.split_first_chunk::<12>()?;
+        if body.len() < 16 {
+            return None;
+        }
+        cipher.decrypt(Nonce::from_slice(nonce), Payload { msg: body, aad }).ok()
     }
-    let (cipher, context) = fleet_cipher(domain, id, key)?;
-    cipher
-        .decrypt(Nonce::from_slice(&sealed[..12]), Payload { msg: &sealed[12..], aad: &context })
-        .ok()
-}
-
-fn fleet_cipher(
-    domain: &[u8],
-    id: &[u8; 16],
-    key: &[u8; 32],
-) -> Option<(ChaCha20Poly1305, Vec<u8>)> {
-    let context = [domain, id.as_slice()].concat();
-    let mut derived = Zeroizing::new([0u8; 32]);
-    Hkdf::<Sha256>::new(Some(id), key).expand(&context, derived.as_mut()).ok()?;
-    Some((ChaCha20Poly1305::new_from_slice(derived.as_ref()).ok()?, context))
 }
 
 #[cfg(test)]

@@ -120,25 +120,19 @@ impl Membership {
         if proposal.members.iter().any(|m| !valid_name(&m.label)) {
             return Err(Reject::InvalidMember);
         }
-        match &self.store {
-            Store::Unavailable => Err(Reject::Unavailable),
+        let mut base = match &self.store {
+            Store::Unavailable => return Err(Reject::Unavailable),
             Store::Unloaded | Store::None => {
-                let mut members = Vec::new();
-                for member in proposal.members {
-                    let _ = upsert(&mut members, member);
-                }
-                Ok(Fleet { id: proposal.id, key: proposal.key, members })
+                Fleet { id: proposal.id, key: proposal.key, members: Vec::new() }
             }
-            Store::Open(c) if c.id != proposal.id => Err(Reject::ForeignFleet),
-            Store::Open(c) if c.key != proposal.key => Err(Reject::KeyMismatch),
-            Store::Open(c) => {
-                let mut merged = c.clone();
-                for member in proposal.members {
-                    upsert(&mut merged.members, member)?;
-                }
-                Ok(merged)
-            }
+            Store::Open(c) if c.id != proposal.id => return Err(Reject::ForeignFleet),
+            Store::Open(c) if c.key != proposal.key => return Err(Reject::KeyMismatch),
+            Store::Open(c) => c.clone(),
+        };
+        for member in proposal.members {
+            upsert(&mut base.members, member)?;
         }
+        Ok(base)
     }
     pub fn apply(&mut self, proposal: Proposal) -> Result<&Fleet, Reject> {
         self.store = Store::Open(self.prepare(proposal)?);

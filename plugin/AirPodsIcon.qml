@@ -9,7 +9,7 @@ Item {
   property real iconSize: 16; property color color: Commons.Color.foreground; property string variant: "buds"
   property string caseState: ""; property string displayCaseState: ""; property bool initialized: false
   property bool animatePlacement: true; property bool _animatePlacement: false
-  property bool pairingMode: false; property bool pixelArt: false; property bool highlighted: true; property var headsetWorn: null
+  property bool pairingMode: false; property bool pixelArt: false; property var headsetWorn: null
   width: iconSize; height: iconSize; implicitWidth: iconSize; implicitHeight: iconSize; clip: true
 
   readonly property bool isPro: variant === "pro"; readonly property bool isUnknown: variant === "unknown"
@@ -152,33 +152,24 @@ Item {
   }
 
   Item {
-    id: artworkPalette; visible: false; property var displayed: null
-    readonly property color fg: displayed ? displayed.fg : root.color
-    readonly property color bg: displayed ? displayed.bg : Commons.Color.popups.background
-    function refresh() { if (root.usesPixelArt) displayed = { fg: root.color, bg: Commons.Color.popups.background } }
-    Component.onCompleted: refresh()
-    Connections { target: root; function onColorChanged() { Qt.callLater(artworkPalette.refresh) } function onUsesPixelArtChanged() { Qt.callLater(artworkPalette.refresh) } }
-    Connections { target: Commons.Color.popups; function onBackgroundChanged() { Qt.callLater(artworkPalette.refresh) } }
-  }
-  Item {
     id: artworkMotion; objectName: "artworkMotion"; width: root.iconSize; height: root.iconSize
     Loader {
       id: pixelArtwork; active: root.usesPixelArt; width: root.iconSize; height: root.iconSize; y: root.isCase ? root.caseOut * root.iconSize : 0
       sourceComponent: root.usesMeshCase ? meshCaseComponent : root.usesMeshMax ? meshMaxComponent : meshBudsComponent
     }
   }
-  Component { id: meshMaxComponent; MaxArtwork { objectName: "maxMeshArtwork"; highlighted: root.highlighted; rest: root.headsetWorn === true ? 0 : 1; animatePose: root._animatePlacement; poseDuration: Motion.duration(Commons.Style, 240); foregroundColor: artworkPalette.fg; backgroundColor: artworkPalette.bg } }
+  Component { id: meshMaxComponent; MaxArtwork { objectName: "maxMeshArtwork"; rest: root.headsetWorn === true ? 0 : 1; animatePose: root._animatePlacement; poseDuration: Motion.duration(Commons.Style, 240); foregroundColor: root.color; backgroundColor: Commons.Color.popups.background } }
   Component {
     id: meshCaseComponent
     MeshArtwork {
-      objectName: "caseMeshArtwork"; highlighted: root.highlighted; artworkScale: 1.38; pairingMode: root.pairingMode
+      objectName: "caseMeshArtwork"; artworkScale: 1.38; pairingMode: root.pairingMode
       caseState: root.caseExiting ? "open-empty" : root.droppingIntoClosed ? "open" : root.displayCaseState
       leftLift: root.meshLift(root.leftSeat, root.leftReturning); rightLift: root.meshLift(root.rightSeat, root.rightReturning)
       leftTurn: root.leftReturning ? root.returnTurn(leftLift) : 0; rightTurn: root.rightReturning ? root.returnTurn(rightLift) : 0
-      foregroundColor: artworkPalette.fg; backgroundColor: artworkPalette.bg
+      foregroundColor: root.color; backgroundColor: Commons.Color.popups.background
     }
   }
-  Component { id: meshBudsComponent; MeshArtwork { objectName: "budsMeshArtwork"; highlighted: root.highlighted; arrival: root.budsIn; artworkScale: 1.38; foregroundColor: artworkPalette.fg; backgroundColor: artworkPalette.bg } }
+  Component { id: meshBudsComponent; MeshArtwork { objectName: "budsMeshArtwork"; arrival: root.budsIn; artworkScale: 1.38; foregroundColor: root.color; backgroundColor: Commons.Color.popups.background } }
 
   Shape {
     visible: !root.isCase && !root.usesPixelArt

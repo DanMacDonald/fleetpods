@@ -1,0 +1,2 @@
+module Quickshell.Wayland
+singleton WlrKeyboardFocus 1.0 WlrKeyboardFocus.qml

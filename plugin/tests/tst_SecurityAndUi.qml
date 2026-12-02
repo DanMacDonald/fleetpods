@@ -68,16 +68,22 @@ TestCase {
     verify(findChild(cover, "notificationFleetIcon").visible)
     verify(!findChild(cover, "notificationDotArtwork").visible && !findChild(cover, "notificationRing").visible)
     card.destroy(); tryCompare(test, "destroyedOverlays", d0 + 1)
-    var n = createTemporaryObject(adapter, test)
+    var n = createTemporaryObject(adapter, test, { bar: { position: "right", barSize: 28, barHidden: false } })
+    compare([n.topInset, n.rightInset], [5, 33])
     var v = function(ep) { return { episode: ep, phase: "connecting", visible: true, name: "AirPods", variant: "pro", battery: 92, artworkProgress: 0, text: { summary: "s", body: "b", detail: "d" } } }
-    n.sync(v(1000), 1000); n.sync(v(2000), 2000); Transport.finish(0, 41, 0)
-    compare(n.observation(2000).failed, false)
-    n.sync(v(2000), 2000); compare([Transport.calls.length, Quickshell.commands[0].slice(-2)], [2, ["u", "41"]])
-    Transport.finish(1, 42, 0)
+    n.sync(v(1000), 1000)
+    compare([n.observation(1000).attached, n.observation(1000).dismissed, n.diagnostics().overlays, n.diagnostics().publications], [true, false, 1, 1])
+    n.sync(v(2000), 2000)
+    compare([n.diagnostics().publications, n.observation(2000).attached], [2, true])
+    var clicks = 0; n.activated.connect(function() { clicks++ })
+    mouseClick(findChild(n, "fleetpodsToastClickArea"))
+    compare([n.observation(2000).dismissed, clicks], [true, 0])
     n.sync({ episode: "invite:inv-1", phase: "invite", visible: true, sticky: true, execArgv: ["omarchy-shell", "fleetpods", "open"], name: "Fleet invitation", variant: "fleet", battery: -1, artworkProgress: 1, text: { summary: "Fleet invitation", body: "omarchy-xps is inviting you to join their fleet", detail: "omarchy-xps is inviting you to join their fleet" } }, 3000)
-    var cmd = Transport.calls[Transport.calls.length - 1].command
-    verify(cmd.indexOf("omarchy-sticky") >= 0 && cmd.indexOf("omarchy-exec-argv") >= 0)
-    compare(cmd[cmd.length - 1], "0")
+    compare([n.observation(3000).attached, n.observation(3000).dismissed], [true, false])
+    mouseClick(findChild(n, "fleetpodsToastClickArea"))
+    compare([n.observation(3000).dismissed, clicks], [true, 1])
+    n.close(true)
+    compare([n.mapped, n.diagnostics().overlays], [false, 0])
   }
 
   function test_deviceGlowFollowsPlayback() {

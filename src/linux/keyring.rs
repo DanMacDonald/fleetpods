@@ -10,6 +10,7 @@ use crate::fleet::cppmsg::{b64, unb64};
 pub use crate::fleet::cppmsg::{decode_fleet as decode, encode_fleet as encode};
 use crate::fleet::crypto::{KEYRING_APP, KEYRING_SCHEMA};
 use crate::fleet::members::{AccessoryKeys, Fleet};
+use crate::linux::bluez::Props;
 use crate::types::Address;
 
 const ITEM: &str = "fleet-v1";
@@ -60,15 +61,25 @@ enum SecretLoad {
     Found(Vec<u8>),
 }
 
+fn session_bus() -> Result<Connection, String> {
+    Connection::new_session().map_err(|e| e.to_string())
+}
+
+fn proxy<'a>(
+    bus: &'a Connection,
+    path: impl Into<Path<'a>>,
+) -> dbus::blocking::Proxy<'a, &'a Connection> {
+    bus.with_proxy(SERVICE, path, TIMEOUT)
+}
+
 fn load_item(name: &str) -> Result<SecretLoad, String> {
-    let bus = Connection::new_session().map_err(|e| e.to_string())?;
+    let bus = session_bus()?;
     let session = open_session(&bus)?;
     let (unlocked, locked) = search(&bus, name)?;
     if unlocked.is_empty() {
         return Ok(if locked.is_empty() { SecretLoad::Missing } else { SecretLoad::Locked });
     }
-    let (secret,): (Secret,) = bus
-        .with_proxy(SERVICE, &unlocked[0], TIMEOUT)
+    let (secret,): (Secret,) = proxy(&bus, &unlocked[0])
         .method_call("org.freedesktop.Secret.Item", "GetSecret", (&session,))
         .map_err(|e| e.to_string())?;
     Ok(if secret.2.is_empty() { SecretLoad::Missing } else { SecretLoad::Found(secret.2) })
@@ -99,14 +110,13 @@ pub(super) fn store(fleet: &Fleet) -> Result<KeyringStoredFleet, String> {
 }
 
 pub(super) fn clear_fleet() -> Result<KeyringCleared, String> {
-    let bus = Connection::new_session().map_err(|e| e.to_string())?;
+    let bus = session_bus()?;
     let (unlocked, locked) = search(&bus, ITEM)?;
     if !locked.is_empty() {
         return Err("fleet keyring item is locked; unlock the keyring and retry".into());
     }
     for item in unlocked {
-        let proxy = bus.with_proxy(SERVICE, item, TIMEOUT);
-        let (prompt,): (Path<'static>,) = proxy
+        let (prompt,): (Path<'static>,) = proxy(&bus, item)
             .method_call("org.freedesktop.Secret.Item", "Delete", ())
             .map_err(|e| e.to_string())?;
         if prompt.as_str() != Some("/") {
@@ -120,18 +130,15 @@ pub(super) fn clear_fleet() -> Result<KeyringCleared, String> {
     Ok(KeyringCleared(()))
 }
 
-fn secrets_proxy(bus: &Connection) -> dbus::blocking::Proxy<'_, &Connection> {
-    bus.with_proxy(SERVICE, "/org/freedesktop/secrets", TIMEOUT)
-}
-
 fn open_session(bus: &Connection) -> Result<Path<'static>, String> {
-    let (_output, session): (Variant<Box<dyn RefArg>>, Path<'static>) = secrets_proxy(bus)
-        .method_call(
-            "org.freedesktop.Secret.Service",
-            "OpenSession",
-            ("plain", Variant(String::new())),
-        )
-        .map_err(|e| e.to_string())?;
+    let (_output, session): (Variant<Box<dyn RefArg>>, Path<'static>) =
+        proxy(bus, "/org/freedesktop/secrets")
+            .method_call(
+                "org.freedesktop.Secret.Service",
+                "OpenSession",
+                ("plain", Variant(String::new())),
+            )
+            .map_err(|e| e.to_string())?;
     Ok(session)
 }
 
@@ -144,11 +151,10 @@ pub fn load_secret(name: &str) -> Result<Option<Vec<u8>>, String> {
 }
 
 pub(super) fn store_secret(name: &str, bytes: &[u8]) -> Result<(), String> {
-    let bus = Connection::new_session().map_err(|e| e.to_string())?;
+    let bus = session_bus()?;
     let session = open_session(&bus)?;
-    let collection = bus.with_proxy(SERVICE, "/org/freedesktop/secrets/aliases/default", TIMEOUT);
     let secret: Secret = (session, Vec::new(), bytes.to_vec(), "application/octet-stream".into());
-    let props: HashMap<String, Variant<Box<dyn RefArg>>> = HashMap::from([
+    let props: Props = HashMap::from([
         (
             "org.freedesktop.Secret.Item.Label".into(),
             Variant(Box::new(format!("FleetPods {name}")) as Box<dyn RefArg>),
@@ -158,9 +164,10 @@ pub(super) fn store_secret(name: &str, bytes: &[u8]) -> Result<(), String> {
             Variant(Box::new(attributes(name)) as Box<dyn RefArg>),
         ),
     ]);
-    let (item, prompt): (Path<'static>, Path<'static>) = collection
-        .method_call("org.freedesktop.Secret.Collection", "CreateItem", (props, secret, true))
-        .map_err(|e| e.to_string())?;
+    let (item, prompt): (Path<'static>, Path<'static>) =
+        proxy(&bus, "/org/freedesktop/secrets/aliases/default")
+            .method_call("org.freedesktop.Secret.Collection", "CreateItem", (props, secret, true))
+            .map_err(|e| e.to_string())?;
     if item.as_str() == Some("/") && prompt.as_str() != Some("/") {
         return Err("keyring is locked".into());
     }
@@ -171,7 +178,7 @@ fn search(
     bus: &Connection,
     name: &str,
 ) -> Result<(Vec<Path<'static>>, Vec<Path<'static>>), String> {
-    secrets_proxy(bus)
+    proxy(bus, "/org/freedesktop/secrets")
         .method_call("org.freedesktop.Secret.Service", "SearchItems", (attributes(name),))
         .map_err(|e| e.to_string())
 }

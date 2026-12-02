@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Shapes
 import qs.Commons
 import qs.Commons as Commons
 import "Model.js" as Model
@@ -20,7 +21,7 @@ Rectangle {
     var list = rows || [], first = list.length ? list[0].id : Infinity
     while (messages.count > 0 && messages.get(0).rowId < first) messages.remove(0)
     for (var i = 0; i < list.length; ++i) {
-      var r = list[i], f = { accessory: r.accessory || "", kind: r.kind, retryAt: r.retryAt || 0, retryPeer: r.retryPeer || "",
+      var r = list[i], f = { accessory: r.accessory || "", kind: r.kind,
         eventKind: r.event && r.event.kind || "", message: r.message, live: r.live, device: r.event && r.event.device || "", detail: r.detail }
       if (i < messages.count) { var shown = messages.get(i); for (var k in f) if (shown[k] !== f[k]) messages.setProperty(i, k, f[k]) }
       else messages.append(Object.assign({ rowId: r.id, time: Qt.formatTime(new Date(r.at), "HH:mm:ss") }, f))
@@ -35,22 +36,18 @@ Rectangle {
   readonly property real collapsedHeight: Math.max(Style.space(22), latestStatus.implicitHeight) + padding * 2
   implicitHeight: showingGuidance ? Math.max(collapsedHeight, statusGuidance.implicitHeight + padding)
     : expanded ? activityHeading.y + activityHeading.height + Style.space(14) + Math.min(log.contentHeight, Style.space(180)) + padding : collapsedHeight
-  property int dots: 3; property real nowMs: Date.now()
+  property int dots: 3
 
   function messageText(row) {
     if (!row) return "No recent activity"
     var acc = row.accessory || "AirPods"
-    if (row.live && row.retryPeer) {
-      var secs = Math.max(0, Math.ceil((row.retryAt - root.nowMs) / 1000))
-      return (secs > 0 ? "Waiting for " + row.retryPeer + ". Retrying in " + secs + "s" : "Retrying " + acc + " connection") + (".".repeat(root.dots) + "   ").slice(0, 3)
-    }
     if (row.live && row.eventKind === "waitingDisconnect") return row.message.slice(0, -3) + ".".repeat(root.dots)
     if (row.live) return Model.connectingLine(row.detail, root.dots, false, row.device, acc)
     return row.eventKind === "connected" ? "Connected to " + acc : row.eventKind === "connectingAgain" ? "Retrying connection" : row.message
   }
   function styledText(row) {
     var text = Model.deviceNameMarkup(messageText(row), root.deviceNames, root.deviceColor, row ? row.accessory || "AirPods" : "")
-    return row && row.live && row.detail && !row.retryPeer ? text.replace(/ {2,}/g, function (s) { return "&nbsp;".repeat(s.length) }) : text
+    return row && row.live && row.detail ? text.replace(/ {2,}/g, function (s) { return "&nbsp;".repeat(s.length) }) : text
   }
   function messageState(row) {
     if (!row) return "idle"
@@ -64,7 +61,7 @@ Rectangle {
     return row.live || row.eventKind === "connectingAgain" ? "retry" : "idle"
   }
 
-  Timer { interval: 400; repeat: true; running: root.visible && !root.showingGuidance; onTriggered: { root.dots = root.dots % 3 + 1; root.nowMs = Date.now() } }
+  Timer { interval: 400; repeat: true; running: root.visible && !root.showingGuidance; onTriggered: root.dots = root.dots % 3 + 1 }
   color: showingGuidance ? "transparent" : Qt.rgba(foreground.r, foreground.g, foreground.b, 0.035)
   Text {
     id: statusGuidance; objectName: "statusGuidance"; visible: root.showingGuidance
@@ -139,7 +136,7 @@ Rectangle {
       id: entry; required property int index
       readonly property var row: index < messages.count ? messages.get(messages.count - index - 1) : null
       width: log.width - Style.space(10); height: body.implicitHeight + Style.space(4) + stamp.implicitHeight
-      StatusSymbol { id: symbol; objectName: "statusSymbol"; anchors.left: parent.left; y: (body.implicitHeight - height) / 2; stateName: root.messageState(entry.row); active: entry.row !== null && entry.row.live }
+      StatusSymbol { id: symbol; objectName: "statusSymbol"; anchors.left: parent.left; y: (body.implicitHeight - height) / 2; stateName: root.messageState(entry.row); active: Boolean(entry.row && entry.row.live) }
       Text { id: body; objectName: "statusLine"; anchors { left: symbol.right; leftMargin: Style.space(10); right: parent.right } textFormat: Text.StyledText; text: root.styledText(entry.row); color: root.foreground; font { family: root.fontFamily; pixelSize: Style.space(11) } wrapMode: Text.Wrap }
       Text { id: stamp; objectName: "statusTimestamp"; anchors { left: body.left; top: body.bottom; topMargin: Style.space(4) } text: entry.row ? entry.row.time : ""; color: root.muted; font { family: root.fontFamily; pixelSize: Style.font.caption } }
     }
@@ -152,28 +149,22 @@ Rectangle {
     width: Style.space(14); height: width
     Rectangle { anchors.fill: parent; visible: parent.stateName === "error" || parent.stateName === "success"; radius: width / 2; color: "transparent"; border { width: Style.space(1); color: parent.ink } antialiasing: true }
     Text { visible: ["fleet", "fleetPair", "apple", "caseClosed", "audio"].indexOf(parent.stateName) < 0; anchors.centerIn: parent; text: parent.stateName === "error" ? "!" : parent.stateName === "success" ? "✓" : parent.stateName === "retry" ? "↻" : "·"; color: parent.ink; font { family: "sans-serif"; pixelSize: Style.space(parent.stateName === "retry" ? 18 : 11) } }
-    Canvas {
-      anchors.fill: parent; visible: statusSymbol.stateName === "apple"; readonly property color ink: root.foreground
-      onInkChanged: requestPaint(); onWidthChanged: requestPaint(); onHeightChanged: requestPaint(); onVisibleChanged: if (visible) requestPaint()
-      onPaint: {
-        var c = getContext("2d"); c.reset(); c.scale(width / 24, height / 24); c.strokeStyle = ink; c.lineWidth = 1.5; c.lineJoin = "round"
-        c.beginPath(); c.moveTo(12, 5.5); c.bezierCurveTo(11.7, 2.8, 14.1, 0.6, 16.5, 0.5); c.bezierCurveTo(16.8, 3.1, 14.7, 5.6, 12, 5.5); c.closePath(); c.stroke()
-        c.beginPath(); c.moveTo(12, 7); c.bezierCurveTo(9.7, 7, 9.2, 5.6, 6.7, 6.1); c.bezierCurveTo(2.8, 6.8, 1.8, 10.6, 3, 15)
-        c.bezierCurveTo(3.9, 18.5, 6.3, 23.2, 8.7, 23); c.bezierCurveTo(10.2, 22.9, 10.6, 22.1, 12, 22.1); c.bezierCurveTo(13.5, 22.1, 14.2, 23, 15.6, 22.9)
-        c.bezierCurveTo(17.9, 22.8, 20, 19, 21, 16.5); c.bezierCurveTo(16.9, 14.9, 16.2, 10.1, 20, 7.8); c.bezierCurveTo(18.2, 5.6, 15.7, 5.6, 14, 6.4)
-        c.bezierCurveTo(13.2, 6.7, 12.5, 7, 12, 7); c.closePath(); c.stroke()
+    Shape {
+      visible: statusSymbol.stateName === "apple"; width: 24; height: 24; preferredRendererType: Shape.CurveRenderer
+      transform: Scale { xScale: statusSymbol.width / 24; yScale: statusSymbol.height / 24 }
+      ShapePath {
+        strokeColor: root.foreground; strokeWidth: 1.5; joinStyle: ShapePath.RoundJoin; fillColor: "transparent"
+        PathSvg { path: "M12 5.5 C11.7 2.8 14.1 0.6 16.5 0.5 C16.8 3.1 14.7 5.6 12 5.5 Z M12 7 C9.7 7 9.2 5.6 6.7 6.1 C2.8 6.8 1.8 10.6 3 15 C3.9 18.5 6.3 23.2 8.7 23 C10.2 22.9 10.6 22.1 12 22.1 C13.5 22.1 14.2 23 15.6 22.9 C17.9 22.8 20 19 21 16.5 C16.9 14.9 16.2 10.1 20 7.8 C18.2 5.6 15.7 5.6 14 6.4 C13.2 6.7 12.5 7 12 7 Z" }
       }
     }
-    Canvas {
-      objectName: "audioNote"; anchors.fill: parent; visible: statusSymbol.stateName === "audio"; readonly property color ink: statusSymbol.ink
-      onInkChanged: requestPaint(); onWidthChanged: requestPaint(); onHeightChanged: requestPaint(); onVisibleChanged: if (visible) requestPaint()
-      onPaint: {
-        var c = getContext("2d"); c.reset(); c.scale(width / 24, height / 24); c.fillStyle = ink; c.strokeStyle = ink; c.lineWidth = 1.8
-        function head(x, y) { c.save(); c.translate(x, y); c.rotate(-0.35); c.scale(1, 0.72); c.beginPath(); c.arc(0, 0, 3.3, 0, Math.PI * 2); c.fill(); c.restore() }
-        head(6.4, 19.2); head(17.6, 17.2)
-        c.beginPath(); c.moveTo(9.4, 18.6); c.lineTo(9.4, 5.6); c.moveTo(20.6, 16.6); c.lineTo(20.6, 3.6); c.stroke()
-        c.beginPath(); c.moveTo(8.5, 4.6); c.lineTo(21.5, 2.2); c.lineTo(21.5, 5.4); c.lineTo(8.5, 7.8); c.closePath(); c.fill()
+    Shape {
+      objectName: "audioNote"; visible: statusSymbol.stateName === "audio"; width: 24; height: 24; preferredRendererType: Shape.CurveRenderer
+      transform: Scale { xScale: statusSymbol.width / 24; yScale: statusSymbol.height / 24 }
+      ShapePath {
+        fillColor: statusSymbol.ink; strokeWidth: -1
+        PathSvg { path: "M3.3 20.33 a3.3 2.38 -20 1 0 6.2 -2.26 a3.3 2.38 -20 1 0 -6.2 2.26 Z M14.5 18.33 a3.3 2.38 -20 1 0 6.2 -2.26 a3.3 2.38 -20 1 0 -6.2 2.26 Z M8.5 4.6 L21.5 2.2 L21.5 5.4 L8.5 7.8 Z" }
       }
+      ShapePath { strokeColor: statusSymbol.ink; strokeWidth: 1.8; fillColor: "transparent"; PathSvg { path: "M9.4 18.6 L9.4 5.6 M20.6 16.6 L20.6 3.6" } }
     }
     AirPodsIcon { visible: statusSymbol.stateName === "caseClosed"; anchors.centerIn: parent; iconSize: Style.space(13); color: root.foreground; variant: "pro"; caseState: "closed" }
     FleetIcon { visible: statusSymbol.stateName === "fleet" || statusSymbol.stateName === "fleetPair"; anchors.centerIn: parent; width: statusSymbol.width; height: width; ink: statusSymbol.ink; paired: statusSymbol.stateName === "fleetPair" }

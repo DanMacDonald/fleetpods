@@ -69,22 +69,19 @@ Panel {
     if (st.phase === "cancelled" || st.phase === "expired") dismissedFleetId = String(st.id || "")
   }
 
-  property int cursorIndex: 0; property bool cursorActive: false
+  property int cursor: -1
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
-  readonly property color barIconColor: root.barForeground
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property bool guidanceVisible: pods.statusLogState.guidanceVisible === true && !pods.schemaUnsupported
   readonly property bool pairingRequired: pods.statusLogState.pairingRequired === true
 
   property int nearbyTick: 0
   readonly property real batteryNow: { var _ = nearbyTick; return Date.now() }
-  readonly property bool podsInCase: !Model.budsOut(pods.view.lidState, pods.view.leftPod, pods.view.rightPod, pods.view.lastAdvertisementMs, batteryNow, pods.view.connected, 20000, pods.view.caseBattery)
+  readonly property bool podsInCase: !Model.budsOut(pods.view.lidState, pods.view.left, pods.view.right, pods.view.lastAdvertisementMs, batteryNow, pods.view.connected, 20000, pods.view.caseBattery)
   readonly property bool showConnecting: (pods.view.connecting || pods.view.holdingOmarchySeat || root.takingOmarchySeat) && !podsInCase && (pods.view.hasAirPods || pods.view.hasBattery || pods.view.holdingOmarchySeat || root.takingOmarchySeat)
   readonly property int connectionSpinMs: { var v = Number(setting("connectionSpinMs", 13000)); return v >= 3000 && v <= 20000 ? v : 13000 }
-  property int connectionRingState: 0; property real connectionSweep: 0.15; property real connectionDoneSweep: 0.15; property real connectionDoneOpacity: 0; property bool connectionSpinVisible: false
-  function syncConnectionRing() { if (pods.view.connecting) { if (connectionRingState !== 1) connectionRingState = 1 } else if (connectionRingState === 1) connectionRingState = 2 }
 
   readonly property string podsVariant: Model.iconVariant(pods.view.isHeadset, pods.view.isProSeries, pods.view.modelInt)
   readonly property string barCaseState: pods.caseIconState
@@ -93,20 +90,19 @@ Panel {
   readonly property string localConnectionLabel: pods.view.daemonReachable ? Model.localConnectionLabel(pods.view) : ""
   readonly property bool takingOmarchySeat: pods.statusLogState.taking === true
   function beginOmarchyClaim(origin) { if (!root.pairingRequired) { console.log("fleetpods ownership requested via " + origin); pods.noteSeatClick(); pods.claimOwnership() } }
-  property string selectedSeat: pods.statusLogState.linuxHeld || pods.view.remoteOmarchyAudio ? "omarchy" : "apple"
   readonly property bool showSeats: pods.statusLogState.showSeats === true
-  readonly property var cursorRows: root.showSeats && !root.pairingRequired ? ["apple", "omarchy"] : []
-  readonly property string cursorRow: cursorRows.length === 0 ? "" : cursorRows[Math.max(0, Math.min(cursorIndex, cursorRows.length - 1))]
-  function moveCursor(dy) { cursorActive = true; if (cursorRows.length) cursorIndex = Math.max(0, Math.min(cursorRows.length - 1, cursorIndex + dy)) }
-  function nudgeCursor(dx) { if (dx && cursorRows.length) { cursorActive = true; cursorIndex = dx < 0 ? 0 : 1; selectedSeat = cursorRow } }
-  function activateCursor() { if (cursorRow === "apple") seats.activateApple(); else if (cursorRow === "omarchy") beginOmarchyClaim("keyboard Enter") }
 
-  visible: true; implicitWidth: button.implicitWidth; implicitHeight: button.implicitHeight
+  property string fixedEdge: "center"
+  readonly property bool vertical: bar ? bar.vertical === true : false
+  readonly property int barSize: bar && bar.barSize > 0 ? bar.barSize : (vertical ? Style.bar.sizeVertical : Style.bar.sizeHorizontal)
+  visible: true
+  implicitWidth: root.vertical ? root.barSize : button.implicitWidth
+  implicitHeight: root.vertical ? button.implicitHeight : root.barSize
   Component.onCompleted: console.log("fleetpods-ring panel-ready fade_ms=200 activity_hold_ms=" + pods.activityHoldMs + " keys=arrows-enter activity=fresh-input audio=domain roster=fleet local-link=explicit caption=local")
   onOpenedChanged: {
     connectionNotification.tick()
     if (!opened) return
-    statusConsole.expanded = false; cursorActive = false; cursorIndex = 0; pods.refresh()
+    statusConsole.expanded = false; cursor = -1; pods.refresh()
     if (!fleetVisible) pods.requestActivity("panel-opened", Date.now())
     Qt.callLater(function () {
       if (fleetVisible && pods.view.fleet.phase === "incoming") fleetPane.codeInput.forceActiveFocus()
@@ -116,9 +112,6 @@ Panel {
   }
 
   Service { id: pods; settings: root.settings; onViewChanged: root.syncFleet() }
-  readonly property bool podsConnecting: pods.view.connecting === true
-  readonly property var notificationHost: typeof shell !== "undefined" ? shell : null
-  onPodsConnectingChanged: syncConnectionRing()
   Item {
     id: connectionNotification
     readonly property string publisher: Toast.token()
@@ -127,13 +120,13 @@ Panel {
     property bool ready: false
     property var presentation: Object.assign(Toast.presentation(Toast.initial(), 0, artworkDuration), { preview: false })
     function tick() {
-      if (!ready || !Toast.acquire(publisher)) return
       var now = Date.now()
+      if (!ready || !Toast.acquire(publisher, now)) return
       presentation = Toast.advance(Toast.project(pods.statusLogState.status, pods.daemonReachable, now, root.opened), now, nativeCard.observation(now), artworkDuration, toastEnabled)
       nativeCard.sync(presentation, now)
       Toast.diagnostic = Object.assign(nativeCard.diagnostics(), { phase: presentation.phase, visible: presentation.visible, preview: presentation.preview, publisher: publisher })
     }
-    NativeNotification { id: nativeCard; shell: root.notificationHost || (root.bar ? root.bar.shell : null); onChanged: Qt.callLater(connectionNotification.tick) }
+    NativeNotification { id: nativeCard; bar: root.bar; onChanged: Qt.callLater(connectionNotification.tick); onActivated: root.open() }
     Timer { interval: connectionNotification.presentation.animating ? 33 : 250; running: true; repeat: true; onTriggered: connectionNotification.tick() }
     Connections { target: pods; function onStatusLogStateChanged() { connectionNotification.tick() } function onDaemonReachableChanged() { connectionNotification.tick() } }
     onToastEnabledChanged: tick()
@@ -151,7 +144,7 @@ Panel {
     function noise(): string { pods.cycleNoiseMode(); return "ok" }
     function status(): string { return Model.noiseModeName(pods.noiseMode) }
     function connecting(): bool { return root.showConnecting }
-    function connectionToastPreview(): string { Toast.preview(Date.now()); return "Connection preview queued; audio is unchanged" }
+    function connectionToastPreview(): string { Toast.preview(Date.now()); connectionNotification.tick(); return "Connection preview queued; audio is unchanged" }
     function volumeToastPreview(): string { Toast.previewVolume(Date.now()); connectionNotification.tick(); return "Volume preview queued; volume is unchanged" }
     function inviteToastPreview(): string { Toast.previewInvite(Date.now()); connectionNotification.tick(); return "Invite preview queued" }
     function connectionToastState(): string { return JSON.stringify(Toast.diagnostic) }
@@ -169,7 +162,7 @@ Panel {
         panelOpen: root.opened, seatsVisible: root.showSeats, pluginVersion: root.pluginVersion,
         diagram: { visible: seats.visible, height: seats.height, contentHeight: panelContent.height, scale: column.scale, connectorPhase: seats.connectorPhase, connectorProgress: seats.connectionProgress },
         telemetryUnavailable: root.telemetryUnavailable, ownershipUnknown: root.seatPresentation.ownershipUnknown,
-        description: pods.statusLogState.description || "", color: String(root.barIconColor), foreground: String(root.barForeground)
+        description: pods.statusLogState.description || "", color: String(root.barForeground), foreground: String(root.barForeground)
       })
     }
   }
@@ -179,7 +172,7 @@ Panel {
     iconComponent: Component {
       Item {
         readonly property real drop: root.incomingInvitePending ? 0 : Math.max(0, barPods.inkBox.width - barPods.inkBox.height) / 4
-        AirPodsIcon { id: barPods; visible: !root.incomingInvitePending; anchors.centerIn: parent; iconSize: Style.space(13); color: root.barIconColor; variant: root.podsVariant; caseState: root.barCaseState; animatePlacement: pods.caseIconReady; opacity: 0 }
+        AirPodsIcon { id: barPods; visible: !root.incomingInvitePending; anchors.centerIn: parent; iconSize: Style.space(13); color: root.barForeground; variant: root.podsVariant; caseState: root.barCaseState; animatePlacement: pods.caseIconReady; opacity: 0 }
         ShaderEffectSource { visible: !root.incomingInvitePending; x: barPods.x; y: barPods.y; width: barPods.width; height: barPods.height; sourceItem: barPods; textureSize: Qt.size(width * 8, height * 8); mipmap: true }
         FleetIcon { id: barFleet; objectName: "barFleetInviteIcon"; visible: root.incomingInvitePending; anchors.centerIn: parent; width: Style.space(13); height: width; ink: root.urgent }
         Rectangle {
@@ -195,23 +188,25 @@ Panel {
   }
 
   Item {
-    id: connectionMark; visible: !root.incomingInvitePending; anchors.centerIn: button; width: Style.space(21); height: width; z: 1
-    function applyState() {
+    id: connectionMark; visible: !root.incomingInvitePending; anchors.centerIn: button
+    width: Math.min(Style.space(21), Math.max(Style.space(16), root.barSize - Style.space(2))); height: width; z: 1
+    readonly property bool connecting: pods.view.connecting === true
+    property int ringState: 0; property real sweep: 0.15; property real doneSweep: 0.15; property real doneOpacity: 0; property bool spinVisible: false
+    onConnectingChanged: if (connecting) { if (ringState !== 1) ringState = 1 } else if (ringState === 1) ringState = 2
+    onRingStateChanged: {
       spinning.stop(); completion.stop()
-      if (root.connectionRingState === 1) { root.connectionDoneOpacity = 0; root.connectionDoneSweep = 0.15; root.connectionSpinVisible = true; spinning.restart() }
-      else if (root.connectionRingState === 2) { fill.from = root.connectionSweep; root.connectionDoneSweep = root.connectionSweep; root.connectionDoneOpacity = 1; root.connectionSpinVisible = false; completion.restart() }
-      else { root.connectionSpinVisible = false; root.connectionDoneOpacity = 0 }
+      if (ringState === 1) { doneOpacity = 0; doneSweep = 0.15; spinVisible = true; spinning.restart() }
+      else if (ringState === 2) { fill.from = sweep; doneSweep = sweep; doneOpacity = 1; spinVisible = false; completion.restart() }
+      else { spinVisible = false; doneOpacity = 0 }
     }
-    Component.onCompleted: applyState()
-    Connections { target: root; function onConnectionRingStateChanged() { connectionMark.applyState() } }
-    ConnectionRing { anchors.fill: parent; ringColor: root.barForeground; spinning: root.connectionSpinVisible; sweep: root.connectionSweep; doneSweep: root.connectionDoneSweep; doneOpacity: root.connectionDoneOpacity }
-    NumberAnimation { id: spinning; target: root; property: "connectionSweep"; from: 0.15; to: Math.PI * 2; duration: root.connectionSpinMs; loops: Animation.Infinite; alwaysRunToEnd: false }
+    ConnectionRing { anchors.fill: parent; ringColor: root.barForeground; spinning: connectionMark.spinVisible; sweep: connectionMark.sweep; doneSweep: connectionMark.doneSweep; doneOpacity: connectionMark.doneOpacity }
+    NumberAnimation { id: spinning; target: connectionMark; property: "sweep"; from: 0.15; to: Math.PI * 2; duration: root.connectionSpinMs; loops: Animation.Infinite; alwaysRunToEnd: false }
     SequentialAnimation {
       id: completion
-      NumberAnimation { id: fill; target: root; property: "connectionDoneSweep"; to: Math.PI * 2; duration: 200 }
+      NumberAnimation { id: fill; target: connectionMark; property: "doneSweep"; to: Math.PI * 2; duration: 200 }
       PauseAnimation { duration: 500 }
-      NumberAnimation { target: root; property: "connectionDoneOpacity"; to: 0; duration: 200 }
-      onFinished: if (root.connectionRingState === 2) root.connectionRingState = 0
+      NumberAnimation { target: connectionMark; property: "doneOpacity"; to: 0; duration: 200 }
+      onFinished: if (connectionMark.ringState === 2) connectionMark.ringState = 0
     }
   }
 
@@ -226,8 +221,8 @@ Panel {
       Keys.onPressed: function(e) {
         if (root.fleetVisible) return
         var dir = { [Qt.Key_Left]: [-1, 0], [Qt.Key_Right]: [1, 0], [Qt.Key_Up]: [0, -1], [Qt.Key_Down]: [0, 1] }[e.key]
-        if (dir) { if (!root.cursorActive) root.cursorActive = true; else if (dir[1]) root.moveCursor(dir[1]); else root.nudgeCursor(dir[0]) }
-        else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) { if (root.cursorActive) root.activateCursor() }
+        if (dir) { if (root.showSeats && !root.pairingRequired) root.cursor = root.cursor < 0 ? 0 : dir[1] ? Math.max(0, Math.min(1, root.cursor + dir[1])) : (dir[0] < 0 ? 0 : 1) }
+        else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) { if (root.cursor >= 0 && root.showSeats && !root.pairingRequired) { if (root.cursor === 0) seats.activateApple(); else root.beginOmarchyClaim("keyboard Enter") } }
         else if (e.key === Qt.Key_Escape) root.close()
         else if (e.key === Qt.Key_Tab || e.key === Qt.Key_Backtab) root.switchPanel((e.modifiers & Qt.ShiftModifier) || e.key === Qt.Key_Backtab ? -1 : 1)
         else return
@@ -264,21 +259,21 @@ Panel {
             accent: Commons.Color.accent; foreground: root.foreground; dim: root.dim; screenFill: Commons.Color.popups.background; fontFamily: root.fontFamily
             podsVariant: root.podsVariant; headsetWorn: pods.view.headset.worn
             nearbyAccessory: pods.view.daemonReachable ? Model.nearbyAccessory(pods.view.accessories, root.batteryNow) : null
-            primaryAccessoryAddress: { var sel = pods.view.accessories.filter(function (e) { return e.selected }); return sel.length ? sel[0].address : "" }
-            connectionSpinVisible: root.connectionSpinVisible; connectionComplete: Model.localSeatConnected(pods.view)
+            primaryAccessoryAddress: Model.selectedAccessoryAddress(pods.view.accessories)
+            connectionSpinVisible: connectionMark.spinVisible; connectionComplete: Model.localSeatConnected(pods.view)
             caseState: root.barCaseState; animatePlacement: root.opened && pods.caseIconReady; pairingMode: pods.view.pairingMode && (!pods.view.bluetoothPaired || !pods.view.pairingKeysReady)
             function shownBattery(level) {
               return (!pods.view.bluetoothPaired || !pods.view.pairingKeysReady) ? Model.LEVEL_UNKNOWN
                 : Model.displayedBatteryLevel(level, pods.view.daemonReachable, pods.view.connected, pods.view.lastAdvertisementMs, root.batteryNow)
             }
-            leftBatteryLevel: shownBattery(pods.view.leftPod.level); rightBatteryLevel: shownBattery(pods.view.rightPod.level)
-            caseBatteryLevel: shownBattery(pods.view.caseBattery.level); headsetBatteryLevel: shownBattery(pods.view.headsetBattery.level)
-            headsetCharging: pods.view.headsetBattery.charging; lowBatteryColor: root.urgent
+            leftBatteryLevel: shownBattery(pods.view.left.level); rightBatteryLevel: shownBattery(pods.view.right.level)
+            caseBatteryLevel: shownBattery(pods.view.caseBattery.level); headsetBatteryLevel: shownBattery(pods.view.headset.level)
+            headsetCharging: pods.view.headset.charging; lowBatteryColor: root.urgent
             reconnectBusy: pods.view.controlConnection && pods.view.controlConnection.peer_reconnect === true
-            reconnectEnabled: !pods.busy && !root.connectionSpinVisible && pods.view.bluetoothBonded !== false
+            reconnectEnabled: !pods.busy && !connectionMark.spinVisible && pods.view.bluetoothBonded !== false
             onEnrollClicked: function(a, n, e) { root.chooseFleet(a, n, e) }
             onReconnectClicked: pods.reconnectPeer()
-            onAppleClicked: { root.selectedSeat = "apple"; pods.releaseOwnership() }
+            onAppleClicked: pods.releaseOwnership()
             onOmarchyClicked: root.beginOmarchyClaim("seat click")
           }
         }
@@ -318,7 +313,11 @@ Panel {
               foreground: root.foreground; background: Commons.Color.popups.background; accent: Commons.Color.accent; urgent: root.urgent; codeFontFamily: root.fontFamily; busy: pods.fleetBusy
               onSubmit: function(code) { pods.fleetCommand({ action: "submit", id: pods.view.fleet.id, code: code }) }
               onCancel: pods.fleetCommand({ action: "cancel", id: pods.view.fleet.id })
-              onDismiss: { root.dismissedFleetId = String(pods.view.fleet.id || "") }
+              onDismiss: {
+                var id = String(pods.view.fleet.id || "")
+                root.dismissedFleetId = id
+                if (id) pods.fleetCommand({ action: "dismiss", id: id })
+              }
             }
           }
         }

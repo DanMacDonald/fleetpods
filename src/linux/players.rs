@@ -2,13 +2,13 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use dbus::arg::{RefArg, Variant};
+use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
 use dbus::blocking::Connection;
 use dbus::message::Message;
 
 use crate::audio::play::PlayerSeen;
-use crate::linux::bluez;
-use crate::linux::os::{Wake, Worker};
+use crate::linux::bluez::{self, Props};
+use crate::linux::os::{poll_in_or_wake, Wake, Worker};
 use crate::step::Input;
 
 pub type Handle = Worker<(&'static str, Vec<String>)>;
@@ -25,8 +25,7 @@ pub fn spawn_on_address(address: String, reports: Sender<Input>) -> Option<Handl
     Worker::spawn("fleetpods-mpris", move |jobs, wake| {
         if let Ok(mut ch) = dbus::channel::Channel::open_private(&address) {
             if ch.register().is_ok() {
-                ch.set_watch_enabled(true);
-                run(Connection::from(ch), jobs, reports, wake);
+                run(bluez::finish_bus(ch), jobs, reports, wake);
             }
         }
     })
@@ -55,16 +54,12 @@ fn run(
         if !drain_jobs(&jobs, &bus) {
             break;
         }
-        let mut waiting = [
-            libc::pollfd { fd: wake.raw(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
-        ];
-        unsafe { libc::poll(waiting.as_mut_ptr(), 2, -1) };
+        let ready = poll_in_or_wake(fd, Some(wake.raw()), -1).unwrap_or(false);
         wake.drain();
         if !drain_jobs(&jobs, &bus) {
             break;
         }
-        if waiting[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+        if !ready {
             continue;
         }
         if bus.channel().read_write(Some(Duration::ZERO)).is_err() {
@@ -124,52 +119,48 @@ fn apply(
     players: &mut HashMap<String, (String, bool)>,
     msg: Message,
 ) {
-    let iface = msg.interface().map(|v| v.to_string()).unwrap_or_default();
-    let member = msg.member().map(|v| v.to_string()).unwrap_or_default();
-    if iface == "org.freedesktop.DBus" && member == "NameOwnerChanged" {
-        let Ok((service, _old, new)) = msg.read3::<String, String, String>() else { return };
-        if !service.starts_with("org.mpris.MediaPlayer2.") {
-            return;
-        }
-        if new.is_empty() {
-            if let Some(o) =
-                players.iter().find(|(_, (s, _))| s == &service).map(|(o, _)| o.clone())
-            {
-                players.remove(&o);
-                let _ = reports.send(Input::Player { service, playing: None });
+    match (msg.interface().as_deref(), msg.member().as_deref()) {
+        (Some("org.freedesktop.DBus"), Some("NameOwnerChanged")) => {
+            let Ok((service, _old, new)) = msg.read3::<String, String, String>() else { return };
+            if !service.starts_with("org.mpris.MediaPlayer2.") {
+                return;
             }
-        } else if let Some(playing) = status(bus, &service) {
-            players.insert(new, (service.clone(), playing));
-            let _ = reports.send(Input::Player { service, playing: Some(playing) });
+            if new.is_empty() {
+                if let Some(o) =
+                    players.iter().find(|(_, (s, _))| s == &service).map(|(o, _)| o.clone())
+                {
+                    players.remove(&o);
+                    let _ = reports.send(Input::Player { service, playing: None });
+                }
+            } else if let Some(playing) = status(bus, &service) {
+                players.insert(new, (service.clone(), playing));
+                let _ = reports.send(Input::Player { service, playing: Some(playing) });
+            }
         }
-        return;
-    }
-    if iface != "org.freedesktop.DBus.Properties" || member != "PropertiesChanged" {
-        return;
-    }
-    let Some(sender) = msg.sender().map(|s| s.to_string()) else { return };
-    let Some((service, was)) = players.get_mut(&sender) else { return };
-    let Ok((pi, changed)) = msg.read2::<String, HashMap<String, Variant<Box<dyn RefArg>>>>() else {
-        return;
-    };
-    if pi != "org.mpris.MediaPlayer2.Player" {
-        return;
-    }
-    let Some(state) = changed.get("PlaybackStatus").and_then(|v| v.0.as_str()) else { return };
-    let playing = state == "Playing";
-    if *was != playing {
-        *was = playing;
-        let _ = reports.send(Input::Player { service: service.clone(), playing: Some(playing) });
+        (Some("org.freedesktop.DBus.Properties"), Some("PropertiesChanged")) => {
+            let Some(sender) = msg.sender() else { return };
+            let Some((service, was)) = players.get_mut(&*sender) else { return };
+            let Ok((pi, changed)) = msg.read2::<String, Props>() else { return };
+            if pi != "org.mpris.MediaPlayer2.Player" {
+                return;
+            }
+            let Some(state) = changed.get("PlaybackStatus").and_then(|v| v.0.as_str()) else {
+                return;
+            };
+            let playing = state == "Playing";
+            if *was != playing {
+                *was = playing;
+                let _ = reports
+                    .send(Input::Player { service: service.clone(), playing: Some(playing) });
+            }
+        }
+        _ => {}
     }
 }
 
 fn status(bus: &Connection, name: &str) -> Option<bool> {
     bus.with_proxy(name, "/org/mpris/MediaPlayer2", Duration::from_millis(80))
-        .method_call::<(Variant<String>,), _, _, _>(
-            "org.freedesktop.DBus.Properties",
-            "Get",
-            ("org.mpris.MediaPlayer2.Player", "PlaybackStatus"),
-        )
+        .get::<String>("org.mpris.MediaPlayer2.Player", "PlaybackStatus")
         .ok()
-        .map(|(v,)| v.0 == "Playing")
+        .map(|v| v == "Playing")
 }

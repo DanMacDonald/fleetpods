@@ -13,10 +13,10 @@ pub const A2DP_SINK: &str = "0000110b-0000-1000-8000-00805f9b34fb";
 pub const HANDSFREE: &str = "0000111e-0000-1000-8000-00805f9b34fb";
 pub const CONTROL_PSM: u16 = 0x1001;
 
-type Props = HashMap<String, Variant<Box<dyn RefArg>>>;
+pub(crate) type Props = HashMap<String, Variant<Box<dyn RefArg>>>;
 type Objects = HashMap<dbus::Path<'static>, HashMap<String, Props>>;
 
-fn finish_bus(mut ch: dbus::channel::Channel) -> Connection {
+pub(crate) fn finish_bus(mut ch: dbus::channel::Channel) -> Connection {
     ch.set_watch_enabled(true);
     Connection::from(ch)
 }
@@ -101,9 +101,7 @@ impl Bus {
         let adapters: HashMap<_, _> = objects
             .iter()
             .filter_map(|(p, ifaces)| {
-                let a = prop_text(ifaces.get("org.bluez.Adapter1")?, "Address")
-                    .and_then(|t| Address::parse(&t))?;
-                Some((p.to_string(), a))
+                Some((p.to_string(), prop_addr(ifaces.get("org.bluez.Adapter1")?)?))
             })
             .collect();
         let devices = objects
@@ -164,13 +162,6 @@ impl Bus {
         self.connection.channel().flush();
         Ok(serial)
     }
-    pub fn remove_device(&self, adapter: &str, device: &str) -> Result<u32, String> {
-        let path = dbus::Path::new(device).map_err(|e| e.to_string())?;
-        let msg =
-            Message::new_method_call("org.bluez", adapter, "org.bluez.Adapter1", "RemoveDevice")?
-                .append1(path);
-        self.submit(msg)
-    }
     pub fn call(&self, path: &str, method: &str, arg: Option<&str>) -> Result<u32, String> {
         let mut msg = Message::new_method_call("org.bluez", path, "org.bluez.Device1", method)?;
         if let Some(arg) = arg {
@@ -207,7 +198,7 @@ pub struct Patch {
     pub bonded: Option<bool>,
     pub name: Option<String>,
     pub rssi: Option<i16>,
-    pub uuids: Option<Vec<String>>,
+    pub services: Option<(bool, bool)>,
     pub fleet: Option<Vec<u8>>,
     pub apple: Option<Vec<u8>>,
 }
@@ -235,16 +226,18 @@ impl VerifiedMessage {
         login1_owner: Option<&str>,
         pending_serial: impl FnOnce(u32) -> bool,
     ) -> Option<Self> {
-        let sender = message.sender().map(|v| v.to_string());
+        let sender = message.sender();
         let trusted = match message.get_reply_serial() {
             Some(serial) => {
                 bluez_owner.is_some() && sender.as_deref() == bluez_owner && pending_serial(serial)
             }
             None => match message.msg_type() {
-                MessageType::Signal => {
-                    let iface = message.interface().map(|v| v.to_string()).unwrap_or_default();
-                    sender_allowed(sender.as_deref(), &iface, bluez_owner, login1_owner)
-                }
+                MessageType::Signal => sender_allowed(
+                    sender.as_deref(),
+                    message.interface().as_deref().unwrap_or(""),
+                    bluez_owner,
+                    login1_owner,
+                ),
                 MessageType::MethodCall => {
                     bluez_owner.is_some() && sender.as_deref() == bluez_owner
                 }
@@ -273,19 +266,17 @@ pub fn interpret(verified: VerifiedMessage) -> Option<Notice> {
     if msg.msg_type() != MessageType::Signal {
         return None;
     }
-    let iface = msg.interface().map(|v| v.to_string()).unwrap_or_default();
-    let member = msg.member().map(|v| v.to_string()).unwrap_or_default();
-    match (iface.as_str(), member.as_str()) {
-        ("org.freedesktop.DBus", "NameOwnerChanged") => {
+    match (msg.interface().as_deref(), msg.member().as_deref()) {
+        (Some("org.freedesktop.DBus"), Some("NameOwnerChanged")) => {
             let (name, _old, new): (String, String, String) = msg.read3().ok()?;
             (name == "org.bluez").then_some(Notice::Name { present: !new.is_empty() })
         }
-        ("org.freedesktop.login1.Manager", "PrepareForSleep") => {
+        (Some("org.freedesktop.login1.Manager"), Some("PrepareForSleep")) => {
             msg.read1().ok().map(Notice::Sleep)
         }
-        ("org.freedesktop.DBus.Properties", "PropertiesChanged") => properties(&msg),
-        ("org.freedesktop.DBus.ObjectManager", "InterfacesAdded") => added(&msg),
-        ("org.freedesktop.DBus.ObjectManager", "InterfacesRemoved") => {
+        (Some("org.freedesktop.DBus.Properties"), Some("PropertiesChanged")) => properties(&msg),
+        (Some("org.freedesktop.DBus.ObjectManager"), Some("InterfacesAdded")) => added(&msg),
+        (Some("org.freedesktop.DBus.ObjectManager"), Some("InterfacesRemoved")) => {
             let (path, ifaces): (dbus::Path, Vec<String>) = msg.read2().ok()?;
             ifaces
                 .iter()
@@ -301,9 +292,9 @@ pub fn device_from(
     props: &Props,
     adapters: &HashMap<String, Address>,
 ) -> Option<Device> {
-    let address = prop_text(props, "Address").and_then(|t| Address::parse(&t))?;
+    let address = prop_addr(props)?;
     let adapter_path = prop_text(props, "Adapter").unwrap_or_default();
-    let uuids = prop_strings(props, "UUIDs");
+    let (handsfree, control) = uuid_flags(props);
     let modalias = prop_text(props, "Modalias").unwrap_or_default();
     let product =
         modalias.split('p').nth(1).and_then(|r| u32::from_str_radix(&r[..r.len().min(4)], 16).ok());
@@ -320,8 +311,8 @@ pub fn device_from(
         bonded: flag(props, "Bonded").unwrap_or(false),
         connected: flag(props, "Connected").unwrap_or(false),
         services_resolved: flag(props, "ServicesResolved").unwrap_or(false),
-        handsfree: uuids.iter().any(|u| u.eq_ignore_ascii_case(HANDSFREE)),
-        control: uuids.iter().any(|u| u.eq_ignore_ascii_case(CONTROL_SERVICE)),
+        handsfree,
+        control,
         headset,
     })
 }
@@ -340,7 +331,7 @@ fn properties(msg: &Message) -> Option<Notice> {
             transport_notice(&path, &changed)
         }
         "org.bluez.Adapter1" => {
-            if let Some(address) = prop_text(&changed, "Address").and_then(|t| Address::parse(&t)) {
+            if let Some(address) = prop_addr(&changed) {
                 Some(Notice::Adapter { path, address })
             } else if let Some(up) = flag(&changed, "Powered") {
                 Some(Notice::AdapterPower { path, up })
@@ -349,24 +340,45 @@ fn properties(msg: &Message) -> Option<Notice> {
                     .then_some(Notice::DiscoveryStopped(path))
             }
         }
-        "org.bluez.Device1" => Some(Notice::Patch(Patch {
-            path,
-            connected: flag(&changed, "Connected"),
-            services_resolved: flag(&changed, "ServicesResolved"),
-            paired: flag(&changed, "Paired"),
-            bonded: flag(&changed, "Bonded"),
-            name: prop_text(&changed, "Name"),
-            rssi: prop_rssi(&changed),
-            uuids: changed.get("UUIDs").map(|_| prop_strings(&changed, "UUIDs")),
-            fleet: dict_bytes(&changed, "ServiceData", |k| {
-                k.as_str().is_some_and(|s| {
-                    s.eq_ignore_ascii_case(crate::fleet::crypto::FLEET_SERVICE_UUID)
-                })
-            }),
-            apple: dict_bytes(&changed, "ManufacturerData", |k| k.as_u64() == Some(0x004C)),
-        })),
+        "org.bluez.Device1" => {
+            let (fleet, apple) = adv_bytes(&changed);
+            Some(Notice::Patch(Patch {
+                path,
+                connected: flag(&changed, "Connected"),
+                services_resolved: flag(&changed, "ServicesResolved"),
+                paired: flag(&changed, "Paired"),
+                bonded: flag(&changed, "Bonded"),
+                name: prop_text(&changed, "Name"),
+                rssi: prop_rssi(&changed),
+                services: changed.contains_key("UUIDs").then(|| uuid_flags(&changed)),
+                fleet,
+                apple,
+            }))
+        }
         _ => None,
     }
+}
+
+fn adv_bytes(props: &Props) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    (
+        dict_bytes(props, "ServiceData", |k| {
+            k.as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(crate::fleet::crypto::FLEET_SERVICE_UUID))
+        }),
+        dict_bytes(props, "ManufacturerData", |k| k.as_u64() == Some(0x004C)),
+    )
+}
+
+fn prop_addr(props: &Props) -> Option<Address> {
+    prop_text(props, "Address").and_then(|t| Address::parse(&t))
+}
+
+fn uuid_flags(props: &Props) -> (bool, bool) {
+    let uuids = prop_strings(props, "UUIDs");
+    (
+        uuids.iter().any(|u| u.eq_ignore_ascii_case(HANDSFREE)),
+        uuids.iter().any(|u| u.eq_ignore_ascii_case(CONTROL_SERVICE)),
+    )
 }
 
 pub fn address_of_path(path: &str) -> Option<Address> {
@@ -408,19 +420,13 @@ fn added(msg: &Message) -> Option<Notice> {
         return transport_notice(&path, props);
     }
     if let Some(props) = ifaces.get("org.bluez.Adapter1") {
-        if let Some(address) = prop_text(props, "Address").and_then(|t| Address::parse(&t)) {
+        if let Some(address) = prop_addr(props) {
             return Some(Notice::Adapter { path: path.to_string(), address });
         }
     }
     let props = ifaces.get("org.bluez.Device1")?;
-    Some(Notice::Upsert {
-        device: device_from(&path, props, &HashMap::new())?,
-        fleet: dict_bytes(props, "ServiceData", |k| {
-            k.as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case(crate::fleet::crypto::FLEET_SERVICE_UUID))
-        }),
-        apple: dict_bytes(props, "ManufacturerData", |k| k.as_u64() == Some(0x004C)),
-    })
+    let (fleet, apple) = adv_bytes(props);
+    Some(Notice::Upsert { device: device_from(&path, props, &HashMap::new())?, fleet, apple })
 }
 
 fn prop_rssi(props: &Props) -> Option<i16> {

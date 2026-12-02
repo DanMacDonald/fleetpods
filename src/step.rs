@@ -149,12 +149,7 @@ impl Daemon {
                 }
             }
             Input::OutputStarted { id, ok } if self.output.finish_start(id, ok) => {
-                if ok {
-                    self.session.output_recovery.started(id, now.mono);
-                } else if !matches!(
-                    self.session.output_recovery.task.state(),
-                    crate::retry::State::Confirming { .. }
-                ) {
+                if self.session.output_recovery.finish_start(id, ok, now.mono) {
                     self.output_recovery_failed("audio output start failed", now);
                 }
             }
@@ -249,26 +244,32 @@ impl Daemon {
             }
             Input::Accessory { .. } => {}
             Input::KeyringStored => {
-                let Some(pending) = self.commit.take() else { return };
-                let id = pending.id();
+                let Some((to, id, initiator, confirm, proposal)) =
+                    self.enrollment.current.as_ref().and_then(|e| {
+                        Some((e.peer, e.id, e.initiator, e.confirm, e.proposal.clone()?))
+                    })
+                else {
+                    return;
+                };
                 if let Err(reject) = self.persist_enrollment(id) {
                     self.reject_enrollment(id, reject);
                     return;
                 }
-                use crate::fleet::{cppmsg::Letter, enroll::Pending};
-                match pending {
-                    Pending::Grant { to, id, confirm, proposal } => {
+                use crate::fleet::cppmsg::Letter;
+                if initiator {
+                    if let Some(confirm) = confirm {
                         self.send(to, Letter::Grant { id, confirm, proposal });
                     }
-                    Pending::Saved { to, id, proposal } => {
-                        self.send(to, Letter::Saved { id, members: proposal.members });
-                    }
+                } else {
+                    self.send(to, Letter::Saved { id, members: proposal.members });
                 }
             }
             Input::KeyringUnlocked { fleet, keys } => self.keyring_unlocked(fleet, keys),
             Input::KeyringFailed => {
-                if let Some(p) = self.commit.take() {
-                    let _ = self.enrollment.fail(p.id(), "keyring write failed");
+                if let Some(id) =
+                    self.enrollment.current.as_ref().filter(|e| e.proposal.is_some()).map(|e| e.id)
+                {
+                    let _ = self.enrollment.fail(id, "keyring write failed");
                 }
             }
             Input::ProfilePending(pending) => self.connection.profile_pending = pending,
@@ -354,7 +355,8 @@ impl Daemon {
             Input::Player { service, playing } => self.player_changed(service, playing, now),
             Input::Audio(graph) => self.observe_audio_graph(&graph, now),
             Input::AudibleStreams(streams) => {
-                if self.audio.update_audible_streams(&streams) {
+                let allow_claim = self.may_claim_from_stream(now);
+                if self.audio.update_audible_streams(&streams, allow_claim) {
                     self.remember_activity(now);
                     self.claim_playback(now);
                 }
@@ -369,16 +371,12 @@ impl Daemon {
         }
         if let Some((source, frame)) = self.radio_inbox.accept(bytes, self.local_address, now.mono)
         {
-            if let Some(letter) = crate::fleet::cppmsg::decode(&frame, self.pake.as_ref()) {
+            if let Some((letter, name)) =
+                crate::fleet::cppmsg::decode(&frame, self.enrollment.pake())
+            {
                 if matches!(letter, crate::fleet::cppmsg::Letter::JoinRequest { .. }) {
                     return;
                 }
-                let name = serde_json::from_slice::<serde_json::Value>(&frame).ok().and_then(|v| {
-                    v.get("name")?
-                        .as_str()
-                        .filter(|n| crate::types::valid_name(n))
-                        .map(str::to_string)
-                });
                 self.note_letter_peer(source, name, false, now);
                 self.deliver(source, letter, now);
             }
@@ -505,25 +503,21 @@ impl Daemon {
         }
         let active = self.enrollment.phase().active();
         if let Some(from) = self.local_address {
-            for outbound in std::mem::take(&mut self.outbox) {
+            for (to, body) in std::mem::take(&mut self.outbox) {
                 if let Some(bytes) = crate::fleet::cppmsg::encode(
                     from,
-                    outbound.to,
+                    to,
                     &self.local_name,
-                    &outbound.body,
-                    self.pake.as_ref(),
+                    &body,
+                    self.enrollment.pake(),
                 ) {
-                    if active {
-                        self.outbound.push(outbound.to, bytes.clone());
-                    } else {
-                        self.outbound.push_terminal(outbound.to, bytes.clone());
-                    }
-                    effects.push(Effect::Send { to: outbound.to, bytes });
+                    self.outbound.push(to, bytes.clone(), !active);
+                    effects.push(Effect::Send { to, bytes });
                 }
             }
         }
         if !active {
-            (self.pake, self.offer) = (None, None);
+            self.enrollment.clear_pake();
             self.outbound.stop_non_terminal_repeat();
         } else {
             self.outbox.clear();
@@ -578,23 +572,12 @@ impl Daemon {
         if std::mem::take(&mut self.roster_dirty) {
             effects.push(Effect::StoreWatermark(self.peers.export_air()));
         }
-        if std::mem::take(&mut self.effects.follow_link) {
-            effects.push(Effect::FollowLink);
-        }
         if std::mem::take(&mut self.effects.keyring_dirty) {
-            if let Some(fleet) = self.commit.as_ref().map(|p| p.fleet()) {
+            if let Some(fleet) = self.enrollment.pending_fleet() {
                 effects.push(Effect::WriteKeyring(fleet));
             }
         }
         effects.append(&mut self.effects.queued);
-        let controls = std::mem::take(&mut self.effects.control_out);
-        if let Some(accessory) = self.config.accessory {
-            effects.extend(controls.into_iter().map(|(generation, bytes)| Effect::WriteControl {
-                accessory,
-                generation,
-                bytes,
-            }));
-        }
         effects
     }
 }

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use sha2::{Digest, Sha256};
 
+use super::crypto::Reader;
 use super::roster::RosterFlag;
 use crate::types::{Address, FleetId, MonoMs};
 
@@ -90,8 +91,8 @@ struct Assembly {
 
 #[derive(Default)]
 pub struct Inbox {
-    pending: BTreeMap<Vec<u8>, Assembly>,
-    done: VecDeque<Vec<u8>>,
+    pending: BTreeMap<[u8; 14], Assembly>,
+    done: VecDeque<[u8; 14]>,
 }
 
 impl Inbox {
@@ -102,24 +103,31 @@ impl Inbox {
         now: MonoMs,
     ) -> Option<(Address, Vec<u8>)> {
         self.pending.retain(|_, a| now.saturating_since(a.seen) <= EXPIRE_MS);
-        if data.len() <= HEADER || data.len() > HEADER + CHUNK || data[0] != 1 {
+        if data.len() <= HEADER || data.len() > HEADER + CHUNK {
+            return None;
+        }
+        let mut r = Reader::new(data);
+        if r.u8()? != 1 {
             return None;
         }
         let local = local?;
-        let target = Address::new(data[7..13].try_into().ok()?)?;
-        let source = Address::new(data[1..7].try_into().ok()?)?;
+        let source = r.addr()?;
+        let target = r.addr()?;
         if target != local || source == local {
             return None;
         }
-        let id = [&data[1..7], &data[13..21]].concat();
+        let msg_id = r.take::<8>()?;
+        let mut id = [0u8; 14];
+        id[..6].copy_from_slice(&source.bytes());
+        id[6..].copy_from_slice(&msg_id);
         if self.done.iter().any(|seen| seen == &id) {
             return None;
         }
-        let (part, count) = (data[21], data[22]);
+        let (part, count) = (r.u8()?, r.u8()?);
         if count == 0 || count as usize > MAX_PARTS || part >= count {
             return None;
         }
-        let digest: [u8; 8] = data[23..31].try_into().ok()?;
+        let digest = r.take::<8>()?;
         if !self.pending.contains_key(&id) && self.pending.len() >= MAX_PENDING {
             self.pending.pop_first();
         }
@@ -127,17 +135,13 @@ impl Inbox {
             self.pending.remove(&id);
             return None;
         }
-        let a = self.pending.entry(id.clone()).or_default();
+        let a = self.pending.entry(id).or_default();
         (a.count, a.digest, a.seen) = (count, digest, now);
-        a.parts.insert(part, data[HEADER..].to_vec());
+        a.parts.insert(part, r.rest().to_vec());
         if a.parts.len() != count as usize {
             return None;
         }
-        let mut payload = Vec::new();
-        for i in 0..count {
-            payload.extend(a.parts.get(&i)?.as_slice());
-        }
-        self.pending.remove(&id);
+        let payload: Vec<u8> = self.pending.remove(&id)?.parts.into_values().flatten().collect();
         if payload.is_empty()
             || payload.len() > MAX_FRAME
             || Sha256::digest(&payload)[..8] != digest
@@ -207,9 +211,6 @@ impl Schedule {
         self.roster =
             Some(RosterSlot { frame, remaining: if urgent { 3 } else { 1 }, urgent, kind });
     }
-    pub fn clear_roster(&mut self) {
-        self.roster = None;
-    }
     pub fn offer_route(&mut self, frame: Vec<u8>, until: MonoMs) {
         if let Some(existing) = self.route.as_mut().filter(|e| e.frame == frame) {
             existing.until = until;
@@ -217,19 +218,7 @@ impl Schedule {
             self.route = Some(RouteSlot { frame, urgent: true, until, slot: 2 });
         }
     }
-    pub fn push(&mut self, to: Address, frame: Vec<u8>) {
-        self.enqueue(to, frame, false);
-    }
-    pub fn push_terminal(&mut self, to: Address, frame: Vec<u8>) {
-        self.enqueue(to, frame, true);
-    }
-    pub fn stop_repeat(&mut self) {
-        self.repeat = None;
-    }
-    pub fn stop_non_terminal_repeat(&mut self) {
-        self.repeat.take_if(|r| !r.terminal);
-    }
-    fn enqueue(&mut self, to: Address, frame: Vec<u8>, terminal: bool) {
+    pub fn push(&mut self, to: Address, frame: Vec<u8>, terminal: bool) {
         while self.waiting.len() + self.parts.len() >= MAX_LETTERS {
             if self.waiting.pop_front().is_none() {
                 self.parts.pop_front();
@@ -237,6 +226,12 @@ impl Schedule {
             }
         }
         self.waiting.push_back((to, frame, terminal));
+    }
+    pub fn stop_repeat(&mut self) {
+        self.repeat = None;
+    }
+    pub fn stop_non_terminal_repeat(&mut self) {
+        self.repeat.take_if(|r| !r.terminal);
     }
     pub fn note_source(&mut self, source: Address, mut ident: impl FnMut() -> Option<[u8; 8]>) {
         for (to, frame, terminal) in std::mem::take(&mut self.waiting) {
@@ -254,63 +249,47 @@ impl Schedule {
     pub fn due(&mut self, now: MonoMs) -> Duty {
         self.route.take_if(|r| now.0 > r.until.0);
         self.repeat.take_if(|r| now.0 > r.until.0);
-        if let Some(bytes) = self.take_part(now) {
-            return Duty::Publish(Item::Letter(bytes));
+        if self.on_air.is_some_and(|at| now.saturating_since(at) < AIR_MS) {
+            return Duty::Hold;
         }
-        if !self.waiting.is_empty() || !self.parts.is_empty() {
+        if let Some(item) = self.take_part(now) {
+            return Duty::Publish(item);
+        }
+        if !self.waiting.is_empty() {
             return Duty::Hold;
         }
         if let Some(item) = self.take_idle(now) {
             return Duty::Publish(item);
         }
-        if self.on_air.take_if(|at| now.saturating_since(*at) >= AIR_MS).is_some() {
+        if self.on_air.take().is_some() {
             return Duty::Release;
         }
         Duty::Hold
-    }
-    fn air_busy(&self, now: MonoMs) -> bool {
-        self.on_air.is_some_and(|at| now.saturating_since(at) < AIR_MS)
     }
     fn emit(&mut self, now: MonoMs, item: Item) -> Option<Item> {
         self.on_air = Some(now);
         Some(item)
     }
-    fn take_part(&mut self, now: MonoMs) -> Option<Vec<u8>> {
-        if self.parts.is_empty() || self.air_busy(now) {
-            return None;
-        }
+    fn take_part(&mut self, now: MonoMs) -> Option<Item> {
         let (letter, _) = self.parts.front()?;
-        if self.part_at >= letter.len() {
-            self.parts.pop_front();
-            self.part_at = 0;
-            return self.take_part(now);
-        }
         let part = letter[self.part_at].clone();
         self.part_at += 1;
         if self.part_at >= letter.len() {
-            if let Some((parts, terminal)) = self.parts.pop_front() {
-                let ttl = if terminal { TERMINAL_REPEAT_MS } else { REPEAT_MS };
-                self.repeat =
-                    Some(RepeatSlot { parts, next: 0, until: now.saturating_add(ttl), terminal });
-            }
+            let (parts, terminal) = self.parts.pop_front()?;
+            let ttl = if terminal { TERMINAL_REPEAT_MS } else { REPEAT_MS };
+            self.repeat =
+                Some(RepeatSlot { parts, next: 0, until: now.saturating_add(ttl), terminal });
             self.part_at = 0;
         }
-        self.on_air = Some(now);
-        Some(part)
+        self.emit(now, Item::Letter(part))
     }
     fn take_repeat(&mut self, now: MonoMs) -> Option<Item> {
-        if self.air_busy(now) {
-            return None;
-        }
-        let r = self.repeat.as_mut().filter(|r| !r.parts.is_empty())?;
+        let r = self.repeat.as_mut()?;
         let part = r.parts[r.next % r.parts.len()].clone();
         r.next = (r.next + 1) % r.parts.len();
         self.emit(now, Item::Letter(part))
     }
     fn take_idle(&mut self, now: MonoMs) -> Option<Item> {
-        if self.air_busy(now) {
-            return None;
-        }
         if self.roster.as_ref().is_some_and(|r| r.urgent && r.kind == RosterKind::Intent) {
             return self.take_roster(now);
         }
@@ -439,14 +418,14 @@ mod tests {
     #[test]
     fn non_terminal_repeats_stop_immediately_and_terminal_repeats_expire_early() {
         let mut sched = Schedule::default();
-        sched.push(addr(2), b"offer".to_vec());
+        sched.push(addr(2), b"offer".to_vec(), false);
         sched.note_source(addr(1), || Some([1; 8]));
         assert!(matches!(sched.due(MonoMs(0)), Duty::Publish(Item::Letter(_))));
         sched.stop_non_terminal_repeat();
         assert_eq!(sched.due(MonoMs(AIR_MS)), Duty::Release);
         assert_eq!(sched.due(MonoMs(AIR_MS * 2)), Duty::Hold);
 
-        sched.push_terminal(addr(2), b"done".to_vec());
+        sched.push(addr(2), b"done".to_vec(), true);
         sched.note_source(addr(1), || Some([2; 8]));
         assert!(matches!(sched.due(MonoMs(2_000)), Duty::Publish(Item::Letter(_))));
         sched.stop_non_terminal_repeat();

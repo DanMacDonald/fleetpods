@@ -1,6 +1,5 @@
-use zeroize::Zeroize;
-
-use super::crypto::{address_at, open_fleet, seal_frame, u64_be_at, PRESENCE_DOMAIN};
+pub use super::crypto::FleetKeys;
+use super::crypto::{fresh_within, Reader, PRESENCE_DOMAIN};
 use crate::types::{valid_name, Address, UnixMs};
 
 pub const VERSION: u8 = 2;
@@ -12,19 +11,7 @@ pub const MAX_ADVERTISEMENT: usize = 123;
 pub const SKEW_MS: u64 = 5_000;
 pub const REFRESH_MS: u64 = 3_000;
 pub const FRESH_MS: u64 = 30_000;
-const MAX_BODY: usize = 128;
 const MAX_HOSTS: usize = 64;
-
-pub struct FleetKeys {
-    pub id: [u8; 16],
-    pub key: [u8; 32],
-}
-
-impl Drop for FleetKeys {
-    fn drop(&mut self) {
-        self.key.zeroize();
-    }
-}
 
 pub struct Sight {
     pub address: Address,
@@ -33,10 +20,6 @@ pub struct Sight {
     pub authenticated: bool,
     pub session: Option<[u8; 16]>,
     pub enrolled: Option<bool>,
-}
-
-pub fn advertise(address: Address, name: &str, sent: UnixMs) -> Option<Vec<u8>> {
-    Some([&[VERSION][..], &clear_body(address, name, sent, None)?].concat())
 }
 
 pub fn advertise_setup(
@@ -65,13 +48,8 @@ pub fn advertise_sealed(
     session: Option<[u8; 16]>,
 ) -> Option<Vec<u8>> {
     let body = clear_body(address, name, sent, session)?;
-    let frame = seal_frame(
-        if session.is_some() { SEALED_SESSION } else { SEALED },
-        PRESENCE_DOMAIN,
-        &keys.id,
-        &keys.key,
-        &body,
-    )?;
+    let frame =
+        keys.seal(if session.is_some() { SEALED_SESSION } else { SEALED }, PRESENCE_DOMAIN, &body)?;
     (frame.len() <= MAX_ADVERTISEMENT).then_some(frame)
 }
 
@@ -95,26 +73,28 @@ pub fn observe(
         _ if authenticated => Some(true),
         _ => None,
     };
+    let owned;
     let body = if authenticated {
-        let keys = keys?;
-        open_fleet(PRESENCE_DOMAIN, &keys.id, &keys.key, &data[1..])?
+        owned = keys?.open(PRESENCE_DOMAIN, &data[1..])?;
+        owned.as_slice()
     } else {
-        data[if version == SETUP { 2 } else { 1 }..].to_vec()
+        &data[if version == SETUP { 2 } else { 1 }..]
     };
-    let name_at = if version == SEALED_SESSION { 30 } else { 14 };
-    if body.len() <= name_at || body.len() > name_at + MAX_NAME {
+    let mut r = Reader::new(body);
+    let sent = r.unix()?;
+    if !fresh_within(sent, now, SKEW_MS, FRESH_MS, true) {
         return None;
     }
-    let sent = UnixMs(u64_be_at(&body, 0)?);
-    if sent.0 > now.0.saturating_add(SKEW_MS) || sent.0.saturating_add(FRESH_MS) < now.0 {
-        return None;
-    }
-    let address = address_at(&body, 8)?;
+    let address = r.addr()?;
     if local == Some(address) {
         return None;
     }
-    let session = (version == SEALED_SESSION).then(|| body[14..30].try_into().ok()).flatten();
-    let name = std::str::from_utf8(&body[name_at..]).ok().filter(|n| valid_name(n))?;
+    let session = if version == SEALED_SESSION { Some(r.take::<16>()?) } else { None };
+    let tail = r.rest();
+    if tail.is_empty() || tail.len() > MAX_NAME {
+        return None;
+    }
+    let name = std::str::from_utf8(tail).ok().filter(|n| valid_name(n))?;
     Some(Sight { address, name: name.to_string(), sent, authenticated, session, enrolled })
 }
 
@@ -135,7 +115,7 @@ fn clear_body(
         body.extend(session);
     }
     body.extend(encoded);
-    (body.len() <= MAX_BODY).then_some(body)
+    Some(body)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,6 +196,9 @@ impl Discovery {
         h.fresh = h.fresh.max(sent);
         true
     }
+    pub fn clear_unjoined(&mut self, address: Address) {
+        self.hosts.retain(|h| !(h.address == address && !h.authenticated));
+    }
     pub fn hosts(&self) -> &[Nearby] {
         &self.hosts
     }
@@ -230,6 +213,9 @@ mod tests {
 
     fn addr(b: u8) -> Address {
         Address::new([b, 0, 0, 0, 0, 1]).unwrap()
+    }
+    fn advertise(address: Address, name: &str, sent: UnixMs) -> Option<Vec<u8>> {
+        Some([&[VERSION][..], &clear_body(address, name, sent, None)?].concat())
     }
 
     #[test]

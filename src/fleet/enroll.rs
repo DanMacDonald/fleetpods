@@ -1,27 +1,11 @@
 use crate::types::{valid_name, Address, Code, InvitationId, MonoMs};
 
+use super::crypto::Pake;
 use super::members::{Fleet, Proposal};
-
-pub enum Pending {
-    Grant { to: Address, id: InvitationId, confirm: [u8; 32], proposal: Proposal },
-    Saved { to: Address, id: InvitationId, proposal: Proposal },
-}
-
-impl Pending {
-    pub fn id(&self) -> InvitationId {
-        match self {
-            Self::Grant { id, .. } | Self::Saved { id, .. } => *id,
-        }
-    }
-    pub fn fleet(&self) -> Fleet {
-        match self {
-            Self::Grant { proposal, .. } | Self::Saved { proposal, .. } => proposal.clone(),
-        }
-    }
-}
 
 pub const ATTEMPT_LIMIT: u8 = 5;
 pub const TTL_MS: u64 = 120_000;
+const TOO_MANY_CODES: &str = "Too many incorrect codes. Start a new invitation.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -74,6 +58,9 @@ pub struct Exchange {
     pub phase: Phase,
     pub error: String,
     pub proposal: Option<Proposal>,
+    pub pake: Option<Pake>,
+    pub offer: Option<Vec<u8>>,
+    pub confirm: Option<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -88,6 +75,17 @@ impl Enrollment {
     pub fn peer(&self) -> Option<(Address, &str)> {
         self.current.as_ref().map(|e| (e.peer, e.peer_name.as_str()))
     }
+    pub fn pake(&self) -> Option<&Pake> {
+        self.current.as_ref().and_then(|e| e.pake.as_ref())
+    }
+    pub fn pending_fleet(&self) -> Option<Fleet> {
+        self.current.as_ref().and_then(|e| e.proposal.clone())
+    }
+    pub fn clear_pake(&mut self) {
+        if let Some(e) = self.current.as_mut() {
+            (e.pake, e.offer) = (None, None);
+        }
+    }
     pub fn displayed_code(&self) -> Option<String> {
         let e = self.current.as_ref()?;
         (e.initiator && matches!(e.phase, Phase::Connecting | Phase::Inviting))
@@ -95,11 +93,14 @@ impl Enrollment {
             .flatten()
     }
     fn early(&self) -> bool {
-        self.phase().active()
-            && !matches!(
-                self.phase(),
-                Phase::WaitingAck | Phase::WaitingCommit | Phase::WaitingDone
-            )
+        matches!(
+            self.phase(),
+            Phase::Connecting
+                | Phase::Inviting
+                | Phase::WaitingOffer
+                | Phase::Incoming
+                | Phase::Exchanging
+        )
     }
     fn current_mut(&mut self, id: InvitationId) -> Option<&mut Exchange> {
         self.current.as_mut().filter(|e| e.id == id)
@@ -124,6 +125,9 @@ impl Enrollment {
             phase: if initiator { Phase::Connecting } else { Phase::WaitingOffer },
             error: String::new(),
             proposal: None,
+            pake: None,
+            offer: None,
+            confirm: None,
         });
     }
     pub fn begin_invite(
@@ -201,8 +205,9 @@ impl Enrollment {
         else {
             return false;
         };
+        e.pake = None;
         if u16::from(e.code_attempt) + 1 >= u16::from(ATTEMPT_LIMIT) {
-            e.fail("Too many incorrect codes. Start a new invitation.");
+            e.fail(TOO_MANY_CODES);
         } else {
             e.code_attempt += 1;
         }
@@ -215,10 +220,15 @@ impl Enrollment {
         else {
             return false;
         };
-        e.fail("Too many incorrect codes. Start a new invitation.");
+        e.fail(TOO_MANY_CODES);
         true
     }
-    pub fn auth_accepted(&mut self, id: InvitationId, proposal: Proposal) -> bool {
+    pub fn auth_accepted(
+        &mut self,
+        id: InvitationId,
+        proposal: Proposal,
+        confirm: [u8; 32],
+    ) -> bool {
         let Some(e) = self
             .current_mut(id)
             .filter(|e| e.initiator && e.phase == Phase::Inviting && !proposal.members.is_empty())
@@ -227,6 +237,7 @@ impl Enrollment {
         };
         e.code = None;
         e.proposal = Some(proposal);
+        e.confirm = Some(confirm);
         e.phase = Phase::WaitingAck;
         true
     }
@@ -255,7 +266,7 @@ impl Enrollment {
             (false, Phase::Exchanging) => Phase::WaitingCommit,
             _ => return false,
         };
-        e.proposal = None;
+        (e.proposal, e.confirm) = (None, None);
         true
     }
     pub fn note_confirmed(&mut self, id: InvitationId) -> bool {
@@ -287,8 +298,10 @@ impl Enrollment {
 
 impl Exchange {
     fn finish(&mut self, phase: Phase) {
-        self.code = None;
-        self.proposal = None;
+        (self.code, self.proposal, self.confirm, self.offer) = (None, None, None, None);
+        if phase != Phase::Success {
+            self.pake = None;
+        }
         self.phase = phase;
     }
     fn fail(&mut self, message: &str) {

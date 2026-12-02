@@ -49,8 +49,7 @@ function makeBuf(len, surf) {
   return {
     depth: new Float32Array(len).fill(-100), light: new Float32Array(len),
     surfaces: new Uint8Array(len), materials: new Float32Array(len),
-    facing: surf ? new Float32Array(len) : null, normals: surf ? new Float32Array(len * 3) : null,
-    cavities: surf ? new Float32Array(len) : null
+    normals: surf ? new Float32Array(len * 3) : null, cavities: surf ? new Float32Array(len) : null
   }
 }
 
@@ -89,22 +88,25 @@ function rasterize(scene, view, options) {
           if (Math.hypot(x + 0.5 - (u * v0[0] + w * v1[0] + t * v2[0]), y + 0.5 - (u * v0[1] + w * v1[1] + t * v2[1])) > 0.25) continue
         }
         var z = u * v0[2] + w * v1[2] + t * v2[2], idx = y * cols + x
-        if (!outside && layer && z > layer.depth[idx]) {
-          var lx = u * v0[5] + w * v1[5] + t * v2[5], ly = u * v0[6] + w * v1[6] + t * v2[6], lz = u * v0[4] + w * v1[4] + t * v2[4]
-          var ll = Math.sqrt(lx * lx + ly * ly + lz * lz) || 1
-          layer.depth[idx] = z; layer.materials[idx] = part.shade
-          layer.normals[idx * 3] = lx / ll; layer.normals[idx * 3 + 1] = ly / ll; layer.normals[idx * 3 + 2] = lz / ll
+        var wantLayer = !outside && layer && z > layer.depth[idx]
+        var dst = outside ? fringe : s, wantDst = z > dst.depth[idx]
+        if (!wantLayer && !wantDst) continue
+        if (wantLayer || (wantDst && surf)) {
+          var nx = u * v0[5] + w * v1[5] + t * v2[5], ny = u * v0[6] + w * v1[6] + t * v2[6], nz = u * v0[4] + w * v1[4] + t * v2[4]
+          var nl = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1
+          nx /= nl; ny /= nl; nz /= nl
+          if (wantLayer) {
+            layer.depth[idx] = z; layer.materials[idx] = part.shade
+            layer.normals[idx * 3] = nx; layer.normals[idx * 3 + 1] = ny; layer.normals[idx * 3 + 2] = nz
+          }
+          if (wantDst && surf) {
+            dst.cavities[idx] = u * v0[7] + w * v1[7] + t * v2[7]
+            dst.normals[idx * 3] = nx; dst.normals[idx * 3 + 1] = ny; dst.normals[idx * 3 + 2] = nz
+          }
         }
-        var dst = outside ? fringe : s
-        if (z <= dst.depth[idx]) continue
+        if (!wantDst) continue
         dst.depth[idx] = z; dst.light[idx] = u * v0[3] + w * v1[3] + t * v2[3]
         dst.surfaces[idx] = part.surfaceId; dst.materials[idx] = part.shade
-        if (surf) {
-          var nz = u * v0[4] + w * v1[4] + t * v2[4], nx = u * v0[5] + w * v1[5] + t * v2[5], ny = u * v0[6] + w * v1[6] + t * v2[6]
-          var nl = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1
-          dst.facing[idx] = nz; dst.cavities[idx] = u * v0[7] + w * v1[7] + t * v2[7]
-          dst.normals[idx * 3] = nx / nl; dst.normals[idx * 3 + 1] = ny / nl; dst.normals[idx * 3 + 2] = nz / nl
-        }
       }
     }
   }
@@ -167,7 +169,7 @@ function smoothSilhouette(s, fringe, groups, cols, rows) {
     var i = repairs[r]
     depth[i] = fringe.depth[i]; s.light[i] = fringe.light[i]; s.surfaces[i] = fringe.surfaces[i]; s.materials[i] = fringe.materials[i]
     if (!s.normals) continue
-    s.facing[i] = fringe.facing[i]; s.cavities[i] = fringe.cavities[i]
+    s.cavities[i] = fringe.cavities[i]
     for (var n = 0; n < 3; n++) s.normals[i * 3 + n] = fringe.normals[i * 3 + n]
     var layer = s.layers[groups[fringe.surfaces[i]]]
     if (layer && fringe.depth[i] > layer.depth[i]) {

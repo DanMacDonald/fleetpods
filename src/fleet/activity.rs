@@ -1,5 +1,5 @@
-use super::crypto::{address_at, fresh_within, open_fixed_frame, seal_frame, u64_be_at};
-use super::presence::{FleetKeys, SKEW_MS};
+use super::crypto::{fresh_within, FleetKeys, Reader};
+use super::presence::SKEW_MS;
 use crate::types::{Address, MonoMs, UnixMs};
 
 pub const VERSION: u8 = 9;
@@ -96,7 +96,7 @@ impl Preference {
         body.extend(record.owner.bytes());
         body.extend(record.at.0.to_be_bytes());
         body.extend(now.unix.0.to_be_bytes());
-        let frame = seal_frame(VERSION, DOMAIN, &keys.id, &keys.key, &body)?;
+        let frame = keys.seal(VERSION, DOMAIN, &body)?;
         let changed = self.offered_at.is_none();
         self.offered_at = Some(now.mono);
         Some(Offer { frame, changed })
@@ -109,31 +109,23 @@ impl Preference {
         now: UnixMs,
         member: impl Fn(Address) -> bool,
     ) -> bool {
-        let Some(body) = open_fixed_frame(VERSION, 34, DOMAIN, &keys.id, &keys.key, bytes) else {
-            return false;
+        let parse = || -> Option<Record> {
+            let body = keys.open_fixed(VERSION, 34, DOMAIN, bytes)?;
+            let mut r = Reader::new(&body);
+            let (sender, pods, owner, at, sent) =
+                (r.addr()?, r.addr()?, r.addr()?, r.unix()?, r.unix()?);
+            (pods == accessory
+                && sender != pods
+                && owner != pods
+                && member(sender)
+                && member(owner)
+                && fresh_within(sent, now, SKEW_MS, LIFETIME_MS, false)
+                && at.0 != 0
+                && at.0 <= sent.0.saturating_add(SKEW_MS)
+                && at.0 <= now.0.saturating_add(SKEW_MS))
+            .then_some(Record { fleet: keys.id, accessory, owner, at })
         };
-        let (Some(sender), Some(pods), Some(owner)) =
-            (address_at(&body, 0), address_at(&body, 6), address_at(&body, 12))
-        else {
-            return false;
-        };
-        let (Some(at), Some(sent)) = (u64_be_at(&body, 18).map(UnixMs), u64_be_at(&body, 26))
-        else {
-            return false;
-        };
-        if pods != accessory
-            || sender == pods
-            || owner == pods
-            || !member(sender)
-            || !member(owner)
-            || !fresh_within(UnixMs(sent), now, SKEW_MS, LIFETIME_MS, false)
-            || at.0 == 0
-            || at.0 > sent.saturating_add(SKEW_MS)
-            || at.0 > now.0.saturating_add(SKEW_MS)
-        {
-            return false;
-        }
-        self.merge(Record { fleet: keys.id, accessory, owner, at })
+        parse().is_some_and(|record| self.merge(record))
     }
     pub fn take_save(&mut self) -> Option<Vec<u8>> {
         if !std::mem::take(&mut self.dirty) {
@@ -149,25 +141,23 @@ impl Preference {
         Some(bytes)
     }
     pub fn restore(&mut self, bytes: &[u8]) {
-        if bytes == MAGIC {
+        let Some(rest) = bytes.strip_prefix(MAGIC) else { return };
+        if rest.is_empty() {
             *self = Self::default();
             return;
         }
-        if bytes.len() != 41 || !bytes.starts_with(MAGIC) {
+        if rest.len() != 36 {
             return;
         }
-        let (Some(accessory), Some(owner)) = (
-            Address::new(bytes[21..27].try_into().unwrap()),
-            Address::new(bytes[27..33].try_into().unwrap()),
-        ) else {
+        let mut r = Reader::new(rest);
+        let (Some(fleet), Some(accessory), Some(owner), Some(at)) =
+            (r.take::<16>(), r.addr(), r.addr(), r.unix())
+        else {
             return;
         };
-        let at = UnixMs(u64::from_be_bytes(bytes[33..41].try_into().unwrap()));
-        if at.0 == 0 || accessory == owner {
-            return;
+        if at.0 != 0 && accessory != owner {
+            self.record = Some(Record { fleet, accessory, owner, at });
         }
-        self.record =
-            Some(Record { fleet: bytes[5..21].try_into().unwrap(), accessory, owner, at });
     }
 }
 

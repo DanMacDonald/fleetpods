@@ -10,14 +10,9 @@ Item {
   property var presentation
   readonly property var presentationSeats: presentation && presentation.seats ? presentation.seats : { apple: [], omarchy: [] }
   property var appleDevices: presentationSeats.apple; property var omarchyDevices: presentationSeats.omarchy
-  property var availableApple: presentation ? presentation.availableApple : []; property var availableOmarchy: presentation ? presentation.availableOmarchy : []
-  property bool linuxHeld: presentation ? presentation.linuxHeld : false; property bool ownershipUnknown: presentation ? presentation.viewOwnershipUnknown : false
+  property var availableOmarchy: presentation ? presentation.availableOmarchy : []
   property bool connectedToOmarchy: presentation ? presentation.connectedToOmarchy : false; property bool audioPlaying: presentation ? presentation.audioPlaying : false
-  property string omarchyTransitionLabel: presentation ? presentation.omarchyTransitionLabel : ""
-  property bool appleTrayAvailable: presentation ? presentation.appleTrayAvailable : true
-  property bool appleSeatUnknown: presentation ? presentation.appleSeatUnknown === true : false
-  property bool appleTrayRemembered: presentation ? presentation.appleTrayRemembered === true : false
-  readonly property bool rememberedAppleTray: appleSeatUnknown || appleTrayRemembered
+  readonly property bool rememberedAppleTray: !!(presentation && (presentation.appleSeatUnknown || presentation.appleTrayRemembered))
   property bool appleOwnsAudio: presentation ? presentation.appleOwnsAudio : false; property bool omarchyOwnsAudio: presentation ? presentation.omarchyOwnsAudio : false
   property string activeDeviceAddress: presentation ? presentation.audioDeviceAddress : ""; property string localAddress: ""
   property var savedOrders: ({}); signal orderDrawn(string seatName, string slot, var keys)
@@ -40,8 +35,9 @@ Item {
     presentedPrimaryAddress = primaryAccessoryAddress; presentedPrimaryPose = primaryPose()
     secondaryAccessory.present(root.nearbyAccessory, false); secondaryAccessory.settle()
   }
-  onPrimaryAccessoryAddressChanged: artworkUpdate.restart(); onPodsVariantChanged: artworkUpdate.restart()
-  onHeadsetWornChanged: artworkUpdate.restart(); onCaseStateChanged: artworkUpdate.restart(); onPairingModeChanged: artworkUpdate.restart()
+  function scheduleArtworkReconcile() { Qt.callLater(reconcileAccessoryArtwork) }
+  onPrimaryAccessoryAddressChanged: scheduleArtworkReconcile(); onPodsVariantChanged: scheduleArtworkReconcile()
+  onHeadsetWornChanged: scheduleArtworkReconcile(); onCaseStateChanged: scheduleArtworkReconcile(); onPairingModeChanged: scheduleArtworkReconcile()
   function reconcileAccessoryArtwork() {
     if (accessoryPhase === "receding") { if (!canAnimateAccessories() || primaryAccessoryAddress === presentedPrimaryAddress) settleAccessoryArtwork(); return }
     if (primaryAccessoryAddress !== presentedPrimaryAddress) {
@@ -59,7 +55,6 @@ Item {
     if (promoted) startAccessoryPhase("promoting"); else { accessoryPhase = "idle"; accessoryProgress = 1 }
     secondaryAccessory.present(root.nearbyAccessory, animate)
   }
-  Timer { id: artworkUpdate; interval: 0; onTriggered: root.reconcileAccessoryArtwork() }
   NumberAnimation {
     id: accessoryMotion; target: root; property: "accessoryProgress"; from: 0; to: 1
     duration: Motion.duration(Style, root.accessoryPhase === "receding" ? 200 : 280); easing.type: Easing.OutCubic
@@ -72,7 +67,7 @@ Item {
   readonly property bool caseNeedsDockedBud: leftBatteryLevel >= 0 && rightBatteryLevel >= 0 && caseBatteryLevel < 0
   readonly property bool showBattery: podsVariant === "max" ? headsetBatteryLevel >= 0 : leftBatteryLevel >= 0 || rightBatteryLevel >= 0 || caseBatteryLevel >= 0
   property bool connectionSpinVisible: false; property bool connectionComplete: false
-  property string attemptKind: presentation && presentation.attempt ? presentation.attempt.kind : "none"
+  readonly property string attemptKind: presentation && presentation.attempt ? presentation.attempt.kind : "none"
   property int connectorPhase: 0; property real connectorOpacity: 0; property real connectionProgress: 0
   readonly property bool connectionAnimating: connectorPhase !== 0
   readonly property bool attemptActive: connectionAnimating || attemptKind === "connecting" || attemptKind === "reconnecting"
@@ -117,16 +112,17 @@ Item {
   SeatChannel {
     id: appleSeat; objectName: "appleSeat"; title: "Apple"; orderName: "apple"; waitingUnconfirmed: root.rememberedAppleTray
     waitingLit: root.reconnectBusy || (!!occupant && occupantOnAcl && !root.audioPlaying && Model.seatDeviceLit({ address: occupant.address, onAcl: occupantOnAcl }, layout, ownsAudio))
-    layout: Model.appleSeat(root.appleDevices, root.availableApple, root.activeDeviceAddress,
-      { busy: root.reconnectBusy, connected: root.connectedToOmarchy, enabled: root.reconnectEnabled }, root.appleTrayAvailable, root.rememberedAppleTray)
-    ownsAudio: root.appleOwnsAudio; otherOwnsAudio: root.omarchyOwnsAudio; clickSuspended: root.reconnectBusy
+    layout: Model.appleSeat(root.appleDevices, root.presentation ? root.presentation.availableApple : [], root.activeDeviceAddress,
+      { busy: root.reconnectBusy, connected: root.connectedToOmarchy, enabled: root.reconnectEnabled }, root.presentation ? root.presentation.appleTrayAvailable : true, root.rememberedAppleTray)
+    ownsAudio: root.appleOwnsAudio; clickSuspended: root.reconnectBusy
     width: parent.width * 0.46; height: root.seatsHeight; x: 0; onClicked: root.activateApple()
   }
   SeatChannel {
-    id: omarchySeat; objectName: "omarchySeat"; title: "Omarchy"; orderName: "omarchy"; joinOrdered: true
-    statusText: root.omarchyTransitionLabel; switching: root.attemptKind === "switching"; connecting: root.attemptActive
-    layout: Model.omarchySeat(root.omarchyDevices, root.availableOmarchy, root.activeDeviceAddress, root.connectedToOmarchy, root.linuxHeld, root.ownershipUnknown, root.localAddress)
-    ownsAudio: root.omarchyOwnsAudio; otherOwnsAudio: root.appleOwnsAudio; reconnectSeatGuard: true; waitingAlwaysActive: true; clickSuspended: root.reconnectBusy
+    id: omarchySeat; objectName: "omarchySeat"; title: "Omarchy"; orderName: "omarchy"
+    statusText: root.presentation ? root.presentation.omarchyTransitionLabel : ""; switching: root.attemptKind === "switching"; connecting: root.attemptActive
+    layout: Model.omarchySeat(root.omarchyDevices, root.availableOmarchy, root.activeDeviceAddress, root.connectedToOmarchy,
+      !!(root.presentation && root.presentation.linuxHeld), !!(root.presentation && root.presentation.viewOwnershipUnknown))
+    ownsAudio: root.omarchyOwnsAudio; reconnectSeatGuard: true; waitingAlwaysActive: true; clickSuspended: root.reconnectBusy
     width: parent.width * 0.46; height: root.seatsHeight; x: parent.width - width; onClicked: root.omarchyClicked()
   }
   SeatLink { seat: appleSeat; towardCenter: 1 }
@@ -158,7 +154,7 @@ Item {
     function settle() { slideIn.stop(); entrance = 1 }
     Connections {
       target: root
-      function onNearbyAccessoryChanged() { artworkUpdate.restart() }
+      function onNearbyAccessoryChanged() { root.scheduleArtworkReconcile() }
       function onVisibleChanged() { if (!root.visible) root.settleAccessoryArtwork() }
       function onAnimatePlacementChanged() { if (!root.animatePlacement) root.settleAccessoryArtwork() }
     }
@@ -263,7 +259,7 @@ Item {
 
   component SeatChannel: Item {
     id: seat
-    required property var layout; property string orderName: ""; property bool joinOrdered: false
+    required property var layout; property string orderName: ""
     readonly property var savedOrder: root.savedOrders && root.savedOrders[orderName] || ({})
     readonly property string actionLabel: layout.actionLabel; readonly property bool actionEnabled: layout.actionEnabled
     readonly property bool showWaiting: layout.showWaiting; readonly property bool linkConnected: layout.linkConnected
@@ -273,10 +269,9 @@ Item {
     Component.onCompleted: { drawnConnected = linkConnected; restoreSavedPair() }
     function holdTray() { waitingStack.captureHold() }
     function syncDrawn() { if (linkConnected && !arriving) drawnConnected = true }
-    onLinkConnectedChanged: { if (!linkConnected) drawnConnected = false; else drawnSync.restart() }
-    onArrivingChanged: drawnSync.restart()
-    Timer { id: drawnSync; interval: 0; onTriggered: seat.syncDrawn() }
-    property bool ownsAudio: false; property bool otherOwnsAudio: false; property string title: ""; property string statusText: ""
+    onLinkConnectedChanged: { if (!linkConnected) drawnConnected = false; else Qt.callLater(syncDrawn) }
+    onArrivingChanged: Qt.callLater(syncDrawn)
+    property bool ownsAudio: false; property string title: ""; property string statusText: ""
     property bool waitingUnconfirmed: false; property bool waitingLit: false; property bool waitingAlwaysActive: false
     property bool reconnectSeatGuard: false; property bool clickSuspended: false; signal clicked
     readonly property string linkState: !drawnConnected ? "disconnected" : ownsAudio ? "claimed" : "connected"
@@ -286,8 +281,8 @@ Item {
     readonly property color ellipsePaint: paint(ellipseOpacity); readonly property real titleCenterX: x + width / 2
     readonly property var devices: layout.devices; readonly property var waiting: layout.waiting
 
-    readonly property real padW: width * 0.94; readonly property int padH: 72; readonly property real padFlat: 0.36
-    readonly property real padY: height - 16 - padH / 2 - padH * padFlat
+    readonly property real padW: width * 0.94; readonly property int padH: 72; readonly property real padRy: padH * 0.36
+    readonly property real padY: height - 16 - padH / 2 - padRy
     property var pairHold: ({ pair: [], emptied: false }); property bool reconnectEmptied: false
     onDevicesChanged: { pairHold = Model.seatPairHold(pairHold, devices, root.reconnectBusy); if (devices.length === 2) reconnectEmptied = false; else if (root.reconnectBusy && pairHold.emptied) reconnectEmptied = true }
     Connections { target: root; function onReconnectBusyChanged() { if (!root.reconnectBusy) seat.reconnectEmptied = false } }
@@ -295,40 +290,20 @@ Item {
       const list = Model.seatedDevices(devices, pairHold, root.reconnectBusy)
       return reconnectSeatGuard && root.reconnectBusy && reconnectEmptied ? list.filter(function (d) { return root.norm(d) === root.norm(root.localAddress) }) : list
     }
-    property var pairOrder: []; property var lastPairOrder: []; property var previousSeatedKeys: []; property bool pairOrderGuessed: true
+    property var lastPairOrder: []
     function restoreSavedPair() {
       const saved = savedOrder.pair
-      if (!pairOrderGuessed || !saved || saved.length !== 2) return
-      if (pairOrder.length === 2) { if (joinOrdered) return; const r = root.restoredOrder(saved, pairOrder); if (!r) return; pairOrder = r }
-      if (lastPairOrder.length === 0 || root.restoredOrder(saved, lastPairOrder)) lastPairOrder = saved.slice()
+      if (saved && saved.length === 2 && (lastPairOrder.length === 0 || root.restoredOrder(saved, lastPairOrder))) lastPairOrder = saved.slice()
     }
     onSavedOrderChanged: restoreSavedPair()
     onLastPairOrderChanged: if (orderName && !root.sameOrder(lastPairOrder, savedOrder.pair || [])) root.orderDrawn(orderName, "pair", lastPairOrder.slice())
     onSeatedChanged: {
       const list = seated || [], keys = list.map(root.norm)
-      if (list.length === 2 && joinOrdered) {
-        pairOrderGuessed = false; if (!root.sameOrder(keys, pairOrder)) pairOrder = keys.slice(); if (!root.sameOrder(pairOrder, lastPairOrder)) lastPairOrder = pairOrder.slice()
-      } else if (list.length === 2) {
-        if (!(pairOrder.length === 2 && pairOrder.every(function (k) { return keys.indexOf(k) >= 0 }))) {
-          const fresh = list.filter(function (d) { return previousSeatedKeys.indexOf(root.norm(d)) < 0 })
-          const restored = fresh.length === 1 ? null : root.restoredOrder(savedOrder.pair, keys)
-          if (fresh.length === 1 || restored) pairOrderGuessed = false
-          pairOrder = fresh.length === 1 ? [root.norm(fresh[0]), keys.find(function (k) { return k !== root.norm(fresh[0]) })] : restored || keys.slice()
-        }
-        if (pairOrder.length === 2 && !root.sameOrder(pairOrder, lastPairOrder)) lastPairOrder = pairOrder.slice()
-      } else {
-        pairOrder = []
-        if (list.length === 1 && !list[0].standIn && lastPairOrder.length === 2 && lastPairOrder.indexOf(keys[0]) >= 0) { pairOrderGuessed = false; lastPairOrder = [] }
-      }
-      previousSeatedKeys = keys
+      if (list.length === 2) { if (!root.sameOrder(keys, lastPairOrder)) lastPairOrder = keys.slice() }
+      else if (list.length === 1 && !list[0].standIn && lastPairOrder.length === 2 && lastPairOrder.indexOf(keys[0]) >= 0) lastPairOrder = []
     }
-    readonly property var seatedOrdered: {
-      if (!seated || seated.length !== 2 || pairOrder.length !== 2) return seated
-      const byKey = {}; seated.forEach(function (d) { byKey[root.norm(d)] = d })
-      return pairOrder.map(function (k) { return byKey[k] }).filter(Boolean)
-    }
-    readonly property var occupant: seatedOrdered && seatedOrdered.length ? seatedOrdered[0] : null
-    readonly property var occupantTwo: seatedOrdered && seatedOrdered.length > 1 ? seatedOrdered[1] : null
+    readonly property var occupant: seated && seated.length ? seated[0] : null
+    readonly property var occupantTwo: seated && seated.length > 1 ? seated[1] : null
     property string lastOccupantAddress: ""; onOccupantChanged: if (occupant) lastOccupantAddress = root.norm(occupant)
     readonly property var incomingDevice: (waiting || []).find(function (d) { return root.norm(d) === root.norm(root.localAddress) }) || null
     readonly property bool pairIncoming: switching && !occupantTwo && !!occupant && root.localAddress !== "" && root.norm(occupant) !== root.norm(root.localAddress) && !!incomingDevice
@@ -337,10 +312,10 @@ Item {
     readonly property bool occupantOnAcl: occupant ? occupant.onAcl !== false : false
     readonly property bool hasWaitingDevice: showWaiting && !!(waiting && waiting.length && String(waiting[0].label || ""))
     readonly property real ellipseRadiusX: padW * 0.48; readonly property real ellipseCenter: padY + padH / 2
-    readonly property real ellipseTop: ellipseCenter - padH * padFlat; readonly property real ellipseBottom: ellipseCenter + padH * padFlat
+    readonly property real ellipseTop: ellipseCenter - padRy; readonly property real ellipseBottom: ellipseCenter + padRy
     readonly property real titleBottom: seatTitle.y + seatTitle.height; readonly property real titleTop: seatTitle.y
     readonly property real trayHeight: 32.5 * 0.75 + 6 + Math.ceil(trayLabel.height) + (root.showEnrollment ? 26 : 0)
-    readonly property real waitingClearance: 16 + 2 * padH * padFlat + (32.5 - 14) + 10 + trayHeight
+    readonly property real waitingClearance: 16 + 2 * padRy + (32.5 - 14) + 10 + trayHeight
     readonly property real stackChipH: Model.isPhone(occupantLabel) || Model.isPhone(occupantTwoLabel) ? 32.5 : 22.5
     readonly property color ink: drawnConnected ? root.foreground : root.dim
     FontMetrics { id: trayLabel; font.family: root.fontFamily; font.pixelSize: 9 }
@@ -451,11 +426,11 @@ Item {
 
     Shape {
       id: pad; objectName: "seatPad" + seat.title; z: 0; x: (parent.width - seat.padW) / 2; y: seat.padY; width: seat.padW; height: seat.padH; preferredRendererType: Shape.CurveRenderer
-      ShapePath { strokeColor: "transparent"; fillColor: root.screenFill; PathAngleArc { centerX: pad.width / 2; centerY: pad.height / 2; radiusX: seat.ellipseRadiusX; radiusY: pad.height * seat.padFlat; startAngle: 0; sweepAngle: 360 } }
+      ShapePath { strokeColor: "transparent"; fillColor: root.screenFill; PathAngleArc { centerX: pad.width / 2; centerY: pad.height / 2; radiusX: seat.ellipseRadiusX; radiusY: seat.padRy; startAngle: 0; sweepAngle: 360 } }
       ShapePath {
         strokeColor: seat.ellipsePaint; strokeWidth: seat.linkWidth; strokeStyle: seat.connectorConnected ? ShapePath.SolidLine : ShapePath.DashLine; dashPattern: [3, 4]
         capStyle: seat.pairGapDegrees > 0 ? ShapePath.FlatCap : ShapePath.RoundCap; fillColor: "transparent"
-        PathAngleArc { objectName: "seatOutline" + seat.title; centerX: pad.width / 2; centerY: pad.height / 2; radiusX: seat.ellipseRadiusX; radiusY: pad.height * seat.padFlat; startAngle: 90 + seat.pairGapDegrees; sweepAngle: 360 - 2 * seat.pairGapDegrees }
+        PathAngleArc { objectName: "seatOutline" + seat.title; centerX: pad.width / 2; centerY: pad.height / 2; radiusX: seat.ellipseRadiusX; radiusY: seat.padRy; startAngle: 90 + seat.pairGapDegrees; sweepAngle: 360 - 2 * seat.pairGapDegrees }
       }
     }
 
@@ -484,7 +459,7 @@ Item {
         const ctx = getContext("2d"); ctx.reset()
         let start = -Math.PI / 2, stops = [[0, 1], [0.1, 0.55], [0.22, 0.2], [0.38, 0], [0.62, 0], [0.78, 0.2], [0.9, 0.55], [1, 1]]
         if (litX >= 0) {
-          const rx = seat.ellipseRadiusX, ry = pad.height * seat.padFlat, dx = Math.min(Math.abs(litX - width / 2), rx * 0.98)
+          const rx = seat.ellipseRadiusX, ry = seat.padRy, dx = Math.min(Math.abs(litX - width / 2), rx * 0.98)
           const edge = Math.atan2(seat.linkWidth / 2, ry), join = seat.pairJoinOffset, turn = 2 * Math.PI
           const joinAngle = Math.atan2(join, ry * Math.sqrt(1 - join * join / (rx * rx)))
           const end = (edge + Math.atan2(dx, -ry * Math.sqrt(1 - dx * dx / (rx * rx))) - joinAngle) / turn
@@ -496,7 +471,7 @@ Item {
         const grad = ctx.createConicalGradient(width / 2, height / 2, start)
         for (const s of stops) grad.addColorStop(s[0], Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, s[1]))
         ctx.strokeStyle = grad; ctx.lineWidth = 1.5; ctx.beginPath()
-        ctx.ellipse(2 + pad.width / 2 - seat.ellipseRadiusX, 2 + pad.height / 2 - pad.height * seat.padFlat, 2 * seat.ellipseRadiusX, 2 * pad.height * seat.padFlat); ctx.stroke()
+        ctx.ellipse(2 + pad.width / 2 - seat.ellipseRadiusX, 2 + pad.height / 2 - seat.padRy, 2 * seat.ellipseRadiusX, 2 * seat.padRy); ctx.stroke()
       }
     }
 
@@ -547,7 +522,7 @@ Item {
     }
     function relayout(x) {
       if (seated) {
-        restRecord.restart()
+        Qt.callLater(recordRest)
         if (laidOut && !isNaN(restX) && address && address === restAddress && !running && Math.abs(x - restX) > 1) { holdMs = shouldRecenter() ? root.moveMs : 0; offset.x += restX - x; horizontal.restart(); settle.restart() }
       } else if (!pending && !isNaN(restX) && Math.abs(x - restX) > 1) { holdMs = !running && shouldRecenter() ? 25 : 0; slidingLeftInTray = x < restX; offset.x += restX - x; horizontal.restart() }
       restX = x; restAddress = address
@@ -555,13 +530,10 @@ Item {
     onAddressChanged: {
       if (!seated) return
       if (lastAddress) motionHistory.departure(lastAddress, destination(), icon.scale, labelItem.font.pixelSize * labelItem.scale, labelItem.text)
-      lastAddress = address; slotFrom = address ? motionHistory.seatedOrigin(address) : null; restRecord.restart()
-      if (address) { pending = true; glideStart.restart() }
+      lastAddress = address; slotFrom = address ? motionHistory.seatedOrigin(address) : null; Qt.callLater(recordRest)
+      if (address) { pending = true; Qt.callLater(arrive) }
     }
-    Timer { id: glideStart; interval: 0; onTriggered: motion.arrive() }
-    Timer { id: restRecord; interval: 0; onTriggered: motion.recordRest() }
-    Timer { id: layoutDone; interval: 0; onTriggered: { motion.laidOut = true; motion.recordRest() } }
-    Component.onCompleted: { if (seated) layoutDone.start(); else glideStart.start() }
+    Component.onCompleted: { if (seated) Qt.callLater(function () { laidOut = true; recordRest() }); else Qt.callLater(arrive) }
     Translate { id: offset }
     SequentialAnimation {
       id: horizontal; onFinished: if (!settle.running) motion.recordRest(); PauseAnimation { duration: motion.holdMs }
@@ -585,7 +557,7 @@ Item {
     property string label; property bool phone; property bool onAcl; property int deviceIndex; property string address
     readonly property real iconWidth: device.width; readonly property real labelWidth: name.implicitWidth
     readonly property bool lit: Model.seatDeviceLit({ address: person.address, onAcl: person.onAcl }, person.channel.layout, person.channel.ownsAudio)
-    readonly property real labelGap: person.channel.padH * person.channel.padFlat - 14 - name.implicitHeight / 2
+    readonly property real labelGap: person.channel.padRy - 14 - name.implicitHeight / 2
     readonly property string shown: visible ? root.norm(address) : ""
     opacity: motion.pending ? 0 : 1; readonly property bool arriving: motion.arriving
     onXChanged: motion.relayout(x); transform: motion.shift

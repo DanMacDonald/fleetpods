@@ -1,6 +1,5 @@
-use crate::fleet::cppmsg::{Letter, Outbound};
-use crate::fleet::crypto::enrollment_context;
-use crate::fleet::crypto::Pake;
+use crate::fleet::cppmsg::Letter;
+use crate::fleet::crypto::{enrollment_context, Pake};
 use crate::fleet::enroll::Phase;
 use crate::fleet::members::{Member, Proposal, Reject};
 use crate::linux::os;
@@ -10,67 +9,72 @@ use crate::daemon::Daemon;
 
 impl Daemon {
     pub(crate) fn deliver(&mut self, from: Address, letter: Letter, now: Clock) {
-        match letter {
-            Letter::JoinRequest { .. } => {}
-            Letter::Hello { id, name } => {
-                let requested = self.enrollment.current.as_ref().is_some_and(|e| {
-                    !e.initiator && e.id == id && e.peer == from && e.phase == Phase::WaitingOffer
-                });
-                let fresh = !requested
-                    && self.enrollment.receive_invite(
-                        self.local_address.unwrap_or(from),
-                        from,
-                        &name,
-                        id,
-                        now.mono,
-                    );
-                if fresh {
-                    (self.pake, self.offer) = (None, None);
-                }
-                if requested || fresh {
-                    self.send(from, Letter::Ack { id });
-                }
+        if let Letter::Hello { id, name } = letter {
+            let requested = self.enrollment.current.as_ref().is_some_and(|e| {
+                !e.initiator && e.id == id && e.peer == from && e.phase == Phase::WaitingOffer
+            });
+            let fresh = !requested
+                && self.enrollment.receive_invite(
+                    self.local_address.unwrap_or(from),
+                    from,
+                    &name,
+                    id,
+                    now.mono,
+                );
+            if requested || fresh {
+                self.send(from, Letter::Ack { id });
             }
-            Letter::Ack { id } if self.matches_enrolled_peer(from, id) => {
+            return;
+        }
+        let id = letter.id();
+        if !self.enrollment.current.as_ref().is_some_and(|e| e.id == id && e.peer == from) {
+            return;
+        }
+        match letter {
+            Letter::Ack { .. } => {
                 if self.enrollment.mark_delivered(id) {
                     self.send_offer();
                 }
             }
-            Letter::Offer { id, attempt, public } if self.matches_enrolled_peer(from, id) => {
+            Letter::Offer { attempt, public, .. } => {
                 if self.enrollment.offer(id, attempt) {
-                    self.offer = Some(public);
+                    if let Some(e) = self.enrollment.current.as_mut() {
+                        e.offer = Some(public);
+                    }
                     self.outbound.stop_repeat();
                 }
             }
-            Letter::Response { id, attempt, public, confirm }
-                if self.matches_enrolled_peer(from, id) =>
-            {
-                self.on_response(id, attempt, &public, confirm);
+            Letter::Response { attempt, public, confirm, .. } => {
+                self.on_response(from, id, attempt, &public, confirm);
             }
-            Letter::Grant { id, confirm, proposal } if self.matches_enrolled_peer(from, id) => {
-                self.on_grant(from, id, confirm, proposal);
+            Letter::Grant { confirm, proposal, .. } => {
+                self.on_grant(id, confirm, proposal);
             }
-            Letter::Saved { id, .. } => {
-                if self.enrollment.current.as_ref().is_some_and(|e| {
-                    e.initiator && e.id == id && e.peer == from && e.phase == Phase::WaitingDone
-                }) {
+            Letter::Saved { .. } => {
+                if self
+                    .enrollment
+                    .current
+                    .as_ref()
+                    .is_some_and(|e| e.initiator && e.phase == Phase::WaitingDone)
+                {
                     self.send(from, Letter::Commit { id });
                 }
             }
-            Letter::Commit { id } => {
-                if self.enrollment.current.as_ref().is_some_and(|e| {
-                    !e.initiator && e.id == id && e.peer == from && e.phase == Phase::WaitingCommit
-                }) {
+            Letter::Commit { .. } => {
+                if self
+                    .enrollment
+                    .current
+                    .as_ref()
+                    .is_some_and(|e| !e.initiator && e.phase == Phase::WaitingCommit)
+                {
                     self.send(from, Letter::Done { id });
                     self.enrollment.note_confirmed(id);
                 }
             }
-            Letter::Done { id } if self.matches_enrolled_peer(from, id) => {
+            Letter::Done { .. } => {
                 self.enrollment.note_confirmed(id);
             }
-            Letter::Cancel { id }
-                if self.matches_enrolled_peer(from, id) && self.enrollment.phase().active() =>
-            {
+            Letter::Cancel { .. } if self.enrollment.phase().active() => {
                 if matches!(
                     self.enrollment.phase(),
                     Phase::Exchanging
@@ -82,53 +86,53 @@ impl Daemon {
                 } else {
                     self.enrollment.cancel(id);
                 }
-                (self.commit, self.effects.keyring_dirty, self.pake, self.offer) =
-                    (None, false, None, None);
+                self.effects.keyring_dirty = false;
             }
-            Letter::Rejected { id, attempt } if self.matches_enrolled_peer(from, id) => {
+            Letter::Rejected { attempt, .. } => {
                 self.enrollment.code_rejected(id, attempt);
-                (self.pake, self.offer) = (None, None);
             }
             _ => {}
         }
     }
-    fn matches_enrolled_peer(&self, from: Address, id: InvitationId) -> bool {
-        self.enrollment.current.as_ref().is_some_and(|e| e.id == id && e.peer == from)
-    }
     pub(crate) fn answer_submit(&mut self) {
-        let (Some(offer), Some(e)) = (self.offer.clone(), self.enrollment.current.as_ref()) else {
-            return;
-        };
-        let Some(code) = e.code.as_ref() else { return };
+        let context = self.pake_context();
+        let Some(e) = self.enrollment.current.as_mut() else { return };
+        let (Some(offer), Some(code)) = (e.offer.as_ref(), e.code.as_ref()) else { return };
         let (id, peer, attempt) = (e.id, e.peer, e.code_attempt);
-        let (mut pake, public) = Pake::start(false, code.as_bytes(), &self.pake_context());
-        if !pake.finish(&offer) {
+        let (mut pake, public) = Pake::start(false, code.as_bytes(), &context);
+        if !pake.finish(offer) {
             return;
         }
         let Some(confirm) = pake.confirm() else { return };
-        self.pake = Some(pake);
+        e.pake = Some(pake);
         self.send(peer, Letter::Response { id, attempt, public, confirm });
     }
-    fn on_response(&mut self, id: InvitationId, attempt: u8, public: &[u8], confirm: [u8; 32]) {
-        if !self
-            .enrollment
-            .current
-            .as_ref()
-            .is_some_and(|e| e.code_attempt == attempt && e.phase == Phase::Inviting)
-        {
-            return;
-        }
-        let Some(pake) = self.pake.as_mut() else { return };
-        if !pake.finish(public) || !pake.verify(&confirm) {
-            let rejected = self.enrollment.auth_rejected(id, attempt);
-            self.pake = None;
-            if !rejected {
+    fn on_response(
+        &mut self,
+        from: Address,
+        id: InvitationId,
+        attempt: u8,
+        public: &[u8],
+        confirm: [u8; 32],
+    ) {
+        let verified = {
+            let Some(e) = self
+                .enrollment
+                .current
+                .as_mut()
+                .filter(|e| e.code_attempt == attempt && e.phase == Phase::Inviting)
+            else {
+                return;
+            };
+            let Some(pake) = e.pake.as_mut() else { return };
+            pake.finish(public) && pake.verify(&confirm)
+        };
+        if !verified {
+            if !self.enrollment.auth_rejected(id, attempt) {
                 return;
             }
             if self.enrollment.phase() == Phase::Error {
-                if let Some((peer, _)) = self.enrollment.peer() {
-                    self.send(peer, Letter::Rejected { id, attempt });
-                }
+                self.send(from, Letter::Rejected { id, attempt });
             } else {
                 self.send_offer();
             }
@@ -138,28 +142,27 @@ impl Daemon {
         else {
             return;
         };
-        let Some(tag) = self.pake.as_ref().and_then(Pake::confirm) else { return };
-        if !self.enrollment.auth_accepted(id, proposal.clone()) {
+        let Some(tag) = self.enrollment.pake().and_then(Pake::confirm) else { return };
+        if !self.enrollment.auth_accepted(id, proposal, tag) {
             return;
         }
         self.outbound.stop_repeat();
-        let Some((peer, _)) = self.enrollment.peer() else { return };
-        debug_assert!(self.commit.is_none(), "commit staged while another commit is pending");
-        self.commit =
-            Some(crate::fleet::enroll::Pending::Grant { to: peer, id, confirm: tag, proposal });
         self.effects.keyring_dirty = true;
     }
-    fn on_grant(&mut self, from: Address, id: InvitationId, confirm: [u8; 32], proposal: Proposal) {
-        if !self.pake.as_ref().is_some_and(|p| p.verify(&confirm))
-            || !self.enrollment.grant_accepted(id, proposal.clone())
-        {
+    fn on_grant(&mut self, id: InvitationId, confirm: [u8; 32], proposal: Proposal) {
+        if !self.enrollment.current.as_ref().is_some_and(|e| {
+            !e.initiator
+                && e.phase == Phase::Exchanging
+                && e.proposal.is_none()
+                && e.pake.as_ref().is_some_and(|p| p.verify(&confirm))
+        }) {
             return;
         }
         if let Some(proposal) = self.prepare_enrollment(id, proposal) {
-            self.outbound.stop_repeat();
-            debug_assert!(self.commit.is_none(), "commit staged while another commit is pending");
-            self.commit = Some(crate::fleet::enroll::Pending::Saved { to: from, id, proposal });
-            self.effects.keyring_dirty = true;
+            if self.enrollment.grant_accepted(id, proposal) {
+                self.outbound.stop_repeat();
+                self.effects.keyring_dirty = true;
+            }
         }
     }
     fn prepare_enrollment(&mut self, id: InvitationId, proposal: Proposal) -> Option<Proposal> {
@@ -172,7 +175,6 @@ impl Daemon {
             _ => "The proposed fleet membership is invalid. Its saved fleet was not replaced.",
         };
         if self.enrollment.fail(id, message) {
-            self.commit = None;
             self.effects.keyring_dirty = false;
             if let Some((peer, _)) = self.enrollment.peer() {
                 self.send(peer, Letter::Cancel { id });
@@ -181,35 +183,28 @@ impl Daemon {
         }
     }
     fn send_offer(&mut self) {
-        let Some(e) = self.enrollment.current.as_ref() else { return };
+        let context = self.pake_context();
+        let Some(e) = self.enrollment.current.as_mut() else { return };
         let Some(code) = e.code.as_ref() else { return };
         let (id, peer, attempt) = (e.id, e.peer, e.code_attempt);
-        let (pake, public) = Pake::start(true, code.as_bytes(), &self.pake_context());
-        self.pake = Some(pake);
+        let (pake, public) = Pake::start(true, code.as_bytes(), &context);
+        e.pake = Some(pake);
         self.send(peer, Letter::Offer { id, attempt, public });
     }
     fn proposal_for_peer(&self) -> Option<Proposal> {
         let ((peer, peer_name), local) = (self.enrollment.peer()?, self.local_address?);
-        let pair = [
+        let members = vec![
             Member { address: local, label: self.local_name.clone() },
             Member { address: peer, label: peer_name.to_string() },
         ];
-        if let Some(fleet) = self.membership.fleet() {
-            let mut members = fleet.members.clone();
-            for m in pair {
-                if let Some(e) = members.iter_mut().find(|i| i.address == m.address) {
-                    e.label = m.label;
-                } else {
-                    members.push(m);
-                }
-            }
-            return Some(Proposal { id: fleet.id, key: fleet.key.clone(), members });
-        }
-        Some(Proposal {
-            id: FleetId::new(os::random_array()?),
-            key: crate::fleet::members::GroupKey::new(os::random_array()?),
-            members: pair.into(),
-        })
+        let (id, key) = match self.membership.fleet() {
+            Some(fleet) => (fleet.id, fleet.key.clone()),
+            None => (
+                FleetId::new(os::random_array()?),
+                crate::fleet::members::GroupKey::new(os::random_array()?),
+            ),
+        };
+        Some(Proposal { id, key, members })
     }
     fn pake_context(&self) -> Vec<u8> {
         let (Some(e), Some(local)) = (self.enrollment.current.as_ref(), self.local_address) else {
@@ -226,14 +221,14 @@ impl Daemon {
         )
     }
     pub(crate) fn send(&mut self, to: Address, body: Letter) {
-        self.outbox.push(Outbound { to, body });
+        self.outbox.push((to, body));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::enroll::{Pending, Phase};
+    use crate::fleet::enroll::Phase;
     use crate::fleet::members::{Fleet, GroupKey};
     use crate::step::{Effect, Input};
     use crate::types::Code;
@@ -249,8 +244,8 @@ mod tests {
         }
     }
     fn transfer(from: &mut Daemon, to: &mut Daemon, now: Clock) {
-        for letter in std::mem::take(&mut from.outbox) {
-            to.deliver(from.local_address.unwrap(), letter.body, now);
+        for (_, body) in std::mem::take(&mut from.outbox) {
+            to.deliver(from.local_address.unwrap(), body, now);
         }
     }
     fn authenticated_pair(joiner_fleet: Option<Fleet>) -> (Daemon, Daemon, Clock) {
@@ -273,11 +268,11 @@ mod tests {
         assert!(joiner.enrollment.submit_code(id, code));
         joiner.answer_submit();
         transfer(&mut joiner, &mut inviter, now);
-        assert!(inviter.commit.is_some());
-        inviter.persist_enrollment(id).unwrap();
-        let Pending::Grant { to, id, confirm, proposal } = inviter.commit.take().unwrap() else {
-            panic!("expected grant")
+        let (to, confirm, proposal) = {
+            let e = inviter.enrollment.current.as_ref().unwrap();
+            (e.peer, e.confirm.unwrap(), e.proposal.clone().unwrap())
         };
+        inviter.persist_enrollment(id).unwrap();
         inviter.effects.keyring_dirty = false;
         inviter.send(to, Letter::Grant { id, confirm, proposal });
         transfer(&mut inviter, &mut joiner, now);
@@ -300,7 +295,7 @@ mod tests {
             Letter::Response { id, attempt: 99, public: vec![0x42; 32], confirm: [0; 32] },
             now,
         );
-        assert!(inviter.pake.is_some());
+        assert!(inviter.enrollment.pake().is_some());
         assert_eq!(inviter.enrollment.phase(), Phase::Inviting);
         assert_eq!(inviter.enrollment.current.as_ref().unwrap().code_attempt, 0);
     }
@@ -309,7 +304,7 @@ mod tests {
     fn a_replayed_response_after_acceptance_keeps_the_live_pake() {
         let (mut inviter, _joiner, now) = authenticated_pair(None);
         assert_eq!(inviter.enrollment.phase(), Phase::WaitingDone);
-        assert!(inviter.pake.is_some());
+        assert!(inviter.enrollment.pake().is_some());
         inviter.deliver(
             address(2),
             Letter::Response {
@@ -322,7 +317,7 @@ mod tests {
         );
         assert_eq!(inviter.enrollment.phase(), Phase::WaitingDone);
         assert_eq!(inviter.enrollment.current.as_ref().unwrap().code_attempt, 0);
-        assert!(inviter.pake.is_some());
+        assert!(inviter.enrollment.pake().is_some());
     }
 
     #[test]
@@ -334,7 +329,7 @@ mod tests {
         assert!(joiner.enrollment.receive_invite(address(2), address(1), "xps", id, now.mono));
         joiner.deliver(address(3), Letter::Offer { id, attempt: 0, public: vec![0x42; 32] }, now);
         assert_eq!(joiner.enrollment.phase(), Phase::WaitingOffer);
-        assert!(joiner.offer.is_none());
+        assert!(joiner.enrollment.current.as_ref().unwrap().offer.is_none());
         joiner.deliver(address(3), Letter::Done { id }, now);
         assert_eq!(joiner.enrollment.phase(), Phase::WaitingOffer);
     }
@@ -357,7 +352,7 @@ mod tests {
             assert_eq!(joiner.enrollment.phase(), Phase::Error);
             assert!(joiner.enrollment.current.as_ref().unwrap().error.contains("different fleet"));
             assert_eq!(joiner.saved_fleet(), Some(original));
-            assert!(joiner.commit.is_none() && !joiner.effects.keyring_dirty);
+            assert!(joiner.enrollment.pending_fleet().is_none() && !joiner.effects.keyring_dirty);
             transfer(&mut joiner, &mut inviter, now);
             assert_eq!(inviter.enrollment.phase(), Phase::Error);
             assert!(inviter.enrollment.current.as_ref().unwrap().error.contains("other device"));

@@ -1,13 +1,17 @@
 .pragma library
 .import "Model.js" as Model
 
-var owner = "", serial = 0, diagnostic = {}, machine = initial(), previewAt = 0, demo = 0
+var owner = "", ownerAt = 0, serial = 0, diagnostic = {}, machine = initial(), previewAt = 0, demo = 0
 var volume = volumeInitial(), volumeDemo = 0
 var invite = inviteInitial(), inviteDemo = 0
-var VOLUME_MS = 2000, LEAD = 500, HOLD = 1000, LIMIT_MS = 30000, WAITING_MS = 10000, PREVIEW_MS = 14000
+var VOLUME_MS = 2000, LEAD = 500, HOLD = 1000, LIMIT_MS = 30000, WAITING_MS = 10000, PREVIEW_MS = 14000, LEASE_MS = 1500
 
-function acquire(tok) { if (!owner) owner = tok; return owner === tok }
-function release(tok) { if (owner === tok) { machine.visible = false; invite.visible = false; previewAt = demo = inviteDemo = 0; owner = "" } }
+function acquire(tok, now) {
+  if (!owner || owner === tok || (now && ownerAt && now - ownerAt > LEASE_MS)) owner = tok
+  if (owner === tok && now) ownerAt = now
+  return owner === tok
+}
+function release(tok) { if (owner === tok) { machine.visible = false; invite.visible = false; previewAt = demo = inviteDemo = 0; owner = ""; ownerAt = 0 } }
 function token() { return "fleetpods-toast-" + (++serial) }
 function preview(now) { previewAt = now }
 function previewVolume(now) { volumeDemo = now }

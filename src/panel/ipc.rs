@@ -15,6 +15,7 @@ pub enum FleetCommand {
     Submit { id: InvitationId, code: Code },
     LeaveInvitation { id: InvitationId },
     Cancel { id: InvitationId },
+    Dismiss { id: InvitationId },
     Bad,
 }
 
@@ -193,13 +194,13 @@ fn parse_fleet(json: &str) -> Result<FleetCommand, ()> {
             .and_then(InvitationId::parse_hex)
             .zip(s("code").and_then(Code::parse))
             .map(|(id, code)| FleetCommand::Submit { id, code }),
-        "cancel" | "leave_invitation" => s("id").and_then(InvitationId::parse_hex).map(|id| {
-            if action == "leave_invitation" {
-                FleetCommand::LeaveInvitation { id }
-            } else {
-                FleetCommand::Cancel { id }
-            }
-        }),
+        "cancel" | "dismiss" | "leave_invitation" => {
+            s("id").and_then(InvitationId::parse_hex).map(|id| match action {
+                "leave_invitation" => FleetCommand::LeaveInvitation { id },
+                "dismiss" => FleetCommand::Dismiss { id },
+                _ => FleetCommand::Cancel { id },
+            })
+        }
         _ => None,
     };
     Ok(cmd.unwrap_or(FleetCommand::Bad))

@@ -13,9 +13,11 @@ const p = (s, now = 1000) => T.project(s, true, now), att = {attached: true}
 const evilText = T.text(p({...linking, modelName: '<img src="https://example.invalid"> &lt;b&gt; --exec\n'}))
 eq(/[<>&\n]/.test(evilText.summary), false, 'Dynamic names cannot become native markup or entities')
 
-eq([T.acquire('a'), T.acquire('b')], [true, false], 'Only first panel owns publisher')
-T.release('b'); eq(T.acquire('b'), false, 'Nonowner cannot release publisher')
-T.release('a'); eq(T.acquire('b'), true, 'Next monitor takes over after release')
+eq([T.acquire('a', 1000), T.acquire('b', 1500)], [true, false], 'Only first panel owns publisher while lease is fresh')
+T.release('b'); eq(T.acquire('b', 2000), false, 'Nonowner cannot release publisher')
+eq(T.acquire('b', 3000), true, 'Live panel reclaims stale lease after hot reload')
+T.release('b'); eq(T.acquire('a', 3100), true, 'Next monitor takes over after release')
+T.release('a')
 
 let s = T.step(T.initial(), p(idle), 1000)
 eq(s.visible, false, 'Background connection stays quiet')

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use crate::audio::play::StreamSnap;
 use crate::types::{Address, MonoMs};
@@ -255,18 +255,22 @@ impl Recovery {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct HeldStream {
+    snap: StreamSnap,
+    restore_sent: bool,
+    missing_since: Option<MonoMs>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct RouteState {
     want: bool,
     from: Option<String>,
-    pub(crate) held: Vec<StreamSnap>,
-    quieted: BTreeSet<(u32, u64)>,
+    pub(crate) held: Vec<HeldStream>,
     quiet_at: Option<MonoMs>,
     asked_default: Option<MonoMs>,
     asked_move: Option<MonoMs>,
-    restore_sent: BTreeSet<(u32, u64)>,
     takeover_started: Option<MonoMs>,
-    missing_since: BTreeMap<(u32, u64), MonoMs>,
     recovery: Recovery,
     direct: bool,
     returning: bool,
@@ -282,35 +286,36 @@ impl RouteState {
             self.from = Some(graph.default_sink.clone());
         }
     }
-    fn prune_sets(&mut self) {
-        let held = &self.held;
-        let has = |k: &(u32, u64)| held.iter().any(|s| (s.id, s.generation) == *k);
-        self.missing_since.retain(|k, _| has(k));
-        self.quieted.retain(has);
-        self.restore_sent.retain(has);
+    fn has_held(&self, id: u32, generation: u64) -> bool {
+        self.held.iter().any(|h| h.snap.id == id && h.snap.generation == generation)
+    }
+    fn hold(&mut self, snap: StreamSnap) -> bool {
+        if self.has_held(snap.id, snap.generation) {
+            return false;
+        }
+        self.held.push(HeldStream { snap, restore_sent: false, missing_since: None });
+        true
+    }
+    fn drain_held(&mut self) -> impl Iterator<Item = StreamSnap> + '_ {
+        self.held.drain(..).map(|h| h.snap)
     }
     fn retire_missing(&mut self, graph: &Graph, now: MonoMs) {
-        self.held.retain(|saved| {
-            let key = (saved.id, saved.generation);
-            if find_held(graph, saved).is_some() {
-                self.missing_since.remove(&key);
+        self.held.retain_mut(|h| {
+            if find_held(graph, &h.snap).is_some() {
+                h.missing_since = None;
                 true
             } else {
-                now.saturating_since(*self.missing_since.entry(key).or_insert(now)) < RETRY_MS
+                now.saturating_since(*h.missing_since.get_or_insert(now)) < RETRY_MS
             }
         });
-        self.prune_sets();
     }
     pub(crate) fn adopt_quieted(&mut self, streams: Vec<StreamSnap>) {
         for saved in streams {
-            if self.quieted.insert((saved.id, saved.generation)) {
-                self.held.push(saved);
-            }
+            self.hold(saved);
         }
     }
     fn quiet_due(&mut self, hot: Vec<StreamTarget>, now: MonoMs, work: &mut Vec<Work>) {
-        if !hot.is_empty() && due(&self.quiet_at, now) {
-            self.quiet_at = Some(now);
+        if !hot.is_empty() && due_set(&mut self.quiet_at, now) {
             work.push(Work::Quiet(hot));
         }
     }
@@ -366,8 +371,7 @@ impl Router {
         }
     }
     pub fn fail_acquisition(&mut self) {
-        self.restores.extend(std::mem::take(&mut self.state.held));
-        self.state.quieted.clear();
+        self.restores.extend(self.state.drain_held());
     }
     pub fn forget_server(&mut self) {
         let (want, returning, asked_return) =
@@ -391,8 +395,7 @@ impl Router {
             return false;
         }
         let Some(sink) = sink_for(graph, accessory) else { return false };
-        let Some(via) = speaker_sink(graph, self.state.from.as_deref(), Some(&sink.name), false)
-        else {
+        let Some(via) = speaker_sink(graph, self.state.from.as_deref(), Some(&sink.name)) else {
             eprintln!("fleetpodsd: no local output to park streams on; cannot re-arm AirPods");
             return false;
         };
@@ -400,11 +403,10 @@ impl Router {
         for s in
             graph.streams.iter().filter(|s| s.sink == sink.name || (s.sink == via && managed(s)))
         {
-            push_unique_snap(&mut self.state.held, snap(s));
-            self.state.quieted.insert((s.id, s.generation));
+            self.state.hold(snap(s));
         }
         (self.state.quiet_at, self.state.asked_move) = (None, None);
-        self.state.restore_sent.clear();
+        self.state.held.iter_mut().for_each(|h| h.restore_sent = false);
         self.state.recovery = Recovery::Parking {
             id,
             sink: sink.name.clone(),
@@ -412,9 +414,7 @@ impl Router {
             started: now,
             until: now.saturating_add(5_000),
         };
-        self.restores.retain(|s| {
-            !self.state.held.iter().any(|h| h.id == s.id && h.generation == s.generation)
-        });
+        self.restores.retain(|s| !self.state.has_held(s.id, s.generation));
         true
     }
     pub fn begin_output(
@@ -473,10 +473,8 @@ impl Router {
         push_unique_snap(&mut h.streams, saved);
     }
     pub fn handoff(&mut self, accessory: Option<Address>, graph: Option<&Graph>, now: MonoMs) {
-        self.restores.extend(std::mem::take(&mut self.state.held));
+        self.restores.extend(self.state.drain_held());
         self.defer_restores(now);
-        self.state.quieted.clear();
-        self.state.restore_sent.clear();
         if let (Some(accessory), Some(graph)) = (accessory, graph) {
             if let Some(sink) = sink_for(graph, accessory) {
                 for s in graph.streams.iter().filter(|s| s.sink == sink.name && managed(s)) {
@@ -500,8 +498,7 @@ impl Router {
         }
     }
     fn set_default_if_due(&mut self, sink: String, now: MonoMs, work: &mut Vec<Work>) {
-        if due(&self.state.asked_default, now) {
-            self.state.asked_default = Some(now);
+        if due_set(&mut self.state.asked_default, now) {
             self.asked_sink = Some((sink.clone(), now));
             work.push(Work::SetDefault(sink));
         }
@@ -514,10 +511,14 @@ impl Router {
         now: MonoMs,
     ) -> Outcome {
         let mut work = Vec::new();
-        let outcome = if waiting_for_grant {
-            self.hold_for_takeover(accessory, graph, now, &mut work)
+        self.state.retire_missing(graph, now);
+        let pods = accessory.and_then(|a| sink_for(graph, a));
+        let outcome = if !self.state.want {
+            self.release_route(pods, graph, now, &mut work, None)
+        } else if waiting_for_grant {
+            self.hold_for_takeover(accessory, pods, graph, now, &mut work)
         } else {
-            self.plan(accessory, graph, now, &mut work)
+            self.plan(accessory, pods, graph, now, &mut work)
         };
         self.pending = work;
         if self.handoff.is_some() {
@@ -528,15 +529,11 @@ impl Router {
     fn hold_for_takeover(
         &mut self,
         accessory: Option<Address>,
+        pods: Option<&Sink>,
         graph: &Graph,
         now: MonoMs,
         work: &mut Vec<Work>,
     ) -> Outcome {
-        self.state.retire_missing(graph, now);
-        let pods = accessory.and_then(|a| sink_for(graph, a));
-        if !self.state.want {
-            return self.release_route(pods, graph, now, work, None);
-        }
         if accessory.is_none() {
             return Outcome::default();
         }
@@ -549,16 +546,13 @@ impl Router {
         }
         self.state.note_from(graph, pods.map(|s| s.name.as_str()));
         let mut quiet = Vec::new();
-        for s in graph.streams.iter().filter(|s| {
-            managed(s)
+        for s in &graph.streams {
+            if managed(s)
                 && !fixed(s)
                 && follows_seat(&s.sink, self.state.from.as_deref())
                 && pods.is_none_or(|p| s.sink != p.name)
-        }) {
-            if self.state.quieted.insert((s.id, s.generation)) {
-                self.state.held.push(snap(s));
-                quiet.push(target(s));
-            } else if due(&self.state.quiet_at, now) {
+                && (self.state.hold(snap(s)) || due(&self.state.quiet_at, now))
+            {
                 quiet.push(target(s));
             }
         }
@@ -574,15 +568,11 @@ impl Router {
     fn plan(
         &mut self,
         accessory: Option<Address>,
+        accessory_sink: Option<&Sink>,
         graph: &Graph,
         now: MonoMs,
         work: &mut Vec<Work>,
     ) -> Outcome {
-        self.state.retire_missing(graph, now);
-        let accessory_sink = accessory.and_then(|a| sink_for(graph, a));
-        if !self.state.want {
-            return self.release_route(accessory_sink, graph, now, work, None);
-        }
         let timeout = if self.state.recovery.deadline().is_some_and(|u| now >= u) {
             Some("audio relink/start timed out")
         } else if matches!(
@@ -601,7 +591,7 @@ impl Router {
             return Outcome::default();
         }
         if let Recovery::Parking { id, sink, via, started, until } = self.state.recovery.clone() {
-            let held_live = || self.state.held.iter().filter_map(|s| find_held(graph, s));
+            let held_live = || self.state.held.iter().filter_map(|h| find_held(graph, &h.snap));
             let hot: Vec<_> = held_live()
                 .filter(|s| (s.sink == sink || s.sink == via) && !s.mute && !s.temporarily_muted)
                 .map(target)
@@ -612,8 +602,7 @@ impl Router {
             }
             let moving: Vec<_> = held_live().filter(|s| s.sink == sink).map(target).collect();
             if !moving.is_empty() {
-                if due(&self.state.asked_move, now) {
-                    self.state.asked_move = Some(now);
+                if due_set(&mut self.state.asked_move, now) {
                     work.push(Work::Move(Move { sink: via, streams: moving }));
                 }
                 return Outcome::default();
@@ -624,7 +613,7 @@ impl Router {
             return Outcome::default();
         }
         let Some(sink) = accessory_sink else {
-            return self.hold_for_takeover(accessory, graph, now, work);
+            return self.hold_for_takeover(accessory, None, graph, now, work);
         };
         self.state.takeover_started = None;
         self.state.note_from(graph, Some(&sink.name));
@@ -636,13 +625,8 @@ impl Router {
                 graph.streams.iter().filter(|s| s.sink == from && managed(s) && !fixed(s)).collect()
             })
             .unwrap_or_default();
-        let mut quiet = Vec::new();
-        for s in &on_from {
-            if self.state.quieted.insert((s.id, s.generation)) {
-                self.state.held.push(snap(s));
-                quiet.push(target(s));
-            }
-        }
+        let quiet: Vec<_> =
+            on_from.iter().filter(|s| self.state.hold(snap(s))).map(|s| target(s)).collect();
         if !quiet.is_empty() {
             self.state.quiet_at = Some(now);
             work.push(Work::Quiet(quiet));
@@ -650,63 +634,54 @@ impl Router {
         }
         let still_hot: Vec<_> = on_from
             .iter()
-            .filter(|s| {
-                !s.mute
-                    && !s.temporarily_muted
-                    && self.state.quieted.contains(&(s.id, s.generation))
-            })
+            .filter(|s| !s.mute && !s.temporarily_muted && self.state.has_held(s.id, s.generation))
             .map(|s| target(s))
             .collect();
         if !still_hot.is_empty() {
             self.state.quiet_due(still_hot, now, work);
             return Outcome::default();
         }
-        let mut keep = Vec::new();
-        for saved in self.state.held.drain(..) {
-            let Some(live) = find_held(graph, &saved) else {
-                keep.push(saved);
-                continue;
+        self.state.held.retain_mut(|h| {
+            let Some(live) = find_held(graph, &h.snap) else {
+                return true;
             };
-            let saved = StreamSnap { id: live.id, generation: live.generation, ..saved };
+            if live.id != h.snap.id || live.generation != h.snap.generation {
+                (h.snap.id, h.snap.generation, h.restore_sent) = (live.id, live.generation, false);
+            }
             if self.state.from.as_deref().is_some_and(|f| live.sink == f) && live.sink != sink.name
             {
-                keep.push(saved);
-                continue;
+                return true;
             }
-            if !live.temporarily_muted
-                && (saved.mute || self.state.restore_sent.contains(&(saved.id, saved.generation)))
-            {
-                continue;
+            if !live.temporarily_muted && (h.snap.mute || h.restore_sent) {
+                return false;
             }
-            if self.state.restore_sent.insert((saved.id, saved.generation)) {
-                self.restores.push(saved);
+            if !std::mem::replace(&mut h.restore_sent, true) {
+                self.restores.push(h.snap);
             }
-            keep.push(saved);
-        }
-        self.state.held = keep;
-        self.state.prune_sets();
+            true
+        });
         if graph.default_sink != sink.name {
             self.set_default_if_due(sink.name.clone(), now, work);
             return Outcome::default();
         }
         self.state.asked_default = None;
-        let mut moving: Vec<_> =
-            self.state
-                .from
-                .as_deref()
-                .map(|from| {
-                    self.state
-                        .held
-                        .iter()
-                        .filter(|h| {
-                            graph.streams.iter().any(|s| {
-                                s.id == h.id && s.generation == h.generation && s.sink == from
-                            })
+        let mut moving: Vec<_> = self
+            .state
+            .from
+            .as_deref()
+            .map(|from| {
+                self.state
+                    .held
+                    .iter()
+                    .filter(|h| {
+                        graph.streams.iter().any(|s| {
+                            s.id == h.snap.id && s.generation == h.snap.generation && s.sink == from
                         })
-                        .map(|h| StreamTarget { id: h.id, generation: h.generation })
-                        .collect()
-                })
-                .unwrap_or_default();
+                    })
+                    .map(|h| StreamTarget { id: h.snap.id, generation: h.snap.generation })
+                    .collect()
+            })
+            .unwrap_or_default();
         for s in graph.streams.iter().filter(|s| {
             managed(s)
                 && s.sink != sink.name
@@ -718,8 +693,7 @@ impl Router {
                 moving.push(next);
             }
         }
-        if !moving.is_empty() && due(&self.state.asked_move, now) {
-            self.state.asked_move = Some(now);
+        if !moving.is_empty() && due_set(&mut self.state.asked_move, now) {
             work.push(Work::Move(Move { sink: sink.name.clone(), streams: moving.clone() }));
         }
         let complete = self.state.held.is_empty() && moving.is_empty();
@@ -748,9 +722,8 @@ impl Router {
         failure: Option<&'static str>,
     ) -> Outcome {
         self.release();
-        let restore = std::mem::take(&mut self.state.held);
-        self.state.quieted.clear();
-        self.state.restore_sent.clear();
+        let had_restore = !self.state.held.is_empty();
+        self.restores.extend(self.state.drain_held());
         (self.state.quiet_at, self.state.asked_move) = (None, None);
         let on_accessory = accessory_sink.is_some_and(|s| s.name == graph.default_sink);
         let speakers = if self.state.returning {
@@ -761,7 +734,6 @@ impl Router {
                         graph,
                         self.state.from.as_deref(),
                         accessory_sink.map(|s| s.name.as_str()),
-                        true,
                     )
                 })
         } else {
@@ -776,16 +748,14 @@ impl Router {
                 .collect(),
             _ => Vec::new(),
         };
-        let had_restore = !restore.is_empty();
-        self.restores.extend(restore);
         if !on_accessory && !had_restore && returning.is_empty() {
             self.state = RouteState::default();
             return Outcome { routed: false, failure };
         }
-        if let Some(sink) =
-            speakers.clone().filter(|_| !returning.is_empty() && due(&self.state.asked_return, now))
+        if let Some(sink) = speakers
+            .clone()
+            .filter(|_| !returning.is_empty() && due_set(&mut self.state.asked_return, now))
         {
-            self.state.asked_return = Some(now);
             work.push(Work::Move(Move { sink, streams: returning }));
         }
         if on_accessory {
@@ -828,42 +798,30 @@ impl Router {
     }
 }
 
-fn speaker_sink(
-    graph: &Graph,
-    from: Option<&str>,
-    exclude: Option<&str>,
-    for_return: bool,
-) -> Option<String> {
+fn speaker_sink(graph: &Graph, from: Option<&str>, exclude: Option<&str>) -> Option<String> {
     let not_ex = |s: &&Sink| exclude != Some(s.name.as_str());
     from.and_then(|f| graph.sinks.iter().find(|s| s.name == f && not_ex(s)))
         .or_else(|| {
-            if for_return {
-                graph
-                    .sinks
-                    .iter()
-                    .filter(|s| not_ex(s) && follows_seat(&s.name, None))
-                    .min_by_key(|s| s.name.starts_with("alsa_output"))
-            } else {
-                graph
-                    .sinks
-                    .iter()
-                    .find(|s| s.name == "omarchy_speaker_tuning")
-                    .or_else(|| {
-                        graph
-                            .sinks
-                            .iter()
-                            .find(|s| s.address.is_none() && follows_seat(&s.name, None))
+            graph
+                .sinks
+                .iter()
+                .find(|s| s.name == "omarchy_speaker_tuning" && not_ex(s))
+                .or_else(|| {
+                    graph
+                        .sinks
+                        .iter()
+                        .filter(|s| s.address.is_none() && not_ex(s) && follows_seat(&s.name, None))
+                        .min_by_key(|s| s.name.starts_with("alsa_output"))
+                })
+                .or_else(|| {
+                    graph.sinks.iter().find(|s| {
+                        let n = s.name.to_ascii_lowercase();
+                        s.address.is_none()
+                            && not_ex(s)
+                            && !n.contains("hdmi")
+                            && !n.contains("displayport")
                     })
-                    .or_else(|| {
-                        graph.sinks.iter().find(|s| {
-                            let n = s.name.to_ascii_lowercase();
-                            s.address.is_none()
-                                && not_ex(s)
-                                && !n.contains("hdmi")
-                                && !n.contains("displayport")
-                        })
-                    })
-            }
+                })
         })
         .map(|s| s.name.clone())
 }
@@ -876,6 +834,14 @@ fn push_unique_snap(list: &mut Vec<StreamSnap>, item: StreamSnap) {
 
 fn due(asked: &Option<MonoMs>, now: MonoMs) -> bool {
     asked.is_none_or(|at| now.saturating_since(at) >= RETRY_MS)
+}
+
+fn due_set(asked: &mut Option<MonoMs>, now: MonoMs) -> bool {
+    if !due(asked, now) {
+        return false;
+    }
+    *asked = Some(now);
+    true
 }
 
 fn find_held<'a>(graph: &'a Graph, saved: &StreamSnap) -> Option<&'a LiveStream> {

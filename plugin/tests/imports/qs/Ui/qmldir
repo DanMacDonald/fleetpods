@@ -1,0 +1,3 @@
+module qs.Ui
+OverlayWindow 1.0 OverlayWindow.qml
+BorderSurface 1.0 BorderSurface.qml

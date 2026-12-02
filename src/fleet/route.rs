@@ -1,8 +1,5 @@
-use super::crypto::{
-    address_at, fresh_within, open_fixed_frame, optional_address, seal_frame, u64_be_at,
-    ROUTE_DOMAIN,
-};
-use super::presence::{FleetKeys, SKEW_MS};
+use super::crypto::{fresh_within, FleetKeys, Reader, ROUTE_DOMAIN};
+use super::presence::SKEW_MS;
 use crate::types::{Address, UnixMs};
 
 pub const VERSION: u8 = 5;
@@ -77,21 +74,20 @@ pub fn advertise(m: &Message, keys: &FleetKeys) -> Option<Vec<u8>> {
     body.extend(m.sent.0.to_be_bytes());
     body.extend(m.accessory.bytes());
     body.extend(m.retain.map_or([0; 6], Address::bytes));
-    let frame = seal_frame(VERSION, ROUTE_DOMAIN, &keys.id, &keys.key, &body)?;
-    (frame.len() == PACKET_LEN).then_some(frame)
+    keys.seal(VERSION, ROUTE_DOMAIN, &body)
 }
 
 pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Message> {
-    let body =
-        open_fixed_frame(VERSION, PACKET_LEN - 29, ROUTE_DOMAIN, &keys.id, &keys.key, packet)?;
-    let kind = match *body.first()? {
+    let body = keys.open_fixed(VERSION, PACKET_LEN - 29, ROUTE_DOMAIN, packet)?;
+    let mut r = Reader::new(&body);
+    let kind = match r.u8()? {
         1 => Kind::Request,
         2 => Kind::Admission,
         3 => Kind::Connection,
         4 => Kind::Complete,
         _ => return None,
     };
-    let result = match *body.get(1)? {
+    let result = match r.u8()? {
         0 => Answer::Ok,
         1 => Answer::Busy,
         2 => Answer::Unavailable,
@@ -105,15 +101,15 @@ pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Message> {
     let m = Message {
         kind,
         result,
-        source: address_at(&body, 2)?,
-        target: address_at(&body, 8)?,
-        source_session: body.get(14..30)?.try_into().ok()?,
-        target_session: body.get(30..46)?.try_into().ok()?,
-        sequence: u64_be_at(&body, 46)?,
-        transaction: body.get(54..62)?.try_into().ok()?,
-        sent: UnixMs(u64_be_at(&body, 62)?),
-        accessory: address_at(&body, 70)?,
-        retain: optional_address(&body, 76)?,
+        source: r.addr()?,
+        target: r.addr()?,
+        source_session: r.take::<16>()?,
+        target_session: r.take::<16>()?,
+        sequence: r.u64()?,
+        transaction: r.take::<8>()?,
+        sent: r.unix()?,
+        accessory: r.addr()?,
+        retain: r.opt_addr()?,
     };
     valid_message(&m).then_some(m)
 }

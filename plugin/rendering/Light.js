@@ -2,6 +2,7 @@
 .import "CoveredDeck.js" as CoveredDeck
 
 function zeroTone() { return 0 }
+function ndot(n, a, b) { return n[a * 3] * n[b * 3] + n[a * 3 + 1] * n[b * 3 + 1] + n[a * 3 + 2] * n[b * 3 + 2] }
 
 function render(scene, view) {
   scene = scene.map(function(p) { return p.mesh.matte && p.shade < 0.95 ? Object.assign({}, p, { shade: 0.57 }) : p })
@@ -28,29 +29,19 @@ function render(scene, view) {
       v += 1.5 * c
       if (c > 0) v = Math.min(1, v * 4)
     }
-    values[i] = v
-  }
-  if (state === "") {
-    for (var i = 0; i < values.length; i++)
-      if (materials[i] >= 0.85) values[i] = 0.63 * shading[i] + Math.max(0, values[i] - shading[i])
+    values[i] = state === "" && materials[i] >= 0.85 ? 0.63 * shading[i] + Math.max(0, v - shading[i]) : v
   }
   lidMaterialBoundaries(values, shading, s, scene, cols, rows, boundary)
   if (separatePods) dockedPodContrast(values, shading, depth, surfaces, materials, dockedPods, cols, rows, edges, normals, s.cavities)
   lidRimSeparation(values, s, scene, view, boundary)
   for (var i = 0; i < values.length; i++) values[i] = Math.max(values[i], s.openingCoverage[i])
-  if (separatePods) dockedOpeningSeparation(values, s, dockedPods, cols, rows)
+  if (separatePods) dockedOpeningSeparation(values, s, dockedPods, cols, rows, boundary)
   for (var i = 0; i < values.length; i++) {
-    if (materials[i] <= 0.2 && depth[i] !== -100 && !onSilhouette(depth, i, cols, rows)) values[i] *= 0.8
+    if (materials[i] <= 0.2 && depth[i] !== -100 && boundary[i] !== 1) values[i] *= 0.8
     values[i] = Math.max(0, Math.min(1, values[i]))
   }
   CoveredDeck.blend(values, s, view)
   return { values: values, tonal: true }
-}
-
-function onSilhouette(depth, i, cols, rows) {
-  var x = i % cols, y = (i - x) / cols
-  return x === 0 || y === 0 || x === cols - 1 || y === rows - 1
-    || depth[i - 1] === -100 || depth[i + 1] === -100 || depth[i - cols] === -100 || depth[i + cols] === -100
 }
 
 function lidMaterialBoundaries(values, shading, s, scene, cols, rows, boundary) {
@@ -71,11 +62,11 @@ function lidMaterialBoundaries(values, shading, s, scene, cols, rows, boundary) 
   }
 }
 
-function dockedOpeningSeparation(values, s, dockedPods, cols, rows) {
+function dockedOpeningSeparation(values, s, dockedPods, cols, rows, boundary) {
   var surfaces = s.surfaces, materials = s.materials, depth = s.depth, cov = s.openingCoverage
   for (var y = 1; y < rows - 1; y++) for (var x = 1; x < cols - 1; x++) {
     var i = y * cols + x, surface = surfaces[i]
-    if (!dockedPods[surface] || materials[i] < 0.95 || cov[i] > 0.2 || onSilhouette(depth, i, cols, rows)) continue
+    if (!dockedPods[surface] || materials[i] < 0.95 || cov[i] > 0.2 || boundary[i] === 1) continue
     var lidBehind = false, nearOpening = false
     for (var dy = -1; dy <= 1 && !lidBehind; dy++) for (var dx = -1; dx <= 1; dx++)
       if (surfaces[(y + dy) * cols + x + dx] === 2 && depth[(y + dy) * cols + x + dx] < depth[i]) lidBehind = true
@@ -137,8 +128,7 @@ function dockedPodContrast(values, shading, depth, surfaces, materials, dockedPo
       if (surfaces[j] === surfaces[i] && materials[j] > materials[i] + 0.04) joint = true
       if (depth[j] !== -100 && surfaces[j] !== surfaces[i] && depth[j] < depth[i]) overlap = true
       if (normals && surfaces[j] === surfaces[i]) {
-        var bend = 1 - normals[i * 3] * normals[j * 3] - normals[i * 3 + 1] * normals[j * 3 + 1] - normals[i * 3 + 2] * normals[j * 3 + 2]
-        if (bend > 0.15 || Math.abs(depth[i] - depth[j]) > 0.08) hardBend = true
+        if (1 - ndot(normals, i, j) > 0.15 || Math.abs(depth[i] - depth[j]) > 0.08) hardBend = true
       }
     }
     if (exposed) continue
@@ -157,8 +147,7 @@ function featureEdges(depth, normals, surfaces, cols, rows) {
   var res = Math.max(1, Math.min(cols, rows) / 64), thr = 0.18 / (res * res)
   var horiz = new Float32Array(depth.length), vert = new Float32Array(depth.length), edges = new Float32Array(depth.length)
   function bend(a, b) {
-    return depth[a] === -100 || depth[b] === -100 || surfaces[a] !== surfaces[b] ? 0
-      : Math.max(0, 1 - normals[a * 3] * normals[b * 3] - normals[a * 3 + 1] * normals[b * 3 + 1] - normals[a * 3 + 2] * normals[b * 3 + 2])
+    return depth[a] === -100 || depth[b] === -100 || surfaces[a] !== surfaces[b] ? 0 : Math.max(0, 1 - ndot(normals, a, b))
   }
   for (var y = 1; y < rows - 1; y++) for (var x = 1; x < cols - 1; x++) {
     var i = y * cols + x
@@ -186,10 +175,7 @@ function recessTone(depth, normals, cols, rows, scale, mask) {
       for (var dy = Math.max(0, y - 1); dy <= Math.min(rows - 1, y + 1); dy++)
         for (var dx = Math.max(0, x - 1); dx <= Math.min(cols - 1, x + 1); dx++) need[dy * cols + dx] = 1
   }
-  function nearby(i, j) {
-    return depth[j] !== -100 && Math.abs(depth[i] - depth[j]) < 0.16
-      && normals[i * 3] * normals[j * 3] + normals[i * 3 + 1] * normals[j * 3 + 1] + normals[i * 3 + 2] * normals[j * 3 + 2] > 0.75
-  }
+  function nearby(i, j) { return depth[j] !== -100 && Math.abs(depth[i] - depth[j]) < 0.16 && ndot(normals, i, j) > 0.75 }
   for (var y = radius; y < rows - radius; y++) for (var x = radius; x < cols - radius; x++) {
     var i = y * cols + x
     if (depth[i] === -100 || (need && !need[i])) continue

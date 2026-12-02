@@ -60,6 +60,9 @@ impl Stage {
     pub fn is_opening(self) -> bool {
         matches!(self, Self::Connecting | Self::Handshake | Self::Features | Self::Notifications)
     }
+    pub fn is_attempting(self) -> bool {
+        self.is_opening() || self == Self::Retrying
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -231,7 +234,7 @@ impl Connection {
             unreachable!("link attempts always have a count budget");
         };
         let s = self.stage();
-        (if s.is_opening() || s == Stage::Retrying { attempts as u8 } else { 0 }, limit as u8)
+        (if s.is_attempting() { attempts as u8 } else { 0 }, limit as u8)
     }
     pub fn recovering(&self) -> bool {
         let s = self.stage();
@@ -250,7 +253,7 @@ impl Connection {
     }
     pub fn prepare(&mut self) {
         let s = self.stage();
-        if !s.is_opening() && !matches!(s, Stage::Retrying | Stage::Ready | Stage::Waiting) {
+        if !s.is_attempting() && !matches!(s, Stage::Ready | Stage::Waiting) {
             self.task.0.reset();
             self.live = Live::Waiting;
         }
@@ -280,13 +283,16 @@ impl Connection {
         limit: u8,
     ) -> Claim {
         let s = self.stage();
-        if self.apple_reconnect() || s.is_opening() || matches!(s, Stage::Retrying | Stage::Ready) {
+        if self.apple_reconnect() || s.is_attempting() || s == Stage::Ready {
             return Claim::AlreadyUnderway;
         }
-        self.task.0 = opening_task(limit);
         self.reopen_at = None;
-        self.launch(Generation(self.generation.0 + 1), now, not_before);
+        self.launch_fresh(limit, Generation(self.generation.0 + 1), now, not_before);
         Claim::Started(self.generation)
+    }
+    fn launch_fresh(&mut self, limit: u8, generation: Generation, now: MonoMs, not_before: MonoMs) {
+        self.task.0 = opening_task(limit);
+        self.launch(generation, now, not_before);
     }
     fn launch(&mut self, generation: Generation, now: MonoMs, not_before: MonoMs) {
         if self.task.0.launch(&mut self.requests, generation, now).is_none() {
@@ -307,8 +313,7 @@ impl Connection {
         if matches!(self.live, Live::Waiting | Live::Ready) {
             return false;
         }
-        let s = self.stage();
-        let cancel = s.is_opening() || s == Stage::Retrying;
+        let cancel = self.stage().is_attempting();
         self.reopen_at = None;
         self.reset_live(Live::Waiting, false);
         cancel
@@ -326,8 +331,7 @@ impl Connection {
             return None;
         }
         if !matches!(self.live, Live::Setup { .. }) {
-            self.task.0 = opening_task(RETRY_LIMIT);
-            self.launch(generation, now, now);
+            self.launch_fresh(RETRY_LIMIT, generation, now, now);
         }
         if !matches!(self.task.0.state(), TaskState::Running { .. })
             || self.setup.stage() != Stage::Connecting
@@ -428,8 +432,7 @@ impl Connection {
             && matches!(self.live, Live::Interrupted { .. })
         {
             self.resumable = false;
-            self.task.0 = opening_task(RETRY_LIMIT);
-            self.launch(Generation(self.generation.0 + 1), now, now);
+            self.launch_fresh(RETRY_LIMIT, Generation(self.generation.0 + 1), now, now);
             return;
         }
         if self.stage() == Stage::Failed
@@ -457,7 +460,7 @@ impl Connection {
             return;
         }
         let s = self.stage();
-        let active = s.is_opening() || matches!(s, Stage::Ready | Stage::Retrying);
+        let active = s.is_attempting() || s == Stage::Ready;
         if !active && reason != InterruptReason::Disconnect {
             (self.resumable, self.resume_at) = (false, None);
             return;
@@ -483,7 +486,7 @@ impl Connection {
         let link_down = self.socket != Some(true) || self.bluez == Some(false);
         let link_ready =
             s == Stage::Ready && self.socket == Some(true) && self.bluez != Some(false);
-        let attempting = s.is_opening() || s == Stage::Retrying;
+        let attempting = s.is_attempting();
         let action = match self.reconnect {
             Reconnect::Idle => Advance::None,
             Reconnect::Complete => {
@@ -527,8 +530,7 @@ impl Connection {
         };
         match action {
             Advance::Rejoin => {
-                self.task.0 = opening_task(RETRY_LIMIT);
-                self.launch(Generation(self.generation.0 + 1), now, now);
+                self.launch_fresh(RETRY_LIMIT, Generation(self.generation.0 + 1), now, now);
             }
             Advance::Fail(reason) => {
                 self.reconnect = Reconnect::Idle;

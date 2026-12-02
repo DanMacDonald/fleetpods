@@ -42,7 +42,7 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         Holder::Remote { address: Some(a), .. } => Some(a),
         _ => roster.and_then(|r| r.audio_source),
     };
-    let pod_list = (d.link_up() && d.pod_peers_known).then(|| d.pod_broadcast(now));
+    let pod_list = (d.link_up() && d.pod_peers_known()).then(|| d.pod_broadcast(now));
     let peer_list_at = match &pod_list {
         Some(_) => d.pod_peers_at.map_or(0, |at| at.0),
         None if connected => 0,
@@ -54,9 +54,7 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         None => -1,
     };
     let mut status = as_map(json!({
-        "schema_version": 1, "device_name": acc.name, "model_name": model.display_name(),
-        "model_int": model.wire(), "model_number": acc.sku,
-        "is_pro_series": model.is_pro_series(), "is_headset": model.is_headset(),
+        "schema_version": 1, "is_pro_series": model.is_pro_series(),
         "local_name": d.local_name, "local_address": opt_addr(d.local_address),
         "supports_noise_off": model.supports_noise_off(),
         "supports_noise_control": model.supports_noise_control(),
@@ -77,11 +75,7 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         "pairing_mode": d.config.accessory.is_none()
             && d.connection.bluez != Some(true)
             && acc.pairing_at.is_some_and(|at| now.mono.saturating_since(at) < 3000),
-        "lid_state": acc.lid.latest.as_fresh().copied().map_or(2, LidState::wire),
-        "last_known_lid_state": acc.lid.last_known.map_or(2, LidState::wire),
         "lid_updated_ms": unix_at(now, acc.lid.latest.at()),
-        "last_advertisement_ms": advertised_unix(now, acc.advertised_at),
-        "ble_connection_state": acc.ble_connection.unwrap_or(255),
         "case_confirmed_docked": acc.both_docked(),
         "waiting_for_playback": d.hold.is_displaced(),
         "reported_ownership": acc.ownership.known().copied().map_or(-1, i64::from),
@@ -134,10 +128,10 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         },
         "accessories": accessories(d, now),
     })));
+    insert_accessory_fields(&mut status, acc, now);
     if let Some(level) = acc.adaptive.known() {
         status.insert("adaptive_noise_level".into(), json!(level));
     }
-    insert_batteries(&mut status, acc);
     if let Some(address) = acc.remote_address.known() {
         status.insert("remote_source_address".into(), json!(address.display()));
     }
@@ -180,20 +174,26 @@ fn as_map(v: Value) -> Map<String, Value> {
     }
 }
 
+fn insert_accessory_fields(obj: &mut Map<String, Value>, acc: &Accessory, now: Clock) {
+    obj.extend(as_map(json!({
+        "device_name": acc.name, "model_name": acc.model.display_name(),
+        "model_int": acc.model.wire(), "model_number": acc.sku,
+        "is_headset": acc.model.is_headset(),
+        "last_advertisement_ms": advertised_unix(now, acc.advertised_at),
+        "ble_connection_state": acc.ble_connection.unwrap_or(255),
+        "lid_state": acc.lid.latest.as_fresh().copied().map_or(2, LidState::wire),
+        "last_known_lid_state": acc.lid.last_known.map_or(2, LidState::wire),
+    })));
+    insert_batteries(obj, acc);
+}
+
 fn accessories(d: &Daemon, now: Clock) -> Vec<Value> {
     let mut list = Vec::new();
     let mut push = |addr: Address, acc: &Accessory, selected: bool, keys_ready: bool| {
         let mut obj = as_map(json!({
-            "address": addr.display(), "device_name": acc.name,
-            "model_name": acc.model.display_name(), "model_int": acc.model.wire(),
-            "model_number": acc.sku, "selected": selected, "keys_ready": keys_ready,
-            "is_headset": acc.model.is_headset(),
-            "last_advertisement_ms": advertised_unix(now, acc.advertised_at),
-            "ble_connection_state": acc.ble_connection.unwrap_or(255),
-            "lid_state": acc.lid.latest.as_fresh().copied().map_or(2, LidState::wire),
-            "last_known_lid_state": acc.lid.last_known.map_or(2, LidState::wire),
+            "address": addr.display(), "selected": selected, "keys_ready": keys_ready,
         }));
-        insert_batteries(&mut obj, acc);
+        insert_accessory_fields(&mut obj, acc, now);
         list.push(Value::Object(obj));
     };
     if let Some(a) = d.config.accessory {
@@ -232,13 +232,6 @@ fn connected_peers(
         &[]
     };
     let mut peers: Vec<Address> = source.to_vec();
-    if connected && !d.pod_peers_known {
-        for &a in &d.selected.peers_seated {
-            if peers.len() < 2 && d.membership.contains(a) && !peers.contains(&a) {
-                peers.push(a);
-            }
-        }
-    }
     if !direct
         && matches!(
             d.routing.phase,

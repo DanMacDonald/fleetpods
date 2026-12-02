@@ -5,12 +5,6 @@ use super::members::{Fleet, GroupKey, Member, Proposal, MEMBER_LIMIT};
 use crate::types::{Address, FleetId, InvitationId};
 
 #[derive(Debug)]
-pub struct Outbound {
-    pub to: Address,
-    pub body: Letter,
-}
-
-#[derive(Debug)]
 pub enum Letter {
     JoinRequest { id: InvitationId, name: String },
     Hello { id: InvitationId, name: String },
@@ -23,6 +17,24 @@ pub enum Letter {
     Done { id: InvitationId },
     Cancel { id: InvitationId },
     Rejected { id: InvitationId, attempt: u8 },
+}
+
+impl Letter {
+    pub fn id(&self) -> InvitationId {
+        match *self {
+            Self::JoinRequest { id, .. }
+            | Self::Hello { id, .. }
+            | Self::Ack { id }
+            | Self::Offer { id, .. }
+            | Self::Response { id, .. }
+            | Self::Grant { id, .. }
+            | Self::Saved { id, .. }
+            | Self::Commit { id }
+            | Self::Done { id }
+            | Self::Cancel { id }
+            | Self::Rejected { id, .. } => id,
+        }
+    }
 }
 
 pub fn encode(
@@ -70,49 +82,50 @@ pub fn encode(
     serde_json::to_vec(&value).ok()
 }
 
-pub fn decode(payload: &[u8], pake: Option<&Pake>) -> Option<Letter> {
+pub fn decode(payload: &[u8], pake: Option<&Pake>) -> Option<(Letter, Option<String>)> {
     let v: Value = serde_json::from_slice(payload).ok()?;
     let id = InvitationId::parse_hex(v.get("id")?.as_str()?)?;
     let field_b64 = |k| unb64(v.get(k)?.as_str()?);
-    match v.get("type")?.as_str()? {
-        "join_request" => {
-            let name = v.get("name")?.as_str().filter(|n| crate::types::valid_name(n))?;
-            Some(Letter::JoinRequest { id, name: name.into() })
-        }
+    let open = |k| pake?.open(&field_b64(k)?);
+    let sender_name = v
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|n| crate::types::valid_name(n))
+        .map(str::to_string);
+    let letter = match v.get("type")?.as_str()? {
+        "join_request" => Letter::JoinRequest { id, name: sender_name.clone()? },
         "invite" if v.get("version")?.as_i64()? == 1 => {
-            Some(Letter::Hello { id, name: v.get("name")?.as_str()?.to_string() })
+            Letter::Hello { id, name: v.get("name")?.as_str()?.to_string() }
         }
-        "ready" => Some(Letter::Ack { id }),
-        "offer" => Some(Letter::Offer { id, attempt: attempt(&v), public: field_b64("public")? }),
-        "response" => Some(Letter::Response {
+        "ready" => Letter::Ack { id },
+        "offer" => Letter::Offer { id, attempt: attempt(&v), public: field_b64("public")? },
+        "response" => Letter::Response {
             id,
             attempt: attempt(&v),
             public: field_b64("public")?,
             confirm: field_b64("confirm")?.try_into().ok()?,
-        }),
-        "grant" => Some(Letter::Grant {
+        },
+        "grant" => Letter::Grant {
             id,
             confirm: field_b64("confirm")?.try_into().ok()?,
-            proposal: decode_fleet(&pake?.open(&field_b64("sealed")?)?)?,
-        }),
+            proposal: decode_fleet(&open("sealed")?)?,
+        },
         "saved" => {
-            if pake?.open(&field_b64("sealed")?)? != b"stored" {
+            if open("sealed")? != b"stored" {
                 return None;
             }
-            let members = field_b64("members_sealed")
-                .and_then(|b| pake?.open(&b))
+            let members = open("members_sealed")
                 .and_then(|clear| parse_members(&serde_json::from_slice(&clear).ok()?))
                 .unwrap_or_default();
-            Some(Letter::Saved { id, members })
+            Letter::Saved { id, members }
         }
-        "commit" => {
-            (pake?.open(&field_b64("sealed")?)? == b"commit").then_some(Letter::Commit { id })
-        }
-        "done" => (pake?.open(&field_b64("sealed")?)? == b"done").then_some(Letter::Done { id }),
-        "cancel" => Some(Letter::Cancel { id }),
-        "code_rejected" => Some(Letter::Rejected { id, attempt: attempt(&v) }),
-        _ => None,
-    }
+        "commit" if open("sealed")? == b"commit" => Letter::Commit { id },
+        "done" if open("sealed")? == b"done" => Letter::Done { id },
+        "cancel" => Letter::Cancel { id },
+        "code_rejected" => Letter::Rejected { id, attempt: attempt(&v) },
+        _ => return None,
+    };
+    Some((letter, sender_name))
 }
 
 fn attempt(v: &Value) -> u8 {

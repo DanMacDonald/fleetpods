@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use super::crypto::{address_at, fresh_within, open_fixed_frame, seal_frame, u64_be_at};
-use super::presence::{FleetKeys, SKEW_MS};
+use super::crypto::{fresh_within, FleetKeys, Reader};
+use super::presence::SKEW_MS;
 use crate::pods::reports::{Accessory, Placement, Pod, REPORT_TTL_MS};
 use crate::types::{Address, Battery, Clock, Evidence, LidState, MonoMs, UnixMs};
 
@@ -158,16 +158,16 @@ fn seal(packet: &Packet, keys: &FleetKeys) -> Option<Vec<u8>> {
     push(&mut body, s.right_place, plc);
     push(&mut body, s.case, bat);
     push(&mut body, s.lid, |v| [v.wire() as u8, 255]);
-    seal_frame(VERSION, DOMAIN, &keys.id, &keys.key, &body)
+    keys.seal(VERSION, DOMAIN, &body)
 }
 
 fn parse_reading<T>(
-    bytes: &[u8],
+    r: &mut Reader<'_>,
     sent: UnixMs,
     decode: impl Fn([u8; 2]) -> Option<T>,
 ) -> Option<Option<Reading<T>>> {
-    let value = [bytes[0], bytes[1]];
-    let at = u64_be_at(bytes, 2)?;
+    let value = r.take::<2>()?;
+    let at = r.u64()?;
     if at == 0 {
         return (value == [255; 2]).then_some(None);
     }
@@ -178,14 +178,11 @@ fn parse_reading<T>(
 }
 
 fn read(bytes: &[u8], keys: &FleetKeys, now: UnixMs) -> Option<Packet> {
-    let b = open_fixed_frame(VERSION, BODY_LEN, DOMAIN, &keys.id, &keys.key, bytes)?;
-    let identity = Identity {
-        reporter: address_at(&b, 0)?,
-        accessory: address_at(&b, 6)?,
-        session: b[12..28].try_into().ok()?,
-    };
-    let sequence = u64_be_at(&b, 28)?;
-    let sent = UnixMs(u64_be_at(&b, 36)?);
+    let b = keys.open_fixed(VERSION, BODY_LEN, DOMAIN, bytes)?;
+    let mut r = Reader::new(&b);
+    let identity = Identity { reporter: r.addr()?, accessory: r.addr()?, session: r.take::<16>()? };
+    let sequence = r.u64()?;
+    let sent = r.unix()?;
     if identity.reporter == identity.accessory
         || identity.session == [0; 16]
         || sequence == 0
@@ -211,12 +208,12 @@ fn read(bytes: &[u8], keys: &FleetKeys, now: UnixMs) -> Option<Packet> {
         sequence,
         sent,
         state: State {
-            left: parse_reading(&b[44..54], sent, cell)?,
-            right: parse_reading(&b[54..64], sent, cell)?,
-            left_place: parse_reading(&b[64..74], sent, place)?,
-            right_place: parse_reading(&b[74..84], sent, place)?,
-            case: parse_reading(&b[84..94], sent, cell)?,
-            lid: parse_reading(&b[94..104], sent, lid)?,
+            left: parse_reading(&mut r, sent, cell)?,
+            right: parse_reading(&mut r, sent, cell)?,
+            left_place: parse_reading(&mut r, sent, place)?,
+            right_place: parse_reading(&mut r, sent, place)?,
+            case: parse_reading(&mut r, sent, cell)?,
+            lid: parse_reading(&mut r, sent, lid)?,
         },
     })
 }
@@ -276,11 +273,14 @@ impl Sharing {
         if id.accessory != accessory || !member(id.reporter) {
             return None;
         }
-        if let Some((previous, _)) = self.received.get(&id.reporter) {
-            if (previous.identity.session == id.session && previous.sequence >= packet.sequence)
-                || (previous.identity.session != id.session && previous.sent >= packet.sent)
-                || previous.sent > packet.sent
-            {
+        if let Some((old, _)) = self.received.get(&id.reporter) {
+            let stale = packet.sent < old.sent
+                || if id.session == old.identity.session {
+                    packet.sequence <= old.sequence
+                } else {
+                    packet.sent == old.sent
+                };
+            if stale {
                 return None;
             }
         }
@@ -311,7 +311,6 @@ impl Sharing {
 
 #[cfg(test)]
 mod tests {
-    use super::super::crypto::{open_fleet, seal_fleet};
     use super::*;
 
     fn addr(n: u8) -> Address {
@@ -363,12 +362,11 @@ mod tests {
         }
         assert!(read(&frame, &keys(), clock(1000 + TTL_MS).unix).is_none());
         assert!(read(&frame, &keys(), UnixMs(now.unix.0 - SKEW_MS - 1)).is_none());
-        let body = open_fleet(DOMAIN, &keys().id, &keys().key, &frame[1..]).unwrap();
+        let body = keys().open(DOMAIN, &frame[1..]).unwrap();
         for (offset, value) in [(44, 101), (45, 2), (64, 3), (94, 2), (95, 0)] {
             let mut invalid = body.clone();
             invalid[offset] = value;
-            let mut f = vec![VERSION];
-            f.extend(seal_fleet(DOMAIN, &keys().id, &keys().key, &invalid).unwrap());
+            let f = keys().seal(VERSION, DOMAIN, &invalid).unwrap();
             assert!(read(&f, &keys(), now.unix).is_none(), "offset {offset}");
         }
     }

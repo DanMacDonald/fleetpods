@@ -255,10 +255,7 @@ impl Lifecycle {
         }
         let retry_failed =
             matches!(self.audio.0.state(), TaskState::Backoff { .. }) && !f.transport_active;
-        if (!output || self.audio.0.state() == TaskState::Idle || retry_failed)
-            && (!audio_present
-                || (!f.transport_active
-                    && matches!(self.audio.0.state(), TaskState::Backoff { .. })))
+        if retry_failed || (!audio_present && (!output || self.audio.0.state() == TaskState::Idle))
         {
             if self.audio.0.state() == TaskState::Exhausted && self.audio_early && ready {
                 self.audio.0.reset();
@@ -335,7 +332,7 @@ impl Lifecycle {
         if self.codec_target.as_ref().is_some_and(|(_, p)| p != profile) {
             self.audio_lost();
         }
-        if f.control != Stage::Ready || f.intent != Intent::TakeAudio || f.recovering {
+        if f.control != Stage::Ready || f.recovering {
             return;
         }
         let Some(card) = card else { return };

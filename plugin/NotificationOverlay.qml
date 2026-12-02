@@ -9,7 +9,7 @@ Item {
   id: root
   required property var source
   property var presentation: source.presentation
-  property real iconSize: Commons.Style.space(40); property real contentOpacity: 1
+  property real iconSize: Commons.Style.space(40); property real contentOpacity: 1; property bool fillBackground: true
   readonly property bool volume: presentation.phase === "volume"
   readonly property bool invite: presentation.phase === "invite"
   readonly property bool chargeRing: volume && presentation.battery >= 0
@@ -19,7 +19,7 @@ Item {
   }
   function retire() { presentation = presentation; source = null }
 
-  Rectangle { anchors.fill: parent; color: Qt.rgba(Commons.Color.notifications.background.r, Commons.Color.notifications.background.g, Commons.Color.notifications.background.b, 1) }
+  Rectangle { visible: root.fillBackground; anchors.fill: parent; color: Qt.rgba(Commons.Color.notifications.background.r, Commons.Color.notifications.background.g, Commons.Color.notifications.background.b, 1) }
   Item {
     anchors.fill: parent; opacity: root.contentOpacity
     Item {
@@ -29,9 +29,8 @@ Item {
         anchors.verticalCenterOffset: root.presentation.variant === "max" ? -Commons.Style.space(2) : 0
         width: parent.width * (root.presentation.variant === "max" ? 0.60 : 0.759); height: width
         property string variant: root.presentation.variant; property real progress: root.presentation.artworkProgress
-        animating: false; animatePodLifts: false; smoothSampling: true; dotPitch: 1.5
+        animatePodLifts: false; smoothSampling: true; dotPitch: 1.5
         foregroundColor: Commons.Color.notifications.text; backgroundColor: Commons.Color.notifications.background
-        shadowColor: Qt.tint(backgroundColor, Qt.rgba(foregroundColor.r, foregroundColor.g, foregroundColor.b, 0.08))
         readonly property real tp: progress <= 0 ? 0 : progress >= 1 ? 1 : progress < 0.5 ? 4 * progress * progress * progress : 1 - Math.pow(2 * (1 - progress), 3) / 2
         yaw: variant === "max" ? Math.PI * (1 + tp) : 0; pitch: variant === "max" ? 0 : -0.24
         function renderFrame(cols, rows) {

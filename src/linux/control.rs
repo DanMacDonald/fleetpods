@@ -95,18 +95,17 @@ impl ControlLink {
             LinkState::Closed => {}
         }
         let raw = unsafe {
-            libc::socket(AF_BLUETOOTH, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, BTPROTO_L2CAP)
+            libc::socket(
+                AF_BLUETOOTH,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                BTPROTO_L2CAP,
+            )
         };
         if raw < 0 {
             return Err(io::Error::last_os_error());
         }
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         let r = fd.as_raw_fd();
-        let flags = unsafe { libc::fcntl(r, libc::F_GETFL) };
-        if flags < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        check(unsafe { libc::fcntl(r, libc::F_SETFL, flags | libc::O_NONBLOCK) })?;
         let sec = BtSecurity { level: BT_SECURITY_MEDIUM, key_size: 0 };
         check(unsafe {
             libc::setsockopt(

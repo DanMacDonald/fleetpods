@@ -1,18 +1,13 @@
 use std::collections::BTreeMap;
 
-use super::crypto::{
-    address_at, fresh_within, open_fleet, optional_address, seal_frame, u64_be_at, ROSTER_DOMAIN,
-};
-use super::presence::{FleetKeys, SKEW_MS};
+use super::crypto::{fresh_within, FleetKeys, Reader, ROSTER_DOMAIN};
+use super::presence::SKEW_MS;
 use crate::types::{Address, Clock, MonoMs, UnixMs};
 
 pub const VERSION: u8 = 7;
 pub const FLAGGED: u8 = 8;
 pub const LEGACY: u8 = 6;
 pub const LIFETIME_MS: u64 = 15_000;
-const PLAIN: usize = 100;
-const WITH_FLAG: usize = 101;
-const LEGACY_LEN: usize = 92;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -70,24 +65,41 @@ pub fn advertise(s: &Snapshot, keys: &FleetKeys) -> Option<Vec<u8>> {
         body.push(s.flag as u8);
         FLAGGED
     };
-    seal_frame(version, ROSTER_DOMAIN, &keys.id, &keys.key, &body)
+    keys.seal(version, ROSTER_DOMAIN, &body)
 }
 
 pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Snapshot> {
-    let (legacy, flagged, plain) = (
-        packet.len() == LEGACY_LEN && packet.first() == Some(&LEGACY),
-        packet.len() == WITH_FLAG && packet.first() == Some(&FLAGGED),
-        packet.len() == PLAIN && packet.first() == Some(&VERSION),
-    );
-    if !legacy && !flagged && !plain {
+    let &version = packet.first()?;
+    let body_len = match version {
+        LEGACY => 63,
+        VERSION => 71,
+        FLAGGED => 72,
+        _ => return None,
+    };
+    let body = keys.open_fixed(version, body_len, ROSTER_DOMAIN, packet)?;
+    let mut r = Reader::new(&body);
+    let reporter = r.addr()?;
+    let session = r.take::<16>()?;
+    let sequence = r.u64()?;
+    let sent = r.unix()?;
+    let accessory = r.addr()?;
+    let count = r.u8()? as usize;
+    if count > 2 {
         return None;
     }
-    let body = open_fleet(ROSTER_DOMAIN, &keys.id, &keys.key, &packet[1..])?;
-    if body.len() != packet.len() - 29 || body.get(44).copied().unwrap_or(3) > 2 {
-        return None;
+    let mut peers = Vec::with_capacity(count);
+    for slot in 0..2 {
+        let bytes = r.take::<6>()?;
+        if slot < count {
+            peers.push(Address::new(bytes)?);
+        } else if bytes != [0; 6] {
+            return None;
+        }
     }
-    let flag = if flagged {
-        match *body.get(71)? {
+    let audio_source = r.opt_addr()?;
+    let last_use = if version == LEGACY { UnixMs(0) } else { r.unix()? };
+    let flag = if version == FLAGGED {
+        match r.u8()? {
             1 => RosterFlag::Pending,
             2 => RosterFlag::AudioIdle,
             3 => RosterFlag::Intent,
@@ -96,25 +108,15 @@ pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Snapshot> {
     } else {
         RosterFlag::Plain
     };
-    let count = *body.get(44)? as usize;
-    let mut peers = Vec::with_capacity(count);
-    for slot in 0..2 {
-        let bytes: [u8; 6] = body.get(45 + slot * 6..51 + slot * 6)?.try_into().ok()?;
-        if slot < count {
-            peers.push(Address::new(bytes)?);
-        } else if bytes != [0; 6] {
-            return None;
-        }
-    }
     let snapshot = Snapshot {
-        reporter: address_at(&body, 0)?,
-        session: body.get(6..22)?.try_into().ok()?,
-        sequence: u64_be_at(&body, 22)?,
-        sent: UnixMs(u64_be_at(&body, 30)?),
-        accessory: address_at(&body, 38)?,
+        reporter,
+        session,
+        sequence,
+        sent,
+        accessory,
         peers,
-        audio_source: optional_address(&body, 57)?,
-        last_use: if legacy { UnixMs(0) } else { UnixMs(u64_be_at(&body, 63)?) },
+        audio_source,
+        last_use,
         flag,
     };
     valid_snapshot(&snapshot).then_some(snapshot)
@@ -189,7 +191,7 @@ pub(crate) struct AirMark {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Peers {
     reports: Vec<RosterReport>,
-    pub(crate) air_seen: BTreeMap<Address, AirMark>,
+    air_seen: BTreeMap<Address, AirMark>,
 }
 
 impl Peers {
@@ -229,12 +231,12 @@ impl Peers {
             return Ingest::Mismatched;
         }
         let reporter = report.reporter_address;
-        self.reports.push(report);
-        while self.reports.iter().filter(|r| r.reporter_address == reporter).count() > 4 {
+        if self.reports.iter().filter(|r| r.reporter_address == reporter).count() >= 4 {
             if let Some(i) = self.reports.iter().position(|r| r.reporter_address == reporter) {
                 self.reports.remove(i);
             }
         }
+        self.reports.push(report);
         Ingest::Stored
     }
     pub fn export_air(&self) -> Vec<u8> {
@@ -315,7 +317,7 @@ mod tests {
             FleetKeys { id: [3; 16], key: [0x22; 32] },
         );
         let frame = advertise(&sample(RosterFlag::AudioIdle), &keys).unwrap();
-        assert_eq!((frame[0], frame.len()), (FLAGGED, WITH_FLAG));
+        assert_eq!((frame[0], frame.len()), (FLAGGED, 101));
         let got = read(&frame, &keys).unwrap();
         assert_eq!((got.reporter, got.sequence, got.flag), (addr(1), 4, RosterFlag::AudioIdle));
         assert!(read(&frame, &other).is_none());
@@ -340,7 +342,7 @@ mod tests {
         let mut plain = sample(RosterFlag::Plain);
         plain.audio_source = None;
         let pf = advertise(&plain, &keys).unwrap();
-        assert_eq!((pf[0], pf.len()), (VERSION, PLAIN));
+        assert_eq!((pf[0], pf.len()), (VERSION, 100));
         plain.sequence = 0;
         assert!(advertise(&plain, &keys).is_none());
         (plain.sequence, plain.peers) = (4, vec![addr(2)]);
