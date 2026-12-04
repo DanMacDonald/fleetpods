@@ -93,4 +93,10 @@ eq(T.advance(T.project(incoming, true, 61000, true), 61000, {episode: inv.episod
 eq(T.advance(T.project(incoming, true, 62000, false), 62000, {}, 1000, true).visible, false, 'Closing panel does not re-notify same invite')
 const incoming2 = {...idle, fleet: {phase: 'incoming', id: 'inv-2', peer_name: 'omarchy-xps'}}
 eq(T.advance(T.project(incoming2, true, 63000, false), 63000, {}, 1000, true).visible, true, 'New invite notifies again')
+eq(T.advance(T.project(incoming2, true, 63500, false), 63500, {}, 1000, false).visible, false, 'Disabling notifications or enabling DND hides active invite')
+const incoming3 = {...idle, fleet: {phase: 'incoming', id: 'inv-3', peer_name: 'omarchy-xps'}}
+eq(T.advance(T.project(incoming3, true, 64000, false), 64000, {}, 1000, false).visible, false, 'New invite stays hidden while notifications disabled or DND active')
+eq(T.advance(T.project(incoming3, true, 64500, false), 64500, {}, 1000, true).visible, false, 'Suppressed invite does not pop up retroactively when re-enabled')
+const incoming4 = {...idle, fleet: {phase: 'incoming', id: 'inv-4', peer_name: 'omarchy-xps'}}
+eq(T.advance(T.project(incoming4, true, 65000, false), 65000, {}, 1000, true).visible, true, 'Subsequent invite notifies once re-enabled')
 console.log('Connection toast checks passed')

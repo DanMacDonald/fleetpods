@@ -31,7 +31,7 @@ function advance(input, now, observed, duration, enabled) {
   if (demo && (!machine.visible || now - demo >= PREVIEW_MS)) endPreview()
   if (inviteDemo && now - inviteDemo >= 6000) inviteDemo = 0
   var inviteInput = inviteDemo ? Object.assign({}, input, { inviteId: "preview-" + inviteDemo, invitePeer: "omarchy-xps", panelOpen: false }) : input
-  invite = inviteStep(invite, inviteInput, observed)
+  invite = inviteStep(invite, inviteInput, observed, enabled)
   if (invite.visible) return invitePresentation(invite, inviteDemo !== 0)
   if (volumeDemo && now - volumeDemo >= 3000) volumeDemo = 0
   if (volumeDemo) input = Object.assign({}, input, { volumeAt: now, volume: Math.round(50 + 35 * Math.sin((now - volumeDemo) / 450)) })
@@ -40,13 +40,13 @@ function advance(input, now, observed, duration, enabled) {
 }
 
 function inviteInitial() { return { id: "", peer: "", dismissed: "", episode: "", visible: false } }
-function inviteStep(previous, input, observed) {
+function inviteStep(previous, input, observed, enabled) {
   observed = observed || {}
   var s = Object.assign({}, previous)
   if (s.visible && observed.episode === s.episode && (observed.dismissed || observed.failed)) s.dismissed = s.id
   s.id = input.inviteId || ""; s.peer = input.invitePeer || ""
-  if (s.id && input.panelOpen) s.dismissed = s.id
-  s.visible = s.id !== "" && !input.panelOpen && s.id !== s.dismissed
+  if (s.id && (input.panelOpen || enabled === false)) s.dismissed = s.id
+  s.visible = enabled !== false && s.id !== "" && !input.panelOpen && s.id !== s.dismissed
   if (s.visible && previous.id !== s.id) s.episode = "invite:" + s.id
   return s
 }

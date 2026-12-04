@@ -116,20 +116,21 @@ Panel {
     id: connectionNotification
     readonly property string publisher: Toast.token()
     readonly property int artworkDuration: Motion.duration(Style, 1000)
-    readonly property bool toastEnabled: !root.settings || root.settings.connectionNotifications !== false
+    readonly property bool toastEnabled: root.setting("connectionNotifications", true) !== false
+    readonly property bool toastAllowed: toastEnabled && !nativeCard.doNotDisturb && !(root.bar && root.bar.sessionLocked)
     property bool ready: false
     property var presentation: Object.assign(Toast.presentation(Toast.initial(), 0, artworkDuration), { preview: false })
     function tick() {
       var now = Date.now()
       if (!ready || !Toast.acquire(publisher, now)) return
-      presentation = Toast.advance(Toast.project(pods.statusLogState.status, pods.daemonReachable, now, root.opened), now, nativeCard.observation(now), artworkDuration, toastEnabled)
+      presentation = Toast.advance(Toast.project(pods.statusLogState.status, pods.daemonReachable, now, root.opened), now, nativeCard.observation(now), artworkDuration, toastAllowed)
       nativeCard.sync(presentation, now)
       Toast.diagnostic = Object.assign(nativeCard.diagnostics(), { phase: presentation.phase, visible: presentation.visible, preview: presentation.preview, publisher: publisher })
     }
-    NativeNotification { id: nativeCard; bar: root.bar; onChanged: Qt.callLater(connectionNotification.tick); onActivated: root.open() }
+    NativeNotification { id: nativeCard; bar: root.bar; notificationsEnabled: connectionNotification.toastEnabled; onChanged: Qt.callLater(connectionNotification.tick); onActivated: root.open() }
     Timer { interval: connectionNotification.presentation.animating ? 33 : 250; running: true; repeat: true; onTriggered: connectionNotification.tick() }
     Connections { target: pods; function onStatusLogStateChanged() { connectionNotification.tick() } function onDaemonReachableChanged() { connectionNotification.tick() } }
-    onToastEnabledChanged: tick()
+    onToastAllowedChanged: tick()
     Component.onCompleted: { ready = true; tick() }
     Component.onDestruction: Toast.release(publisher)
   }

@@ -68,20 +68,43 @@ TestCase {
     verify(findChild(cover, "notificationFleetIcon").visible)
     verify(!findChild(cover, "notificationDotArtwork").visible && !findChild(cover, "notificationRing").visible)
     card.destroy(); tryCompare(test, "destroyedOverlays", d0 + 1)
-    var n = createTemporaryObject(adapter, test, { bar: { position: "right", barSize: 28, barHidden: false } })
+    var n = createTemporaryObject(adapter, test, { bar: { position: "right", barSize: 28, barHidden: false, sessionLocked: false } })
     compare([n.topInset, n.rightInset], [5, 33])
+    // Startup DND check ran; resolve it as "off".
+    compare(Transport.calls[0].command, ["omarchy-shell", "notifications", "isDnd"])
+    Transport.finish(0, "off\n", 0)
     var v = function(ep) { return { episode: ep, phase: "connecting", visible: true, name: "AirPods", variant: "pro", battery: 92, artworkProgress: 0, text: { summary: "s", body: "b", detail: "d" } } }
+    // Preflight DND check blocks reveal when Omarchy DND is active.
+    n.sync(v(900), 900)
+    compare(n.mapped, false)
+    Transport.finish(1, "on\n", 0)
+    compare([n.doNotDisturb, n.quieted, n.mapped, n.diagnostics().overlays], [true, true, false, 0])
+    // Turning DND off via quiet.json allows subsequent overlay after preflight confirms "off".
+    n.parseQuiet('{"dnd":false}')
     n.sync(v(1000), 1000)
+    Transport.finish(2, "off\n", 0)
     compare([n.observation(1000).attached, n.observation(1000).dismissed, n.diagnostics().overlays, n.diagnostics().publications], [true, false, 1, 1])
     n.sync(v(2000), 2000)
     compare([n.diagnostics().publications, n.observation(2000).attached], [2, true])
     var clicks = 0; n.activated.connect(function() { clicks++ })
     mouseClick(findChild(n, "fleetpodsToastClickArea"))
     compare([n.observation(2000).dismissed, clicks], [true, 0])
-    n.sync({ episode: "invite:inv-1", phase: "invite", visible: true, sticky: true, execArgv: ["omarchy-shell", "fleetpods", "open"], name: "Fleet invitation", variant: "fleet", battery: -1, artworkProgress: 1, text: { summary: "Fleet invitation", body: "omarchy-xps is inviting you to join their fleet", detail: "omarchy-xps is inviting you to join their fleet" } }, 3000)
+    var inv = { episode: "invite:inv-1", phase: "invite", visible: true, sticky: true, execArgv: ["omarchy-shell", "fleetpods", "open"], name: "Fleet invitation", variant: "fleet", battery: -1, artworkProgress: 1, text: { summary: "Fleet invitation", body: "omarchy-xps is inviting you to join their fleet", detail: "omarchy-xps is inviting you to join their fleet" } }
+    n.sync(inv, 3000)
     compare([n.observation(3000).attached, n.observation(3000).dismissed], [true, false])
     mouseClick(findChild(n, "fleetpodsToastClickArea"))
     compare([n.observation(3000).dismissed, clicks], [true, 1])
+    // Disabling FleetPods notifications immediately unmaps and blocks invites.
+    n.notificationsEnabled = false
+    n.sync(Object.assign({}, inv, { episode: "invite:inv-2" }), 4000)
+    compare([n.mapped, n.quieted, n.diagnostics().overlays], [false, true, 0])
+    // Re-enabling notifications, then toggling DND mid-toast immediately unmaps it.
+    n.notificationsEnabled = true
+    n.sync(v(5000), 5000)
+    Transport.finish(Transport.calls.length - 1, "off\n", 0)
+    compare(n.mapped, true)
+    n.parseQuiet('{"dnd":true}')
+    compare([n.mapped, n.quieted, n.diagnostics().overlays], [false, true, 0])
     n.close(true)
     compare([n.mapped, n.diagnostics().overlays], [false, 0])
   }
