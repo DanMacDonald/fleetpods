@@ -11,18 +11,21 @@ Item {
   property var bar: null
   property bool notificationsEnabled: true
   property bool doNotDisturb: false
+  property bool policyKnown: false
   property var presentation: ({ visible: false, episode: 0 })
   property var shownPresentation: ({ visible: false, episode: 0, phase: "", name: "", variant: "max", battery: -1, volume: -1, artworkProgress: 0, text: { detail: "" } })
   property var pendingPresentation: null
   property var activeEpisode: null
   property var dismissedEpisode: null
+  property var failedEpisode: null
   property bool active: false
   property bool mapped: false
   property int publications: 0
   signal changed()
   signal activated()
 
-  readonly property bool quieted: !notificationsEnabled || doNotDisturb || !!(bar && bar.sessionLocked)
+  readonly property bool blocked: !notificationsEnabled || doNotDisturb || !!(bar && bar.sessionLocked)
+  readonly property bool quieted: blocked || !policyKnown
   readonly property string barPosition: bar && bar.position ? String(bar.position) : "top"
   readonly property int barThickness: bar && bar.barHidden ? 0
     : (bar && bar.barSize > 0 ? bar.barSize : (barPosition === "left" || barPosition === "right" ? Style.bar.sizeVertical : Style.bar.sizeHorizontal))
@@ -31,7 +34,7 @@ Item {
 
   onQuietedChanged: {
     if (quieted) {
-      pendingPresentation = null
+      if (blocked) pendingPresentation = null
       close(true)
     }
     changed()
@@ -43,17 +46,20 @@ Item {
       if (parsed && typeof parsed.dnd === "boolean") doNotDisturb = parsed.dnd
     } catch (e) {}
   }
-  function checkDnd() {
-    if (!dndCheck.running) dndCheck.running = true
+  function checkDnd(episode) {
+    if (dndCheck.running) return
+    dndCheck.checkedEpisode = episode !== undefined ? episode : null
+    dndCheck.running = true
   }
   function reveal(next) {
     if (quieted || !next || !next.visible) {
-      close(quieted)
+      close(true)
       return
     }
     if (next.episode !== activeEpisode) {
       activeEpisode = next.episode
       dismissedEpisode = null
+      failedEpisode = null
       publications++
     }
     shownPresentation = next
@@ -80,24 +86,30 @@ Item {
     return {
       episode: presentation.episode,
       attached: active && mapped && !quieted,
-      failed: false,
+      failed: failedEpisode !== null && failedEpisode === presentation.episode,
       dismissed: dismissedEpisode !== null && dismissedEpisode === presentation.episode
     }
   }
   function sync(next, now) {
     presentation = next
-    if (quieted || !next || !next.visible) {
+    if (blocked || !next || !next.visible) {
       pendingPresentation = null
-      close(quieted)
+      close(blocked)
       return
     }
-    if (mapped) {
+    if (failedEpisode !== null && failedEpisode === next.episode) {
+      pendingPresentation = null
+      close(true)
+      return
+    }
+    if (mapped && policyKnown && next.episode === activeEpisode) {
       pendingPresentation = null
       reveal(next)
       return
     }
+    if (mapped && next.episode !== activeEpisode) close(true)
     pendingPresentation = next
-    checkDnd()
+    checkDnd(next.episode)
   }
   function diagnostics() {
     return {
@@ -105,6 +117,7 @@ Item {
       overlays: mapped && !quieted ? 1 : 0,
       native: false,
       dnd: doNotDisturb,
+      policyKnown: policyKnown,
       enabled: notificationsEnabled,
       quieted: quieted,
       publications: publications,
@@ -124,18 +137,43 @@ Item {
 
   Process {
     id: dndCheck
+    property var checkedEpisode: null
     command: ["omarchy-shell", "notifications", "isDnd"]
     stdout: StdioCollector { id: dndReply; waitForEnd: true }
     onExited: function(code) {
       const out = dndReply.text.trim()
-      if (code === 0 && (out === "on" || out === "off")) root.doNotDisturb = out === "on"
+      const known = code === 0 && (out === "on" || out === "off")
+      const checked = checkedEpisode
+      checkedEpisode = null
+      if (known) {
+        root.doNotDisturb = out === "on"
+        root.policyKnown = true
+      } else {
+        root.policyKnown = false
+      }
       const pending = root.pendingPresentation
-      root.pendingPresentation = null
-      if (root.quieted) {
+      if (!known) {
+        root.pendingPresentation = null
+        if (pending) root.failedEpisode = pending.episode
         root.close(true)
         root.changed()
-      } else if (pending && pending.visible && root.presentation && root.presentation.visible && root.presentation.episode === pending.episode) {
-        root.reveal(root.presentation)
+        return
+      }
+      if (root.quieted) {
+        root.pendingPresentation = null
+        root.close(true)
+        root.changed()
+        return
+      }
+      if (pending && pending.visible && root.presentation && root.presentation.visible && root.presentation.episode === pending.episode) {
+        if (checked !== pending.episode) {
+          root.checkDnd(pending.episode)
+        } else {
+          root.pendingPresentation = null
+          root.reveal(root.presentation)
+        }
+      } else {
+        root.pendingPresentation = null
       }
     }
   }
@@ -210,6 +248,6 @@ Item {
     }
   }
 
-  Component.onCompleted: checkDnd()
+  Component.onCompleted: checkDnd(null)
   Component.onDestruction: close(true)
 }

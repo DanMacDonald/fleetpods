@@ -69,28 +69,55 @@ TestCase {
     verify(!findChild(cover, "notificationDotArtwork").visible && !findChild(cover, "notificationRing").visible)
     card.destroy(); tryCompare(test, "destroyedOverlays", d0 + 1)
     var n = createTemporaryObject(adapter, test, { bar: { position: "right", barSize: 28, barHidden: false, sessionLocked: false } })
-    compare([n.topInset, n.rightInset], [5, 33])
+    compare([n.topInset, n.rightInset, n.policyKnown], [5, 33, false])
     // Startup DND check ran; resolve it as "off".
     compare(Transport.calls[0].command, ["omarchy-shell", "notifications", "isDnd"])
     Transport.finish(0, "off\n", 0)
+    compare([n.policyKnown, n.doNotDisturb], [true, false])
     var v = function(ep) { return { episode: ep, phase: "connecting", visible: true, name: "AirPods", variant: "pro", battery: 92, artworkProgress: 0, text: { summary: "s", body: "b", detail: "d" } } }
+    // Failed policy lookup must fail closed (never reveal on non-zero exit or invalid output).
+    n.sync(v(800), 800)
+    compare(n.mapped, false)
+    Transport.finish(1, "", 1)
+    compare([n.policyKnown, n.mapped, n.diagnostics().overlays, n.observation(800).failed], [false, false, 0, true])
+    n.sync(v(850), 850)
+    Transport.finish(2, "unexpected\n", 0)
+    compare([n.policyKnown, n.mapped, n.diagnostics().overlays, n.observation(850).failed], [false, false, 0, true])
     // Preflight DND check blocks reveal when Omarchy DND is active.
     n.sync(v(900), 900)
     compare(n.mapped, false)
-    Transport.finish(1, "on\n", 0)
+    Transport.finish(3, "on\n", 0)
     compare([n.doNotDisturb, n.quieted, n.mapped, n.diagnostics().overlays], [true, true, false, 0])
     // Turning DND off via quiet.json allows subsequent overlay after preflight confirms "off".
     n.parseQuiet('{"dnd":false}')
     n.sync(v(1000), 1000)
-    Transport.finish(2, "off\n", 0)
+    Transport.finish(4, "off\n", 0)
     compare([n.observation(1000).attached, n.observation(1000).dismissed, n.diagnostics().overlays, n.diagnostics().publications], [true, false, 1, 1])
+    // Same-episode update stays mapped without spawning another DND check.
+    var callsBeforeSameEp = Transport.calls.length
+    n.sync(Object.assign(v(1000), { phase: "playing" }), 1200)
+    compare([Transport.calls.length, n.shownPresentation.phase, n.mapped], [callsBeforeSameEp, "playing", true])
+    // Replacing a visible toast with an invitation MUST re-run live DND check and never expose peer name during DND.
+    var invSecret = { episode: "invite:secret-1", phase: "invite", visible: true, sticky: true, execArgv: ["omarchy-shell", "fleetpods", "open"], name: "Fleet invitation", variant: "fleet", battery: -1, artworkProgress: 1, text: { summary: "Fleet invitation", body: "secret-peer is inviting you to join their fleet", detail: "secret-peer is inviting you to join their fleet" } }
+    n.sync(invSecret, 1500)
+    compare([n.mapped, n.shownPresentation.phase, Transport.calls.length], [false, "playing", callsBeforeSameEp + 1])
+    Transport.finish(Transport.calls.length - 1, "on\n", 0)
+    compare([n.doNotDisturb, n.mapped, n.diagnostics().overlays, n.shownPresentation.phase], [true, false, 0, "playing"])
+    // Stale in-flight DND check for episode 1900 cannot authorize a newer episode 2000; it must re-check.
+    n.parseQuiet('{"dnd":false}')
+    n.sync(v(1900), 1900)
+    var staleIdx = Transport.calls.length - 1
     n.sync(v(2000), 2000)
+    Transport.finish(staleIdx, "off\n", 0)
+    compare([n.mapped, Transport.calls.length], [false, staleIdx + 2])
+    Transport.finish(staleIdx + 1, "off\n", 0)
     compare([n.diagnostics().publications, n.observation(2000).attached], [2, true])
     var clicks = 0; n.activated.connect(function() { clicks++ })
     mouseClick(findChild(n, "fleetpodsToastClickArea"))
     compare([n.observation(2000).dismissed, clicks], [true, 0])
     var inv = { episode: "invite:inv-1", phase: "invite", visible: true, sticky: true, execArgv: ["omarchy-shell", "fleetpods", "open"], name: "Fleet invitation", variant: "fleet", battery: -1, artworkProgress: 1, text: { summary: "Fleet invitation", body: "omarchy-xps is inviting you to join their fleet", detail: "omarchy-xps is inviting you to join their fleet" } }
     n.sync(inv, 3000)
+    Transport.finish(Transport.calls.length - 1, "off\n", 0)
     compare([n.observation(3000).attached, n.observation(3000).dismissed], [true, false])
     mouseClick(findChild(n, "fleetpodsToastClickArea"))
     compare([n.observation(3000).dismissed, clicks], [true, 1])
