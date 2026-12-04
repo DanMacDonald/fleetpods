@@ -23,6 +23,7 @@ function previewInput(age) {
     phase: age < 2000 ? "connecting" : age < 4000 ? "preparing" : age < 5000 ? "routing" : "playing" }
 }
 function advance(input, now, observed, duration, enabled) {
+  if (enabled === false) { endPreview(); inviteDemo = 0; volumeDemo = 0 }
   if (previewAt !== demo) { demo = previewAt; machine = initial() }
   if (demo) input = Object.assign({}, input, previewInput(now - demo))
   machine = step(machine, input, now, observed, duration, enabled)
@@ -64,6 +65,7 @@ function volumeStep(previous, input, now, observed, enabled) {
   var s = Object.assign({}, previous, { input: input })
   if (s.visible && observed.episode === -s.started && (observed.dismissed || observed.failed)) s.dismissed = s.at
   s.at = input.volumeAt || 0
+  if (s.at > 0 && enabled === false) s.dismissed = s.at
   s.visible = enabled !== false && input.volume >= 0 && s.at > 0 && s.at !== s.dismissed && Math.abs(now - s.at) < VOLUME_MS
   if (s.visible && !previous.visible) s.started = now
   return s

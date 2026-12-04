@@ -102,12 +102,12 @@ Item {
       close(true)
       return
     }
-    if (mapped && policyKnown && next.episode === activeEpisode) {
+    if (active && mapped && policyKnown && next.episode === activeEpisode) {
       pendingPresentation = null
       reveal(next)
       return
     }
-    if (mapped && next.episode !== activeEpisode) close(true)
+    if (mapped) close(true)
     pendingPresentation = next
     checkDnd(next.episode)
   }
@@ -154,7 +154,8 @@ Item {
       const pending = root.pendingPresentation
       if (!known) {
         root.pendingPresentation = null
-        if (pending) root.failedEpisode = pending.episode
+        const failed = pending ? pending.episode : checked
+        if (failed !== null) root.failedEpisode = failed
         root.close(true)
         root.changed()
         return
@@ -176,6 +177,14 @@ Item {
         root.pendingPresentation = null
       }
     }
+  }
+
+  Timer {
+    id: activeDndTimer
+    interval: 500
+    running: root.active && root.mapped
+    repeat: true
+    onTriggered: root.checkDnd(root.activeEpisode)
   }
 
   Timer {

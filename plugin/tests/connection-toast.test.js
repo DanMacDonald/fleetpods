@@ -1,7 +1,7 @@
 const source = Deno.readTextFileSync(new URL('../ConnectionToast.js', import.meta.url)).replace(/^\.(?:pragma|import)[^\n]*\n/gm, '')
 const modelSource = Deno.readTextFileSync(new URL('../Model.js', import.meta.url))
 const Model = new Function(modelSource + '; return {parseStatus,routeRequesting,acquiringPlayback,playingOn,peerInfo}')()
-const T = new Function('Model', source + '; return {initial,step,project,presentation,text,label,acquire,release,advance,preview,reset,LIMIT_MS}')(Model)
+const T = new Function('Model', source + '; return {initial,step,project,presentation,text,label,acquire,release,advance,preview,previewVolume,previewInvite,reset,LIMIT_MS}')(Model)
 function eq(a, e, m) { if (JSON.stringify(a) !== JSON.stringify(e)) throw Error(m + ': ' + JSON.stringify(a)) }
 
 const idle = {connected: true, ownershipIntent: 'release', connectionLifecycle: {state: 'control_ready'}, modelName: 'AirPods Max 2', isHeadset: true, headset: {level: 93}}
@@ -77,6 +77,11 @@ eq(T.advance(p(quiet, 50000), 50000, {}, 1000, true).visible, false, 'Unchanged 
 let v = T.advance(p(turned(50, 50100), 50100), 50100, {}, 1000, true)
 eq([v.visible, v.phase, v.volume, v.battery], [true, 'volume', 50, 93], 'Volume adjustment opens card')
 eq(T.advance(p(turned(42, 51500), 53600), 53600, {episode: v.episode}, 1000, true).visible, false, 'Volume card expires')
+eq(T.advance(p(turned(60, 54000), 54000), 54000, {}, 1000, false).visible, false, 'Volume change during DND stays hidden')
+eq(T.advance(p(turned(60, 54000), 54500), 54500, {}, 1000, true).visible, false, 'Suppressed volume change does not pop up retroactively when DND ends')
+T.previewVolume(55000); T.previewInvite(55000); T.preview(55000)
+eq(T.advance(p(quiet, 55000), 55000, {}, 1000, false).visible, false, 'Previews queued during DND stay hidden')
+eq(T.advance(p(quiet, 55500), 55500, {}, 1000, true).visible, false, 'Dropped DND previews do not pop up when DND ends')
 
 const reclaimed = {...idle, ownershipIntent: 'claim', audioOwner: {holder: 'remote', playing: true}, remoteSourceAddress: 'F0:2F:4B:14:DE:29', devices: {'F0:2F:4B:14:DE:29': {label: 'MacBook Pro', kind: 'apple'}}}
 s = T.step(T.step(T.initial(), p(linking), 1000), p(reclaimed), 2000)
