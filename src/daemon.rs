@@ -2505,4 +2505,37 @@ mod tests {
         );
         assert!(!out.effects.iter().any(|e| matches!(e, Effect::SetDefaultSink { .. })));
     }
+
+    #[test]
+    fn unworn_airpods_max2_activity_does_not_route_or_connect() {
+        let now = clock();
+        let pods = addr(9);
+        let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
+        let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(pods));
+        xps.accessory.model = Model::AirPodsMax2;
+        let seen =
+            presence::advertise_sealed(addr(2), "gram", now.unix, &keys, Some([7; 16])).unwrap();
+        xps.step(Input::Advertisement(seen), now);
+
+        // No wear report yet: activity must not start a fleet switch or open a connection.
+        let r = xps.step(Input::Command(Command::Activity), now);
+        assert_eq!(r.reply.as_deref(), Some("ignored\n"));
+        assert_eq!(xps.routing.phase, Phase::Idle);
+        assert!(!xps.connection.stage().is_attempting());
+
+        // Explicitly unworn (e.g., sitting on charger): still ignored on activity.
+        let t1 = Clock::new(now.mono.0 + 1_000, now.unix.0 + 1_000);
+        xps.accessory.note_head_worn(false, t1.mono);
+        let r = xps.step(Input::Command(Command::Activity), t1);
+        assert_eq!(r.reply.as_deref(), Some("ignored\n"));
+        assert_eq!(xps.routing.phase, Phase::Idle);
+        assert!(!xps.connection.stage().is_attempting());
+
+        // Once put on head (fresh worn = true), activity starts fleet routing normally.
+        let t2 = Clock::new(t1.mono.0 + 1_000, t1.unix.0 + 1_000);
+        xps.accessory.note_head_worn(true, t2.mono);
+        let r = xps.step(Input::Command(Command::Activity), t2);
+        assert_eq!(r.reply.as_deref(), Some("accepted\n"));
+        assert_eq!(xps.routing.phase, Phase::WaitingAdmission);
+    }
 }

@@ -515,6 +515,9 @@ impl Daemon {
         if self.outside_device_playing(now)
             || self.hold.outside_playing_blocks_input(now.mono)
             || self.hold.slot_held(now.mono)
+            || (self.accessory.model == Model::AirPodsMax2
+                && !self.accessory.connection_available(now.mono))
+            || self.accessory.head_worn() == Some(false)
         {
             return "ignored";
         }
@@ -658,6 +661,7 @@ impl Daemon {
             || self.routing.phase.busy()
             || self.radio_quiet()
             || !self.enforce_connection_admission(now)
+            || self.accessory.head_worn() == Some(false)
         {
             return;
         }
