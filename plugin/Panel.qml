@@ -221,20 +221,28 @@ Panel {
       id: keyCatcher; anchors.fill: parent; focus: true; Keys.priority: Keys.BeforeItem
       Keys.onPressed: function(e) {
         if (root.fleetVisible) return
+        if (!keyCatcher.activeFocus) { if (e.key === Qt.Key_Escape) { root.close(); e.accepted = true }; return }
         var dir = { [Qt.Key_Left]: [-1, 0], [Qt.Key_Right]: [1, 0], [Qt.Key_Up]: [0, -1], [Qt.Key_Down]: [0, 1] }[e.key]
         if (dir) { if (root.showSeats && !root.pairingRequired) root.cursor = root.cursor < 0 ? 0 : dir[1] ? Math.max(0, Math.min(1, root.cursor + dir[1])) : (dir[0] < 0 ? 0 : 1) }
         else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) { if (root.cursor >= 0 && root.showSeats && !root.pairingRequired) { if (root.cursor === 0) seats.activateApple(); else root.beginOmarchyClaim("keyboard Enter") } }
         else if (e.key === Qt.Key_Escape) root.close()
-        else if (e.key === Qt.Key_Tab || e.key === Qt.Key_Backtab) root.switchPanel((e.modifiers & Qt.ShiftModifier) || e.key === Qt.Key_Backtab ? -1 : 1)
+        else if (e.key === Qt.Key_Tab || e.key === Qt.Key_Backtab) {
+          var forward = e.key === Qt.Key_Tab && !(e.modifiers & Qt.ShiftModifier), next = forward && controls.connected ? keyCatcher.nextItemInFocusChain(true) : null
+          if (next && controls.contains(next)) next.forceActiveFocus(); else root.switchPanel(forward ? 1 : -1)
+        }
         else return
         e.accepted = true
       }
 
-      Item {
+      Flickable {
         id: panelContent; clip: true
+        contentWidth: width; contentHeight: column.implicitHeight; boundsBehavior: Flickable.StopAtBounds
+        interactive: contentHeight > height
+        WheelScroll { flickable: panelContent }
+        ScrollBar.vertical: ScrollBar { policy: panelContent.contentHeight > panelContent.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff }
         anchors { top: parent.top; left: parent.left; right: parent.right; bottom: statusConsole.top; bottomMargin: statusConsole.visible ? Style.space(12) : 0 }
         Column {
-          id: column; width: panelContent.width; scale: implicitHeight > 0 ? Math.min(1, panelContent.height / implicitHeight) : 1; transformOrigin: Item.Top; spacing: Style.space(12)
+          id: column; width: panelContent.width; spacing: Style.space(12)
           Item {
             width: parent.width; implicitHeight: Math.max(headerIcon.implicitHeight, headerLabels.implicitHeight)
             AirPodsIcon { id: headerIcon; anchors { left: parent.left; verticalCenter: parent.verticalCenter } iconSize: Style.font.display; color: root.foreground; variant: root.podsVariant; caseState: root.barCaseState; animatePlacement: root.opened && pods.caseIconReady }
@@ -276,6 +284,14 @@ Panel {
             onReconnectClicked: pods.reconnectPeer()
             onAppleClicked: pods.releaseOwnership()
             onOmarchyClicked: root.beginOmarchyClaim("seat click")
+          }
+          AirPodsControls {
+            id: controls; width: parent.width; service: pods; onTabOut: function(forward) { if (forward) root.switchPanel(1); else keyCatcher.forceActiveFocus() }
+            foreground: root.foreground; dim: root.dim; fontFamily: root.fontFamily
+            onFocusedItem: function(item) {
+              var pos = item.mapToItem(column, 0, 0).y
+              panelContent.contentY = Math.max(0, Math.min(panelContent.contentHeight - panelContent.height, Math.max(pos + item.height - panelContent.height, Math.min(panelContent.contentY, pos))))
+            }
           }
         }
       }

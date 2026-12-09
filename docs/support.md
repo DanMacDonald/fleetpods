@@ -80,6 +80,14 @@ fleetpods status
 - **Fleet joining or reset reports a keyring error:** Unlock the login keyring and retry. Joining needs access to save membership. Reset reports success only after saved membership is deleted.
 - **Waiting for keyring after reboot:** FleetPods retries locked or failed startup reads every five seconds and restores saved membership automatically when the keyring becomes available. If the message persists, unlock your login keyring. Rejoining the fleet is unnecessary.
 - **Wrong fleet code:** Correct it in the same invitation while it remains valid. If it expires, start a new invitation. Joining another fleet may require confirming that you want to leave the current one.
+- **A Bluetooth mouse or keyboard will not reconnect while FleetPods runs:** On some adapters, such as the Apple BCM4377, ongoing LE discovery blocks other LE devices from connecting (BlueZ logs `le-connection-abort-by-local`). FleetPods scans in windows, 10 s on and 30 s off by default, to leave gaps for them. Tune the windows with `FLEETPODS_SCAN_ON_SECS` and `FLEETPODS_SCAN_OFF_SECS` in a drop-in such as `~/.config/systemd/user/fleetpods.service.d/scan.conf`. Fractional values such as `1.5` are accepted, the shortest scan window is 0.5 s, and an off time of `0` restores continuous scanning. Invalid values, including negative, non-finite or over a day, fall back to the defaults. Run `systemctl --user daemon-reload` and restart `fleetpods.service` afterwards. Shorter rests find AirPods faster; longer rests give other devices more time to connect.
+
+  ```ini
+  [Service]
+  Environment=FLEETPODS_SCAN_ON_SECS=2
+  Environment=FLEETPODS_SCAN_OFF_SECS=1
+  ```
+
 - **No microphone input:** Confirm the daemon is connected, select the AirPods input in the application, and check that WirePlumber is running. If capture stops, close and reopen the application's input.
 
 For a bug report, include the FleetPods and Omarchy versions, AirPods model, what you did, what each laptop showed, and the relevant logs. Remove enrollment codes and personal device identifiers from shared output. Never include keyring secrets. The [coverage report](coverage.md) separates automated checks from hardware validation.
