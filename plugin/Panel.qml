@@ -256,6 +256,12 @@ Panel {
               Text { textFormat: Text.PlainText; visible: text !== ""; width: parent.width; text: (pods.statusLogState.subtitle || "").toUpperCase(); color: Qt.darker(root.foreground, 1.4); font { family: root.fontFamily; pixelSize: Style.font.caption; bold: true; letterSpacing: 1.2 } elide: Text.ElideRight }
             }
           }
+          Text {
+            visible: panelContent.contentHeight > panelContent.height && controls.y + controls.height > panelContent.contentY + panelContent.height
+            width: parent.width; text: "↓ Scroll for AirPods controls"; textFormat: Text.PlainText
+            color: root.dim; font { family: root.fontFamily; pixelSize: Style.font.caption }
+            MouseArea { anchors.fill: parent; onClicked: panelContent.contentY = Math.min(controls.y, panelContent.contentHeight - panelContent.height) }
+          }
           PanelSeparator { foreground: root.foreground }
           Text { visible: pods.fleetRequestError !== ""; width: parent.width; text: pods.fleetRequestError; textFormat: Text.PlainText; color: root.urgent; font { family: root.fontFamily; pixelSize: Style.font.body } wrapMode: Text.WordWrap }
           Text { visible: pods.view.fleetWaitingForKeyring; width: parent.width; text: "Waiting for keyring…\nFleet membership will load automatically once it is available."; textFormat: Text.PlainText; color: root.dim; font { family: root.fontFamily; pixelSize: Style.font.body } wrapMode: Text.WordWrap }

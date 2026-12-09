@@ -853,8 +853,19 @@ fn find_held<'a>(graph: &'a Graph, saved: &StreamSnap) -> Option<&'a LiveStream>
 fn follows_seat(sink: &str, from: Option<&str>) -> bool {
     from == Some(sink) || {
         let n = sink.to_ascii_lowercase();
-        n.contains("speaker") && !n.contains("hdmi") && !n.contains("displayport")
+        (n.contains("speaker") && !n.contains("hdmi") && !n.contains("displayport"))
+            || asahi_speaker_dsp(&n)
     }
+}
+
+/// Asahi Linux routes the built-in MacBook speakers through a DSP filter
+/// chain named after the board (for example `audio_effect.j613-convolver`,
+/// described as "MacBook Speakers"). Its node name never says "speaker".
+fn asahi_speaker_dsp(lower: &str) -> bool {
+    lower
+        .strip_prefix("audio_effect.j")
+        .and_then(|rest| rest.strip_suffix("-convolver"))
+        .is_some_and(|board| !board.is_empty() && board.chars().all(|c| c.is_ascii_digit()))
 }
 
 pub fn playback_started(
@@ -911,4 +922,56 @@ fn snap(s: &LiveStream) -> StreamSnap {
 
 fn target(s: &LiveStream) -> StreamTarget {
     StreamTarget { id: s.id, generation: s.generation }
+}
+
+#[cfg(test)]
+mod speaker_tests {
+    use super::*;
+
+    fn stream(sink: &str) -> LiveStream {
+        LiveStream {
+            id: 7,
+            generation: 1,
+            sink: sink.into(),
+            role: "Music".into(),
+            node: "pw-play".into(),
+            mute: false,
+            temporarily_muted: false,
+            volume: 1.0,
+            corked: false,
+            pinned: false,
+        }
+    }
+
+    fn graph(streams: Vec<LiveStream>) -> Graph {
+        Graph {
+            default_sink: "audio_effect.j613-convolver".into(),
+            sinks: vec![Sink {
+                name: "audio_effect.j613-convolver".into(),
+                address: None,
+                profile: None,
+            }],
+            streams,
+            cards: vec![],
+        }
+    }
+
+    #[test]
+    fn asahi_speaker_dsp_counts_as_speakers() {
+        assert!(follows_seat("audio_effect.j613-convolver", None));
+        assert!(follows_seat("audio_effect.j314-convolver", None));
+        assert!(!follows_seat("audio_effect.jx-convolver", None));
+        assert!(!follows_seat("audio_effect.j-convolver", None));
+        assert!(!follows_seat("audio_effect.mic-convolver", None));
+        assert!(!follows_seat("alsa_output.platform-sound.HiFi__Headphones__sink", None));
+    }
+
+    #[test]
+    fn playback_on_asahi_speakers_is_noticed_before_any_claim() {
+        let pods = Address::parse("B4:59:76:45:41:1F").unwrap();
+        let before = graph(vec![]);
+        let after = graph(vec![stream("audio_effect.j613-convolver")]);
+        assert!(playback_started(Some(&before), &after, pods, None));
+        assert!(playing_on_speakers(&after, None));
+    }
 }

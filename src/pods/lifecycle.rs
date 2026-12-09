@@ -325,7 +325,26 @@ impl Lifecycle {
         actions: &mut Vec<Action>,
     ) {
         self.codec.0.tick(now);
-        let Some(profile) = f.selected_codec else {
+        // BlueZ may already have connected the transport while the sound server's
+        // card remains off. In that case choose an advertised playback profile;
+        // never replace an active profile merely to pick a default codec.
+        let fallback = card.filter(|c| c.active.as_deref() == Some("off")).and_then(|c| {
+            let offers: Vec<_> = c
+                .profiles
+                .iter()
+                .filter(|p| p.starts_with("a2dp-sink"))
+                .map(|name| crate::audio::play::Profile {
+                    name: name.clone(),
+                    description: String::new(),
+                    priority: 0,
+                    available: true,
+                    sinks: 1,
+                    sources: 0,
+                })
+                .collect();
+            crate::audio::play::best_playback(&offers).map(|p| p.name.clone())
+        });
+        let Some(profile) = f.selected_codec.or(fallback.as_deref()) else {
             self.audio_lost();
             return;
         };
@@ -358,5 +377,161 @@ impl Lifecycle {
                 profile: profile.into(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::route::{Router, Sink, Work};
+
+    fn graph(active: Option<&str>, profiles: &[&str], output: bool) -> Graph {
+        let address = Address::parse("AA:BB:CC:DD:EE:FF").unwrap();
+        Graph {
+            default_sink: "speakers".into(),
+            sinks: if output {
+                vec![Sink {
+                    name: "pods".into(),
+                    address: Some(address),
+                    profile: Some("a2dp-sink".into()),
+                }]
+            } else {
+                vec![]
+            },
+            streams: vec![],
+            cards: vec![Card {
+                name: "card".into(),
+                address: Some(address),
+                profiles: profiles.iter().map(|p| p.to_string()).collect(),
+                active: active.map(str::to_string),
+            }],
+        }
+    }
+
+    fn facts(graph: &Graph) -> Facts<'_> {
+        Facts {
+            accessory: graph.cards[0].address,
+            generation: Generation(1),
+            control: Stage::Ready,
+            bluetooth: Some(true),
+            may_open: false,
+            intent: Intent::TakeAudio,
+            early_audio_allowed: false,
+            graph: Some(graph),
+            selected_codec: None,
+            routed: false,
+            recovering: false,
+            output_running: false,
+            transport_active: false,
+        }
+    }
+
+    #[test]
+    fn off_card_selects_available_profile_then_routes_when_sink_appears() {
+        let mut lifecycle = Lifecycle::default();
+        let off = graph(Some("off"), &["headset-head-unit", "a2dp-sink-aac"], false);
+        let actions = lifecycle.advance(&facts(&off), MonoMs(0));
+        let (id, audio) = (
+            actions
+                .iter()
+                .find_map(|a| match a {
+                    Action::SelectCodec { id, profile, .. } if profile == "a2dp-sink-aac" => {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .unwrap(),
+            actions
+                .iter()
+                .find_map(|a| match a {
+                    Action::ConnectAudio(id) => Some(*id),
+                    _ => None,
+                })
+                .unwrap(),
+        );
+        assert!(lifecycle.note_audio(audio, TransportReply::Connected, MonoMs(1)));
+        assert!(lifecycle.codec.0.reply(id, true, MonoMs(1)));
+        assert!(!lifecycle
+            .advance(&facts(&off), MonoMs(2))
+            .iter()
+            .any(|a| matches!(a, Action::SelectCodec { .. })));
+        let ready = graph(Some("a2dp-sink-aac"), &["a2dp-sink-aac"], true);
+        assert!(!lifecycle
+            .advance(&facts(&ready), MonoMs(3))
+            .iter()
+            .any(|a| matches!(a, Action::SelectCodec { .. })));
+        let mut router = Router::default();
+        router.claim();
+        router.on_graph(ready.cards[0].address, &ready, false, MonoMs(3));
+        assert!(router.take_work(MonoMs(3), false).contains(&Work::SetDefault("pods".into())));
+    }
+
+    #[test]
+    fn fallback_only_for_off_and_respects_requested_codec() {
+        for active in [Some("a2dp-sink-aac"), Some("headset-head-unit"), None] {
+            let g = graph(active, &["a2dp-sink", "a2dp-sink-aac"], true);
+            assert!(!Lifecycle::default()
+                .advance(&facts(&g), MonoMs(0))
+                .iter()
+                .any(|a| matches!(a, Action::SelectCodec { .. })));
+        }
+        let g = graph(Some("off"), &["headset-head-unit"], false);
+        assert!(!Lifecycle::default()
+            .advance(&facts(&g), MonoMs(0))
+            .iter()
+            .any(|a| matches!(a, Action::SelectCodec { .. })));
+        let g = graph(Some("off"), &["a2dp-sink", "a2dp-sink-aac"], false);
+        let mut f = facts(&g);
+        f.selected_codec = Some("a2dp-sink-aac");
+        assert!(Lifecycle::default().advance(&f, MonoMs(0)).iter().any(
+            |a| matches!(a, Action::SelectCodec { profile, .. } if profile == "a2dp-sink-aac")
+        ));
+    }
+
+    #[test]
+    fn failed_profile_selection_retries_with_backoff() {
+        let g = graph(Some("off"), &["a2dp-sink"], false);
+        let mut lifecycle = Lifecycle::default();
+        let actions = lifecycle.advance(&facts(&g), MonoMs(0));
+        let id = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::SelectCodec { id, .. } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        assert!(lifecycle.codec.0.reply(id, false, MonoMs(0)));
+        assert!(!lifecycle
+            .advance(&facts(&g), MonoMs(999))
+            .iter()
+            .any(|a| matches!(a, Action::SelectCodec { .. })));
+        assert!(lifecycle
+            .advance(&facts(&g), MonoMs(1000))
+            .iter()
+            .any(|a| matches!(a, Action::SelectCodec { .. })));
+    }
+
+    #[test]
+    fn best_a2dp_profile_is_chosen_from_off_card() {
+        let g =
+            graph(Some("off"), &["off", "a2dp-sink-aac", "a2dp-sink-sbc_xq", "a2dp-sink"], false);
+        assert!(Lifecycle::default().advance(&facts(&g), MonoMs(0)).iter().any(
+            |a| matches!(a, Action::SelectCodec { profile, .. } if profile == "a2dp-sink-sbc_xq")
+        ));
+    }
+
+    #[test]
+    fn card_left_off_after_failed_refresh_is_reselected() {
+        let mut lifecycle = Lifecycle::default();
+        let ready = graph(Some("a2dp-sink-sbc_xq"), &["off", "a2dp-sink-sbc_xq"], true);
+        assert!(!lifecycle
+            .advance(&facts(&ready), MonoMs(0))
+            .iter()
+            .any(|a| matches!(a, Action::SelectCodec { .. })));
+        // Op::Refresh switched the card off, then failed to restore the target profile.
+        let off = graph(Some("off"), &["off", "a2dp-sink-sbc_xq"], false);
+        assert!(lifecycle.advance(&facts(&off), MonoMs(10)).iter().any(
+            |a| matches!(a, Action::SelectCodec { profile, .. } if profile == "a2dp-sink-sbc_xq")
+        ));
     }
 }
