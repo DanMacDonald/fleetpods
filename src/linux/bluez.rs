@@ -86,6 +86,37 @@ pub fn adapter_has_apple_vendor(modalias: &str) -> bool {
     modalias.to_ascii_lowercase().starts_with("bluetooth:v004c")
 }
 
+pub fn main_conf_privacy_enabled(contents: &str) -> Option<String> {
+    let mut section = "";
+    let mut privacy: Option<String> = None;
+    for raw in contents.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = rest.trim();
+            continue;
+        }
+        if !section.eq_ignore_ascii_case("General") {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("Privacy") {
+                let value = val.split('#').next().unwrap_or("").trim();
+                privacy = (!value.is_empty() && !value.eq_ignore_ascii_case("off"))
+                    .then(|| value.to_string());
+            }
+        }
+    }
+    privacy
+}
+
+pub fn bluetooth_privacy_active() -> Option<String> {
+    let text = std::fs::read_to_string("/etc/bluetooth/main.conf").ok()?;
+    main_conf_privacy_enabled(&text)
+}
+
 pub(crate) fn name_owner(bus: &Connection, name: &str, timeout_ms: u64) -> Option<String> {
     bus.with_proxy(
         "org.freedesktop.DBus",
@@ -514,5 +545,24 @@ mod tests {
         assert!(adapter_has_apple_vendor("bluetooth:v004cp1234d5678"));
         assert!(!adapter_has_apple_vendor("usb:v1D6Bp0246d0558"));
         assert!(!adapter_has_apple_vendor(""));
+    }
+
+    #[test]
+    fn main_conf_privacy_parser_detects_active_non_off_privacy() {
+        assert_eq!(
+            main_conf_privacy_enabled("[General]\nPrivacy = device\n"),
+            Some("device".into())
+        );
+        assert_eq!(
+            main_conf_privacy_enabled("[General]\nprivacy = network/on # comment\n"),
+            Some("network/on".into())
+        );
+        assert_eq!(main_conf_privacy_enabled("[General]\n#Privacy = device\n"), None);
+        assert_eq!(main_conf_privacy_enabled("[General]\nPrivacy = off\n"), None);
+        assert_eq!(
+            main_conf_privacy_enabled("[General]\nPrivacy = device\nPrivacy = off\n"),
+            None
+        );
+        assert_eq!(main_conf_privacy_enabled("[LE]\nPrivacy = device\n"), None);
     }
 }

@@ -632,6 +632,7 @@ fn worker(
     let _ = bus.listen();
     let mut radio = Radio { bus, reports, configured, live: Live::default() };
     radio.live.air.scan_duty = scan_duty_from_env();
+    radio.refresh_bluetooth_privacy(false);
     radio.run(jobs, wake);
 }
 
@@ -1270,7 +1271,17 @@ impl Radio {
         self.live.bluez_back_pending = false;
         self.emit(Input::BluezBack);
     }
+    fn refresh_bluetooth_privacy(&mut self, log: bool) {
+        let privacy = bluez::bluetooth_privacy_active();
+        self.live.air.adv_blocked = privacy.is_some();
+        if let Some(mode) = privacy.filter(|_| log) {
+            eprintln!(
+                "fleetpodsd: BLE advertising disabled because /etc/bluetooth/main.conf sets Privacy = {mode}; comment out Privacy or set Privacy = off and restart bluetooth.service"
+            );
+        }
+    }
     fn remember_inventory(&mut self, inventory: bluez::Inventory) {
+        self.refresh_bluetooth_privacy(true);
         (self.live.adapters, self.live.devices) = (inventory.adapters, inventory.devices);
         let selected = bluez::select(&self.live.devices, self.configured)
             .and_then(|d| d.adapter.map(|a| (d.adapter_path.clone(), a)))
@@ -1847,6 +1858,7 @@ pub struct Air {
     pub updated_at: Option<Instant>,
     pub tx_power_reported: bool,
     pub wanted: bool,
+    pub adv_blocked: bool,
     want_scan: bool,
     scanned: bool,
     scan_checked_at: Option<Instant>,
@@ -1917,7 +1929,7 @@ impl Air {
         if in_flight {
             return None;
         }
-        if (!self.wanted || self.pairing_paused(now)) && self.registered {
+        if (!self.wanted || self.adv_blocked || self.pairing_paused(now)) && self.registered {
             self.retire_advertisement();
         }
         if self.removal.is_some() {
@@ -1931,7 +1943,7 @@ impl Air {
                 .launch(&mut self.requests, Generation(0), at)
                 .map(AdvertisementAction::Unregister);
         }
-        if !self.wanted || self.pairing_paused(now) {
+        if !self.wanted || self.adv_blocked || self.pairing_paused(now) {
             return None;
         }
         if self.registered {
@@ -1990,7 +2002,7 @@ impl Air {
             };
             return Some(self.updates_settle_at(now).map_or(due, |s| due.max(s)));
         }
-        if !self.wanted {
+        if !self.wanted || self.adv_blocked {
             return None;
         }
         if let Some(until) = self.hold.ends_at(now) {
@@ -2307,5 +2319,27 @@ mod fleet_reset_tests {
         air.hold.observe_foreign(dev, true, true, t0 + Duration::from_secs(45));
         assert!(air.pairing_paused(t0 + Duration::from_secs(49)));
         assert!(!air.pairing_paused(t0 + Duration::from_secs(50)));
+    }
+
+    #[test]
+    fn privacy_adv_block_prevents_registration_and_retires_active_advertisement() {
+        let mut air = Air::default();
+        let t0 = air.instant(MonoMs(0));
+        air.adv_blocked = true;
+        air.request_advertisement(vec![1]);
+        assert!(air.advance_advertisement(t0, false).is_none());
+        assert!(air.advertisement_wake(t0).is_none());
+
+        // Clearing adv_blocked allows registration; re-enabling retires it cleanly.
+        air.adv_blocked = false;
+        let Some(AdvertisementAction::Register(id)) = air.advance_advertisement(t0, false) else {
+            panic!("expected Register once privacy block clears");
+        };
+        air.advertisement_reply(id, true, t0);
+        air.adv_blocked = true;
+        assert!(matches!(
+            air.advance_advertisement(t0, false),
+            Some(AdvertisementAction::Unregister(_))
+        ));
     }
 }

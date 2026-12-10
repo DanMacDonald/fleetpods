@@ -128,7 +128,8 @@ Warning: /etc/bluetooth/main.conf needs FleetPods Bluetooth settings.
 Without DeviceID = bluetooth:004C:0000:0000, AirPods treat this computer as a
 non-Apple host and disconnect other Omarchy laptops instead of sharing a seat.
 Also disable Privacy = device (comment it out or set Privacy = off) to avoid
-Linux kernel CVE-2026-143309 RPA timer crashes when updating BLE advertisements.
+Bluetooth LE Privacy RPA timer issues on affected Linux kernels when updating
+BLE advertisements; fleetpodsd disables BLE advertising while Privacy is active.
 Update /etc/bluetooth/main.conf, then run: sudo systemctl restart bluetooth.service
 
   [General]
