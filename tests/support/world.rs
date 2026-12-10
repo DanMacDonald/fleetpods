@@ -142,6 +142,10 @@ impl World {
         self.iphone.expect("iphone address")
     }
 
+    pub fn pods_address(&self) -> Address {
+        self.pods.expect("pods address")
+    }
+
     pub fn enroll(&mut self, from: &str, to: &str) {
         self.invite(from, to);
         self.run_for(12_000);

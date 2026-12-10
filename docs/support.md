@@ -25,7 +25,7 @@ Pressing Play in a supported media player requests ownership. Browser Play/Pause
 
 Apps that only create an audio stream, without media-player Play events, cannot initiate automatic takeover today. They can play through an already-owned connection. Take the Omarchy seat in FleetPods, or run `fleetpods connect`, before starting that playback.
 
-AirPods have two connections. Apple switching still depends on which Apple device retains a connection; selecting the AirPods manually in Apple's Bluetooth menu can be necessary. **Reconnect** on the Apple seat releases the Omarchy connections and leaves the AirPods with the Apple device instead of rejoining automatically; play audio or click the Omarchy seat when you want them back. It keeps the saved Bluetooth pairing.
+AirPods have two connections. Apple switching still depends on which Apple device retains a connection; selecting the AirPods manually in Apple's Bluetooth menu can be necessary. **Reconnect** on the Apple seat releases the Omarchy connections so the Apple device can attach without being raced, then quietly rejoins in the background (without claiming audio) once the AirPods' BLE broadcast reports that the Apple device is connected—updating the live seat view. Playing audio or clicking the Omarchy seat connects immediately at any time. It keeps the saved Bluetooth pairing.
 
 Reconnect takes a few seconds: up to 3 s for audio here to pause and up to 5 s each for other Omarchy computers to leave and for the link to drop. The iPhone or Mac then reconnects on its own schedule; selecting the AirPods in its Bluetooth menu can speed that up. If a step fails, the error names it and any link that is still up is left as it is.
 

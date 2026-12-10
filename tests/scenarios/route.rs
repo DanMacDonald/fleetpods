@@ -234,9 +234,19 @@ fn a19_apple_reconnect_drop_is_not_an_unexpected_failure() {
 }
 
 #[test]
-fn a19_b_apple_reconnect_leaves_the_airpods_with_the_apple_device() {
+fn a19_b_apple_reconnect_waits_for_apple_ble_or_local_play() {
     let mut w = World::single();
     w.set_case(true);
+    let pods = w.pods_address();
+    let ble_frame = |conn_state: u8| {
+        // AirPods Pro 3 proximity frame: primary_left=true, left_in_ear=true (status 0x22).
+        let mut f = vec![0x07, 0x19, 0x01, 0x27, 0x20, 0x22, 0x80, 0x08, 0x00, 0x00, conn_state];
+        f.extend_from_slice(&[0u8; 16]);
+        f
+    };
+
+    // Path 1: stays off across idle & mouse activity (even while in-ear BLE is heard disconnected),
+    // then reconnects immediately on local play.
     w.command("gram", "connect");
     w.settle();
     assert_eq!(w.stage("gram"), "ready");
@@ -244,15 +254,28 @@ fn a19_b_apple_reconnect_leaves_the_airpods_with_the_apple_device() {
     w.run_for(10_000);
     assert_ne!(w.stage("gram"), "ready");
     let attempts = w.connect_attempts("gram");
+    w.defer_input("gram", Input::Proximity { address: pods, payload: ble_frame(0x00) });
     w.command("gram", "activity");
-    w.run_for(60_000);
+    w.run_for(3_000);
     assert_eq!(w.connect_attempts("gram"), attempts);
     assert_eq!(w.status("gram")["control_connection"]["peer_reconnect"], false);
     assert_eq!(w.status("gram")["control_connection"]["peer_reconnect_error"], "");
     assert_eq!(w.status("gram")["waiting_for_playback"], true);
-    w.command("gram", "connect");
+    w.play("gram");
     w.settle();
     assert_eq!(w.stage("gram"), "ready");
+
+    // Path 2: once fresh BLE proximity reports Apple connected (state 4), rejoins passively in background.
+    assert_eq!(w.command("gram", "reconnect-peer").trim(), "accepted");
+    w.run_for(10_000);
+    assert_ne!(w.stage("gram"), "ready");
+    let after_drop = w.connect_attempts("gram");
+    w.run_for(3_000);
+    assert_eq!(w.connect_attempts("gram"), after_drop);
+    w.defer_input("gram", Input::Proximity { address: pods, payload: ble_frame(0x04) });
+    w.run_for(5_000);
+    assert_eq!(w.stage("gram"), "ready");
+    assert_ne!(w.status("gram")["ownership_intent"], "claim");
 }
 
 #[test]

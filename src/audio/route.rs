@@ -901,7 +901,7 @@ pub fn playing_on_speakers(graph: &Graph, from: Option<&str>) -> bool {
 /// and never decides where audio should go.
 pub fn system_sound(s: &LiveStream) -> bool {
     const ROLES: [&str; 5] = ["event", "notification", "alert", "a11y", "test"];
-    const PROGRAMS: [&str; 10] = [
+    const PROGRAMS: [&str; 14] = [
         "paplay",
         "pw-play",
         "pw-cat",
@@ -909,9 +909,13 @@ pub fn system_sound(s: &LiveStream) -> bool {
         "canberra-gtk-play",
         "libcanberra",
         "quickshell",
+        "omarchy-shell",
         "swayosd",
+        "swayosd-server",
         "mako",
         "dunst",
+        "speech-dispatcher",
+        "xdg-desktop-portal",
     ];
     let role = s.role.to_ascii_lowercase();
     let (node, binary) = (s.node.to_ascii_lowercase(), s.binary.to_ascii_lowercase());
@@ -934,9 +938,7 @@ fn sink_for(graph: &Graph, address: Address) -> Option<&Sink> {
 }
 
 fn managed_ignoring_soft_mute(s: &LiveStream) -> bool {
-    !s.corked
-        && !s.mute
-        && !matches!(s.role.to_ascii_lowercase().as_str(), "event" | "notification")
+    !s.corked && !s.mute && !system_sound(s)
 }
 
 pub fn managed(s: &LiveStream) -> bool {
@@ -1000,8 +1002,11 @@ mod speaker_tests {
             ding(|s| s.node = "pw-play".into()),
             ding(|s| s.binary = "/usr/bin/canberra-gtk-play".into()),
             ding(|s| s.binary = "quickshell".into()),
+            ding(|s| s.binary = "/usr/bin/swayosd-server".into()),
+            ding(|s| s.binary = "omarchy-shell".into()),
         ] {
             assert!(system_sound(&after.streams[0]));
+            assert!(!managed(&after.streams[0]));
             assert!(!playback_started(Some(&before), &after, pods, None));
             assert!(!playing_on_speakers(&after, None));
         }

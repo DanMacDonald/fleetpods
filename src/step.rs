@@ -183,9 +183,9 @@ impl Daemon {
                         g.sinks
                             .iter()
                             .any(|s| s.name == g.default_sink && s.address == Some(address))
-                            && g.streams
-                                .iter()
-                                .any(|st| st.sink == g.default_sink && !st.corked && !st.mute)
+                            && g.streams.iter().any(|st| {
+                                st.sink == g.default_sink && crate::audio::route::managed(st)
+                            })
                     });
                     let reason = self.passive_promotion(address, playing);
                     if self.try_promote(address, reason, now) && playing {

@@ -178,6 +178,15 @@ impl Connection {
     pub fn apple_reconnect(&self) -> bool {
         self.reconnect != Reconnect::Idle
     }
+    pub fn cancel_apple_reconnect(&mut self) {
+        if !self.apple_reconnect() {
+            return;
+        }
+        self.reconnect = Reconnect::Idle;
+        if matches!(self.live, Live::Releasing) {
+            self.live = Live::Idle;
+        }
+    }
     pub fn stage(&self) -> Stage {
         match self.live {
             Live::Idle => Stage::Idle,

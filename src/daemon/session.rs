@@ -13,6 +13,8 @@ const REBOUND_WINDOW_MS: u64 = 10_000;
 const INPUT_INTENT_MS: u64 = 15_000;
 const INTENT_HOLD_MS: u64 = 12_000;
 const INTENT_AIR_MS: u64 = 15_000;
+const APPLE_RECONNECT_SETTLE_MS: u64 = 2_000;
+const APPLE_RECONNECT_WAIT_MS: u64 = 300_000;
 const UNWORN_PLAY_GRACE_MS: u64 = 800;
 const RESUMED_ECHO_TTL_MS: u64 = 5_000;
 
@@ -155,6 +157,7 @@ pub(crate) struct Session {
     pub(super) stem_pause: Option<(String, Option<MonoMs>)>,
     pub(super) desk: Option<(bool, MonoMs)>,
     unworn_play: Option<(String, MonoMs)>,
+    apple_reconnect_dropped_at: Option<MonoMs>,
 }
 
 impl Session {
@@ -370,6 +373,7 @@ impl Daemon {
             Advance::DropLink => self.effects.drop_link = true,
             Advance::Done => {
                 self.seat.updated = Some(now.unix);
+                self.session.apple_reconnect_dropped_at = Some(now.mono);
                 self.hold.mark_displaced(Some(MonoMs(u64::MAX)));
             }
             Advance::Fail(reason) => {
@@ -383,6 +387,37 @@ impl Daemon {
                         matches!(self.connection.reopen_background(now.mono), Claim::Started(_));
                 }
             }
+        }
+        self.advance_apple_reconnect_rejoin(now);
+    }
+    fn advance_apple_reconnect_rejoin(&mut self, now: Clock) {
+        let Some(dropped_at) = self.session.apple_reconnect_dropped_at else { return };
+        if self.ready()
+            || self.accessory.stowed()
+            || now.mono.saturating_since(dropped_at) > APPLE_RECONNECT_WAIT_MS
+        {
+            self.session.apple_reconnect_dropped_at = None;
+            return;
+        }
+        if now.mono.saturating_since(dropped_at) < APPLE_RECONNECT_SETTLE_MS
+            || self.radio_quiet()
+            || self.routing_busy()
+            || self.pairing_elsewhere(now.mono)
+            || self.disconnected()
+            || !matches!(self.connection.stage(), Stage::Idle | Stage::Waiting | Stage::Interrupted)
+            || self.config.accessory.is_none()
+        {
+            return;
+        }
+        let fresh_after_drop = self.accessory.advertised_at.is_some_and(|at| {
+            at.0 > dropped_at.saturating_add(1_000).0 && now.mono.saturating_since(at) < 20_000
+        });
+        let connected_elsewhere =
+            self.accessory.ble_connection.is_some_and(|state| matches!(state, 4..=7 | 9 | 13));
+        if fresh_after_drop && connected_elsewhere {
+            self.session.apple_reconnect_dropped_at = None;
+            self.session.background_requested = true;
+            self.begin_direct_open(now);
         }
     }
     pub fn note_socket(&mut self, up: bool, generation: Generation, now: MonoMs) {
@@ -654,6 +689,8 @@ impl Daemon {
         if new_stream {
             self.remember_activity(now);
         }
+        self.session.apple_reconnect_dropped_at = None;
+        self.connection.cancel_apple_reconnect();
         self.hold.clear_displacement();
         self.claim_seat(now, false);
     }
@@ -744,6 +781,7 @@ impl Daemon {
         if self.config.accessory.is_none() {
             return "error: no paired AirPods address";
         }
+        self.session.apple_reconnect_dropped_at = None;
         self.hold.clear_displacement();
         self.session.manual_output = false;
         self.routing.claim_audio();
@@ -953,6 +991,8 @@ impl Daemon {
                 && (self.seat.yielded()
                     || self.accessory.ownership.as_fresh() == Some(&false)
                     || self.accessory.source.as_fresh().is_some_and(|s| !s.local)));
+        self.session.apple_reconnect_dropped_at = None;
+        self.connection.cancel_apple_reconnect();
         self.hold.clear_displacement();
         self.claim_seat(now, false);
         if !busy_unlinked {
@@ -1171,8 +1211,10 @@ impl Daemon {
                 prev.default_sink != graph.default_sink
                     && graph.sinks.iter().any(|s| s.name == prev.default_sink)
             });
-        let playing_on_default =
-            graph.streams.iter().any(|s| s.sink == graph.default_sink && !s.corked && !s.mute);
+        let playing_on_default = graph
+            .streams
+            .iter()
+            .any(|s| s.sink == graph.default_sink && crate::audio::route::managed(s));
         let sink_existed = self
             .last_graph
             .as_ref()

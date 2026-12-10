@@ -1063,6 +1063,16 @@ fn prop(list: *mut pa::pa_proplist, key: &CStr) -> Option<String> {
 }
 
 fn raw_stream(info: &SinkInputInfo) -> RawStream {
+    let mut role = info.proplist.get_str("media.role").unwrap_or_default();
+    let app_name = info.proplist.get_str("application.name");
+    let node_name = info.proplist.get_str("node.name");
+    let has_event_id = info.proplist.get_str("event.id").is_some_and(|v| !v.is_empty());
+    let node_is_canberra = node_name.as_deref().is_some_and(|n| {
+        matches!(n.to_ascii_lowercase().as_str(), "libcanberra" | "canberra-gtk-play")
+    });
+    if role.is_empty() && (has_event_id || node_is_canberra) {
+        role = "event".into();
+    }
     let stream = LiveStream {
         id: info.index,
         generation: info
@@ -1071,12 +1081,8 @@ fn raw_stream(info: &SinkInputInfo) -> RawStream {
             .and_then(|t| t.parse().ok())
             .unwrap_or(0),
         sink: String::new(),
-        role: info.proplist.get_str("media.role").unwrap_or_default(),
-        node: info
-            .proplist
-            .get_str("application.name")
-            .or_else(|| info.proplist.get_str("node.name"))
-            .unwrap_or_default(),
+        role,
+        node: app_name.or(node_name).unwrap_or_default(),
         binary: info.proplist.get_str("application.process.binary").unwrap_or_default(),
         mute: info.mute,
         temporarily_muted: false,
