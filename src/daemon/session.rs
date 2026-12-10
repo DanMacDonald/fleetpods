@@ -144,6 +144,7 @@ pub(super) struct StemPause {
 #[derive(Clone, Copy)]
 struct AppleReconnectWait {
     dropped_at: MonoMs,
+    saw_disconnected: bool,
     apple_seen_at: Option<MonoMs>,
 }
 
@@ -413,8 +414,11 @@ impl Daemon {
             Advance::DropLink => self.effects.drop_link = true,
             Advance::Done => {
                 self.seat.updated = Some(now.unix);
-                self.session.apple_reconnect_wait =
-                    Some(AppleReconnectWait { dropped_at: now.mono, apple_seen_at: None });
+                self.session.apple_reconnect_wait = Some(AppleReconnectWait {
+                    dropped_at: now.mono,
+                    saw_disconnected: false,
+                    apple_seen_at: None,
+                });
                 self.hold.mark_displaced(Some(MonoMs(u64::MAX)));
             }
             Advance::Fail(reason) => {
@@ -435,7 +439,7 @@ impl Daemon {
         self.session.apple_reconnect_wait.is_some_and(|w| w.apple_seen_at.is_some())
     }
     fn advance_apple_reconnect_rejoin(&mut self, now: Clock) {
-        let Some(wait) = self.session.apple_reconnect_wait else { return };
+        let Some(mut wait) = self.session.apple_reconnect_wait else { return };
         if self.ready()
             || self.accessory.stowed()
             || now.mono.saturating_since(wait.dropped_at) > APPLE_RECONNECT_WAIT_MS
@@ -453,24 +457,35 @@ impl Daemon {
         {
             return;
         }
-        let fresh_after_drop = self.accessory.advertised_at.is_some_and(|at| {
-            at.0 > wait.dropped_at.saturating_add(APPLE_RECONNECT_DROP_GUARD_MS).0
-                && now.mono.saturating_since(at) < 20_000
-        });
-        // AirPods Pro 3 UTP byte: 0/4 = disconnected, 8 = non-Apple host alone,
-        // 5 = Apple device alone, 9 = Apple + second host, 13 = Apple active/call.
-        let connected_elsewhere =
-            self.accessory.ble_connection.is_some_and(|state| matches!(state, 5 | 7 | 9 | 13));
-        if !fresh_after_drop || !connected_elsewhere {
-            if let Some(w) = &mut self.session.apple_reconnect_wait {
-                w.apple_seen_at = None;
-            }
+        let fresh = self
+            .accessory
+            .advertised_at
+            .filter(|at| at.0 > wait.dropped_at.0 && now.mono.saturating_since(*at) < 20_000);
+        let Some(ad_at) = fresh else { return };
+        let state = self.accessory.ble_connection;
+        if state == Some(0) {
+            wait.saw_disconnected = true;
+            wait.apple_seen_at = None;
+            self.session.apple_reconnect_wait = Some(wait);
             return;
         }
-        let seen_at = match self.session.apple_reconnect_wait.as_mut() {
-            Some(w) => *w.apple_seen_at.get_or_insert(now.mono),
-            None => return,
+        if ad_at.0 <= wait.dropped_at.saturating_add(APPLE_RECONNECT_DROP_GUARD_MS).0 {
+            return;
+        }
+        // AirPods Pro 3 UTP byte: 0 = disconnected, 4 = connected idle (only trust after
+        // observing 0 post-drop so teardown residue cannot false-trigger), 5/7/9/13 = active audio.
+        let apple_connected = match state {
+            Some(5 | 7 | 9 | 13) => true,
+            Some(4) => wait.saw_disconnected,
+            _ => false,
         };
+        if !apple_connected {
+            wait.apple_seen_at = None;
+            self.session.apple_reconnect_wait = Some(wait);
+            return;
+        }
+        let seen_at = *wait.apple_seen_at.get_or_insert(now.mono);
+        self.session.apple_reconnect_wait = Some(wait);
         if now.mono.saturating_since(seen_at) >= APPLE_RECONNECT_SETTLE_MS {
             self.session.apple_reconnect_wait = None;
             self.session.background_requested = true;
