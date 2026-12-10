@@ -1435,6 +1435,12 @@ impl Daemon {
             }
         }
     }
+    pub fn restore_accessory_keys(
+        &mut self,
+        keys: BTreeMap<Address, crate::fleet::members::AccessoryKeys>,
+    ) {
+        self.membership.accessory_keys.extend(keys);
+    }
     pub fn note_lid(&mut self, open: bool, now: MonoMs) {
         if open && self.accessory.lid.last_known != Some(LidState::Open) {
             let out = |p: &Evidence<Pod>| {

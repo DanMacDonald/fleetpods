@@ -140,9 +140,7 @@ the slot straight back and evicts this laptop again. Play, Connect and a case
 cycle still reconnect at once; after the window one rejoin may try again. A ready link or
 an accessory switch clears the record; explicit Connect and Play never read it.
 
-Fleet advertisement intent belongs to the Linux radio worker. Pairing temporarily
-blocks registration without clearing that intent, including a first request
-received during pairing. While a registration is unanswered the worker neither
+Fleet advertisement intent belongs to the Linux radio worker. `RadioHold` owns all temporary radio-yield holds in one place: AirPods pairing pauses, edge-triggered foreign unbonded pairing holds, and external Bluetooth popout pauses (120 s TTL). Pairing/external holds block registration and scanning without clearing intent, including a first request received during pairing; adapter pairing preparation (`enable_pairing`) runs only for active AirPods pairing holds (`pairing_active`), not external or foreign holds. A runtime fail-safe (`adv_blocked`) also disables and retires BLE advertisements whenever `/etc/bluetooth/main.conf` sets an active non-`off` `Privacy` mode under `[General]`, without stopping BLE scanning; `bluetooth_config` surfaces both `Privacy` blocking and missing `0x004C` adapter `Modalias` in status and the panel. While a registration is unanswered the worker neither
 changes the payload nor withdraws the advertisement, so only one advertisement
 operation is in flight. A change made meanwhile is sent once the registration
 succeeds; withdrawal waits
@@ -222,10 +220,17 @@ BlueZ inventory reconciliation owns connection evidence for non-selected paired
 accessories. Removal, loss of pairing or replacement of the BlueZ instance retires
 that evidence; saved identity and keys remain in the daemon. Selecting an accessory
 hands observations to its selected connection and retires the inventory dedup entry.
-The daemon owns accessory selection through wear promotion and explicit commands.
-The radio's paired report can establish the initial selection or update the current
-accessory's identity; a delayed report for another accessory cannot undo a newer
-selection and enqueue a switch back. Non-selected accessories remain in inventory.
+The daemon owns accessory selection through explicit `Promotion` reasons (`NewlyPaired`,
+`Worn`, `ExplicitSink`, `Playback`, `FleetPeer`) and explicit commands. Passive
+BlueZ/audio attachment for an unworn already-known accessory does not hijack selection,
+and idle sink auto-switches promote without claiming playback. `Peers` stores one latest
+report per reporter so a disconnected third fleet member's empty roster cannot shadow a
+connected peer's fresh roster. Authenticated sealed presence propagates newly joined
+fleet members and host renames through confirmed `SyncFleet` keyring writes while
+honoring persisted `Fleet.removed` tombstones across restarts. The radio's paired report
+can establish the initial selection or update the current accessory's identity; a delayed
+report for another accessory cannot undo a newer selection and enqueue a switch back.
+Non-selected accessories remain in inventory.
 
 Microphone support is selected by SKU in `audio::mic::format_for_sku`; Max 2
 uses the existing format, source and capture lifetime. `pace_microphone` offers

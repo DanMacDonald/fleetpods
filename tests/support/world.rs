@@ -92,11 +92,51 @@ impl World {
         w
     }
 
+    pub fn trio() -> Self {
+        let mut w = Self::pair();
+        w.add_host("mbp", 0x40);
+        w
+    }
+
     pub fn joined_pair() -> Self {
         let mut w = Self::pair();
         w.enroll("gram", "xps");
         assert!(w.enrolled("gram") && w.enrolled("xps"));
         w
+    }
+
+    pub fn joined_trio() -> Self {
+        let mut w = Self::trio();
+        w.set_case(false);
+        w.enroll("gram", "xps");
+        w.enroll("xps", "mbp");
+        w.run_for(12_000);
+        assert!(w.enrolled("gram") && w.enrolled("xps") && w.enrolled("mbp"));
+        w
+    }
+
+    pub fn add_tracked_accessory(&mut self, address: Address, name: &str) {
+        let name = name.to_string();
+        for host in self.host_names() {
+            let mut keys = BTreeMap::new();
+            keys.insert(
+                address,
+                fleetpods::fleet::members::AccessoryKeys { irk: [0x22; 16], encryption: [0x33; 16] },
+            );
+            self.hosts.get_mut(&host).unwrap().daemon.restore_accessory_keys(keys);
+            self.step_host(
+                &host,
+                Input::KnownAccessory { address, name: name.clone(), connected: false },
+            );
+        }
+    }
+
+    pub fn host_address(&self, host: &str) -> Address {
+        self.hosts[host].addr()
+    }
+
+    pub fn iphone_address(&self) -> Address {
+        self.iphone.expect("iphone address")
     }
 
     pub fn enroll(&mut self, from: &str, to: &str) {

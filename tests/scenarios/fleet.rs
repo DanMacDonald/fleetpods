@@ -122,6 +122,29 @@ fn a08_opposing_invites_and_a_late_cancel_stay_isolated() {
 }
 
 #[test]
+fn third_host_invited_by_one_member_auto_adopts_on_the_third_peer() {
+    let mut w = World::trio();
+    w.set_case(false);
+    w.enroll("gram", "xps");
+    assert!(both_hold_each_other(&w));
+
+    // xps invites mbp; mbp's authenticated sealed presence propagates membership to gram.
+    w.enroll("xps", "mbp");
+    w.run_for(12_000);
+    assert!(w.enrolled("mbp"));
+    assert!(w.has_device("gram", "mbp", false));
+    assert!(w.has_device("mbp", "gram", false));
+    assert!(w.has_device("xps", "mbp", false));
+    let gram_saved = w.saved_fleet("gram").expect("gram fleet saved");
+    assert_eq!(gram_saved.members.len(), 3);
+
+    // Adopted third member survives restart on gram.
+    w.restart("gram");
+    w.run_for(2_000);
+    assert!(w.has_device("gram", "mbp", false));
+}
+
+#[test]
 fn a09_a_lost_final_ack_survives_restart() {
     let mut w = closed_pair();
     w.drop_letter("xps", "done");

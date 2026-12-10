@@ -279,3 +279,89 @@ fn playback_falls_back_directly_after_control_unavailable_route() {
     assert!(w.seat_up("xps"));
     assert_eq!(w.holder("xps"), "local");
 }
+
+#[test]
+fn three_node_fleet_roster_keeps_connected_peers_stable_beside_disconnected_third_member() {
+    let mut w = World::joined_trio();
+    w.open_case_on("mbp");
+    w.command("mbp", "connect");
+    w.run_for(6_000);
+    assert!(w.seat_up("mbp") && !w.seat_up("xps") && !w.seat_up("gram"));
+
+    let mbp_addr = w.host_address("mbp");
+    let iphone_addr = w.iphone_address();
+    w.defer_input(
+        "mbp",
+        fleetpods::step::Input::Observation(fleetpods::pods::setup::Observation::PodPeers {
+            peers: vec![iphone_addr, mbp_addr],
+            owner: Some(mbp_addr),
+        }),
+    );
+    w.run_for(6_000);
+
+    let mbp = mbp_addr.display();
+    let iphone = iphone_addr.display();
+    // Both mbp (connected) and gram (disconnected) broadcast rosters; xps's fleet roster must never flicker empty.
+    for _ in 0..5 {
+        w.run_for(2_000);
+        let peers: Vec<String> = w.status("xps")["fleet"]["roster"]["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        assert!(peers.contains(&mbp), "xps lost mbp from fleet.roster.peers: {peers:?}");
+        assert!(peers.contains(&iphone), "xps lost iphone from fleet.roster.peers: {peers:?}");
+    }
+
+    // Once mbp disconnects, xps clears fleet.roster.peers cleanly.
+    w.command("mbp", "disconnect");
+    w.run_for(12_000);
+    assert!(w.status("xps")["fleet"]["roster"]["peers"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn active_accessory_syncs_across_two_laptops_without_ping_pong() {
+    let mut w = World::joined_pair();
+    let max = fleetpods::types::Address::new([0xA0, 0, 0, 0, 0, 0x05]).unwrap();
+    w.add_tracked_accessory(max, "AirPods Max");
+
+    // xps explicitly selects and plays on AirPods Max.
+    w.command("xps", &format!("select:{}", max.display()));
+    w.open_case_on("xps");
+    w.command("xps", "connect");
+    w.run_for(6_000);
+    let xps_addr = w.host_address("xps");
+    w.defer_input(
+        "xps",
+        fleetpods::step::Input::Observation(fleetpods::pods::setup::Observation::PodPeers {
+            peers: vec![xps_addr],
+            owner: Some(xps_addr),
+        }),
+    );
+    w.play("xps");
+    w.run_for(12_000);
+
+    // Idle gram adopts xps's active accessory from the authenticated roster without ping-ponging.
+    let gram_selected = w.status("gram")["accessories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["selected"] == true)
+        .and_then(|a| a["address"].as_str())
+        .map(str::to_string);
+    assert_eq!(gram_selected.as_deref(), Some(max.display().as_str()));
+    assert_eq!(w.holder("gram"), "remote");
+
+    // Additional roster cycles remain converged on AirPods Max on both laptops.
+    w.run_for(10_000);
+    let xps_selected = w.status("xps")["accessories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["selected"] == true)
+        .and_then(|a| a["address"].as_str())
+        .map(str::to_string);
+    assert_eq!(xps_selected.as_deref(), Some(max.display().as_str()));
+    assert_eq!(w.holder("xps"), "local");
+}
