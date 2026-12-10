@@ -7,7 +7,7 @@
 
 ![FleetPods showing Omarchy XPS playing audio on AirPods Pro 3 alongside an iPhone, lg-gram, omarchy-mbp, and AirPods Max 2](preview.png)
 
-**FleetPods is in beta.** It is tested with AirPods Pro 3 and AirPods Max 2, and also works with AirPods Pro 2. Fleet roster management, the rest of the AirPods catalog, and a cleaner animation core are the goals for version 1.0.
+**FleetPods is in beta.** It runs on both `x86_64` and `aarch64` (ARM64) Linux—including Apple Silicon Macs running Omarchy—is tested with AirPods Pro 3 and AirPods Max 2, and also works with AirPods Pro 2. Fleet roster management, the rest of the AirPods catalog, and a cleaner animation core are the goals for version 1.0.
 
 ## The Problem
 
@@ -48,15 +48,17 @@ See [support and known limitations](docs/support.md) for the details of what was
 ## Features
 
 - **Automatic AirPods switching:** Press play on any machine in your fleet—including apps and browsers without media-player controls, detected through PipeWire peak monitoring—and the AirPods move there. The machine giving them up mutes and pauses first, so nothing plays through the wrong speakers.
-- **Activity takes an idle seat:** When two fleet machines are connected and nothing is playing, using one makes it the audio owner without dropping either connection.
-- **Works alongside Apple devices:** FleetPods does not pull the AirPods away from an iPhone or Mac that is playing—short notification or chat chimes stay on local speakers, unowned AirPods outputs are kept off PipeWire's default sink so stray sounds never interrupt playback, and if an Apple device takes them back while this machine connects, the notification names it. **Reconnect** on the Apple seat briefly releases the Omarchy connections so an Apple device can get back on, then reconnects this machine.
-- **Encrypted fleet protocol:** Machines in your fleet find each other and coordinate over encrypted, authenticated Bluetooth Low Energy advertisements with persisted replay protection. New machines join with a six-digit pairing code.
+- **Activity takes an idle seat:** When two fleet machines are connected and nothing is playing, using one makes it the audio owner without dropping either connection. Unworn headsets and AirPods in a closed case are left alone.
+- **Works alongside Apple devices:** FleetPods does not pull the AirPods away from an iPhone or Mac that is playing—desktop activity, short notification or chat chimes, and background microphone apps stay off the AirPods while an Apple device owns playback, unowned AirPods outputs are kept off PipeWire's default sink, and if an Apple device takes them back while this machine connects, the notification names it. **Reconnect** on the Apple seat briefly releases the Omarchy connections so an Apple device can get back on, then reconnects this machine.
+- **Encrypted multi-node fleet protocol:** Machines in your fleet find each other and coordinate over version-bound, authenticated BLE advertisements with monotonic replay protection. New machines join with a six-digit pairing code and automatically propagate across 3+ node fleets over sealed presence, with persisted removals. Enrolled devices stay invisible to strangers while the panel is closed and become discoverable for cross-fleet moves when the panel is open.
+- **x86_64 and ARM64 (`aarch64`) support:** Builds and runs natively on both `x86_64` and `aarch64` Linux (tested in CI on both architectures), with opt-in fractional BLE scan duty-cycling (`FLEETPODS_SCAN_ON_SECS` / `FLEETPODS_SCAN_OFF_SECS`) for shared Wi-Fi/Bluetooth radios.
+- **Bluetooth health checks:** `./setup` and the panel detect missing Apple multi-host `DeviceID` settings and guard against Linux `CVE-2026-143309` BLE advertising crashes when `Privacy = device` is active on kernels prior to `6.12.120` / `6.18.66` / `7.3.7` / `7.4` (automatically retiring on patched kernels).
 - **Multiple pairs of AirPods:** Several pairs are tracked at once, with the pair you are wearing or playing on taking over.
 - **Listening controls:** Right-click the bar icon to cycle noise control (Off, Noise Cancellation, Transparency, Adaptive). The `fleetpods` command also sets the adaptive level, Conversation Awareness, single-bud noise cancellation, and what happens when you take the AirPods off, as each model supports them.
 - **Ear detection:** Playback pauses when you take a bud out or lift a Max cup, and resumes when you put it back. When the AirPods come fully off, audio plays on your speakers and switches back automatically when you put them on again. FleetPods resumes only playback it paused itself.
-- **High-resolution microphone:** The AirPods microphone records at 64 kHz on AirPods Pro 3, Pro 2 (Lightning), and Max 2, while playback stays in stereo.
+- **High-resolution microphone:** The AirPods microphone records at 64 kHz on AirPods Pro 3, Pro 2 (Lightning), and Max 2, keeping playback in stereo. It initializes and captures only while this machine owns the AirPods, so background audio or mic apps never interrupt an iPhone or Mac.
 - **Live connection view:** See which devices hold each of the AirPods' two connections, which one is playing, nearby fleet machines, and battery for each bud, the case, or the headset.
-- **Notifications:** Self-contained Omarchy overlay toasts with live AirPods artwork follow each connection from start to playing, display volume changes made on the AirPods, and show clickable fleet invitations (alongside a red bar indicator) when the panel is closed—compatible with Omarchy 4.5 / 4.6+ plugin isolation and horizontal or vertical bars.
+- **Notifications:** Self-contained Omarchy overlay toasts with live AirPods artwork follow each connection from start to playing, display volume changes made on the AirPods, and show clickable fleet invitations (alongside a red bar indicator) when the panel is closed—following your Omarchy theme font, respecting Do Not Disturb and fullscreen windows, and compatible with Omarchy 4.5 / 4.6+ plugin isolation (`ShellIpc`) and horizontal or vertical bars.
 - **Audio recovery:** If playback goes silent while this machine owns the AirPods, FleetPods reopens the audio output automatically; `fleetpods audio reset` does the same on demand.
 
 ## Road to 1.0
