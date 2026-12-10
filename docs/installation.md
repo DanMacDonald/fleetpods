@@ -37,7 +37,7 @@ The installer builds the daemon and CLI, checks `/etc/bluetooth/main.conf` for A
 
 AirPods only keep two simultaneous connections with hosts that advertise Apple's Bluetooth vendor ID (`0x004C`). Without it, BlueZ advertises the default Linux Foundation ID and AirPods evict other Omarchy computers whenever this machine connects (and vice versa), including on dual-boot Macs running Omarchy.
 
-When run interactively, `./setup` checks `/etc/bluetooth/main.conf`, comments out `Privacy = device` if present (to avoid Bluetooth LE Privacy RPA timer issues on affected Linux kernels during BLE advertisement updates; `fleetpodsd` also disables BLE advertising at runtime while `Privacy` is active), adds these settings if missing, and restarts `bluetooth.service`:
+When run interactively, `./setup` checks `/etc/bluetooth/main.conf` and prompts before applying changes with `sudo` (backing up the previous file first). On Linux kernels prior to `6.12.120`, `6.18.66`, `7.3.7`, or `7.4`, it also comments out `Privacy = device` if present to avoid CVE-2026-143309 BLE advertising RPA timer crashes; `fleetpodsd` disables BLE advertising at runtime on affected kernels while `Privacy` is active, and automatically retires the guard once you boot a patched kernel (or set `FLEETPODS_ALLOW_PRIVACY=1`). It ensures these settings are present and restarts `bluetooth.service`:
 
 ```ini
 [General]
