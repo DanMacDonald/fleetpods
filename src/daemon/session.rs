@@ -8,7 +8,8 @@ use crate::step::Effect;
 
 const RELEASE_OUTPUT_MS: u64 = 3_000;
 const SETUP_CLAIM_SETTLE_MS: u64 = 1_500;
-const CLAIM_ANSWER_MS: u64 = 300;
+const CLAIM_ANSWER_MS: u64 = 1_000;
+const STEM_REASSERT_DELAY_MS: u64 = 800;
 const REBOUND_WINDOW_MS: u64 = 10_000;
 const INPUT_INTENT_MS: u64 = 15_000;
 const INTENT_HOLD_MS: u64 = 12_000;
@@ -134,6 +135,12 @@ impl OutputRecovery {
     }
 }
 
+pub(super) struct StemPause {
+    pub(super) player: String,
+    pub(super) reassert_at: Option<MonoMs>,
+    pub(super) resume_at: Option<MonoMs>,
+}
+
 #[derive(Clone, Copy)]
 struct AppleReconnectWait {
     dropped_at: MonoMs,
@@ -161,7 +168,7 @@ pub(crate) struct Session {
     resume_players: Vec<String>,
     pub(crate) resumed_players: Vec<(String, MonoMs)>,
     release_output_until: Option<MonoMs>,
-    pub(super) stem_pause: Option<(String, Option<MonoMs>)>,
+    pub(super) stem_pause: Option<StemPause>,
     pub(super) desk: Option<(bool, MonoMs)>,
     unworn_play: Option<(String, MonoMs)>,
     apple_reconnect_wait: Option<AppleReconnectWait>,
@@ -269,19 +276,45 @@ impl Daemon {
                 }
             }
         }
-        if let Some((player, _)) =
-            self.session.stem_pause.take_if(|(_, at)| at.is_some_and(|at| now.mono.0 >= at.0))
+        let peer_playing = self.remote_is_playing(now)
+            || self.peer_playback.keys().any(|peer| {
+                self.membership.contains(*peer)
+                    && self.remote_playback(*peer, now).is_some_and(|(p, _)| p)
+            });
+        let reassert_due = self
+            .session
+            .stem_pause
+            .as_ref()
+            .and_then(|s| s.reassert_at)
+            .is_some_and(|at| now.mono.0 >= at.0);
+        if reassert_due {
+            let player = self.session.stem_pause.as_mut().map(|s| {
+                s.reassert_at = None;
+                s.player.clone()
+            });
+            if let Some(player) = player {
+                if self.ready()
+                    && self.output.wants_output()
+                    && self.owns_airpods()
+                    && !self.audio.local_playing
+                    && !self.audio.player_playing(&player)
+                    && !self.session.intent_hold.as_ref().is_some_and(|(u, _)| now.mono.0 < u.0)
+                    && !peer_playing
+                {
+                    self.emit_ownership_claim();
+                }
+            }
+        }
+        if let Some(stem) =
+            self.session.stem_pause.take_if(|s| s.resume_at.is_some_and(|at| now.mono.0 >= at.0))
         {
             if self.owns_airpods()
                 && !self.audio.local_playing
-                && !self.audio.player_playing(&player)
+                && !self.audio.player_playing(&stem.player)
                 && !self.session.intent_hold.as_ref().is_some_and(|(u, _)| now.mono.0 < u.0)
-                && !self.peer_playback.keys().any(|peer| {
-                    self.membership.contains(*peer)
-                        && self.remote_playback(*peer, now).is_some_and(|(p, _)| p)
-                })
+                && !peer_playing
             {
-                self.resume_now(vec![player], now.mono, &mut effects);
+                self.resume_now(vec![stem.player], now.mono, &mut effects);
             }
         }
         self.finish_session(now, off_ear_resume, &mut effects);
@@ -899,6 +932,7 @@ impl Daemon {
     }
     pub(crate) fn step_back(&mut self, now: Clock) {
         (self.session.rejoin, self.session.background_requested) = (None, false);
+        (self.activity_at, self.idle_claimed) = (None, None);
         self.release_playback(Release::Handoff, now);
     }
     fn release_playback(&mut self, how: Release, now: Clock) {
@@ -1187,6 +1221,7 @@ impl Daemon {
             self.accessory.remote_address = Evidence::fresh(address, now.mono);
         }
         if !local && kind > 0 {
+            self.session.stem_pause = None;
             self.yield_to_remote_report(now);
         }
     }
@@ -1349,12 +1384,15 @@ impl Daemon {
                 && self.output.wants_output()
                 && self.owns_airpods()
             {
-                self.session.stem_pause = Some((service.clone(), None));
-                self.emit_ownership_claim();
+                self.session.stem_pause = Some(StemPause {
+                    player: service.clone(),
+                    reassert_at: Some(now.mono.saturating_add(STEM_REASSERT_DELAY_MS)),
+                    resume_at: None,
+                });
             }
         }
         if playing == Some(true)
-            && self.session.stem_pause.as_ref().is_some_and(|(name, _)| name == &service)
+            && self.session.stem_pause.as_ref().is_some_and(|s| s.player == service)
         {
             self.session.stem_pause = None;
         }

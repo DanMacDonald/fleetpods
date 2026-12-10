@@ -1028,8 +1028,9 @@ impl Daemon {
             && self.owns_airpods()
             && !self.audio.local_playing
         {
-            if let Some((_, resume_at)) = &mut self.session.stem_pause {
-                *resume_at = Some(now.mono.saturating_add(600));
+            if let Some(stem) = &mut self.session.stem_pause {
+                stem.reassert_at = None;
+                stem.resume_at = Some(now.mono.saturating_add(600));
             }
         }
     }
@@ -1877,13 +1878,15 @@ impl Daemon {
             || !self.ready()
             || self.routing_busy()
             || self.accessory.playback_blocked()
-            || self.audio.local_playing
         {
             return false;
         }
         let holder = self.resolved(now).holder;
         if matches!(holder, Holder::Local { .. }) {
             self.activity_at = None;
+            return false;
+        }
+        if self.audio.local_playing {
             return false;
         }
         let Holder::Remote { address, playing: false } = holder else { return false };
@@ -1908,7 +1911,10 @@ impl Daemon {
             self.activity_at = None;
             return false;
         }
-        let Some((false, _)) = self.remote_playback(peer, now) else { return false };
+        let Some((false, reported_at)) = self.remote_playback(peer, now) else { return false };
+        if self.accessory.ownership.at().is_some_and(|own_at| reported_at < own_at) {
+            return false;
+        }
         if self
             .idle_claimed
             .is_some_and(|(prev, req)| prev == peer && now.mono.saturating_since(req) < 2_000)
@@ -2825,6 +2831,97 @@ mod tests {
         let r = xps.step(Input::Command(Command::Activity), t2);
         assert_eq!(r.reply.as_deref(), Some("accepted\n"));
         assert!(has_ownership_claim(&r.effects));
+    }
+
+    #[test]
+    fn peer_takeover_while_local_playing_does_not_reclaim_on_pause_or_stale_activity() {
+        use crate::pods::setup::Observation;
+
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        let at = |ms: u64| Clock::new(t0.mono.0 + ms, t0.unix.0 + ms);
+        let pods = addr(9);
+        let local = addr(1);
+        let mbp = addr(2);
+        let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(pods));
+        xps.accessory.model = Model::AirPodsPro3;
+        xps.step(Input::Command(Command::Connect), t0);
+        let generation = xps.connection.generation;
+        xps.step(Input::ControlSocket { up: true, generation }, t0);
+        for packet in [
+            vec![0x01, 0x00, 0x04, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
+            vec![
+                0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03, 0x04, 0x01, 80, 0x02, 0x01, 0x02, 0x01,
+                60, 0x01, 0x01, 0x08, 0x01, 40, 0x02, 0x01,
+            ],
+            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
+        ] {
+            xps.step(Input::Accessory { generation, packet }, t0);
+        }
+        assert!(xps.ready());
+
+        let has_ownership_claim = |effects: &[Effect]| {
+            effects.iter().any(|e| {
+                matches!(e, Effect::WriteControl { bytes, .. } if *bytes == setup::ownership(true))
+            })
+        };
+
+        // Both xps and mbp are seated; xps owns AirPods and is playing while mbp was previously idle.
+        xps.step(
+            Input::Observation(Observation::PodPeers {
+                peers: vec![local, mbp],
+                owner: Some(local),
+            }),
+            at(100),
+        );
+        xps.step(Input::Observation(Observation::Ownership(true)), at(100));
+        xps.step(
+            Input::Observation(Observation::PeerPlaying { address: mbp, playing: false }),
+            at(100),
+        );
+        xps.step(
+            Input::Player { service: "org.mpris.MediaPlayer2.brave".into(), playing: Some(true) },
+            at(200),
+        );
+        // Desktop activity while xps is playing must not linger and trigger an idle reclaim later.
+        xps.step(Input::Command(Command::Activity), at(500));
+
+        // Scenario 1: mbp presses Play; AVRCP pauses xps's player 100ms BEFORE Ownership(false) arrives.
+        let paused = xps.step(
+            Input::Player { service: "org.mpris.MediaPlayer2.brave".into(), playing: Some(false) },
+            at(1_000),
+        );
+        assert!(
+            !has_ownership_claim(&paused.effects),
+            "pausing must not immediately send setup::ownership(true) and race a peer takeover"
+        );
+        let lost = xps.step(Input::Observation(Observation::Ownership(false)), at(1_100));
+        assert!(!has_ownership_claim(&lost.effects));
+        let ticked = xps.step(Input::Tick, at(2_000));
+        assert!(
+            !has_ownership_claim(&ticked.effects),
+            "stale pre-takeover activity or deferred stem reassert must not reclaim after Ownership(false)"
+        );
+
+        // Scenario 2: xps genuinely pauses locally while owning the seat (no peer takeover).
+        // After the 800ms settle window, stem-pause ownership refresh still fires once.
+        xps.step(
+            Input::Player { service: "org.mpris.MediaPlayer2.brave".into(), playing: Some(true) },
+            at(3_000),
+        );
+        xps.step(Input::Observation(Observation::Ownership(true)), at(3_050));
+        let manual_pause = xps.step(
+            Input::Player { service: "org.mpris.MediaPlayer2.brave".into(), playing: Some(false) },
+            at(4_000),
+        );
+        assert!(!has_ownership_claim(&manual_pause.effects));
+        let before = xps.step(Input::Tick, at(4_500));
+        assert!(!has_ownership_claim(&before.effects));
+        let after = xps.step(Input::Tick, at(4_900));
+        assert!(
+            has_ownership_claim(&after.effects),
+            "stem-pause ownership refresh should fire once after the settle window when still owner"
+        );
     }
 
     #[test]
