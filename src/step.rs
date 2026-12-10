@@ -294,8 +294,7 @@ impl Daemon {
                 if self.ready() {
                     self.microphone.set_control_ready(true);
                 }
-                let available = self.link_up()
-                    && crate::audio::mic::format_for_sku(&self.accessory.sku).is_some();
+                let available = self.microphone_available();
                 match self.microphone.note_live(available && streaming && !muted) {
                     crate::audio::mic::Motion::Start => self.begin_capture(now.mono),
                     crate::audio::mic::Motion::Stop => self.end_capture(),

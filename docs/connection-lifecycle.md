@@ -229,7 +229,9 @@ selection and enqueue a switch back. Non-selected accessories remain in inventor
 
 Microphone support is selected by SKU in `audio::mic::format_for_sku`; Max 2
 uses the existing format, source and capture lifetime. `pace_microphone` offers
-one source for the selected ready control link. The PipeWire adapter observes
+one source only while the selected ready control link owns the accessory,
+stopping capture and hiding the source whenever ownership is remote or
+unconfirmed. The PipeWire adapter observes
 links from that source and reports demand only while it is streaming and has
 a client, so `set_microphone` ends capture even if the playback graph is still
 running. Stream binding and link observations share one PipeWire core connection,

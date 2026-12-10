@@ -1542,20 +1542,28 @@ impl Daemon {
         }
         true
     }
+    pub(crate) fn microphone_available(&self) -> bool {
+        self.link_up() && self.owns_airpods() && mic::format_for_sku(&self.accessory.sku).is_some()
+    }
     pub(crate) fn pace_microphone(&mut self) -> Option<crate::step::Effect> {
-        let next =
-            match (self.link_up(), mic::format_for_sku(&self.accessory.sku), self.config.accessory)
-            {
-                (true, Some(fmt), Some(address)) => {
-                    let name = self.accessory.name.trim();
-                    Some((
-                        address,
-                        fmt.delivery_hz,
-                        if name.is_empty() { "AirPods" } else { name }.into(),
-                    ))
-                }
-                _ => None,
-            };
+        let next = match (
+            self.link_up() && self.owns_airpods(),
+            mic::format_for_sku(&self.accessory.sku),
+            self.config.accessory,
+        ) {
+            (true, Some(fmt), Some(address)) => {
+                let name = self.accessory.name.trim();
+                Some((
+                    address,
+                    fmt.delivery_hz,
+                    if name.is_empty() { "AirPods" } else { name }.into(),
+                ))
+            }
+            _ => None,
+        };
+        if next.is_none() && matches!(self.microphone.note_live(false), mic::Motion::Stop) {
+            self.end_capture();
+        }
         if next == self.mic_source {
             return None;
         }
@@ -2611,5 +2619,65 @@ mod tests {
         let r = xps.step(Input::Command(Command::Activity), t2);
         assert_eq!(r.reply.as_deref(), Some("accepted\n"));
         assert!(has_ownership_claim(&r.effects));
+    }
+
+    #[test]
+    fn hires_microphone_stays_hidden_and_stopped_unless_local_owns_airpods() {
+        use crate::pods::setup::Observation;
+
+        const MIC_STOP: [u8; 12] =
+            [0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x01];
+
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        let pods = addr(9);
+        let mut xps = make_daemon("xps", 1, None, Some(pods));
+        xps.accessory.model = Model::AirPodsPro3;
+        xps.accessory.sku = "A3063".into();
+        xps.step(Input::Command(Command::Connect), t0);
+        let generation = xps.connection.generation;
+        xps.step(Input::ControlSocket { up: true, generation }, t0);
+        let mut shown = false;
+        for packet in [
+            vec![0x01, 0x00, 0x04, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
+            vec![
+                0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03, 0x04, 0x01, 80, 0x02, 0x01, 0x02, 0x01,
+                60, 0x01, 0x01, 0x08, 0x01, 40, 0x02, 0x01,
+            ],
+            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
+        ] {
+            let out = xps.step(Input::Accessory { generation, packet }, t0);
+            shown |= out.effects.iter().any(|e| matches!(e, Effect::ShowMicrophone { .. }));
+        }
+        assert!(xps.ready());
+        assert!(!shown, "background/unconfirmed control link must not expose hires mic");
+
+        // Remote owner (e.g. iPhone): still hidden and must not start 0x58 capture.
+        let out = xps.step(Input::Observation(Observation::Ownership(false)), t0);
+        assert!(!out.effects.iter().any(|e| matches!(e, Effect::ShowMicrophone { .. })));
+        let out = xps.step(Input::Microphone { streaming: true, muted: false }, t0);
+        assert!(!xps.microphone.capturing());
+        assert!(!out.effects.iter().any(
+            |e| matches!(e, Effect::WriteControl { bytes, .. } if *bytes == mic::start_command())
+        ));
+
+        // Local ownership confirmed: mic is shown and starts 0x58 capture on demand.
+        let t1 = Clock::new(t0.mono.0 + 1_000, t0.unix.0 + 1_000);
+        let out = xps.step(Input::Observation(Observation::Ownership(true)), t1);
+        assert!(out.effects.iter().any(|e| matches!(e, Effect::ShowMicrophone { .. })));
+        let out = xps.step(Input::Microphone { streaming: true, muted: false }, t1);
+        assert!(xps.microphone.capturing());
+        assert!(out.effects.iter().any(
+            |e| matches!(e, Effect::WriteControl { bytes, .. } if *bytes == mic::start_command())
+        ));
+
+        // Remote reclaims ownership: 0x58 capture stops and mic source is hidden immediately.
+        let t2 = Clock::new(t1.mono.0 + 1_000, t1.unix.0 + 1_000);
+        let out = xps.step(Input::Observation(Observation::Ownership(false)), t2);
+        assert!(!xps.microphone.capturing());
+        assert!(out.effects.iter().any(|e| matches!(e, Effect::HideMicrophone)));
+        assert!(out.effects.iter().any(
+            |e| matches!(e, Effect::WriteControl { bytes, .. } if bytes.as_slice() == MIC_STOP)
+        ));
     }
 }
