@@ -24,7 +24,8 @@ function defaultStatus() {
     devices: {}, accessories: [], fleetOutcome: null, fleetWaitingForKeyring: false,
     left: defaultPod(), right: defaultPod(), caseBattery: { level: LEVEL_UNKNOWN, charging: false },
     headset: { level: LEVEL_UNKNOWN, charging: false, worn: null }, pairingKeysReady: true, bluetoothPaired: true,
-    bluetoothBonded: null, pairingMode: false, pairingCandidates: 0, bluezConnected: false
+    bluetoothBonded: null, bluetoothConfig: { bleAdvertisingBlocked: false, privacyMode: "", appleVendorId: null },
+    pairingMode: false, pairingCandidates: 0, bluezConnected: false
   }
 }
 
@@ -32,6 +33,18 @@ function iconVariant(isHeadset, isProSeries, modelInt) { return isHeadset ? "max
 function pairingWarning(s) {
   return s.daemonReachable && s.bluetoothPaired && s.bluetoothBonded === false
     ? "Pairing hasn’t been saved. Put your AirPods in pairing mode and pair them again in the Bluetooth plugin before using Reconnect." : ""
+}
+function bluetoothConfigWarning(s) {
+  if (!s || !s.daemonReachable) return ""
+  var cfg = s.bluetoothConfig || {}
+  if (cfg.bleAdvertisingBlocked === true) {
+    var mode = cfg.privacyMode ? "Privacy = " + cfg.privacyMode : "Privacy"
+    return "BLE advertising disabled: /etc/bluetooth/main.conf sets " + mode + ". Comment it out or set Privacy = off and restart bluetooth.service."
+  }
+  if (cfg.appleVendorId === false) {
+    return "Multi-host sharing needs DeviceID = bluetooth:004C:0000:0000 under [General] in /etc/bluetooth/main.conf, then restart bluetooth.service."
+  }
+  return ""
 }
 function emptyGuidance(reachable, keysReady, modelInt, nearby, pairingMode, candidates, caseReady) {
   if (!reachable) return "Start the FleetPods service to see the Apple and Omarchy seats."
@@ -170,6 +183,11 @@ function parseStatus(raw) {
     localName: String(p.local_name || ""), remoteSourceAddress: normalizeAddress(p.remote_source_address),
     rosterAudioOwner: normalizeAddress(p.roster_audio_owner), pairingKeysReady: boolOr(p.pairing_keys_ready, true),
     bluetoothPaired: boolOr(p.bluetooth_paired, true), bluetoothBonded: typeof p.bluetooth_bonded === "boolean" ? p.bluetooth_bonded : null,
+    bluetoothConfig: {
+      bleAdvertisingBlocked: !!(p.bluetooth_config && p.bluetooth_config.ble_advertising_blocked === true),
+      privacyMode: p.bluetooth_config && typeof p.bluetooth_config.privacy_mode === "string" ? p.bluetooth_config.privacy_mode : "",
+      appleVendorId: p.bluetooth_config && typeof p.bluetooth_config.apple_vendor_id === "boolean" ? p.bluetooth_config.apple_vendor_id : null
+    },
     pairingMode: p.pairing_mode === true, pairingCandidates: intOr(p.pairing_candidates, 0),
     bluezConnected: p.bluez_connected === true, wantOmarchySeat: p.want_omarchy_seat === true, holdingOmarchySeat: p.holding_omarchy_seat === true,
     fleet: fleet, fleetWaitingForKeyring: fleet.waiting_for_keyring === true,

@@ -35,9 +35,15 @@ fn real_daemon_status_json_parses_through_plugin_model_js() {
     let script = r#"
       const read = typeof Deno !== "undefined" ? (p) => Deno.readTextFileSync(p) : (p) => require("fs").readFileSync(p, "utf8");
       const [m, s] = typeof Deno !== "undefined" ? Deno.args : process.argv.slice(1);
-      const Model = new Function(read(m) + "; return { parseStatus, EAR_PAUSE_BOTH_OUT }")();
+      const Model = new Function(read(m) + "; return { parseStatus, bluetoothConfigWarning, EAR_PAUSE_BOTH_OUT }")();
       const st = Model.parseStatus(read(s));
       if (!st || st.unsupportedSchema || st.earDetectionBehavior !== Model.EAR_PAUSE_BOTH_OUT) throw new Error("contract mismatch");
+      if (!st.bluetoothConfig || st.bluetoothConfig.bleAdvertisingBlocked !== false) throw new Error("missing bluetoothConfig");
+      if (Model.bluetoothConfigWarning(Object.assign({}, st, { daemonReachable: true })) !== "") throw new Error("unexpected warning");
+      const privWarn = Model.bluetoothConfigWarning({ daemonReachable: true, bluetoothConfig: { bleAdvertisingBlocked: true, privacyMode: "device", appleVendorId: true } });
+      if (!privWarn.includes("Privacy = device")) throw new Error("missing privacy warning: " + privWarn);
+      const vidWarn = Model.bluetoothConfigWarning({ daemonReachable: true, bluetoothConfig: { bleAdvertisingBlocked: false, privacyMode: "", appleVendorId: false } });
+      if (!vidWarn.includes("004C")) throw new Error("missing vendor warning: " + vidWarn);
     "#;
     let out = Command::new(rt)
         .args([arg, script])

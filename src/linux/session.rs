@@ -16,7 +16,7 @@ use crate::fleet::members::{AccessoryKeys, Fleet};
 use crate::panel::ipc::{Command, FleetCommand};
 use crate::pods::lifecycle::{Profiles, RequestId};
 use crate::retry::{Delay, Limit, Policy, Requests, State as TaskState, Task};
-use crate::step::{Effect, Input, TransportReply};
+use crate::step::{BluetoothConfig, Effect, Input, TransportReply};
 use crate::types::{Address, Clock, Generation, MonoMs};
 use crate::Daemon;
 
@@ -647,7 +647,13 @@ fn worker(
     let _ = bus.listen();
     let mut radio = Radio { bus, reports, configured, live: Live::default() };
     radio.live.air.scan_duty = scan_duty_from_env();
-    radio.refresh_bluetooth_privacy(false);
+    let privacy = radio.refresh_bluetooth_privacy(false);
+    if privacy.is_some() {
+        radio.emit(Input::BluetoothConfig(BluetoothConfig {
+            privacy_mode: privacy,
+            apple_vendor_id: None,
+        }));
+    }
     radio.run(jobs, wake);
 }
 
@@ -1286,26 +1292,30 @@ impl Radio {
         self.live.bluez_back_pending = false;
         self.emit(Input::BluezBack);
     }
-    fn refresh_bluetooth_privacy(&mut self, log: bool) {
+    fn refresh_bluetooth_privacy(&mut self, log: bool) -> Option<String> {
         let privacy = bluez::bluetooth_privacy_active();
         self.live.air.adv_blocked = privacy.is_some();
-        if let Some(mode) = privacy.filter(|_| log) {
+        if let Some(mode) = privacy.as_deref().filter(|_| log) {
             eprintln!(
                 "fleetpodsd: BLE advertising disabled because /etc/bluetooth/main.conf sets Privacy = {mode}; comment out Privacy or set Privacy = off and restart bluetooth.service"
             );
         }
+        privacy
     }
     fn remember_inventory(&mut self, inventory: bluez::Inventory) {
-        self.refresh_bluetooth_privacy(true);
+        let privacy_mode = self.refresh_bluetooth_privacy(true);
         (self.live.adapters, self.live.devices) = (inventory.adapters, inventory.devices);
         let selected = bluez::select(&self.live.devices, self.configured)
             .and_then(|d| d.adapter.map(|a| (d.adapter_path.clone(), a)))
             .or_else(|| {
                 self.live.adapters.iter().min_by_key(|(p, _)| *p).map(|(p, a)| (p.clone(), *a))
             });
+        let mut apple_vendor_id = None;
         if let Some((path, address)) = selected {
             if let Some(modalias) = inventory.adapter_modalias.get(&path) {
-                if !bluez::adapter_has_apple_vendor(modalias) {
+                let ok = bluez::adapter_has_apple_vendor(modalias);
+                apple_vendor_id = Some(ok);
+                if !ok {
                     eprintln!(
                         "fleetpodsd: Bluetooth adapter Modalias is {modalias}; set DeviceID = bluetooth:004C:0000:0000 under [General] in /etc/bluetooth/main.conf and restart bluetooth.service so AirPods allow multi-host sharing"
                     );
@@ -1317,6 +1327,7 @@ impl Radio {
                 self.emit(Input::Controller(address));
             }
         }
+        self.emit(Input::BluetoothConfig(BluetoothConfig { privacy_mode, apple_vendor_id }));
         if let Some(dev) = bluez::select(&self.live.devices, self.configured) {
             let active = inventory.transports.get(&dev.address).copied().unwrap_or(false);
             self.emit(Input::Transport { accessory: dev.address, active });

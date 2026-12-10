@@ -268,6 +268,7 @@ Panel {
           }
           PanelSeparator { foreground: root.foreground }
           Text { visible: pods.fleetRequestError !== ""; width: parent.width; text: pods.fleetRequestError; textFormat: Text.PlainText; color: root.urgent; font { family: root.fontFamily; pixelSize: Style.font.body } wrapMode: Text.WordWrap }
+          Text { readonly property string warning: Model.bluetoothConfigWarning(pods.view); visible: warning !== ""; width: parent.width; text: warning; textFormat: Text.PlainText; color: root.urgent; font { family: root.fontFamily; pixelSize: Style.font.body } wrapMode: Text.WordWrap }
           Text { visible: pods.view.fleetWaitingForKeyring; width: parent.width; text: "Waiting for keyring…\nFleet membership will load automatically once it is available."; textFormat: Text.PlainText; color: root.dim; font { family: root.fontFamily; pixelSize: Style.font.body } wrapMode: Text.WordWrap }
           SeatsView {
             id: seats; enabled: !root.pairingRequired; visible: root.showSeats; width: parent.width; height: implicitHeight

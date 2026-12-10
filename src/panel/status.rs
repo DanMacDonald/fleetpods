@@ -65,6 +65,11 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         "ear_reported": acc.ear_reported,
         "pairing_keys_ready": !d.membership.accessory_keys.is_empty(),
         "bluetooth_paired": d.config.accessory.is_some(), "bluetooth_bonded": d.bluetooth_bonded,
+        "bluetooth_config": {
+            "ble_advertising_blocked": d.bluetooth_config.privacy_mode.is_some(),
+            "privacy_mode": d.bluetooth_config.privacy_mode,
+            "apple_vendor_id": d.bluetooth_config.apple_vendor_id,
+        },
         "handoff_ready": d.link_up(), "control_connection": control,
         "noise_mode": acc.noise.known().map_or(-1, |m| m.wire()),
         "conversational_awareness": acc.conversation.known() == Some(&true),

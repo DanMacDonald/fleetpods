@@ -270,6 +270,7 @@ pub struct Daemon {
     roster_probe_after: Option<MonoMs>,
     pub(crate) apple_labels: HashMap<Address, String>,
     pub(crate) apple_labels_dirty: bool,
+    pub(crate) bluetooth_config: crate::step::BluetoothConfig,
     fleet_sync_pending: Option<Fleet>,
     peer_playback: HashMap<Address, (bool, MonoMs)>,
     idle_claimed: Option<(Address, MonoMs)>,

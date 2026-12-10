@@ -12,6 +12,12 @@ use crate::pods::reports::Pod;
 use crate::pods::setup::{self, Bud, Observation, Place};
 use crate::types::{Address, Battery, Clock, Evidence, Generation};
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BluetoothConfig {
+    pub privacy_mode: Option<String>,
+    pub apple_vendor_id: Option<bool>,
+}
+
 pub enum Input {
     Outputs(Vec<Output>),
     OutputRestarted { id: u64, ok: bool },
@@ -30,6 +36,7 @@ pub enum Input {
     FleetSyncFailed,
     KeyringUnlocked { fleet: Option<Fleet>, keys: Option<BTreeMap<Address, AccessoryKeys>> },
     Controller(Address),
+    BluetoothConfig(BluetoothConfig),
     KnownAccessory { address: Address, name: String, connected: bool },
     Paired { address: Address, name: String },
     Bonded { address: Address, saved: bool },
@@ -161,6 +168,7 @@ impl Daemon {
             Input::Lid { open } => self.note_lid(open, now.mono),
             Input::LinkFailed { generation, busy } => self.link_failed(generation, busy, now),
             Input::Controller(address) => self.set_local_address(Some(address)),
+            Input::BluetoothConfig(config) => self.bluetooth_config = config,
             Input::KnownAccessory { address, name, connected }
                 if self.config.accessory != Some(address) =>
             {
