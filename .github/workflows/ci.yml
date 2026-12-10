@@ -23,6 +23,21 @@ jobs:
       - run: cargo test -p fleetpods --lib --bins --test e2e
       - run: cargo build --release --bins --locked
 
+  test-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libavcodec-dev libavutil-dev libpipewire-0.3-dev libdbus-1-dev libpulse-dev dbus
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy -p fleetpods --all-targets --features accept -- -D warnings
+      - run: cargo test -p fleetpods --lib --bins --test e2e
+      - run: cargo build --release --bins --locked
+
   accept:
     runs-on: ubuntu-latest
     steps:
