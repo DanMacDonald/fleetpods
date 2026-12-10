@@ -31,6 +31,9 @@ struct Host {
     opened: Option<Generation>,
     restorations: Vec<StreamSnap>,
     samples: u64,
+    mic_shown: bool,
+    mic_starts: usize,
+    mic_stops: usize,
     effects: Vec<Effect>,
     watermark: Option<Vec<u8>>,
     activity: Option<Vec<u8>>,
@@ -386,6 +389,45 @@ impl World {
     pub fn mic_samples(&self, host: &str) -> u64 {
         self.hosts[host].samples
     }
+    pub fn mic_shown(&self, host: &str) -> bool {
+        self.hosts[host].mic_shown
+    }
+    pub fn mic_starts(&self, host: &str) -> usize {
+        self.hosts[host].mic_starts
+    }
+    pub fn mic_stops(&self, host: &str) -> usize {
+        self.hosts[host].mic_stops
+    }
+
+    pub fn iphone_owns_with_relay(&mut self, host: &str, playing_app: &str, streaming: &str) {
+        let h = host.to_string();
+        let app = playing_app.to_string();
+        let stream = streaming.to_string();
+        self.defer(move |w| {
+            let iphone = w.iphone.expect("iphone");
+            let local = w.hosts[&h].addr();
+            w.step_host(
+                &h,
+                Input::Observation(Observation::PodPeers {
+                    peers: vec![iphone, local],
+                    owner: Some(iphone),
+                }),
+            );
+            w.step_host(&h, Input::Observation(Observation::Ownership(false)));
+            let mut body = vec![1, 0xe2];
+            for text in ["playingApp", app.as_str(), "hostStreamingState", stream.as_str()] {
+                let b = text.as_bytes();
+                body.push(0x40 + b.len() as u8);
+                body.extend_from_slice(b);
+            }
+            let mut packet = vec![4, 0, 4, 0, 0x11, 0];
+            packet.extend(iphone.bytes().into_iter().rev());
+            packet.extend((body.len() as u16).to_le_bytes());
+            packet.extend(body);
+            let generation = w.hosts[&h].daemon.connection().generation;
+            w.step_host(&h, Input::Accessory { generation, packet });
+        });
+    }
 
     fn host_names(&self) -> Vec<String> {
         self.hosts.keys().cloned().collect()
@@ -478,6 +520,8 @@ impl World {
                 self.step_host(name, Input::Bluez(false));
                 self.step_host(name, Input::LinkReleased { accessory, generation, ok: true });
             }
+            Effect::ShowMicrophone { .. } => self.hosts.get_mut(name).unwrap().mic_shown = true,
+            Effect::HideMicrophone => self.hosts.get_mut(name).unwrap().mic_shown = false,
             Effect::StoreWatermark(b) => self.hosts.get_mut(name).unwrap().watermark = Some(b),
             Effect::StoreActivity(b) => self.hosts.get_mut(name).unwrap().activity = Some(b),
             _ => {}
@@ -485,6 +529,16 @@ impl World {
     }
 
     fn answer_accessory(&mut self, name: &str, generation: Generation, bytes: &[u8]) {
+        const MIC_STOP: [u8; 12] =
+            [0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x01];
+        if bytes == fleetpods::audio::mic::start_command() {
+            self.hosts.get_mut(name).unwrap().mic_starts += 1;
+            return;
+        }
+        if bytes == MIC_STOP {
+            self.hosts.get_mut(name).unwrap().mic_stops += 1;
+            return;
+        }
         if bytes == [4, 0, 4, 0, 9, 0, 6, 1, 0, 0, 0] {
             let mut source = vec![4, 0, 4, 0, 0x0e, 0];
             source.extend(self.hosts[name].addr().bytes().into_iter().rev());

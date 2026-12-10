@@ -114,6 +114,67 @@ fn iphone_takeover_from_playing_laptop_sticks() {
 }
 
 #[test]
+fn background_activity_and_mic_clients_never_interrupt_iphone_playback() {
+    let mut w = World::joined_pair();
+    w.set_case(true);
+    w.settle();
+
+    // Background connect on xps alongside an iPhone that owns the pods and streams with
+    // `playingApp: "NA"` + `hostStreamingState: "YES"` (and no 0x0e Source report).
+    w.command("xps", "activity");
+    w.step_ms(2_000);
+    assert_eq!(w.stage("xps"), "ready");
+    w.iphone_owns_with_relay("xps", "NA", "YES");
+    w.settle();
+    assert_eq!(w.holder("xps"), "remote");
+    assert_eq!(w.status("xps")["remote_playing"], true);
+    assert_eq!(w.status("xps")["reported_ownership"], 0);
+    assert!(!w.mic_shown("xps"));
+    assert_eq!(w.mic_starts("xps"), 0);
+
+    // Even if the iPhone reports idle for >10s while desktop apps hold open capture streams,
+    // repeated desktop activity must neither claim ownership nor start 0x58 mic capture.
+    w.iphone_owns_with_relay("xps", "NA", "NO");
+    w.settle();
+    w.mic("xps", 2, false);
+    w.tone("xps", 500);
+    w.step_ms(15_000);
+    assert_eq!(w.command("xps", "activity").trim(), "ignored");
+    w.settle();
+    assert_eq!(w.holder("xps"), "remote");
+    assert_eq!(w.status("xps")["reported_ownership"], 0);
+    assert!(!w.mic_shown("xps"));
+    assert_eq!(w.mic_starts("xps"), 0);
+    assert_eq!(w.mic_samples("xps"), 0);
+    assert_ne!(w.status("xps")["microphone"]["phase"], "capturing");
+
+    // Playing media on xps legitimately claims ownership and enables the hires mic.
+    w.play("xps");
+    w.settle();
+    assert_eq!(w.holder("xps"), "local");
+    assert_eq!(w.status("xps")["reported_ownership"], 1);
+    assert!(w.mic_shown("xps"));
+    w.mic("xps", 1, false);
+    w.tone("xps", 500);
+    w.settle();
+    assert_eq!(w.mic_starts("xps"), 1);
+    assert!(w.mic_samples("xps") > 0);
+
+    // When the iPhone presses Play to reclaim ownership, xps yields ownership, sends the
+    // 0x58 mic stop command, and hides the hires mic so the iPhone plays cleanly.
+    w.remote_playing("iphone");
+    w.settle();
+    let st = w.status("xps");
+    assert_eq!(w.holder("xps"), "remote");
+    assert_eq!(st["reported_ownership"], 0);
+    assert_eq!(st["remote_playing"], true);
+    assert_eq!(st["want_omarchy_seat"], false);
+    assert!(!w.mic_shown("xps"));
+    assert_eq!(w.mic_stops("xps"), 1);
+    assert_ne!(st["microphone"]["phase"], "capturing");
+}
+
+#[test]
 fn a16_local_play_takes_audio_on_both_panels() {
     let mut w = World::pair();
     w.set_case(true);
