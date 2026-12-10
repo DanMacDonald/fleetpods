@@ -233,7 +233,7 @@ Item {
   }
   onConnectionSpinVisibleChanged: Qt.callLater(reconcileAttempt); onConnectionCompleteChanged: Qt.callLater(reconcileAttempt); onAttemptKindChanged: Qt.callLater(reconcileAttempt)
   Component.onCompleted: { presentedPrimaryAddress = primaryAccessoryAddress; presentedPrimaryPose = primaryPose(); reconcileAttempt() }
-  NumberAnimation { id: drawing; target: root; property: "connectionProgress"; from: 0; to: 1; duration: 8000; easing.type: Easing.InOutQuad; loops: Animation.Infinite }
+  NumberAnimation { id: drawing; target: root; property: "connectionProgress"; from: 0; to: 1; duration: 8000; easing.type: Easing.InOutQuad }
   SequentialAnimation {
     id: finishing; onFinished: root.connectorPhase = 0
     NumberAnimation { target: root; property: "connectionProgress"; to: 1; duration: root.moveMs; easing.type: Easing.OutCubic }
