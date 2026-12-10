@@ -542,6 +542,11 @@ impl Daemon {
                 }
             }
             ActivityTarget::None => {
+                if self.accessory.lid.last_known == Some(crate::types::LidState::Closed)
+                    && !self.accessory.connection_available(now.mono)
+                {
+                    return "ignored";
+                }
                 self.connection.prepare();
                 self.open_background_connection(now);
                 "accepted"

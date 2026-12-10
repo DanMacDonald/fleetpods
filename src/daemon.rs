@@ -1720,6 +1720,7 @@ impl Daemon {
         true
     }
     fn activity_target(&self, now: Clock) -> ActivityTarget {
+        let local_available = self.accessory.connection_available(now.mono);
         let mut found = None;
         for host in self.discovery.hosts() {
             if Some(host.address) == self.local_address
@@ -1729,13 +1730,15 @@ impl Daemon {
             {
                 continue;
             }
-            if self.config.accessory.is_some_and(|a| {
-                self.peers.fresh_from(now, a, host.address).is_some_and(|r| {
-                    Some(r.air_session) == host.session
-                        && !r.flag.is_pending()
-                        && !r.peers.contains(&host.address)
-                })
-            }) {
+            let roster = self.config.accessory.and_then(|a| {
+                self.peers
+                    .fresh_from(now, a, host.address)
+                    .filter(|r| Some(r.air_session) == host.session && !r.flag.is_pending())
+            });
+            if roster.is_some_and(|r| !r.peers.contains(&host.address)) {
+                continue;
+            }
+            if !local_available && !roster.is_some_and(|r| r.peers.contains(&host.address)) {
                 continue;
             }
             if found.is_some() {
@@ -2679,5 +2682,51 @@ mod tests {
         assert!(out.effects.iter().any(
             |e| matches!(e, Effect::WriteControl { bytes, .. } if bytes.as_slice() == MIC_STOP)
         ));
+    }
+
+    #[test]
+    fn closed_case_airpods_pro_activity_ignores_unseated_peer_but_routes_to_seated_peer() {
+        let t0 = clock();
+        let pods = addr(9);
+        let gram = addr(2);
+        let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
+        let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(pods));
+        xps.accessory.model = Model::AirPodsPro3;
+
+        // AirPods Pro 3 lid closed, without both buds confirmed docked (e.g., last BLE ad before sleep).
+        xps.step(Input::Lid { open: false }, t0);
+        let t1 = Clock::new(t0.mono.0 + 300_000, t0.unix.0 + 300_000);
+        xps.step(Input::Tick, t1);
+        assert_eq!(xps.accessory.lid.last_known, Some(crate::types::LidState::Closed));
+        assert!(!xps.accessory.connection_available(t1.mono));
+
+        // Nearby authenticated fleet peer with presence only (not connected to these pods):
+        // desktop activity must NOT start fleet routing or open a Bluetooth connection.
+        let seen = presence::advertise_sealed(gram, "gram", t1.unix, &keys, Some([7; 16])).unwrap();
+        xps.step(Input::Advertisement(seen), t1);
+        let r = xps.step(Input::Command(Command::Activity), t1);
+        assert_eq!(r.reply.as_deref(), Some("ignored\n"));
+        assert_eq!(xps.routing.phase, Phase::Idle);
+        assert!(!xps.connection.stage().is_attempting());
+
+        // If that peer actually connects to the pods and advertises a fresh roster confirming it
+        // holds a seat, activity routes to it normally even without a direct local BLE ad.
+        let snap = crate::fleet::roster::Snapshot {
+            reporter: gram,
+            session: [7; 16],
+            sequence: 1,
+            sent: t1.unix,
+            accessory: pods,
+            peers: vec![gram],
+            audio_source: Some(gram),
+            last_use: t1.unix,
+            flag: crate::fleet::roster::RosterFlag::AudioIdle,
+        };
+        let frame = crate::fleet::roster::advertise(&snap, &keys).unwrap();
+        let t2 = Clock::new(t1.mono.0 + 1_000, t1.unix.0 + 1_000);
+        xps.step(Input::Advertisement(frame), t2);
+        let r = xps.step(Input::Command(Command::Activity), t2);
+        assert_eq!(r.reply.as_deref(), Some("accepted\n"));
+        assert_eq!(xps.routing.phase, Phase::WaitingAdmission);
     }
 }
