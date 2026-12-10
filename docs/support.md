@@ -82,6 +82,14 @@ fleetpods status
 - **Fleet joining or reset reports a keyring error:** Unlock the login keyring and retry. Joining needs access to save membership. Reset reports success only after saved membership is deleted.
 - **Waiting for keyring after reboot:** FleetPods retries locked or failed startup reads every five seconds and restores saved membership automatically when the keyring becomes available. If the message persists, unlock your login keyring. Rejoining the fleet is unnecessary.
 - **Wrong fleet code:** Correct it in the same invitation while it remains valid. If it expires, start a new invitation. Joining another fleet may require confirming that you want to leave the current one.
+- **A Bluetooth mouse or keyboard will not reconnect while FleetPods runs:** On some combo Wi-Fi/Bluetooth controllers (such as Apple BCM4377), continuous LE discovery can starve other LE peripherals (`le-connection-abort-by-local` in BlueZ logs). You can opt into windowed BLE scanning by setting `FLEETPODS_SCAN_ON_SECS` and `FLEETPODS_SCAN_OFF_SECS` (fractional values such as `1.5` are supported; minimum on-window `0.5` s; `0` off-time keeps continuous scanning) in a systemd user drop-in such as `~/.config/systemd/user/fleetpods.service.d/scan.conf`, then running `systemctl --user daemon-reload && systemctl --user restart fleetpods.service`:
+
+  ```ini
+  [Service]
+  Environment=FLEETPODS_SCAN_ON_SECS=2
+  Environment=FLEETPODS_SCAN_OFF_SECS=1
+  ```
+
 - **No microphone input:** Confirm the daemon is connected, select the AirPods input in the application, and check that WirePlumber is running. If capture stops, close and reopen the application's input.
 
 For a bug report, include the FleetPods and Omarchy versions, AirPods model, what you did, what each laptop showed, and the relevant logs. Remove enrollment codes and personal device identifiers from shared output. Never include keyring secrets. The [coverage report](coverage.md) separates automated checks from hardware validation.

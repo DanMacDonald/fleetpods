@@ -1764,6 +1764,20 @@ impl Daemon {
             None => crate::step::Effect::HideMicrophone,
         })
     }
+    pub(crate) fn log_stream_claim(&self, streams: &[crate::audio::play::AudibleStream]) {
+        let names: Vec<String> =
+            streams
+                .iter()
+                .filter_map(|a| {
+                    self.last_graph.as_ref()?.streams.iter().find(|s| s.id == a.target.id).map(
+                        |s| format!("{} [{}] role={} sink={}", s.node, s.binary, s.role, s.sink),
+                    )
+                })
+                .collect();
+        if !names.is_empty() {
+            eprintln!("fleetpodsd: audio stream claims the AirPods: {}", names.join(", "));
+        }
+    }
     pub(crate) fn remember_activity(&mut self, now: Clock) {
         let (Some(fleet), Some(accessory), Some(local)) =
             (self.membership.fleet(), self.config.accessory, self.local_address)
@@ -2612,6 +2626,7 @@ mod tests {
                 sink: pods_sink.into(),
                 role: String::new(),
                 node: "Telegram".into(),
+                binary: String::new(),
                 mute: false,
                 temporarily_muted: false,
                 volume: 1.0,
@@ -2990,6 +3005,7 @@ mod tests {
                     sink: pro_sink.into(),
                     role: String::new(),
                     node: "Brave".into(),
+                    binary: String::new(),
                     mute: false,
                     temporarily_muted: false,
                     volume: 1.0,

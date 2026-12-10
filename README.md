@@ -118,6 +118,8 @@ On Omarchy with shell plugin support, install Rust and Cargo and the [build depe
 
 This builds FleetPods, installs its user service and microphone support, and enables the plugin in the bar. Open the FleetPods icon to get started. Pair your AirPods through Bluetooth if this is their first connection to the machine.
 
+If you are migrating from the standalone AirPods (Omapods) plugin, stop and disable its daemon first (`systemctl --user disable --now librepods.service`) and remove its bar widget so the two daemons do not contend for Bluetooth. Your Bluetooth pairing stays intact.
+
 All FleetPods runtime files install for your user only:
 
 - the binaries go to `~/.local/bin`;
