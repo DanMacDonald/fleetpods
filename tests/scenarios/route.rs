@@ -245,7 +245,7 @@ fn a19_b_apple_reconnect_waits_for_apple_ble_or_local_play() {
         f
     };
 
-    // Path 1: stays off across idle & mouse activity (even while in-ear BLE is heard disconnected),
+    // Path 1: stays off across idle, disconnected in-ear BLE (0x00, 0x04, 0x05), and mouse activity,
     // then reconnects immediately on local play.
     w.command("gram", "connect");
     w.settle();
@@ -254,9 +254,11 @@ fn a19_b_apple_reconnect_waits_for_apple_ble_or_local_play() {
     w.run_for(10_000);
     assert_ne!(w.stage("gram"), "ready");
     let attempts = w.connect_attempts("gram");
-    w.defer_input("gram", Input::Proximity { address: pods, payload: ble_frame(0x00) });
+    w.defer_input("gram", Input::Proximity { address: pods, payload: ble_frame(0x04) });
+    w.run_for(6_000);
+    w.defer_input("gram", Input::Proximity { address: pods, payload: ble_frame(0x05) });
     w.command("gram", "activity");
-    w.run_for(3_000);
+    w.run_for(6_000);
     assert_eq!(w.connect_attempts("gram"), attempts);
     assert_eq!(w.status("gram")["control_connection"]["peer_reconnect"], false);
     assert_eq!(w.status("gram")["control_connection"]["peer_reconnect_error"], "");
@@ -265,7 +267,7 @@ fn a19_b_apple_reconnect_waits_for_apple_ble_or_local_play() {
     w.settle();
     assert_eq!(w.stage("gram"), "ready");
 
-    // Path 2: once fresh BLE proximity reports Apple connected (state 4), waits for the settle window
+    // Path 2: once fresh BLE proximity reports Apple connected (state 9), waits for the settle window
     // so iOS can finish profile setup, then rejoins passively in background without claiming audio.
     assert_eq!(w.command("gram", "reconnect-peer").trim(), "accepted");
     w.run_for(10_000);
@@ -273,7 +275,7 @@ fn a19_b_apple_reconnect_waits_for_apple_ble_or_local_play() {
     let after_drop = w.connect_attempts("gram");
     w.run_for(3_000);
     assert_eq!(w.connect_attempts("gram"), after_drop);
-    w.defer_input("gram", Input::Proximity { address: pods, payload: ble_frame(0x04) });
+    w.defer_input("gram", Input::Proximity { address: pods, payload: ble_frame(0x09) });
     w.run_for(2_000);
     assert_eq!(w.connect_attempts("gram"), after_drop);
     w.run_for(5_000);

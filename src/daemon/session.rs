@@ -13,7 +13,7 @@ const REBOUND_WINDOW_MS: u64 = 10_000;
 const INPUT_INTENT_MS: u64 = 15_000;
 const INTENT_HOLD_MS: u64 = 12_000;
 const INTENT_AIR_MS: u64 = 15_000;
-const APPLE_RECONNECT_DROP_GUARD_MS: u64 = 1_000;
+const APPLE_RECONNECT_DROP_GUARD_MS: u64 = 2_000;
 const APPLE_RECONNECT_SETTLE_MS: u64 = 4_500;
 const APPLE_RECONNECT_WAIT_MS: u64 = 300_000;
 const UNWORN_PLAY_GRACE_MS: u64 = 800;
@@ -411,6 +411,7 @@ impl Daemon {
             || self.routing_busy()
             || self.pairing_elsewhere(now.mono)
             || self.disconnected()
+            || self.connection.bluez == Some(true)
             || !matches!(self.connection.stage(), Stage::Idle | Stage::Waiting | Stage::Interrupted)
             || self.config.accessory.is_none()
         {
@@ -420,8 +421,9 @@ impl Daemon {
             at.0 > wait.dropped_at.saturating_add(APPLE_RECONNECT_DROP_GUARD_MS).0
                 && now.mono.saturating_since(at) < 20_000
         });
+        // AirPods Pro 3 broadcasts 0x04 / 0x05 even while disconnected; require bit 3 (8/9/13).
         let connected_elsewhere =
-            self.accessory.ble_connection.is_some_and(|state| matches!(state, 4..=7 | 9 | 13));
+            self.accessory.ble_connection.is_some_and(|state| matches!(state, 8 | 9 | 13));
         if !fresh_after_drop || !connected_elsewhere {
             if let Some(w) = &mut self.session.apple_reconnect_wait {
                 w.apple_seen_at = None;
