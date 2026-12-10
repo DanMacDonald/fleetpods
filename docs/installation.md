@@ -31,7 +31,25 @@ cd fleetpods
 ./setup
 ```
 
-The installer builds the daemon and CLI, enables the user service, adds the plugin to the bar, and installs microphone support. It restarts WirePlumber when the microphone hooks change, which briefly interrupts audio.
+The installer builds the daemon and CLI, checks `/etc/bluetooth/main.conf` for AirPods multi-host Bluetooth settings, enables the user service, adds the plugin to the bar, and installs microphone support. It restarts WirePlumber when the microphone hooks change, which briefly interrupts audio.
+
+## Bluetooth configuration
+
+AirPods only keep two simultaneous connections with hosts that advertise Apple's Bluetooth vendor ID (`0x004C`). Without it, BlueZ advertises the default Linux Foundation ID and AirPods evict other Omarchy computers whenever this machine connects (and vice versa), including on dual-boot Macs running Omarchy.
+
+When run interactively, `./setup` checks `/etc/bluetooth/main.conf`, comments out `Privacy = device` if present (to avoid Linux kernel `CVE-2026-143309` RPA timer crashes on unpatched kernels during BLE advertisement updates), adds these settings if missing, and restarts `bluetooth.service`:
+
+```ini
+[General]
+DeviceID = bluetooth:004C:0000:0000
+#Privacy = off
+
+[LE]
+ScanIntervalDiscovery=72
+ScanWindowDiscovery=18
+```
+
+If you ran `./setup` non-interactively or skipped the prompt, update `/etc/bluetooth/main.conf`, restart Bluetooth (`sudo systemctl restart bluetooth.service`), and confirm `bluetoothctl show` reports `Modalias: bluetooth:v004Cp0000d0000`. If `Privacy = device` was active on the current boot while `fleetpodsd` was running, reboot once cleanly after disabling it so any already-armed kernel RPA timer is cleared.
 
 Confirm the service is running:
 
@@ -63,11 +81,11 @@ git pull --ff-only
 ./setup
 ```
 
-A checkout of a release tag, such as one cloned with `--branch v0.4.0`, has no branch to pull. Check out the newer tag instead:
+A checkout of a release tag, such as one cloned with `--branch v0.5.0`, has no branch to pull. Check out the newer tag instead:
 
 ```sh
 git fetch --tags
-git checkout v0.4.0
+git checkout v0.5.0
 ./setup
 ```
 

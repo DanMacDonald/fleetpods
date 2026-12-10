@@ -16,7 +16,7 @@ pub fn pairing_model(payload: &[u8]) -> Option<Model> {
         return None;
     }
     let model = Model::from_product(u16::from_be_bytes([payload[3], payload[4]]));
-    (model == Model::AirPodsPro3).then_some(model)
+    (model != Model::Unknown).then_some(model)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,13 +179,17 @@ mod tests {
     }
 
     #[test]
-    fn pairing_envelope_is_separate_from_placement_and_limited_to_verified_model() {
+    fn pairing_envelope_is_separate_from_placement_and_recognizes_known_models() {
         let mut frame = header(0x31);
         frame[2] = 7;
         assert_eq!(pairing_model(&frame), Some(Model::AirPodsPro3));
         assert!(parse(&frame).is_none());
         assert!(pairing_model(&frame[..26]).is_none());
-        frame[3] = 0x19;
+        frame[3] = 0x2d;
+        assert_eq!(pairing_model(&frame), Some(Model::AirPodsMax2));
+        frame[3] = 0x24;
+        assert_eq!(pairing_model(&frame), Some(Model::AirPodsPro2Usbc));
+        frame[3] = 0xff;
         assert!(pairing_model(&frame).is_none());
         frame[3] = 0x27;
         frame[1] = 24;

@@ -78,6 +78,7 @@ pub enum Effect {
     ReleaseAir,
     Listen,
     StopListen,
+    PauseForPairing,
     StoreWatermark(Vec<u8>),
     StoreActivity(Vec<u8>),
     StoreDevices(HashMap<Address, String>),
@@ -166,8 +167,25 @@ impl Daemon {
                     report.name = name;
                 }
                 report.bluez_connected = connected;
+                let worn = report.wearing() == Some(true);
                 if connected && !was {
-                    self.maybe_promote(address, now);
+                    let playing_on_default = self.last_graph.as_ref().is_some_and(|g| {
+                        g.sinks
+                            .iter()
+                            .any(|s| s.name == g.default_sink && s.address == Some(address))
+                            && g.streams
+                                .iter()
+                                .any(|st| st.sink == g.default_sink && !st.corked && !st.mute)
+                    });
+                    let newly_paired = !self.membership.accessory_keys.contains_key(&address);
+                    if newly_paired || worn || playing_on_default {
+                        self.maybe_promote(address, now);
+                        if self.config.accessory == Some(address) && playing_on_default {
+                            self.remember_activity(now);
+                            self.claim_seat(now, true);
+                            self.open_connection(now.mono);
+                        }
+                    }
                 }
             }
             Input::KnownAccessory { .. } => {}

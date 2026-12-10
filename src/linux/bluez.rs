@@ -77,8 +77,13 @@ pub struct Bus {
 
 pub struct Inventory {
     pub adapters: HashMap<String, Address>,
+    pub adapter_modalias: HashMap<String, String>,
     pub devices: Vec<Device>,
     pub transports: HashMap<Address, bool>,
+}
+
+pub fn adapter_has_apple_vendor(modalias: &str) -> bool {
+    modalias.to_ascii_lowercase().starts_with("bluetooth:v004c")
 }
 
 pub(crate) fn name_owner(bus: &Connection, name: &str, timeout_ms: u64) -> Option<String> {
@@ -104,6 +109,12 @@ impl Bus {
                 Some((p.to_string(), prop_addr(ifaces.get("org.bluez.Adapter1")?)?))
             })
             .collect();
+        let adapter_modalias: HashMap<_, _> = objects
+            .iter()
+            .filter_map(|(p, ifaces)| {
+                Some((p.to_string(), prop_text(ifaces.get("org.bluez.Adapter1")?, "Modalias")?))
+            })
+            .collect();
         let devices = objects
             .iter()
             .filter_map(|(p, ifaces)| device_from(p, ifaces.get("org.bluez.Device1")?, &adapters))
@@ -116,7 +127,7 @@ impl Bus {
                 *transports.entry(d).or_insert(false) |= active;
             }
         }
-        Ok(Inventory { adapters, devices, transports })
+        Ok(Inventory { adapters, adapter_modalias, devices, transports })
     }
     pub(crate) fn get_bool(&self, path: &str, iface: &str, prop: &str) -> Result<bool, String> {
         self.proxy(path).get(iface, prop).map_err(|e| e.to_string())
@@ -495,5 +506,13 @@ mod tests {
         ] {
             assert_eq!(sender_allowed(sender, iface, bo, login1), expect);
         }
+    }
+
+    #[test]
+    fn apple_vendor_modalias_detects_device_id_004c() {
+        assert!(adapter_has_apple_vendor("bluetooth:v004Cp0000d0000"));
+        assert!(adapter_has_apple_vendor("bluetooth:v004cp1234d5678"));
+        assert!(!adapter_has_apple_vendor("usb:v1D6Bp0246d0558"));
+        assert!(!adapter_has_apple_vendor(""));
     }
 }

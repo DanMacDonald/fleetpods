@@ -446,7 +446,8 @@ impl Daemon {
         }
     }
     fn reconnect_preferred(&mut self, now: Clock) {
-        let available = self.accessory.connection_available(now.mono);
+        let available = self.accessory.connection_available(now.mono)
+            || (self.connection.bluez == Some(true) && !self.accessory.stowed());
         self.activity_preference.observe_availability(available, now.mono);
         if !self.ready()
             && !self.preferred_connection_allowed()
@@ -558,7 +559,8 @@ impl Daemon {
             && self.config.accessory.is_some()
             && !self.radio_quiet()
             && !self.disconnected()
-            && self.accessory.connection_available(now)
+            && (self.accessory.connection_available(now)
+                || (self.connection.bluez == Some(true) && !self.accessory.stowed()))
     }
     pub(super) fn open_background_connection(&mut self, now: Clock) {
         self.session.background_requested = self.background_connection_allowed(now.mono);
@@ -673,7 +675,7 @@ impl Daemon {
         self.session.background_requested = true;
         self.open_connection(now);
     }
-    pub(super) fn open_connection(&mut self, now: MonoMs) {
+    pub(crate) fn open_connection(&mut self, now: MonoMs) {
         if self.config.accessory.is_none() || !self.enforce_connection_admission(now) {
             return;
         }
@@ -795,7 +797,7 @@ impl Daemon {
             }
         }
     }
-    pub(super) fn claim_seat(&mut self, now: Clock, user: bool) {
+    pub(crate) fn claim_seat(&mut self, now: Clock, user: bool) {
         if user {
             self.session.manual_output = false;
         } else if self.session.manual_output {
@@ -1131,6 +1133,17 @@ impl Daemon {
         }
     }
     pub(crate) fn observe_audio_graph(&mut self, graph: &Graph, now: Clock) {
+        for sink in &graph.sinks {
+            if let Some(report) = sink.address.and_then(|a| self.tracked.get_mut(&a)) {
+                report.bluez_connected = true;
+            }
+        }
+        let default_tracked = graph
+            .sinks
+            .iter()
+            .find(|s| s.name == graph.default_sink)
+            .and_then(|s| s.address)
+            .filter(|a| Some(*a) != self.config.accessory && self.tracked.contains_key(a));
         let is_pods = |g: &Graph| {
             g.sinks.iter().any(|s| {
                 s.name == g.default_sink
@@ -1144,12 +1157,30 @@ impl Daemon {
                 prev.default_sink != graph.default_sink
                     && graph.sinks.iter().any(|s| s.name == prev.default_sink)
             });
+        let playing_on_default = graph
+            .streams
+            .iter()
+            .any(|s| s.sink == graph.default_sink && !s.corked && !s.mute);
+        let sink_existed = self
+            .last_graph
+            .as_ref()
+            .is_some_and(|prev| prev.sinks.iter().any(|s| s.name == graph.default_sink));
+        let promote_tracked = default_tracked.filter(|addr| {
+            playing_on_default
+                || !self.membership.accessory_keys.contains_key(addr)
+                || self.tracked.get(addr).is_some_and(|r| r.wearing() == Some(true))
+        });
         if switched {
             let own = self.output.asked_sink.take().is_some_and(|(asked, at)| {
                 asked == graph.default_sink
                     && now.mono.saturating_since(at) <= crate::audio::route::ASKED_SINK_TTL_MS
             });
-            if self.session.manual_output && selected_pods {
+            if let Some(addr) = if sink_existed { default_tracked } else { promote_tracked } {
+                self.activate_accessory(addr, now);
+                self.remember_activity(now);
+                self.claim_seat(now, true);
+                self.open_connection(now.mono);
+            } else if self.session.manual_output && selected_pods {
                 self.claim_seat(now, true);
             } else if self.output.wants_output()
                 && self.audio.routed
@@ -1161,6 +1192,15 @@ impl Daemon {
                 self.session.manual_output = true;
                 (self.session.rejoin, self.activity_at, self.idle_claimed) = (None, None, None);
                 self.release_playback(Release::Preference, now);
+            }
+        } else if let Some(addr) = promote_tracked {
+            if self.last_graph.is_none() || playing_on_default {
+                self.maybe_promote(addr, now);
+                if self.config.accessory == Some(addr) && playing_on_default {
+                    self.remember_activity(now);
+                    self.claim_seat(now, true);
+                    self.open_connection(now.mono);
+                }
             }
         }
         let started = self.config.accessory.is_some_and(|a| {

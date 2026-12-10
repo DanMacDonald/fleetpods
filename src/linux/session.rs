@@ -31,6 +31,7 @@ const ADVERTISEMENT: &str = "/org/fleetpods/advertisement";
 const ADV_MIN_MS: u32 = 100;
 const ADV_MAX_MS: u32 = 150;
 const SCAN_CHECK: Duration = Duration::from_secs(30);
+const EXTERNAL_PAUSE: Duration = Duration::from_secs(120);
 const DEFAULT_SCAN_ON: Duration = Duration::from_secs(10);
 const DEFAULT_SCAN_OFF: Duration = Duration::from_secs(30);
 const MAX_SCAN_SECS: f64 = 3_600.0;
@@ -62,6 +63,8 @@ enum Job {
     Remove { address: Address },
     Air(Option<Vec<u8>>),
     Scan(bool),
+    ScanPause(bool),
+    PairingPause,
     Follow,
     Select { address: Option<Address> },
 }
@@ -171,6 +174,14 @@ impl Session {
     }
     pub fn command(&mut self, command: Command, now: Clock) -> Option<String> {
         match command {
+            Command::ScanPause => {
+                self.radio(Job::ScanPause(true));
+                Some("ok\n".into())
+            }
+            Command::ScanResume => {
+                self.radio(Job::ScanPause(false));
+                Some("ok\n".into())
+            }
             Command::FleetReset => Some(self.reset_fleet(now).unwrap_or_else(|e| e)),
             Command::Fleet(Ok(FleetCommand::Remove { address })) => {
                 Some(self.remove_fleet_member(address, now))
@@ -422,6 +433,7 @@ impl Session {
                         Effect::ReleaseAir => self.radio(Job::Air(None)),
                         Effect::Listen => self.radio(Job::Scan(true)),
                         Effect::StopListen => self.radio(Job::Scan(false)),
+                        Effect::PauseForPairing => self.radio(Job::PairingPause),
                         Effect::StoreWatermark(b) => self.store_roster_file(None, b),
                         Effect::StoreActivity(b) => {
                             self.store_roster_file(Some("activity.preference"), b)
@@ -913,6 +925,26 @@ impl Radio {
                     self.stop_discovery();
                 }
             }
+            Job::ScanPause(paused) => {
+                let now = Instant::now();
+                self.live.air.set_external_pause(paused, now);
+                if paused {
+                    if self.live.air.scanned {
+                        self.stop_discovery();
+                    }
+                } else if self.live.air.want_scan {
+                    self.ensure_scan();
+                }
+                self.service_advertisement();
+            }
+            Job::PairingPause => {
+                let now = Instant::now();
+                self.live.air.pairing_until = Some(now + Duration::from_secs(120));
+                if self.live.air.scanned {
+                    self.stop_discovery();
+                }
+                self.service_advertisement();
+            }
             Job::Write { address, bytes } => {
                 if self.live.held == Some(address) && self.live.link.is_open() {
                     if self.live.link.send(&bytes).is_err() {
@@ -1250,6 +1282,13 @@ impl Radio {
                 self.live.adapters.iter().min_by_key(|(p, _)| *p).map(|(p, a)| (p.clone(), *a))
             });
         if let Some((path, address)) = selected {
+            if let Some(modalias) = inventory.adapter_modalias.get(&path) {
+                if !bluez::adapter_has_apple_vendor(modalias) {
+                    eprintln!(
+                        "fleetpodsd: Bluetooth adapter Modalias is {modalias}; set DeviceID = bluetooth:004C:0000:0000 under [General] in /etc/bluetooth/main.conf and restart bluetooth.service so AirPods allow multi-host sharing"
+                    );
+                }
+            }
             self.live.adapter_path = Some(path);
             if self.live.adapter != Some(address) {
                 self.live.adapter = Some(address);
@@ -1303,7 +1342,6 @@ impl Radio {
     }
     fn sync(&mut self) {
         self.observe_foreign_pairing_devices(Instant::now());
-        self.report_known_accessories();
         if self.live.accessory.is_some_and(|a| self.live.devices.iter().any(|d| d.address == a)) {
             self.live.restoring_bluez = false;
         }
@@ -1317,11 +1355,13 @@ impl Radio {
                     self.emit(Input::Unpaired { address });
                 }
             }
+            self.report_known_accessories();
             self.note_connected(false);
             return;
         };
         self.live.restoring_bluez = false;
         self.note_device(&device);
+        self.report_known_accessories();
         if !device.connected {
             self.note_connected(false);
             return;
@@ -1387,10 +1427,7 @@ impl Radio {
     fn observe_foreign_pairing_devices(&mut self, now: Instant) {
         let mut present = HashSet::new();
         for dev in &self.live.devices {
-            if (dev.control || dev.handsfree || dev.headset)
-                && Some(dev.address) != self.configured
-                && self.live.accessory != Some(dev.address)
-            {
+            if Some(dev.address) != self.configured && self.live.accessory != Some(dev.address) {
                 present.insert(dev.address);
                 self.live.air.observe_foreign_pairing(
                     dev.address,
@@ -1771,6 +1808,7 @@ pub struct Air {
     pairing_prepare_at: Option<Instant>,
     foreign_pairing: BTreeSet<Address>,
     foreign_pairing_until: Option<Instant>,
+    external_pause_until: Option<Instant>,
     advertisement: AdvTask,
     removal: Option<Task>,
     requests: Requests,
@@ -1784,9 +1822,20 @@ pub mod formal_air {
 }
 
 impl Air {
+    fn set_external_pause(&mut self, paused: bool, now: Instant) {
+        self.external_pause_until = paused.then_some(now + EXTERNAL_PAUSE);
+    }
+    fn pairing_pause_end(&self) -> Option<Instant> {
+        self.pairing_until
+            .into_iter()
+            .chain(self.foreign_pairing_until)
+            .chain(self.external_pause_until)
+            .max()
+    }
     fn pairing_paused(&self, now: Instant) -> bool {
         self.pairing_until.is_some_and(|u| now < u)
             || self.foreign_pairing_until.is_some_and(|u| now < u)
+            || self.external_pause_until.is_some_and(|u| now < u)
     }
     fn observe_foreign_pairing(
         &mut self,
@@ -1797,11 +1846,18 @@ impl Air {
     ) {
         if bonded {
             if self.foreign_pairing.remove(&address) {
-                self.foreign_pairing_until = Some(now + Duration::from_secs(5));
+                let grace = now + Duration::from_secs(5);
+                self.foreign_pairing_until = Some(grace);
+                if self.pairing_until.is_some_and(|u| u > grace) {
+                    self.pairing_until = Some(grace);
+                }
             }
         } else if connected {
-            self.foreign_pairing.insert(address);
-            self.foreign_pairing_until = Some(now + Duration::from_secs(15));
+            if self.foreign_pairing.insert(address) {
+                let until = now + Duration::from_secs(30);
+                self.foreign_pairing_until =
+                    Some(self.foreign_pairing_until.map_or(until, |cur| cur.max(until)));
+            }
         } else if self.foreign_pairing.remove(&address) && self.foreign_pairing.is_empty() {
             self.foreign_pairing_until = Some(now + Duration::from_secs(10));
         }
@@ -1929,7 +1985,7 @@ impl Air {
             return None;
         }
         if self.pairing_paused(now) {
-            return self.pairing_until.into_iter().chain(self.foreign_pairing_until).max();
+            return self.pairing_pause_end();
         }
         if self.registered {
             return self.pending_update.then(|| self.updates_settle_at(now)).flatten();
@@ -1943,10 +1999,7 @@ impl Air {
         !self.scanned && self.scan_until.is_some_and(|u| now < u)
     }
     fn scan_wake(&self, now: Instant) -> Option<Instant> {
-        let pairing = self
-            .pairing_paused(now)
-            .then(|| self.pairing_until.into_iter().chain(self.foreign_pairing_until).max())
-            .flatten();
+        let pairing = self.pairing_paused(now).then(|| self.pairing_pause_end()).flatten();
         [self.scan_until, self.scan_retry_at, pairing]
             .into_iter()
             .flatten()
@@ -2192,5 +2245,59 @@ mod fleet_reset_tests {
         air.scan_stopped(t_stop);
         assert!(!air.duty_resting(t_stop));
         assert_eq!(air.scan_until, None);
+    }
+
+    #[test]
+    fn external_scan_pause_yields_radio_with_ttl_and_preserves_active_pairing() {
+        let mut air = Air::default();
+        let t0 = air.instant(MonoMs(0));
+        air.request_advertisement(vec![1]);
+        let Some(AdvertisementAction::Register(id)) = air.advance_advertisement(t0, false) else {
+            panic!("expected Register");
+        };
+        air.advertisement_reply(id, true, t0);
+
+        air.set_external_pause(true, t0);
+        assert!(air.pairing_paused(t0));
+        assert!(matches!(
+            air.advance_advertisement(t0, false),
+            Some(AdvertisementAction::Unregister(_))
+        ));
+        assert!(air.pairing_paused(t0 + EXTERNAL_PAUSE - Duration::from_secs(1)));
+        assert!(!air.pairing_paused(t0 + EXTERNAL_PAUSE));
+
+        // Explicit resume clears external pause without clearing an active foreign pairing hold.
+        let dev = Address::parse("02:00:00:00:00:aa").unwrap();
+        air.set_external_pause(true, t0);
+        air.observe_foreign_pairing(dev, true, false, t0 + Duration::from_secs(1));
+        air.set_external_pause(false, t0 + Duration::from_secs(2));
+        assert!(air.pairing_paused(t0 + Duration::from_secs(2)));
+        assert!(air.pairing_paused(t0 + Duration::from_secs(30)));
+        assert!(!air.pairing_paused(t0 + Duration::from_secs(31)));
+    }
+
+    #[test]
+    fn foreign_pairing_is_edge_triggered_and_shortens_pause_on_bond() {
+        let mut air = Air::default();
+        let t0 = air.instant(MonoMs(0));
+        let dev = Address::parse("02:00:00:00:00:bb").unwrap();
+
+        // Repeated ticks while an unbonded device stays connected do not extend indefinitely.
+        air.observe_foreign_pairing(dev, true, false, t0);
+        assert!(air.pairing_paused(t0 + Duration::from_secs(29)));
+        air.observe_foreign_pairing(dev, true, false, t0 + Duration::from_secs(20));
+        assert!(!air.pairing_paused(t0 + Duration::from_secs(30)));
+
+        // Disconnecting clears tracking with a 10s grace; reconnecting arms a fresh 30s window.
+        air.observe_foreign_pairing(dev, false, false, t0 + Duration::from_secs(31));
+        assert!(air.pairing_paused(t0 + Duration::from_secs(40)));
+        assert!(!air.pairing_paused(t0 + Duration::from_secs(41)));
+
+        air.pairing_until = Some(t0 + Duration::from_secs(160));
+        air.observe_foreign_pairing(dev, true, false, t0 + Duration::from_secs(42));
+        // Bonding shortens both foreign_pairing_until and pairing_until to the 5s grace.
+        air.observe_foreign_pairing(dev, true, true, t0 + Duration::from_secs(45));
+        assert!(air.pairing_paused(t0 + Duration::from_secs(49)));
+        assert!(!air.pairing_paused(t0 + Duration::from_secs(50)));
     }
 }

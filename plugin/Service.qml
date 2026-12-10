@@ -42,6 +42,16 @@ Item {
     id: deskProcess; property string report: ""; command: [root.ctlPath, report]
     onExited: { if (!root.deskPending) return; report = root.deskPending; root.deskPending = ""; running = true }
   }
+  property string scanPausePending: ""
+  function setScanPaused(paused) {
+    var verb = paused ? "scan:pause" : "scan:resume"
+    if (scanPauseProcess.running) scanPausePending = verb
+    else { scanPauseProcess.verb = verb; scanPauseProcess.running = true }
+  }
+  Process {
+    id: scanPauseProcess; property string verb: ""; command: [root.ctlPath, verb]
+    onExited: { if (!root.scanPausePending) return; verb = root.scanPausePending; root.scanPausePending = ""; running = true }
+  }
   Process {
     id: screensaverCheck; property real observedMs: 0
     command: ["sh", "-c", "up() { hyprctl clients -j | grep -q '\"class\": \"org.omarchy.screensaver\"'; }; up || exit 0; for i in $(seq 12); do sleep 0.25; up || exit 0; done; exit 1"]

@@ -326,9 +326,10 @@ impl Daemon {
             self.config.saved_prefs.insert(old, self.config.prefs.clone());
             let mut report = std::mem::take(&mut self.accessory);
             report.drop_control_reports();
-            report.bluez_connected = false;
+            let disconnecting = !matches!(self.connection.stage(), Stage::Idle | Stage::Waiting);
+            report.bluez_connected = !disconnecting && self.connection.bluez == Some(true);
             self.tracked.insert(old, report);
-            if !matches!(self.connection.stage(), Stage::Idle | Stage::Waiting) {
+            if disconnecting {
                 self.effects.queued.push(crate::step::Effect::Disconnect { accessory: old });
             }
             self.reset_selected_accessory();
@@ -657,6 +658,15 @@ impl Daemon {
         self.outbound.offer_roster(frame, kind);
         self.roster_air.mark = Some(mark);
     }
+    fn should_follow_peer_accessory(&self, report: &RosterReport, now: Clock) -> bool {
+        let peer_owns = report.audio_source == Some(report.reporter_address);
+        let peer_playing = peer_owns && !report.flag.is_audio_idle() && !report.flag.is_pending();
+        let local_owns = matches!(self.resolved(now).holder, Holder::Local { .. });
+        !self.ready()
+            || report.flag.is_intent()
+            || peer_playing
+            || (peer_owns && !local_owns && !self.output.wants_output())
+    }
     pub(crate) fn hear_roster(&mut self, s: RosterSnapshot, now: Clock) {
         if Some(s.reporter) == self.local_address
             || !roster_air::fresh(s.sent, now.unix)
@@ -666,20 +676,29 @@ impl Daemon {
             return;
         }
         let remembered = s.peers.clone();
-        let outcome = self.peers.ingest_air(
-            RosterReport {
-                reporter_address: s.reporter,
-                accessory: s.accessory,
-                seq: s.sequence,
-                at: now.mono,
-                sent: s.sent,
-                peers: s.peers,
-                audio_source: s.audio_source,
-                flag: s.flag,
-                air_session: s.session,
-            },
-            self.config.accessory,
-        );
+        let report = RosterReport {
+            reporter_address: s.reporter,
+            accessory: s.accessory,
+            seq: s.sequence,
+            at: now.mono,
+            sent: s.sent,
+            peers: s.peers,
+            audio_source: s.audio_source,
+            flag: s.flag,
+            air_session: s.session,
+        };
+        let mut outcome = self.peers.ingest_air(report.clone(), self.config.accessory);
+        if outcome == Ingest::Mismatched
+            && self.tracked.contains_key(&report.accessory)
+            && report.peers.contains(&report.reporter_address)
+            && self.should_follow_peer_accessory(&report, now)
+        {
+            self.maybe_promote(report.accessory, now);
+            if self.config.accessory == Some(report.accessory) {
+                self.peers.store_air(report);
+                outcome = Ingest::Stored;
+            }
+        }
         if outcome == Ingest::Stored {
             if !remembered.is_empty() {
                 if !self.selected.pod_order_seen
@@ -1222,6 +1241,7 @@ impl Daemon {
         self.membership.apply(proposal)?;
         for address in addresses {
             self.discovery.clear_unjoined(address);
+            self.apple_labels_dirty |= self.apple_labels.remove(&address).is_some();
         }
         self.enrollment.note_persisted(id).then_some(()).ok_or(Reject::Empty)
     }
@@ -1352,7 +1372,12 @@ impl Daemon {
         self.routing_session(None);
     }
     pub fn restore_fleet(&mut self, fleet: Fleet) {
-        let _ = self.membership.apply(fleet);
+        let addresses: Vec<Address> = fleet.members.iter().map(|m| m.address).collect();
+        if self.membership.apply(fleet).is_ok() {
+            for address in addresses {
+                self.apple_labels_dirty |= self.apple_labels.remove(&address).is_some();
+            }
+        }
     }
     pub fn note_lid(&mut self, open: bool, now: MonoMs) {
         if open && self.accessory.lid.last_known != Some(LidState::Open) {
@@ -1392,7 +1417,11 @@ impl Daemon {
                 .or_else(|| self.tracked.contains_key(&address).then_some(address))
         };
         if air::pairing_model(payload).is_some() {
-            if let Some(owner) = owner {
+            let paired_owner = owner.filter(|&a| {
+                (Some(a) == selected && self.bluetooth_bonded != Some(false))
+                    || self.tracked.contains_key(&a)
+            });
+            if let Some(owner) = paired_owner {
                 if Some(owner) == selected {
                     if self.membership.accessory_keys.contains_key(&owner) {
                         self.accessory.pairing_at = Some(now.mono);
@@ -1401,6 +1430,8 @@ impl Daemon {
                 } else {
                     self.tracked.entry(owner).or_default().pairing_at = Some(now.mono);
                 }
+            } else {
+                self.effects.queued.push(crate::step::Effect::PauseForPairing);
             }
             return;
         }
@@ -2728,5 +2759,200 @@ mod tests {
         let r = xps.step(Input::Command(Command::Activity), t2);
         assert_eq!(r.reply.as_deref(), Some("accepted\n"));
         assert_eq!(xps.routing.phase, Phase::WaitingAdmission);
+    }
+
+    #[test]
+    fn pairing_ad_pauses_radio_for_unpaired_second_pair_but_not_already_bonded_pair() {
+        let max = Address::parse("02:00:00:00:00:10").unwrap();
+        let mut daemon = make_daemon("mbp", 1, None, Some(max));
+        let t0 = Clock::new(1000, 1000);
+        daemon.step(Input::Bonded { address: max, saved: true }, t0);
+        daemon
+            .membership
+            .accessory_keys
+            .insert(max, AccessoryKeys { irk: [1; 16], encryption: [2; 16] });
+
+        let mut pro_pairing =
+            vec![0x07, 0x19, 0x07, 0x27, 0x20, 0x55, 0x87, 0xb1, 0x31, 0x00, 0x04];
+        pro_pairing.extend_from_slice(&[0; 16]);
+
+        // An unpaired second pair entering pairing mode yields discovery/advertising.
+        let other_rpa = Address::parse("40:11:22:33:44:55").unwrap();
+        let out =
+            daemon.step(Input::Proximity { address: other_rpa, payload: pro_pairing.clone() }, t0);
+        assert!(out.effects.iter().any(|e| matches!(e, Effect::PauseForPairing)));
+
+        // The already-bonded selected pair entering pairing mode suppresses reconnects without pausing.
+        let out = daemon.step(Input::Proximity { address: max, payload: pro_pairing }, t0);
+        assert!(!out.effects.iter().any(|e| matches!(e, Effect::PauseForPairing)));
+        assert_eq!(daemon.accessory.pairing_at, Some(t0.mono));
+    }
+
+    #[test]
+    fn switching_default_sink_to_tracked_airpods_promotes_instead_of_manual_output() {
+        use crate::audio::route::{Graph, LiveStream, Sink};
+        let max = Address::parse("70:F9:4A:BA:19:81").unwrap();
+        let pro = Address::parse("CC:22:FE:54:DF:C7").unwrap();
+        let max_sink = "bluez_output.70_F9_4A_BA_19_81.1";
+        let pro_sink = "bluez_output.CC_22_FE_54_DF_C7.1";
+        let mut daemon = make_daemon("mbp", 1, None, Some(max));
+        let t0 = Clock::new(1000, 1000);
+        daemon.tracked.insert(pro, Accessory::default());
+        daemon.output.claim();
+        daemon.audio.routed = true;
+
+        let sinks = vec![
+            Sink { name: max_sink.into(), address: Some(max), profile: Some("a2dp-sink".into()) },
+            Sink { name: pro_sink.into(), address: Some(pro), profile: Some("a2dp-sink".into()) },
+        ];
+        daemon.step(
+            Input::Audio(Graph {
+                default_sink: max_sink.into(),
+                sinks: sinks.clone(),
+                streams: Vec::new(),
+                cards: Vec::new(),
+            }),
+            t0,
+        );
+
+        let t1 = Clock::new(2000, 2000);
+        let out = daemon.step(
+            Input::Audio(Graph {
+                default_sink: pro_sink.into(),
+                sinks,
+                streams: vec![LiveStream {
+                    id: 1,
+                    generation: 1,
+                    sink: pro_sink.into(),
+                    role: String::new(),
+                    node: "Brave".into(),
+                    mute: false,
+                    temporarily_muted: false,
+                    volume: 1.0,
+                    corked: false,
+                    pinned: false,
+                }],
+                cards: Vec::new(),
+            }),
+            t1,
+        );
+        assert_eq!(daemon.config.accessory, Some(pro));
+        assert!(out.effects.iter().any(|e| matches!(
+            e,
+            Effect::SelectAccessory { accessory: Some(a) } if *a == pro
+        )));
+        assert!(daemon.output.wants_output());
+    }
+
+    #[test]
+    fn restoring_fleet_prunes_stale_apple_labels_for_dual_boot_members() {
+        let mbp = Address::parse("70:13:84:E6:89:84").unwrap();
+        let iphone = Address::parse("28:02:2E:BF:7F:7D").unwrap();
+        let mut daemon = make_daemon("xps", 1, None, None);
+        daemon.apple_labels.insert(mbp, "MacBook Pro".into());
+        daemon.apple_labels.insert(iphone, "iPhone".into());
+        daemon.restore_fleet(Fleet {
+            id: FleetId::new([7; 16]),
+            key: GroupKey::new([9; 32]),
+            members: vec![
+                Member { address: addr(1), label: "omarchy-xps".into() },
+                Member { address: mbp, label: "omarchy-mbp".into() },
+            ],
+        });
+        assert!(!daemon.apple_labels.contains_key(&mbp));
+        assert_eq!(daemon.apple_labels.get(&iphone).map(String::as_str), Some("iPhone"));
+        assert!(daemon.apple_labels_dirty);
+    }
+
+    #[test]
+    fn unworn_known_accessory_passive_connect_does_not_hijack_selection() {
+        let pro = Address::parse("CC:22:FE:54:DF:C7").unwrap();
+        let max = Address::parse("70:F9:4A:BA:19:81").unwrap();
+        let mut daemon = make_daemon("mbp", 1, None, Some(pro));
+        daemon.membership.accessory_keys.insert(
+            max,
+            AccessoryKeys { irk: [3; 16], encryption: [4; 16] },
+        );
+        let t0 = Clock::new(1000, 1000);
+        daemon.effects.queued.clear();
+        // Passive BlueZ connect of an already-known unworn headset stays tracked in background.
+        let out = daemon.step(
+            Input::KnownAccessory {
+                address: max,
+                name: "Dan’s AirPods Max".into(),
+                connected: true,
+            },
+            t0,
+        );
+        assert_eq!(daemon.config.accessory, Some(pro));
+        assert!(!out.effects.iter().any(|e| matches!(e, Effect::SelectAccessory { .. })));
+        assert!(daemon.tracked.get(&max).is_some_and(|r| r.bluez_connected));
+    }
+
+    #[test]
+    fn fleet_roster_for_tracked_pair_syncs_selection_without_ping_pong() {
+        let pro = Address::parse("CC:22:FE:54:DF:C7").unwrap();
+        let max = Address::parse("70:F9:4A:BA:19:81").unwrap();
+        let xps = addr(1);
+        let mbp = addr(2);
+        let iphone = addr(9);
+        let mut daemon = make_daemon("mbp", 2, Some((5, 6)), Some(max));
+        daemon.membership.accessory_keys.insert(
+            pro,
+            AccessoryKeys { irk: [1; 16], encryption: [2; 16] },
+        );
+        daemon.tracked.insert(pro, Accessory::default());
+        let keys = daemon.fleet_keys().unwrap();
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        let seen = presence::advertise_sealed(xps, "xps", t0.unix, &keys, Some([7; 16])).unwrap();
+        daemon.step(Input::Advertisement(seen), t0);
+        daemon.effects.queued.clear();
+
+        // xps owns audio on AirPods Pro 3 alongside iPhone while mbp is idle on unworn Max 2.
+        let snap = crate::fleet::roster::Snapshot {
+            reporter: xps,
+            session: [7; 16],
+            sequence: 1,
+            sent: t0.unix,
+            accessory: pro,
+            peers: vec![iphone, xps],
+            audio_source: Some(xps),
+            last_use: t0.unix,
+            flag: crate::fleet::roster::RosterFlag::AudioIdle,
+        };
+        let frame = crate::fleet::roster::advertise(&snap, &keys).unwrap();
+        let out = daemon.step(Input::Advertisement(frame), t0);
+        assert_eq!(daemon.config.accessory, Some(pro));
+        assert!(out.effects.iter().any(|e| matches!(
+            e,
+            Effect::SelectAccessory { accessory: Some(a) } if *a == pro
+        )));
+        assert_eq!(daemon.selected.held_peers, vec![iphone, xps]);
+
+        // If mbp is wearing Pro 3, a peer's idle roster for Max 2 must not steal selection back.
+        let t1 = Clock::new(20_000, 1_700_000_020_000);
+        daemon.accessory.left = Evidence::fresh(
+            crate::pods::reports::Pod {
+                battery: crate::types::Battery::new(80, false).unwrap(),
+                in_ear: Some(true),
+                in_case: Some(false),
+            },
+            t1.mono,
+        );
+        let max_snap = crate::fleet::roster::Snapshot {
+            reporter: xps,
+            session: [7; 16],
+            sequence: 2,
+            sent: t1.unix,
+            accessory: max,
+            peers: vec![iphone, xps],
+            audio_source: Some(xps),
+            last_use: t1.unix,
+            flag: crate::fleet::roster::RosterFlag::AudioIdle,
+        };
+        let max_frame = crate::fleet::roster::advertise(&max_snap, &keys).unwrap();
+        daemon.step(Input::Advertisement(max_frame), t1);
+        assert_eq!(daemon.config.accessory, Some(pro));
+        let _ = mbp;
     }
 }

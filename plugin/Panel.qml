@@ -98,7 +98,23 @@ Panel {
   visible: true
   implicitWidth: root.vertical ? root.barSize : button.implicitWidth
   implicitHeight: root.vertical ? button.implicitHeight : root.barSize
-  Component.onCompleted: console.log("fleetpods-ring panel-ready fade_ms=200 activity_hold_ms=" + pods.activityHoldMs + " keys=arrows-enter activity=fresh-input audio=domain roster=fleet local-link=explicit caption=local")
+  readonly property bool foreignPopoutOpen: !!(bar && bar.activePopout && bar.activePopout.foreign === true)
+  function anyForeignPopout(excludeSelf) {
+    var items = bar && typeof bar.moduleWidgets === "function" ? bar.moduleWidgets(moduleName) : [root]
+    for (var i = 0; i < items.length; i++) {
+      if (items[i] && (!excludeSelf || items[i] !== root) && items[i].foreignPopoutOpen === true) return true
+    }
+    return !excludeSelf && root.foreignPopoutOpen
+  }
+  onForeignPopoutOpenChanged: {
+    if (foreignPopoutOpen) { foreignScanResume.stop(); pods.setScanPaused(true) }
+    else if (!anyForeignPopout(false)) foreignScanResume.restart()
+  }
+  Component.onCompleted: {
+    console.log("fleetpods-ring panel-ready fade_ms=200 activity_hold_ms=" + pods.activityHoldMs + " keys=arrows-enter activity=fresh-input audio=domain roster=fleet local-link=explicit caption=local")
+    if (foreignPopoutOpen) pods.setScanPaused(true)
+  }
+  Component.onDestruction: if ((foreignPopoutOpen || foreignScanResume.running) && !anyForeignPopout(true)) pods.setScanPaused(false)
   onOpenedChanged: {
     connectionNotification.tick()
     if (!opened) return
@@ -134,6 +150,8 @@ Panel {
     Component.onCompleted: { ready = true; tick() }
     Component.onDestruction: Toast.release(publisher)
   }
+  Timer { id: foreignScanKeepalive; interval: 60000; repeat: true; running: root.foreignPopoutOpen; onTriggered: pods.setScanPaused(true) }
+  Timer { id: foreignScanResume; interval: 1500; repeat: false; onTriggered: if (!root.anyForeignPopout(false)) pods.setScanPaused(false) }
   Timer { interval: 2000; running: true; repeat: true; onTriggered: { pods.refresh(); pods.tickCaseIcon(); root.nearbyTick++ } }
 
   IpcHandler {

@@ -22,11 +22,127 @@ case "${1:-}" in
   *) echo "Usage: ./setup [--bin-dir DIRECTORY]" >&2; exit 1 ;;
 esac
 
-for command in systemctl omarchy omarchy-shell install; do
+for command in systemctl omarchy omarchy-shell install awk mktemp; do
   command -v "$command" >/dev/null || { echo "Required command missing: $command" >&2; exit 1; }
 done
 systemctl --user show-environment >/dev/null
 omarchy plugin validate "$root"
+
+configure_bluetooth_main_conf() {
+  local conf="${FLEETPODS_BLUETOOTH_CONF:-/etc/bluetooth/main.conf}"
+  local have_did=0 have_int=0 have_win=0 bad_privacy=0
+  if [[ -r $conf ]]; then
+    read -r have_did have_int have_win bad_privacy < <(awk '
+      /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
+        sec = $0
+        sub(/^[[:space:]]*\[/, "", sec)
+        sub(/\][[:space:]]*$/, "", sec)
+        next
+      }
+      sec == "General" && tolower($0) ~ /^[[:space:]]*deviceid[[:space:]]*=[[:space:]]*bluetooth:004c:/ { did = 1 }
+      sec == "General" && /^[[:space:]]*Privacy[[:space:]]*=/ && tolower($0) !~ /^[[:space:]]*privacy[[:space:]]*=[[:space:]]*off([[:space:]]|$|#)/ { priv = 1 }
+      sec == "LE" && /^[[:space:]]*ScanIntervalDiscovery[[:space:]]*=[[:space:]]*[0-9]+/ { si = 1 }
+      sec == "LE" && /^[[:space:]]*ScanWindowDiscovery[[:space:]]*=[[:space:]]*[0-9]+/ { sw = 1 }
+      END { printf "%d %d %d %d\n", did + 0, si + 0, sw + 0, priv + 0 }
+    ' "$conf")
+    if (( have_did && have_int && have_win && !bad_privacy )); then
+      return 0
+    fi
+  fi
+
+  local tmp
+  tmp=$(mktemp)
+  awk -v have_did="$have_did" -v have_int="$have_int" -v have_win="$have_win" '
+    function flush_section() {
+      if (sec == "General" && !have_did) {
+        print "DeviceID = bluetooth:004C:0000:0000"
+        have_did = 1
+      } else if (sec == "LE") {
+        if (!have_int) { print "ScanIntervalDiscovery=72"; have_int = 1 }
+        if (!have_win) { print "ScanWindowDiscovery=18"; have_win = 1 }
+      }
+    }
+    /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
+      flush_section()
+      sec = $0
+      sub(/^[[:space:]]*\[/, "", sec)
+      sub(/\][[:space:]]*$/, "", sec)
+      if (sec == "General") seen_general = 1
+      if (sec == "LE") seen_le = 1
+      print
+      next
+    }
+    sec == "General" && /^[[:space:]]*Privacy[[:space:]]*=/ && tolower($0) !~ /^[[:space:]]*privacy[[:space:]]*=[[:space:]]*off([[:space:]]|$|#)/ {
+      print "#" $0
+      next
+    }
+    sec == "General" && !have_did && /^[[:space:]]*DeviceID[[:space:]]*=/ {
+      print "DeviceID = bluetooth:004C:0000:0000"
+      have_did = 1
+      next
+    }
+    sec == "General" && !have_did && /^[[:space:]]*#[[:space:]]*DeviceID[[:space:]]*=/ {
+      print "DeviceID = bluetooth:004C:0000:0000"
+      have_did = 1
+      next
+    }
+    sec == "LE" && !have_int && /^[[:space:]]*#[[:space:]]*ScanIntervalDiscovery[[:space:]]*=/ {
+      print "ScanIntervalDiscovery=72"
+      have_int = 1
+      next
+    }
+    sec == "LE" && !have_win && /^[[:space:]]*#[[:space:]]*ScanWindowDiscovery[[:space:]]*=/ {
+      print "ScanWindowDiscovery=18"
+      have_win = 1
+      next
+    }
+    { print }
+    END {
+      flush_section()
+      if (!seen_general) {
+        if (NR > 0) print ""
+        print "[General]"
+        print "DeviceID = bluetooth:004C:0000:0000"
+      }
+      if (!seen_le) {
+        print ""
+        print "[LE]"
+        print "ScanIntervalDiscovery=72"
+        print "ScanWindowDiscovery=18"
+      }
+    }
+  ' <( [[ -r $conf ]] && cat "$conf" || true ) >"$tmp"
+
+  local applied=false
+  if [[ -t 0 ]] && command -v sudo >/dev/null; then
+    echo "Configuring $conf for AirPods multi-host sharing (DeviceID 004C, Privacy off) and LE scan intervals."
+    if sudo install -m 0644 "$tmp" "$conf" && sudo systemctl restart bluetooth.service; then
+      applied=true
+    fi
+  fi
+  rm -f "$tmp"
+
+  if ! $applied; then
+    cat >&2 <<'EOF'
+Warning: /etc/bluetooth/main.conf needs FleetPods Bluetooth settings.
+Without DeviceID = bluetooth:004C:0000:0000, AirPods treat this computer as a
+non-Apple host and disconnect other Omarchy laptops instead of sharing a seat.
+Also disable Privacy = device (comment it out or set Privacy = off) to avoid
+Linux kernel CVE-2026-143309 RPA timer crashes when updating BLE advertisements.
+Update /etc/bluetooth/main.conf, then run: sudo systemctl restart bluetooth.service
+
+  [General]
+  DeviceID = bluetooth:004C:0000:0000
+  #Privacy = off
+
+  [LE]
+  ScanIntervalDiscovery=72
+  ScanWindowDiscovery=18
+EOF
+  fi
+}
+
+configure_bluetooth_main_conf
 
 if [[ -z $bin_dir ]]; then
   command -v cargo >/dev/null || { echo "Install Rust and Cargo to build FleetPods." >&2; exit 1; }
