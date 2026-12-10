@@ -134,7 +134,7 @@ pub fn parse_peer_relay(packet: &[u8]) -> Option<PeerReport> {
     }
     let fields = packet[15].checked_sub(0xe0).filter(|n| *n <= 14)?;
     let mut body = &packet[16..];
-    let (mut name, mut app, mut streaming) = (None, None, None);
+    let (mut name, mut app, mut streaming, mut dictation) = (None, None, None, false);
     let mut keys = std::collections::BTreeSet::new();
     for _ in 0..fields {
         let key = relay_string(&mut body)?;
@@ -148,10 +148,10 @@ pub fn parse_peer_relay(packet: &[u8]) -> Option<PeerReport> {
             "playingApp" => {
                 const DICTATION_PREFIX: &str = "com.apple.inputmethod.";
                 let value = relay_string(&mut body)?;
-                if value != "Unknown" {
-                    app = Some(
-                        !value.is_empty() && value != "NA" && !value.starts_with(DICTATION_PREFIX),
-                    );
+                if value.starts_with(DICTATION_PREFIX) {
+                    dictation = true;
+                } else if value != "Unknown" {
+                    app = Some(!value.is_empty() && value != "NA");
                 }
             }
             "hostStreamingState" => {
@@ -164,7 +164,14 @@ pub fn parse_peer_relay(packet: &[u8]) -> Option<PeerReport> {
             _ => skip_relay_value(&mut body)?,
         }
     }
-    body.is_empty().then_some(PeerReport { sender, name, playing: app.or(streaming) })
+    let playing = if dictation {
+        Some(false)
+    } else if app == Some(true) || streaming == Some(true) {
+        Some(true)
+    } else {
+        app.or(streaming)
+    };
+    body.is_empty().then_some(PeerReport { sender, name, playing })
 }
 
 fn take<'a>(body: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
@@ -663,6 +670,8 @@ mod tests {
         }
         for (app, stream, expected) in [
             ("NA", "NO", false),
+            ("NA", "YES", true),
+            ("", "YES", true),
             ("com.brave.Browser", "NO", true),
             ("Unknown", "YES", true),
             ("com.apple.inputmethod.ironwood", "YES", false),

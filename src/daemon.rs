@@ -1696,11 +1696,14 @@ impl Daemon {
             .then_some(p)
         });
         let Some(peer) = peer else { return false };
-        let Some((false, reported_at)) = self.remote_playback(peer, now) else { return false };
-        if (!self.membership.contains(peer) && now.mono.saturating_since(reported_at) < 10_000)
-            || self
-                .idle_claimed
-                .is_some_and(|(prev, req)| prev == peer && now.mono.saturating_since(req) < 2_000)
+        if !self.membership.contains(peer) {
+            self.activity_at = None;
+            return false;
+        }
+        let Some((false, _)) = self.remote_playback(peer, now) else { return false };
+        if self
+            .idle_claimed
+            .is_some_and(|(prev, req)| prev == peer && now.mono.saturating_since(req) < 2_000)
         {
             return false;
         }
@@ -2537,5 +2540,76 @@ mod tests {
         let r = xps.step(Input::Command(Command::Activity), t2);
         assert_eq!(r.reply.as_deref(), Some("accepted\n"));
         assert_eq!(xps.routing.phase, Phase::WaitingAdmission);
+    }
+
+    #[test]
+    fn desktop_activity_never_claims_outside_device_but_claims_idle_fleet_peer() {
+        use crate::pods::setup::Observation;
+
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        let pods = addr(9);
+        let local = addr(1);
+        let gram = addr(2);
+        let iphone = addr(7);
+        let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(pods));
+        xps.accessory.model = Model::AirPodsPro;
+        xps.step(Input::Command(Command::Connect), t0);
+        let generation = xps.connection.generation;
+        xps.step(Input::ControlSocket { up: true, generation }, t0);
+        for packet in [
+            vec![0x01, 0x00, 0x04, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
+            vec![
+                0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03, 0x04, 0x01, 80, 0x02, 0x01, 0x02, 0x01,
+                60, 0x01, 0x01, 0x08, 0x01, 40, 0x02, 0x01,
+            ],
+            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
+        ] {
+            xps.step(Input::Accessory { generation, packet }, t0);
+        }
+        assert!(xps.ready());
+        xps.step(Input::Command(Command::HandoffRelease), t0);
+
+        let has_ownership_claim = |effects: &[Effect]| {
+            effects.iter().any(|e| {
+                matches!(e, Effect::WriteControl { bytes, .. } if *bytes == setup::ownership(true))
+            })
+        };
+
+        // Connected alongside a non-fleet iPhone that reported not playing >10s ago:
+        // desktop activity must NEVER claim ownership from the iPhone.
+        xps.step(
+            Input::Observation(Observation::PodPeers {
+                peers: vec![iphone, local],
+                owner: Some(iphone),
+            }),
+            t0,
+        );
+        xps.step(
+            Input::Observation(Observation::PeerPlaying { address: iphone, playing: false }),
+            t0,
+        );
+        let t1 = Clock::new(t0.mono.0 + 15_000, t0.unix.0 + 15_000);
+        let r = xps.step(Input::Command(Command::Activity), t1);
+        assert_eq!(r.reply.as_deref(), Some("ignored\n"));
+        assert!(!has_ownership_claim(&r.effects));
+
+        // Connected alongside an idle fleet peer (`lg-gram`):
+        // desktop activity still claims the idle fleet seat.
+        xps.step(
+            Input::Observation(Observation::PodPeers {
+                peers: vec![gram, local],
+                owner: Some(gram),
+            }),
+            t1,
+        );
+        xps.step(
+            Input::Observation(Observation::PeerPlaying { address: gram, playing: false }),
+            t1,
+        );
+        let t2 = Clock::new(t1.mono.0 + 1_000, t1.unix.0 + 1_000);
+        let r = xps.step(Input::Command(Command::Activity), t2);
+        assert_eq!(r.reply.as_deref(), Some("accepted\n"));
+        assert!(has_ownership_claim(&r.effects));
     }
 }

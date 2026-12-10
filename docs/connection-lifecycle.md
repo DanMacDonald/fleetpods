@@ -79,8 +79,7 @@ Permission to open is not permission to take audio: `Facts.intent` is
 `JoinInBackground` until the router holds a playback claim (`TakeAudio`), and
 only `TakeAudio` pursues profiles, routing and streaming. Ownership claims are
 written in one place (`Session::emit_ownership_claim`); desktop activity may
-claim an idle fleet owner immediately, but an outside device that only just
-reported not playing is still joining and cannot be claimed for 10 s.
+claim an idle fleet owner, but never claims ownership from a non-fleet device.
 
 Desktop activity uses one event path. The shell timestamps an observed idle-to-active
 transition (or a panel-open action) before its screensaver check, and sends
