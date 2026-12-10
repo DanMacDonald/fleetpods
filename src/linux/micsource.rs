@@ -1,5 +1,5 @@
 use std::cell::UnsafeCell;
-use std::ffi::{c_void, CString};
+use std::ffi::{c_char, c_void, CString};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -17,9 +17,9 @@ struct Hooks {
 
 extern "C" {
     fn mic_source_run(
-        name: *const i8,
-        description: *const i8,
-        address: *const i8,
+        name: *const c_char,
+        description: *const c_char,
+        address: *const c_char,
         rate: u32,
         user: *mut c_void,
         hooks: *const Hooks,

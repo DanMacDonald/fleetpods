@@ -31,6 +31,9 @@ const ADVERTISEMENT: &str = "/org/fleetpods/advertisement";
 const ADV_MIN_MS: u32 = 100;
 const ADV_MAX_MS: u32 = 150;
 const SCAN_CHECK: Duration = Duration::from_secs(30);
+const DEFAULT_SCAN_ON: Duration = Duration::from_secs(10);
+const DEFAULT_SCAN_OFF: Duration = Duration::from_secs(30);
+const MAX_SCAN_SECS: f64 = 3_600.0;
 const UPDATE_SETTLE: Duration = Duration::from_secs(1);
 const TX_POWER_SETTLE: Duration = Duration::from_secs(5);
 const ADVERTISEMENT_POLICY: Policy = Policy {
@@ -616,6 +619,7 @@ fn worker(
     };
     let _ = bus.listen();
     let mut radio = Radio { bus, reports, configured, live: Live::default() };
+    radio.live.air.scan_duty = scan_duty_from_env();
     radio.run(jobs, wake);
 }
 
@@ -785,11 +789,14 @@ impl Radio {
             cap(1_000);
         }
         if self.live.air.want_scan {
-            cap(if self.live.air.scanned && self.live.air.scan_retry_at.is_none() {
-                SCAN_CHECK.as_millis() as i32
-            } else {
-                1_000
-            });
+            if let Some(at) = self.live.air.scan_wake(now) {
+                cap(at.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32);
+            }
+            if self.live.air.scanned && self.live.air.scan_retry_at.is_none() {
+                cap(SCAN_CHECK.as_millis() as i32);
+            } else if !self.live.air.duty_resting(now) {
+                cap(1_000);
+            }
         }
         if self.live.adapter_path.is_some() && !self.live.has_adv_call() {
             if let Some(at) = self.live.air.advertisement_wake(now) {
@@ -901,6 +908,7 @@ impl Radio {
             }
             Job::Scan(false) => {
                 self.live.air.want_scan = false;
+                self.live.air.scan_until = None;
                 if self.live.air.scanned {
                     self.stop_discovery();
                 }
@@ -1006,8 +1014,7 @@ impl Radio {
                     || matches!(&r, CallResult::Failed { name, message }
                         if name.ends_with("Failed") && message == "No discovery started");
                 if stopped {
-                    self.live.air.scan_result(false, now);
-                    self.live.air.scan_transport = None;
+                    self.live.air.scan_stopped(now);
                     self.set_scan_filter(None);
                 }
             }
@@ -1493,6 +1500,7 @@ impl Radio {
         self.live.air.release_advertisement();
         self.service_advertisement();
         self.live.air.want_scan = false;
+        self.live.air.scan_until = None;
         if std::mem::take(&mut self.live.air.scanned) {
             self.stop_discovery();
         }
@@ -1547,13 +1555,16 @@ impl Radio {
     }
     fn ensure_scan(&mut self) {
         let now = Instant::now();
-        if self.live.air.pairing_paused(now) {
+        if self.live.air.pairing_paused(now) || self.live.air.duty_stop_due(now) {
             if self.live.air.scanned {
                 self.stop_discovery();
             }
             return;
         }
-        if self.live.has_scan_call() || self.live.adapter_path.is_none() {
+        if self.live.air.duty_resting(now)
+            || self.live.has_scan_call()
+            || self.live.adapter_path.is_none()
+        {
             return;
         }
         let transport = if self.live.accessory.is_some() { "le" } else { "auto" };
@@ -1701,6 +1712,47 @@ impl Default for AdvTask {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ScanDuty {
+    on: Duration,
+    off: Duration,
+}
+
+fn parse_secs(raw: &str) -> Option<Duration> {
+    let secs: f64 = raw.trim().parse().ok()?;
+    if !secs.is_finite() || secs <= 0.0 || secs > MAX_SCAN_SECS {
+        return None;
+    }
+    Duration::try_from_secs_f64(secs).ok().filter(|d| !d.is_zero())
+}
+
+fn parse_scan_duty(on: Option<&str>, off: Option<&str>) -> Option<ScanDuty> {
+    if on.is_none() && off.is_none() {
+        return None;
+    }
+    let on = match on {
+        Some(raw) => Some(parse_secs(raw)?),
+        None => None,
+    };
+    let off = match off {
+        Some(raw) => Some(parse_secs(raw)?),
+        None => None,
+    };
+    Some(ScanDuty { on: on.unwrap_or(DEFAULT_SCAN_ON), off: off.unwrap_or(DEFAULT_SCAN_OFF) })
+}
+
+fn scan_duty_from_env() -> Option<ScanDuty> {
+    let on = std::env::var("FLEETPODS_SCAN_ON_SECS").ok();
+    let off = std::env::var("FLEETPODS_SCAN_OFF_SECS").ok();
+    let duty = parse_scan_duty(on.as_deref(), off.as_deref());
+    if (on.is_some() || off.is_some()) && duty.is_none() {
+        eprintln!(
+            "fleetpodsd: ignoring invalid FLEETPODS_SCAN_ON_SECS / FLEETPODS_SCAN_OFF_SECS; using continuous scan"
+        );
+    }
+    duty
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Air {
     pub current: Vec<u8>,
@@ -1713,6 +1765,8 @@ pub struct Air {
     scanned: bool,
     scan_checked_at: Option<Instant>,
     scan_retry_at: Option<Instant>,
+    scan_duty: Option<ScanDuty>,
+    scan_until: Option<Instant>,
     pairing_until: Option<Instant>,
     pairing_prepare_at: Option<Instant>,
     foreign_pairing: BTreeSet<Address>,
@@ -1882,10 +1936,41 @@ impl Air {
         }
         retry_due(&self.advertisement.0)
     }
+    fn duty_stop_due(&self, now: Instant) -> bool {
+        self.scanned && self.scan_until.is_some_and(|u| now >= u)
+    }
+    fn duty_resting(&self, now: Instant) -> bool {
+        !self.scanned && self.scan_until.is_some_and(|u| now < u)
+    }
+    fn scan_wake(&self, now: Instant) -> Option<Instant> {
+        let pairing = self
+            .pairing_paused(now)
+            .then(|| self.pairing_until.into_iter().chain(self.foreign_pairing_until).max())
+            .flatten();
+        [self.scan_until, self.scan_retry_at, pairing]
+            .into_iter()
+            .flatten()
+            .filter(|at| *at > now)
+            .min()
+    }
     fn scan_result(&mut self, accepted: bool, now: Instant) {
         self.scanned = accepted;
         self.scan_checked_at = accepted.then_some(now);
         self.scan_retry_at = (!accepted).then_some(now + Duration::from_secs(1));
+        self.scan_until = if accepted { self.scan_duty.map(|d| now + d.on) } else { None };
+    }
+    fn scan_stopped(&mut self, now: Instant) {
+        let rest = self.want_scan && !self.pairing_paused(now);
+        self.scanned = false;
+        self.scan_checked_at = None;
+        self.scan_transport = None;
+        if let Some(duty) = self.scan_duty.filter(|_| rest) {
+            self.scan_until = Some(now + duty.off);
+            self.scan_retry_at = None;
+        } else {
+            self.scan_until = None;
+            self.scan_retry_at = Some(now + Duration::from_secs(1));
+        }
     }
     fn scan_filter_result(
         &mut self,
@@ -2045,5 +2130,67 @@ mod fleet_reset_tests {
             air.advance_advertisement(t0 + Duration::from_secs(7), false),
             Some(AdvertisementAction::Unregister(_))
         ));
+    }
+
+    #[test]
+    fn scan_timing_parses_fractions_and_rejects_invalid_values() {
+        assert_eq!(parse_secs("3"), Some(Duration::from_secs(3)));
+        assert_eq!(parse_secs("1.5"), Some(Duration::from_millis(1_500)));
+        assert_eq!(parse_secs(" 0.25 "), Some(Duration::from_millis(250)));
+        assert_eq!(parse_secs("3600"), Some(Duration::from_secs(3_600)));
+
+        for bad in ["", "0", "-1", "-0.5", "NaN", "inf", "-inf", "3600.1", "1e300", "abc"] {
+            assert_eq!(parse_secs(bad), None, "expected {bad:?} to be rejected");
+        }
+
+        assert_eq!(parse_scan_duty(None, None), None);
+        assert_eq!(
+            parse_scan_duty(Some("2"), Some("1")),
+            Some(ScanDuty { on: Duration::from_secs(2), off: Duration::from_secs(1) })
+        );
+        assert_eq!(
+            parse_scan_duty(Some("1.5"), Some("0.5")),
+            Some(ScanDuty { on: Duration::from_millis(1_500), off: Duration::from_millis(500) })
+        );
+        assert_eq!(
+            parse_scan_duty(Some("2.5"), None),
+            Some(ScanDuty { on: Duration::from_millis(2_500), off: DEFAULT_SCAN_OFF })
+        );
+        assert_eq!(
+            parse_scan_duty(None, Some("1.5")),
+            Some(ScanDuty { on: DEFAULT_SCAN_ON, off: Duration::from_millis(1_500) })
+        );
+        assert_eq!(parse_scan_duty(Some("2"), Some("0")), None);
+        assert_eq!(parse_scan_duty(Some("-1"), Some("1")), None);
+        assert_eq!(parse_scan_duty(Some("NaN"), None), None);
+    }
+
+    #[test]
+    fn scan_duty_cycles_on_and_off_windows_and_schedules_exact_wakes() {
+        let mut air = Air::default();
+        let t0 = air.instant(MonoMs(0));
+        air.want_scan = true;
+        air.scan_duty =
+            Some(ScanDuty { on: Duration::from_millis(1_500), off: Duration::from_millis(500) });
+
+        // StartDiscovery succeeds -> scans for 1.5s, waking at t0 + 1.5s.
+        air.scan_result(true, t0);
+        assert!(!air.duty_stop_due(t0 + Duration::from_millis(1_499)));
+        assert_eq!(air.scan_wake(t0), Some(t0 + Duration::from_millis(1_500)));
+        assert!(air.duty_stop_due(t0 + Duration::from_millis(1_500)));
+
+        // StopDiscovery succeeds -> rests for 0.5s without 1s retry backoff blocking it.
+        let t_stop = t0 + Duration::from_millis(1_500);
+        air.scan_stopped(t_stop);
+        assert!(air.duty_resting(t_stop));
+        assert!(air.duty_resting(t_stop + Duration::from_millis(499)));
+        assert_eq!(air.scan_wake(t_stop), Some(t_stop + Duration::from_millis(500)));
+        assert!(!air.duty_resting(t_stop + Duration::from_millis(500)));
+
+        // Stopping listen clears rest so re-enabling scans immediately.
+        air.want_scan = false;
+        air.scan_stopped(t_stop);
+        assert!(!air.duty_resting(t_stop));
+        assert_eq!(air.scan_until, None);
     }
 }
