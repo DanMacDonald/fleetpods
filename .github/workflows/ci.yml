@@ -6,7 +6,7 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install native build dependencies
@@ -39,7 +39,7 @@ jobs:
       - run: cargo build --release --bins --locked
 
   accept:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install native build dependencies
@@ -50,7 +50,7 @@ jobs:
       - run: cargo xtask test
 
   formal:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install native build dependencies
@@ -65,7 +65,7 @@ jobs:
 
 
   plugin-model:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: denoland/setup-deno@v2
@@ -76,7 +76,7 @@ jobs:
       - run: bash -n setup
 
   plugin-qml:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     container: archlinux:base
     timeout-minutes: 15
     env:
