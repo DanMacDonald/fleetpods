@@ -228,10 +228,9 @@ The Linux adapters execute tagged requests and report results. Link/AACP retries
 stay in `pods::link`, using one shared task through the explicit setup stages;
 stream mute/move/recovery transactions stay in
 `audio::route::Router`. The lifecycle owns launch order and the joins between
-these existing owners, not duplicate retry/restoration loops. Failed Apple
-reconnect recovery is one delayed, bounded operation in Connection: three
-attempts after an initial three-second wait. Session admits or cancels it using
-availability and preference; it has no separate reopen counter or timer.
+these existing owners, not duplicate retry/restoration loops. Apple reconnect
+ends once this computer's link is down: it hands the AirPods to the Apple device
+and does not reopen, after success or failure.
 
 ## Audio before control readiness
 

@@ -257,9 +257,12 @@ was desk activity reopening the background connection. The pods dropped the
 other Apple device for it, and that device took the slot back 10 s to 2 min
 later. The Gram was not on the pods.
 
-Activity no longer rejoins for ten minutes when the device that took the slot
-had reported itself playing; Play, Connect and a case cycle still reconnect.
-Regression: `input_does_not_rejoin_beside_the_playing_device_that_took_the_slot`.
+Activity no longer rejoins while the device that took the slot is using the pods; Play,
+Connect and a case cycle still reconnect. The ten-minute hold first used for this was
+replaced by the live `OtherUse` record described in `connection-lifecycle.md`, which also
+covers calls and a playing device that was only seen over the advertisement.
+Regressions: `desk_activity_does_not_reopen_after_a_playing_phone_takes_the_link`,
+`playing_phone_that_takes_the_link_is_not_evicted_back`.
 
 The fleet advertisement now keeps one BlueZ operation in flight: a payload
 change waits for the registration's reply, and a withdrawal waits for that reply
@@ -268,3 +271,25 @@ and for one second after the last change. Regressions:
 `released_intent_retires_a_registration_once_answered`,
 `pairing_retires_inflight_registration_before_resuming`, and
 `withdrawal_waits_for_the_last_payload_change_to_settle`.
+
+## Apple-seat Reconnect leaves the AirPods with the Apple device
+
+Reconnect used to drop this computer's link and then rejoin it five seconds
+later, so a phone that had just taken the AirPods lost them again to the
+Omarchy computer. Reconnect now ends once the link is down and marks the
+AirPods handed back: no rejoin, no background reopen after a failure, and no
+eviction rejoin. Desk activity stays blocked until Play, Connect or the Omarchy
+seat take them back. Regressions:
+`apple_reconnect_hands_the_airpods_over_and_stays_off` and
+`a19_b_apple_reconnect_leaves_the_airpods_with_the_apple_device`.
+
+Hardware check: with the phone nearby, press Reconnect on the Apple seat. The
+journal shows `reconnect-peer requested: accepted`, then `reconnect-peer handed
+the AirPods to the Apple device`, and no `open link after` line until you play
+or connect on the computer. Start music on the phone and use the desktop for a
+minute: the AirPods must stay with the phone. The hand-back after borrowing
+lands 5.0–5.2 s after the last playback (`returning the AirPods after 5 s
+without playback`); any playback, withheld stream, pending resume, routing or
+microphone capture restarts that count (`not returning the AirPods yet: …`).
+Regressions: `hand_back_lands_within_one_poll_of_five_idle_seconds`,
+`playing_resets_the_hand_back_count`.

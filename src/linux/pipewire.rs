@@ -322,11 +322,7 @@ fn monitorable_stream(s: &LiveStream) -> bool {
         && !s.mute
         && !s.pinned
         && !s.node.contains("omarchy_speaker_tuning")
-        && !matches!(s.role.to_ascii_lowercase().as_str(), "event" | "notification" | "alert")
-        && !matches!(
-            s.node.to_ascii_lowercase().as_str(),
-            "paplay" | "pw-play" | "canberra-gtk-play" | "libcanberra"
-        )
+        && !crate::audio::route::system_sound(s)
 }
 
 #[derive(Default)]
@@ -1081,6 +1077,7 @@ fn raw_stream(info: &SinkInputInfo) -> RawStream {
             .get_str("application.name")
             .or_else(|| info.proplist.get_str("node.name"))
             .unwrap_or_default(),
+        binary: info.proplist.get_str("application.process.binary").unwrap_or_default(),
         mute: info.mute,
         temporarily_muted: false,
         volume: VolumeLinear::from(info.volume.avg()).0,

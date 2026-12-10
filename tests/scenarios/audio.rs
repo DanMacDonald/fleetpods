@@ -146,3 +146,23 @@ fn a28_a_restart_discards_old_callbacks() {
     assert_eq!(w.status("gram")["control_connection"]["reason"], "");
     assert!(w.seat_up("gram"));
 }
+
+#[test]
+fn a29_a_video_waits_paused_for_the_airpods_and_resumes_when_they_connect() {
+    let mut w = World::single();
+    w.set_case(true);
+    w.defer_input("gram", Input::Profiles(default_profiles()));
+    w.defer_input("gram", Input::Players(Vec::new()));
+    w.settle();
+    w.player("gram", "video", true);
+    w.settle();
+    assert_eq!(w.players_paused("gram"), ["video"]);
+    // The claim survives the pause: the link comes up and the video plays again.
+    w.step_ms(13_000);
+    assert_eq!(w.stage("gram"), "ready");
+    assert_eq!(w.players_resumed("gram"), ["video"]);
+    // A second video while the AirPods are already this computer's is not paused.
+    w.player("gram", "second", true);
+    w.settle();
+    assert_eq!(w.players_paused("gram"), ["video"]);
+}

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::audio::mic::{self, Decoder, MicConsumer, MicPath, MicProducer, Microphone};
+use crate::audio::other_use::{self, OtherUse};
 use crate::audio::play::{Audio, PlayReply};
 use crate::audio::route::{Graph, Health, Router};
 use crate::audio::seat::{Holder, Inputs as SeatInputs, Resolved, Seat};
@@ -40,20 +41,25 @@ use crate::types::{
 
 mod session;
 
-pub const OUTSIDE_PLAYING_HOLD_MS: u64 = 10 * 60_000;
 const REOPEN_HOLD_MS: u64 = 15_000;
+/// How long this computer waits without playing before giving borrowed AirPods back.
+const RETURN_IDLE_MS: u64 = 5_000;
+/// How long after giving them back nothing passive reopens the link.
+const HANDED_BACK_MS: u64 = 10 * 60_000;
 const ADVERTISED_SELF_MS: u64 = 1_500;
 const SLOT_HOLD_MS: u64 = 30_000;
 const DISPLACEMENT_HOLD_MS: u64 = 5_000;
 const ROSTER_PROBE_MS: u64 = 5_000;
 const ROSTER_PROBE_INTERVAL_MS: u64 = 15_000;
-const REJOIN_DELAY_MS: u64 = 2_000;
+const REJOIN_DELAY_MS: u64 = other_use::KICK_MS;
 const REJOIN_WINDOW_MS: u64 = 20_000;
 const JOIN_WITNESS_MS: u64 = 30_000;
 
 #[cfg(feature = "formal")]
 pub mod formal_reopen {
-    pub use super::{ReopenHold, OUTSIDE_PLAYING_HOLD_MS};
+    pub use super::ReopenHold;
+    pub use crate::audio::other_use::GRACE_MS;
+    pub const HANDED_BACK_MS: u64 = super::HANDED_BACK_MS;
     pub const REOPEN_HOLD_MS: u64 = super::REOPEN_HOLD_MS;
 }
 
@@ -67,7 +73,9 @@ enum OwnerHold {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ReopenHold {
-    displaced: Option<Option<MonoMs>>,
+    displaced: bool,
+    handed_back: Option<MonoMs>,
+    other: OtherUse,
     slot_until: Option<MonoMs>,
     owner: OwnerHold,
 }
@@ -77,20 +85,41 @@ impl ReopenHold {
         *self = Self::default();
     }
     pub fn is_displaced(&self) -> bool {
-        self.displaced.is_some()
+        self.displaced
     }
     #[cfg(feature = "formal")]
     pub fn slot_until(&self) -> Option<MonoMs> {
         self.slot_until
     }
-    pub fn mark_displaced(&mut self, until: Option<MonoMs>) {
-        self.displaced = Some(until);
+    pub fn mark_displaced(&mut self) {
+        self.displaced = true;
     }
     pub fn clear_displacement(&mut self) {
-        self.displaced = None;
+        self.displaced = false;
     }
     pub fn clear_slot_loss(&mut self) {
-        (self.displaced, self.slot_until) = (None, None);
+        (self.displaced, self.slot_until) = (false, None);
+    }
+    /// Another device is using the AirPods: see [`OtherUse`].
+    pub fn other_busy(&mut self, now: MonoMs) {
+        self.other.busy(now);
+    }
+    pub fn other_kicked(&mut self, now: MonoMs) {
+        self.other.kicked(now);
+    }
+    pub fn other_in_use(&self, now: MonoMs) -> bool {
+        self.other.active(now)
+    }
+    /// The AirPods were given back to another device: nothing passive takes them again.
+    pub fn mark_handed_back(&mut self, now: MonoMs) {
+        self.handed_back = Some(now.saturating_add(HANDED_BACK_MS));
+    }
+    pub fn is_handed_back(&self, now: MonoMs) -> bool {
+        self.handed_back.is_some_and(|u| now.0 < u.0)
+    }
+    /// The user asked for the AirPods: whatever the other device was doing, this wins.
+    pub fn take_over(&mut self) {
+        (self.other, self.handed_back) = (OtherUse::default(), None);
     }
     pub fn hold_slot(&mut self, until: MonoMs) {
         if self.slot_until.is_none_or(|h| h.0 < until.0) {
@@ -123,11 +152,12 @@ impl ReopenHold {
         }
         blocked
     }
-    pub fn outside_playing_blocks_input(&self, now: MonoMs) -> bool {
-        self.displaced.flatten().is_some_and(|u| now.0 < u.0)
-    }
     pub fn passive_blocked(&mut self, now: MonoMs) -> bool {
-        self.is_displaced() || self.slot_held(now) || self.owner_blocked(now)
+        self.is_displaced()
+            || self.is_handed_back(now)
+            || self.other_in_use(now)
+            || self.slot_held(now)
+            || self.owner_blocked(now)
     }
 }
 
@@ -433,7 +463,11 @@ impl Daemon {
             }),
             Command::Connect => reply_line(self.connect(now)),
             Command::AudioReset => reply_line(self.reset_audio_output()),
-            Command::ReconnectPeer => reply_line(self.reconnect_peer(now)),
+            Command::ReconnectPeer => {
+                let reply = self.reconnect_peer(now);
+                eprintln!("fleetpodsd: reconnect-peer requested: {reply}");
+                reply_line(reply)
+            }
             Command::HandoffRelease => reply_line(self.release(now)),
             Command::HandoffClaim => reply_line(self.claim_handoff(now)),
             Command::Noise(mode) => {
@@ -1650,14 +1684,41 @@ impl Daemon {
             now,
         )
     }
-    fn outside_device_playing(&self, now: Clock) -> bool {
+    /// Evidence over the control link that a device outside the fleet is playing on the shared
+    /// AirPods: the resolved holder, the fleet roster, or the pods' own per-peer playback report.
+    fn outside_playback_evidence(&self, now: Clock) -> bool {
         let outside = |a: Address| Some(a) != self.local_address && !self.membership.contains(a);
         matches!(self.resolved(now).holder, Holder::Remote { address: Some(a), playing: true } if outside(a))
+            || matches!(self.resolved(now).holder, Holder::Remote { address: None, playing: true })
             || self.config.accessory.and_then(|a| self.peers.fresh(now, a)).is_some_and(|r| {
                 !r.flag.is_pending()
                     && !r.flag.is_audio_idle()
                     && r.audio_source.is_some_and(outside)
             })
+            || self.pod_pair_other().is_some_and(|other| {
+                outside(other) && self.peer_playback.get(&other).is_some_and(|(p, _)| *p)
+            })
+    }
+    /// Without a link of our own the AirPods' advertisement still says whether they are playing.
+    fn advertised_use(&self, now: MonoMs) -> bool {
+        !self.ready()
+            && self.connection.bluez != Some(true)
+            && self
+                .accessory
+                .advertised_at
+                .is_some_and(|at| now.saturating_since(at) <= other_use::ADVERTISEMENT_FRESH_MS)
+            && self.accessory.ble_connection.is_some_and(other_use::advertised_busy)
+    }
+    /// Reads the evidence once per step, and again just before a link ends and takes it away.
+    pub(crate) fn refresh_other_use(&mut self, now: Clock) {
+        if self.outside_playback_evidence(now) || self.advertised_use(now.mono) {
+            self.hold.other_busy(now.mono);
+            self.session.other_seen = true;
+        }
+    }
+    /// A phone or Mac is using the AirPods: nothing passive may take them from it.
+    pub(crate) fn other_in_use(&self, now: Clock) -> bool {
+        self.hold.other_in_use(now.mono)
     }
     pub(crate) fn claim_idle_on_activity(&mut self, now: Clock) -> bool {
         let Some(at) = self.activity_at else { return false };
@@ -1843,7 +1904,7 @@ impl Daemon {
             }
             _ => false,
         };
-        if !free || self.outside_device_playing(now) {
+        if !free || self.other_in_use(now) {
             return;
         }
         (self.selected.inserted_at, self.session.moved_off_ear, self.session.manual_output) =
@@ -2366,15 +2427,596 @@ mod tests {
         assert!(!d.audio.local_playing);
         assert_ne!(d.routing.intent, Intent::Claim);
 
+        // An unattended MPRIS start (autoplaying tab) is held to the same rule.
+        // It arrives after the post-yield rebound window, which pauses earlier ones.
+        let t_tab = Clock::new(65_000, 1_700_000_065_000);
+        d.step(Input::Players(Vec::new()), t_tab);
+        d.step(Input::Player { service: "browser".into(), playing: Some(true) }, t_tab);
+        assert_ne!(d.routing.intent, Intent::Claim);
+        d.step(Input::Player { service: "browser".into(), playing: Some(false) }, t_tab);
+
         // Once the desktop is active, a new non-MPRIS playback stream can claim.
-        let t2 = Clock::new(56_000, 1_700_000_056_000);
+        let t2 = Clock::new(70_000, 1_700_000_070_000);
         d.step(Input::Command(Command::DeskIdle { idle: false, at: t2.unix }), t2);
         let video =
             AudibleStream { target: StreamTarget { id: 43, generation: 43 }, initial: false };
         d.step(Input::AudibleStreams(vec![video]), t2);
+        // The phone is still playing, so even an attended stream waits to show it is sustained.
+        assert!(!d.audio.local_playing);
+        assert_ne!(d.routing.intent, Intent::Claim);
+        d.step(Input::AudibleStreams(vec![video]), Clock::new(71_000, 1_700_000_071_000));
+        d.step(Input::Tick, Clock::new(71_000, 1_700_000_071_000));
+        assert_ne!(d.routing.intent, Intent::Claim);
+        d.step(Input::AudibleStreams(vec![video]), Clock::new(73_000, 1_700_000_073_000));
+        d.step(Input::Tick, Clock::new(73_000, 1_700_000_073_000));
         assert!(!d.audio.yielded);
         assert!(d.audio.local_playing);
         assert_eq!(d.routing.intent, Intent::Claim);
+    }
+
+    #[test]
+    fn short_attended_sound_never_takes_the_airpods_from_a_playing_phone() {
+        use crate::audio::play::AudibleStream;
+        use crate::audio::route::StreamTarget;
+        use crate::fleet::route::Intent;
+
+        let mut d = ready_and_playing(true);
+        d.step(
+            Input::Player { service: "music".into(), playing: Some(false) },
+            Clock::new(41_000, 1_700_000_041_000),
+        );
+        d.step(
+            Input::Observation(crate::pods::setup::Observation::Ownership(false)),
+            Clock::new(41_000, 1_700_000_041_000),
+        );
+        let t = Clock::new(45_000, 1_700_000_045_000);
+        d.step(Input::Command(Command::DeskIdle { idle: false, at: t.unix }), t);
+        let ding =
+            AudibleStream { target: StreamTarget { id: 50, generation: 50 }, initial: false };
+        d.step(Input::AudibleStreams(vec![ding]), t);
+        d.step(Input::AudibleStreams(Vec::new()), Clock::new(46_000, 1_700_000_046_000));
+        for at in [47_000, 50_000, 60_000] {
+            d.step(Input::Tick, Clock::new(at, 1_700_000_000_000 + at));
+        }
+        assert!(!d.audio.local_playing);
+        assert!(d.session.claim_waiting.is_none());
+        assert_ne!(d.routing.intent, Intent::Claim);
+    }
+
+    #[test]
+    fn unattended_stream_waits_for_the_other_device_then_claims() {
+        use crate::audio::play::AudibleStream;
+        use crate::audio::route::StreamTarget;
+        use crate::fleet::route::Intent;
+        use crate::pods::reports::SourceKind;
+        use crate::pods::setup::Observation;
+
+        let mut d = make_daemon("xps", 1, None, Some(addr(9)));
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        d.accessory.model = crate::types::Model::AirPodsPro;
+        d.step(Input::Command(Command::Connect), t0);
+        let generation = d.connection.generation;
+        d.step(Input::ControlSocket { up: true, generation }, t0);
+        for packet in [
+            vec![0x01, 0x00, 0x04, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
+            vec![
+                0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03, 0x04, 0x01, 80, 0x02, 0x01, 0x02, 0x01,
+                60, 0x01, 0x01, 0x08, 0x01, 40, 0x02, 0x01,
+            ],
+            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
+        ] {
+            d.step(Input::Accessory { generation, packet }, t0);
+        }
+        let t_idle = Clock::new(50_000, 1_700_000_050_000);
+        d.step(Input::Command(Command::HandoffRelease), t_idle);
+        d.step(Input::Observation(Observation::Ownership(false)), t_idle);
+        let source = |kind: SourceKind| Observation::Source {
+            local: false,
+            kind: kind.wire(),
+            remote: Some(addr(7)),
+        };
+        d.step(Input::Observation(source(SourceKind::Media)), t_idle);
+        d.step(Input::Command(Command::DeskIdle { idle: true, at: t_idle.unix }), t_idle);
+
+        let t1 = Clock::new(56_000, 1_700_000_056_000);
+        let video =
+            AudibleStream { target: StreamTarget { id: 44, generation: 44 }, initial: false };
+        d.step(Input::AudibleStreams(vec![video]), t1);
+        assert!(d.session.claim_waiting.is_some());
+        assert_ne!(d.routing.intent, Intent::Claim);
+
+        // Still in use during the grace after the phone stops; then the stream claims.
+        let t2 = Clock::new(58_000, 1_700_000_058_000);
+        d.step(Input::Observation(source(SourceKind::Inactive)), t2);
+        d.step(Input::Tick, Clock::new(59_000, 1_700_000_059_000));
+        assert_ne!(d.routing.intent, Intent::Claim);
+        d.step(Input::Tick, Clock::new(62_000, 1_700_000_062_000));
+        assert!(d.audio.local_playing);
+        assert_eq!(d.routing.intent, Intent::Claim);
+        assert!(d.session.claim_waiting.is_none());
+    }
+
+    #[test]
+    fn explicit_connect_overrides_another_device_in_use() {
+        let mut d = ready_and_playing(true);
+        let now = Clock::new(41_000, 1_700_000_041_000);
+        assert!(d.hold.other_in_use(now.mono));
+        d.step(Input::Command(Command::Connect), now);
+        assert!(!d.hold.other_in_use(now.mono));
+    }
+
+    #[test]
+    fn advertisement_states_map_to_use() {
+        use crate::audio::other_use::advertised_busy;
+        assert!([0, 4, 8, 255].iter().all(|s| !advertised_busy(*s)));
+        assert!([5, 6, 7, 9, 13].iter().all(|s| advertised_busy(*s)));
+    }
+
+    fn ready_and_playing(phone_playing: bool) -> Daemon {
+        use crate::fleet::route::Intent;
+        use crate::pods::setup::Observation;
+
+        let mut d = make_daemon("xps", 1, None, Some(addr(9)));
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        d.accessory.model = crate::types::Model::AirPodsPro;
+        d.step(Input::Command(Command::Connect), t0);
+        let generation = d.connection.generation;
+        d.step(Input::ControlSocket { up: true, generation }, t0);
+        for packet in [
+            vec![0x01, 0x00, 0x04, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
+            vec![
+                0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03, 0x04, 0x01, 80, 0x02, 0x01, 0x02, 0x01,
+                60, 0x01, 0x01, 0x08, 0x01, 40, 0x02, 0x01,
+            ],
+            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
+        ] {
+            d.step(Input::Accessory { generation, packet }, t0);
+        }
+        assert!(d.ready());
+        let t1 = Clock::new(40_000, 1_700_000_040_000);
+        d.step(Input::Players(Vec::new()), t1);
+        d.step(Input::Player { service: "music".into(), playing: Some(true) }, t1);
+        assert!(d.output.wants_output() && d.audio.local_playing);
+        assert_eq!(d.routing.intent, Intent::Claim);
+        let (local, phone) = (d.local_address.unwrap(), addr(7));
+        let peers = Observation::PodPeers { peers: vec![local, phone], owner: Some(local) };
+        d.step(Input::Observation(peers), t1);
+        if phone_playing {
+            let playing = Observation::PeerPlaying { address: phone, playing: true };
+            d.step(Input::Observation(playing), t1);
+        }
+        d.step(Input::ControlSocket { up: false, generation }, t1);
+        d
+    }
+
+    /// This computer owns the AirPods and is playing; the phone is connected to them but idle.
+    fn borrowing_from_idle_phone() -> Daemon {
+        use crate::pods::setup::Observation;
+
+        let mut d = ready_and_playing(false);
+        // `ready_and_playing` ends with the link dropped: bring it back.
+        let t = Clock::new(41_000, 1_700_000_041_000);
+        let generation = d.connection.generation;
+        d.step(Input::ControlSocket { up: true, generation }, t);
+        for packet in [
+            vec![0x01, 0x00, 0x04, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
+            vec![
+                0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03, 0x04, 0x01, 80, 0x02, 0x01, 0x02, 0x01,
+                60, 0x01, 0x01, 0x08, 0x01, 40, 0x02, 0x01,
+            ],
+            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
+        ] {
+            d.step(Input::Accessory { generation, packet }, t);
+        }
+        // Once this computer has the link the pods list only it; the phone was seen before.
+        let local = d.local_address.unwrap();
+        let peers = Observation::PodPeers { peers: vec![local], owner: Some(local) };
+        d.step(Input::Observation(peers), t);
+        d.session.played = true;
+        d.session.other_seen = true;
+        d
+    }
+
+    #[test]
+    fn borrowed_airpods_go_back_to_the_phone_after_idle() {
+        let mut d = borrowing_from_idle_phone();
+        assert!(d.ready());
+        d.step(
+            Input::Player { service: "music".into(), playing: Some(false) },
+            Clock::new(42_000, 1_700_000_042_000),
+        );
+        assert!(!d.audio.local_playing);
+        let disconnects = |d: &mut Daemon, at: u64| {
+            let step = d.step(Input::Tick, Clock::new(at, 1_700_000_000_000 + at));
+            step.effects.iter().any(|e| matches!(e, Effect::Disconnect { .. }))
+        };
+        assert!(!disconnects(&mut d, 43_000));
+        assert!(!disconnects(&mut d, 46_000));
+        assert!(disconnects(&mut d, 48_500));
+        assert!(d.hold.is_handed_back(MonoMs(48_500)));
+
+        // Nothing passive pulls them back before the phone can use them.
+        let t = Clock::new(90_000, 1_700_000_090_000);
+        d.step(Input::Tick, t);
+        let step = d.step(Input::Command(Command::ActivityAt(t.unix)), t);
+        assert!(!step.effects.iter().any(|e| matches!(e, Effect::OpenLink { .. })));
+        assert!(!d.connection.stage().is_opening());
+
+        // Playing again takes them straight back.
+        let t = Clock::new(95_000, 1_700_000_095_000);
+        d.step(Input::Player { service: "music".into(), playing: Some(true) }, t);
+        assert!(!d.hold.is_handed_back(t.mono));
+        assert!(d.output.wants_output());
+    }
+
+    #[test]
+    fn hand_back_lands_within_one_poll_of_five_idle_seconds() {
+        let mut d = borrowing_from_idle_phone();
+        d.step(
+            Input::Player { service: "music".into(), playing: Some(false) },
+            Clock::new(42_000, 1_700_000_042_000),
+        );
+        // The daemon ticks every 200 ms; the first idle tick starts the count.
+        let mut dropped_at = None;
+        let mut at = 42_200;
+        while at <= 50_000 && dropped_at.is_none() {
+            let step = d.step(Input::Tick, Clock::new(at, 1_700_000_000_000 + at));
+            if step.effects.iter().any(|e| matches!(e, Effect::Disconnect { .. })) {
+                dropped_at = Some(at);
+            }
+            at += 200;
+        }
+        let idle = dropped_at.expect("the AirPods were handed back") - 42_200;
+        assert!((RETURN_IDLE_MS..=RETURN_IDLE_MS + 200).contains(&idle), "{idle}");
+    }
+
+    #[test]
+    fn playing_resets_the_hand_back_count() {
+        let mut d = borrowing_from_idle_phone();
+        let player = |d: &mut Daemon, at: u64, playing: bool| {
+            d.step(
+                Input::Player { service: "music".into(), playing: Some(playing) },
+                Clock::new(at, 1_700_000_000_000 + at),
+            );
+        };
+        let ticks = |d: &mut Daemon, from: u64, to: u64| {
+            (from..=to).step_by(200).any(|at| {
+                let step = d.step(Input::Tick, Clock::new(at, 1_700_000_000_000 + at));
+                step.effects.iter().any(|e| matches!(e, Effect::Disconnect { .. }))
+            })
+        };
+        player(&mut d, 42_000, false);
+        assert!(!ticks(&mut d, 42_200, 45_000));
+        // A 3 s pause, then playing again: the AirPods stay and the count starts over.
+        player(&mut d, 45_100, true);
+        assert!(!ticks(&mut d, 45_200, 52_000));
+        player(&mut d, 52_100, false);
+        assert!(!ticks(&mut d, 52_200, 57_000));
+        assert!(ticks(&mut d, 57_200, 57_600));
+    }
+
+    #[test]
+    fn apple_reconnect_hands_the_airpods_over_and_stays_off() {
+        let mut d = borrowing_from_idle_phone();
+        let t = Clock::new(42_000, 1_700_000_042_000);
+        d.step(Input::Player { service: "music".into(), playing: Some(false) }, t);
+        d.step(Input::Bluez(true), t);
+        assert_eq!(d.reconnect_peer(t), "accepted");
+        let mut dropped = false;
+        for at in (42_200..=44_000).step_by(200) {
+            let step = d.step(Input::Tick, Clock::new(at, 1_700_000_000_000 + at));
+            dropped |= step.effects.iter().any(|e| matches!(e, Effect::Disconnect { .. }));
+            if dropped {
+                break;
+            }
+        }
+        assert!(dropped, "reconnect drops this computer's link");
+        let t = Clock::new(44_500, 1_700_000_044_500);
+        let generation = d.connection.generation;
+        d.step(Input::ControlSocket { up: false, generation }, t);
+        d.step(Input::Bluez(false), t);
+
+        // No rejoin, no background reopen, nothing passive: the Apple device keeps them.
+        for at in (44_600..=120_000).step_by(200) {
+            let now = Clock::new(at, 1_700_000_000_000 + at);
+            let step = d.step(Input::Tick, now);
+            assert!(!step.effects.iter().any(|e| matches!(e, Effect::OpenLink { .. })), "{at}");
+        }
+        assert!(!d.connection.apple_reconnect());
+        assert!(!d.connection.stage().is_attempting());
+        assert!(d.hold.is_handed_back(MonoMs(120_000)));
+        let t = Clock::new(121_000, 1_700_000_121_000);
+        let step = d.step(Input::Command(Command::ActivityAt(t.unix)), t);
+        assert!(!step.effects.iter().any(|e| matches!(e, Effect::OpenLink { .. })));
+
+        // Connect on this computer takes them back.
+        let t = Clock::new(122_000, 1_700_000_122_000);
+        d.step(Input::Command(Command::Connect), t);
+        assert!(!d.hold.is_handed_back(t.mono));
+        assert!(d.connection.stage().is_attempting());
+    }
+
+    fn pods_graph() -> crate::audio::route::Graph {
+        use crate::audio::route::{Graph, Sink};
+        Graph {
+            default_sink: "omarchy_speaker_tuning".into(),
+            sinks: vec![
+                Sink { name: "omarchy_speaker_tuning".into(), address: None, profile: None },
+                Sink {
+                    name: "bluez_output.pods".into(),
+                    address: Some(addr(9)),
+                    profile: Some("a2dp-sink-sbc_xq".into()),
+                },
+            ],
+            streams: Vec::new(),
+            cards: Vec::new(),
+        }
+    }
+
+    fn setup_packets(d: &mut Daemon, at: Clock) {
+        let generation = d.connection.generation;
+        d.step(Input::ControlSocket { up: true, generation }, at);
+        for packet in [
+            vec![0x01, 0x00, 0x04, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
+            vec![
+                0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03, 0x04, 0x01, 80, 0x02, 0x01, 0x02, 0x01,
+                60, 0x01, 0x01, 0x08, 0x01, 40, 0x02, 0x01,
+            ],
+            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
+        ] {
+            d.step(Input::Accessory { generation, packet }, at);
+        }
+    }
+
+    fn pauses(step: &crate::step::StepOutcome) -> bool {
+        step.effects
+            .iter()
+            .any(|e| matches!(e, Effect::PausePlayers(p) if p.iter().any(|n| n == "video")))
+    }
+    fn resumes(step: &crate::step::StepOutcome) -> bool {
+        step.effects
+            .iter()
+            .any(|e| matches!(e, Effect::ResumePlayers(p) if p.iter().any(|n| n == "video")))
+    }
+
+    fn video_starts_cold() -> (Daemon, crate::step::StepOutcome) {
+        let mut d = make_daemon("xps", 1, None, Some(addr(9)));
+        d.accessory.model = crate::types::Model::AirPodsPro;
+        let t = Clock::new(10_000, 1_700_000_010_000);
+        d.step(Input::Players(Vec::new()), t);
+        d.step(Input::Command(Command::DeskIdle { idle: false, at: t.unix }), t);
+        let step = d.step(Input::Player { service: "video".into(), playing: Some(true) }, t);
+        (d, step)
+    }
+
+    #[test]
+    fn video_waits_paused_for_the_airpods_then_resumes() {
+        let (mut d, step) = video_starts_cold();
+        assert!(pauses(&step));
+        assert!(d.session.connect_pause.is_some());
+        // The player reports our pause: that is not the user, and the claim stays alive.
+        let t = Clock::new(10_300, 1_700_000_010_300);
+        d.step(Input::Player { service: "video".into(), playing: Some(false) }, t);
+        assert!(d.session.connect_pause.is_some());
+        assert!(d.output.wants_output());
+        assert!(!d.hold.is_handed_back(t.mono));
+
+        // Still waiting while the link comes up without the pods' audio.
+        let t = Clock::new(11_000, 1_700_000_011_000);
+        setup_packets(&mut d, t);
+        let step = d.step(Input::Tick, Clock::new(11_500, 1_700_000_011_500));
+        assert!(!resumes(&step));
+
+        d.step(
+            Input::Observation(crate::pods::setup::Observation::Ownership(true)),
+            Clock::new(12_000, 1_700_000_012_000),
+        );
+        let graph_step = d.step(Input::Audio(pods_graph()), Clock::new(12_100, 1_700_000_012_100));
+        let tick_step = d.step(Input::Tick, Clock::new(12_500, 1_700_000_012_500));
+        assert!(resumes(&graph_step) || resumes(&tick_step));
+        assert!(d.session.connect_pause.is_none());
+    }
+
+    #[test]
+    fn video_plays_on_the_speakers_if_the_airpods_never_connect() {
+        let (mut d, _) = video_starts_cold();
+        let step = d.step(Input::Tick, Clock::new(15_000, 1_700_000_015_000));
+        assert!(!resumes(&step));
+        let step = d.step(Input::Tick, Clock::new(23_000, 1_700_000_023_000));
+        assert!(resumes(&step));
+        assert!(d.session.connect_pause.is_none());
+        // The same failing claim does not pause it again.
+        d.step(
+            Input::Player { service: "video".into(), playing: Some(false) },
+            Clock::new(23_100, 1_700_000_023_100),
+        );
+        let step = d.step(
+            Input::Player { service: "video".into(), playing: Some(true) },
+            Clock::new(24_000, 1_700_000_024_000),
+        );
+        assert!(!pauses(&step));
+    }
+
+    #[test]
+    fn pausing_the_video_yourself_while_it_waits_keeps_it_paused() {
+        let (mut d, _) = video_starts_cold();
+        d.step(
+            Input::Player { service: "video".into(), playing: Some(false) },
+            Clock::new(10_300, 1_700_000_010_300),
+        );
+        // A second pause report is the user's.
+        d.step(
+            Input::Player { service: "video".into(), playing: Some(false) },
+            Clock::new(11_000, 1_700_000_011_000),
+        );
+        assert!(d.session.connect_pause.is_none());
+        let step = d.step(Input::Tick, Clock::new(30_000, 1_700_000_030_000));
+        assert!(!resumes(&step));
+    }
+
+    #[test]
+    fn video_is_not_paused_when_the_airpods_are_already_ours() {
+        let mut d = borrowing_from_idle_phone();
+        d.step(
+            Input::Observation(crate::pods::setup::Observation::Ownership(true)),
+            Clock::new(41_500, 1_700_000_041_500),
+        );
+        assert!(d.owns_airpods());
+        let t = Clock::new(45_000, 1_700_000_045_000);
+        d.step(Input::Command(Command::DeskIdle { idle: false, at: t.unix }), t);
+        let step = d.step(Input::Player { service: "video".into(), playing: Some(true) }, t);
+        assert!(!pauses(&step));
+        assert!(d.session.connect_pause.is_none());
+    }
+
+    #[test]
+    fn playing_again_before_the_idle_delay_keeps_the_airpods() {
+        let mut d = borrowing_from_idle_phone();
+        d.step(
+            Input::Player { service: "music".into(), playing: Some(false) },
+            Clock::new(42_000, 1_700_000_042_000),
+        );
+        d.step(Input::Tick, Clock::new(60_000, 1_700_000_060_000));
+        d.step(
+            Input::Player { service: "music".into(), playing: Some(true) },
+            Clock::new(63_000, 1_700_000_063_000),
+        );
+        let step = d.step(Input::Tick, Clock::new(100_000, 1_700_000_100_000));
+        assert!(!step.effects.iter().any(|e| matches!(e, Effect::Disconnect { .. })));
+        assert!(!d.hold.is_handed_back(MonoMs(100_000)));
+    }
+
+    #[test]
+    fn airpods_with_no_other_device_waiting_are_kept() {
+        let mut d = borrowing_from_idle_phone();
+        d.session.other_seen = false;
+        d.step(
+            Input::Player { service: "music".into(), playing: Some(false) },
+            Clock::new(42_000, 1_700_000_042_000),
+        );
+        for at in [43_000, 80_000, 200_000] {
+            let step = d.step(Input::Tick, Clock::new(at, 1_700_000_000_000 + at));
+            assert!(!step.effects.iter().any(|e| matches!(e, Effect::Disconnect { .. })));
+        }
+    }
+
+    #[test]
+    fn playing_phone_that_takes_the_link_is_not_evicted_back() {
+        use crate::fleet::route::Intent;
+
+        let mut d = ready_and_playing(true);
+        assert!(d.session.rejoin.is_none());
+        assert!(d.hold.other_in_use(Clock::new(41_000, 0).mono));
+        for at in [43_000, 52_000, 70_000] {
+            let step = d.step(Input::Tick, Clock::new(at, 1_700_000_000_000 + at));
+            assert!(!step.effects.iter().any(|e| matches!(e, Effect::OpenLink { .. })));
+        }
+        assert!(!d.connection.stage().is_opening());
+        assert_ne!(d.routing.intent, Intent::Claim);
+    }
+
+    #[test]
+    fn desk_activity_does_not_reopen_after_a_playing_phone_takes_the_link() {
+        use crate::pods::reports::SourceKind;
+        use crate::pods::setup::Observation;
+
+        let mut d = make_daemon("xps", 1, None, Some(addr(9)));
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        d.accessory.model = crate::types::Model::AirPodsPro;
+        d.step(Input::Command(Command::Connect), t0);
+        let generation = d.connection.generation;
+        d.step(Input::ControlSocket { up: true, generation }, t0);
+        for packet in [
+            vec![0x01, 0x00, 0x04, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
+            vec![
+                0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03, 0x04, 0x01, 80, 0x02, 0x01, 0x02, 0x01,
+                60, 0x01, 0x01, 0x08, 0x01, 40, 0x02, 0x01,
+            ],
+            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
+        ] {
+            d.step(Input::Accessory { generation, packet }, t0);
+        }
+        let t1 = Clock::new(40_000, 1_700_000_040_000);
+        d.step(Input::Observation(Observation::Ownership(false)), t1);
+        let source = Observation::Source {
+            local: false,
+            kind: SourceKind::Media.wire(),
+            remote: Some(addr(7)),
+        };
+        d.step(Input::Observation(source), t1);
+        d.step(Input::ControlSocket { up: false, generation }, t1);
+        // Without a link the AirPods' own advertisement keeps saying something is playing.
+        let t2 = Clock::new(60_000, 1_700_000_060_000);
+        d.accessory.note_advertisement(t2.mono, 5);
+        d.step(Input::Tick, t2);
+        let step = d.step(Input::Command(Command::ActivityAt(t2.unix)), t2);
+        assert!(!step.effects.iter().any(|e| matches!(e, Effect::OpenLink { .. })));
+        assert!(!d.connection.stage().is_opening());
+        assert!(d.hold.other_in_use(t2.mono));
+
+        // Once it reports idle and the grace passes, the same activity may open the link.
+        let t3 = Clock::new(70_000, 1_700_000_070_000);
+        d.accessory.note_advertisement(t3.mono, 4);
+        d.step(Input::Tick, t3);
+        let step = d.step(Input::Command(Command::ActivityAt(t3.unix)), t3);
+        assert_eq!(step.reply.as_deref(), Some("accepted\n"));
+    }
+
+    #[test]
+    fn suspend_while_phone_plays_does_not_resume_the_link() {
+        use crate::pods::link::InterruptReason;
+        use crate::pods::reports::SourceKind;
+        use crate::pods::setup::Observation;
+
+        let mut d = make_daemon("xps", 1, None, Some(addr(9)));
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        d.accessory.model = crate::types::Model::AirPodsPro;
+        d.step(Input::Command(Command::Connect), t0);
+        let generation = d.connection.generation;
+        d.step(Input::ControlSocket { up: true, generation }, t0);
+        for packet in [
+            vec![0x01, 0x00, 0x04, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
+            vec![
+                0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03, 0x04, 0x01, 80, 0x02, 0x01, 0x02, 0x01,
+                60, 0x01, 0x01, 0x08, 0x01, 40, 0x02, 0x01,
+            ],
+            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
+        ] {
+            d.step(Input::Accessory { generation, packet }, t0);
+        }
+        let t1 = Clock::new(40_000, 1_700_000_040_000);
+        d.step(Input::Observation(Observation::Ownership(false)), t1);
+        let source = Observation::Source {
+            local: false,
+            kind: SourceKind::Media.wire(),
+            remote: Some(addr(7)),
+        };
+        d.step(Input::Observation(source), t1);
+        d.interrupt(InterruptReason::Suspend, t1);
+        assert!(d.hold.other_in_use(t1.mono));
+        d.connection.bluez = Some(true);
+        for at in [42_000, 45_000, 60_000] {
+            let step = d.step(Input::Tick, Clock::new(at, 1_700_000_000_000 + at));
+            assert!(!step.effects.iter().any(|e| matches!(e, Effect::OpenLink { .. })));
+        }
+        assert!(!d.connection.stage().is_opening());
+    }
+
+    #[test]
+    fn eviction_without_a_playing_device_still_rejoins() {
+        let mut d = ready_and_playing(false);
+        assert!(d.session.rejoin.is_some());
+        // The link ended unasked, so the AirPods advertisement gets a moment to say who took it.
+        let early = d.step(Input::Tick, Clock::new(43_000, 1_700_000_043_000));
+        assert!(!early.effects.iter().any(|e| matches!(e, Effect::OpenLink { .. })));
+        let step = d.step(Input::Tick, Clock::new(47_000, 1_700_000_047_000));
+        assert!(step.effects.iter().any(|e| matches!(e, Effect::OpenLink { .. })));
     }
 
     #[test]
@@ -2410,6 +3052,7 @@ mod tests {
                 sink: pods_sink.into(),
                 role: String::new(),
                 node: "Telegram".into(),
+                binary: "telegram-desktop".into(),
                 mute: false,
                 temporarily_muted: false,
                 volume: 1.0,

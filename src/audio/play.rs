@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::audio::route::StreamTarget;
 use crate::types::{EarBehavior, MonoMs, PlayKind, PlaybackEvent, UnixMs};
@@ -128,6 +128,8 @@ pub struct Audio {
     pub(crate) conversation_suspended: Option<bool>,
     known_players: BTreeMap<String, bool>,
     pub(crate) audible_streams: BTreeMap<StreamTarget, bool>,
+    /// Streams that started while a claim was not allowed, and may still claim later.
+    withheld: BTreeSet<StreamTarget>,
     stream_observed: bool,
     socket_playing: bool,
     players_primed: bool,
@@ -255,7 +257,10 @@ impl Audio {
             self.stream_observed = true;
             let active = match self.audible_streams.get(&s.target) {
                 Some(&prev) => prev,
-                None if !allow_claim => false,
+                None if !allow_claim => {
+                    self.withheld.insert(s.target);
+                    false
+                }
                 None if s.initial => !self.yielded,
                 None => {
                     fresh = true;
@@ -267,12 +272,33 @@ impl Audio {
         if fresh {
             self.note_fresh_play();
         }
+        self.withheld.retain(|t| next.contains_key(t));
         self.audible_streams = next;
         self.recompute_local();
         fresh && !was_mpris && (!was_playing || was_yielded)
     }
+    pub fn has_withheld(&self) -> bool {
+        !self.withheld.is_empty()
+    }
+    pub fn withheld_count(&self) -> usize {
+        self.withheld.len()
+    }
+    /// The claim is allowed now: withheld streams that are still audible count as playing.
+    pub fn release_withheld(&mut self) {
+        if self.withheld.is_empty() {
+            return;
+        }
+        for target in std::mem::take(&mut self.withheld) {
+            if let Some(active) = self.audible_streams.get_mut(&target) {
+                *active = true;
+            }
+        }
+        self.note_fresh_play();
+        self.recompute_local();
+    }
     pub fn clear_audible_streams(&mut self, forget_observed: bool) {
         self.audible_streams.clear();
+        self.withheld.clear();
         if forget_observed {
             self.stream_observed = false;
         }

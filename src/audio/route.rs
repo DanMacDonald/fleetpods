@@ -154,6 +154,7 @@ pub struct LiveStream {
     pub sink: String,
     pub role: String,
     pub node: String,
+    pub binary: String,
     pub mute: bool,
     pub temporarily_muted: bool,
     pub volume: f64,
@@ -879,6 +880,7 @@ pub fn playback_started(
     graph.streams.iter().any(|s| {
         managed(s)
             && !fixed(s)
+            && !system_sound(s)
             && (pods.is_some_and(|p| s.sink == p.name) || follows_seat(&s.sink, from))
             && !previous.streams.iter().any(|old| {
                 old.generation == s.generation
@@ -890,6 +892,28 @@ pub fn playback_started(
 
 pub fn playing_on_speakers(graph: &Graph, from: Option<&str>) -> bool {
     graph.streams.iter().any(|s| managed(s) && !fixed(s) && follows_seat(&s.sink, from))
+}
+
+/// A notification chime, volume pop or other desktop sound. It plays wherever audio already is
+/// and never decides where audio should go.
+pub fn system_sound(s: &LiveStream) -> bool {
+    const ROLES: [&str; 5] = ["event", "notification", "alert", "a11y", "test"];
+    const PROGRAMS: [&str; 10] = [
+        "paplay",
+        "pw-play",
+        "pw-cat",
+        "aplay",
+        "canberra-gtk-play",
+        "libcanberra",
+        "quickshell",
+        "swayosd",
+        "mako",
+        "dunst",
+    ];
+    let role = s.role.to_ascii_lowercase();
+    let (node, binary) = (s.node.to_ascii_lowercase(), s.binary.to_ascii_lowercase());
+    ROLES.contains(&role.as_str())
+        || PROGRAMS.iter().any(|p| node == *p || binary == *p || binary.ends_with(&format!("/{p}")))
 }
 
 fn fixed(s: &LiveStream) -> bool {
@@ -934,7 +958,8 @@ mod speaker_tests {
             generation: 1,
             sink: sink.into(),
             role: "Music".into(),
-            node: "pw-play".into(),
+            node: "firefox".into(),
+            binary: "firefox".into(),
             mute: false,
             temporarily_muted: false,
             volume: 1.0,
@@ -954,6 +979,30 @@ mod speaker_tests {
             streams,
             cards: vec![],
         }
+    }
+
+    #[test]
+    fn system_sounds_never_start_playback() {
+        let pods = Address::parse("B4:59:76:45:41:1F").unwrap();
+        let before = graph(vec![]);
+        let sink = "audio_effect.j613-convolver";
+        let ding = |f: fn(&mut LiveStream)| {
+            let mut s = stream(sink);
+            f(&mut s);
+            graph(vec![s])
+        };
+        for after in [
+            ding(|s| s.role = "alert".into()),
+            ding(|s| s.role = "Notification".into()),
+            ding(|s| s.node = "pw-play".into()),
+            ding(|s| s.binary = "/usr/bin/canberra-gtk-play".into()),
+            ding(|s| s.binary = "quickshell".into()),
+        ] {
+            assert!(system_sound(&after.streams[0]));
+            assert!(!playback_started(Some(&before), &after, pods, None));
+        }
+        assert!(!system_sound(&stream(sink)));
+        assert!(playback_started(Some(&before), &graph(vec![stream(sink)]), pods, None));
     }
 
     #[test]

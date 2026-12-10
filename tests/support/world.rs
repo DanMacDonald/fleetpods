@@ -32,6 +32,8 @@ struct Host {
     restorations: Vec<StreamSnap>,
     samples: u64,
     effects: Vec<Effect>,
+    paused: Vec<String>,
+    resumed: Vec<String>,
     watermark: Option<Vec<u8>>,
     activity: Option<Vec<u8>>,
 }
@@ -190,6 +192,17 @@ impl World {
     pub fn cancel(&mut self, host: &str) -> String {
         let id = self.fleet_str(host, "id").unwrap_or_default();
         self.command(host, &format!(r#"fleet:{{"action":"cancel","id":"{id}"}}"#))
+    }
+    /// An MPRIS player (a browser tab, a video) starts or stops, as the desktop reports it.
+    pub fn player(&mut self, host: &str, service: &str, playing: bool) {
+        let service = service.to_string();
+        self.defer_input(host, Input::Player { service, playing: Some(playing) });
+    }
+    pub fn players_paused(&self, host: &str) -> &[String] {
+        &self.hosts[host].paused
+    }
+    pub fn players_resumed(&self, host: &str) -> &[String] {
+        &self.hosts[host].resumed
     }
     pub fn play(&mut self, host: &str) -> String {
         let now = self.unix;
@@ -477,6 +490,19 @@ impl World {
                 self.step_host(name, Input::ControlSocket { up: false, generation });
                 self.step_host(name, Input::Bluez(false));
                 self.step_host(name, Input::LinkReleased { accessory, generation, ok: true });
+            }
+            Effect::PausePlayers(players) => {
+                self.hosts.get_mut(name).unwrap().paused.extend(players.clone());
+                // A paused player reports it, as MPRIS does.
+                for service in players {
+                    self.step_host(name, Input::Player { service, playing: Some(false) });
+                }
+            }
+            Effect::ResumePlayers(players) => {
+                self.hosts.get_mut(name).unwrap().resumed.extend(players.clone());
+                for service in players {
+                    self.step_host(name, Input::Player { service, playing: Some(true) });
+                }
             }
             Effect::StoreWatermark(b) => self.hosts.get_mut(name).unwrap().watermark = Some(b),
             Effect::StoreActivity(b) => self.hosts.get_mut(name).unwrap().activity = Some(b),
