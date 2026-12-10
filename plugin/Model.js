@@ -109,6 +109,13 @@ function acquiringPlayback(s) {
 
 function intOr(v, fb) { var n = parseInt(v, 10); return isFinite(n) ? n : fb }
 function boolOr(v, fb) { return v === undefined ? fb : v === true }
+function cleanText(v, maxLen) { return String(v || "").replace(/[\x00-\x1f\x7f]/g, " ").slice(0, maxLen || 128) }
+function stateRoot(xdgState, home) {
+  var x = String(xdgState || "").trim()
+  if (x && x.charAt(0) === "/") return x.replace(/\/+$/, "")
+  var h = String(home || "").trim()
+  return h && h.charAt(0) === "/" ? h.replace(/\/+$/, "") + "/.local/state" : ""
+}
 function podFrom(raw) {
   var p = defaultPod()
   if (!raw || typeof raw !== "object" || raw.available !== true) return p
@@ -122,7 +129,7 @@ function accessoriesList(raw) {
     if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(addr)) continue
     var c = podFrom(e["case"])
     out.push({
-      address: addr, deviceName: String(e.device_name || ""), modelName: String(e.model_name || ""),
+      address: addr, deviceName: cleanText(e.device_name, 128), modelName: cleanText(e.model_name, 128),
       isHeadset: e.is_headset === true || [7, 8, 12].indexOf(e.model_int) >= 0,
       lastAdvertisementMs: Number(e.last_advertisement_ms || 0),
       headsetWorn: e.headset && e.headset.available === true && typeof e.headset.worn === "boolean" ? e.headset.worn : null,
@@ -161,7 +168,11 @@ function parseStatus(raw) {
     s.schemaTooNew = true; s.lastError = "FleetPods speaks status schema " + s.schemaVersion + ", this panel reads " + SUPPORTED_SCHEMA; return s
   }
   var owner = p.audio_owner || {}, vol = p.pods_volume || {}, outcome = p.fleet_outcome
-  var caseRaw = podFrom(p["case"]), headsetRaw = podFrom(p.headset), fleet = p.fleet && typeof p.fleet === "object" ? p.fleet : { phase: "idle" }
+  var caseRaw = podFrom(p["case"]), headsetRaw = podFrom(p.headset)
+  var fleet = p.fleet && typeof p.fleet === "object" ? Object.assign({}, p.fleet, {
+    peer_name: cleanText(p.fleet.peer_name, 128),
+    error: cleanText(p.fleet.error, 256)
+  }) : { phase: "idle" }
   Object.assign(s, {
     ok: true, connected: p.connected === true, earReported: p.ear_reported !== false,
     controlConnection: p.control_connection || null, connectionLifecycle: p.connection_lifecycle || null,
@@ -172,20 +183,20 @@ function parseStatus(raw) {
     audioTransportActive: p.audio_transport_active === true, volume: { percent: intOr(vol.percent, -1), adjustedMs: Number(vol.adjusted_ms) || 0 },
     remotePlaying: p.remote_playing === true, nativeHandoff: p.native_handoff && p.native_handoff.enabled === true ? p.native_handoff : null,
     ownershipIntent: String(p.ownership_intent || "none"), sourceUpdated: Number(p.source_updated_ms || 0),
-    peerListUpdated: Number(p.peer_list_updated_ms || 0), deviceName: String(p.device_name || ""),
-    modelName: String(p.model_name || ""), modelInt: intOr(p.model_int, -1), isProSeries: p.is_pro_series === true,
+    peerListUpdated: Number(p.peer_list_updated_ms || 0), deviceName: cleanText(p.device_name, 128),
+    modelName: cleanText(p.model_name, 128), modelInt: intOr(p.model_int, -1), isProSeries: p.is_pro_series === true,
     isHeadset: p.is_headset === true, supportsNoiseOff: p.supports_noise_off !== false,
     supportsNoiseControl: boolOr(p.supports_noise_control, true), supportsAdaptive: boolOr(p.supports_adaptive, p.is_pro_series === true),
     noiseMode: intOr(p.noise_mode, NOISE_UNKNOWN), earDetectionBehavior: intOr(p.ear_detection_behavior, EAR_PAUSE_ONE_OUT),
     lidState: intOr(p.lid_state, LID_UNKNOWN), bleConnectionState: intOr(p.ble_connection_state, 255), caseConfirmedDocked: p.case_confirmed_docked === true,
     waitingForPlayback: p.waiting_for_playback === true, lastAdvertisementMs: Number(p.last_advertisement_ms || 0),
     connectedPeers: addressList(p.connected_peers), localAddress: normalizeAddress(p.local_address),
-    localName: String(p.local_name || ""), remoteSourceAddress: normalizeAddress(p.remote_source_address),
+    localName: cleanText(p.local_name, 128), remoteSourceAddress: normalizeAddress(p.remote_source_address),
     rosterAudioOwner: normalizeAddress(p.roster_audio_owner), pairingKeysReady: boolOr(p.pairing_keys_ready, true),
     bluetoothPaired: boolOr(p.bluetooth_paired, true), bluetoothBonded: typeof p.bluetooth_bonded === "boolean" ? p.bluetooth_bonded : null,
     bluetoothConfig: {
       bleAdvertisingBlocked: !!(p.bluetooth_config && p.bluetooth_config.ble_advertising_blocked === true),
-      privacyMode: p.bluetooth_config && typeof p.bluetooth_config.privacy_mode === "string" ? p.bluetooth_config.privacy_mode : "",
+      privacyMode: p.bluetooth_config && typeof p.bluetooth_config.privacy_mode === "string" ? cleanText(p.bluetooth_config.privacy_mode, 32) : "",
       appleVendorId: p.bluetooth_config && typeof p.bluetooth_config.apple_vendor_id === "boolean" ? p.bluetooth_config.apple_vendor_id : null
     },
     pairingMode: p.pairing_mode === true, pairingCandidates: intOr(p.pairing_candidates, 0),
@@ -272,7 +283,7 @@ function devicesMap(list) {
   for (var i = 0; i < entries.length; i++) {
     var row = entries[i][1] || {}, id = normalizeAddress(entries[i][0])
     if (!id) continue
-    var out = { label: row.label || id, kind: row.kind || "unknown" }
+    var out = { label: cleanText(row.label, 128) || id, kind: row.kind || "unknown" }
     if (row.model) out.model = row.model
     if (row.discovered === true) out.discovered = true
     if (typeof row.fleet_enrolled === "boolean") out.fleetEnrolled = row.fleet_enrolled
@@ -810,12 +821,21 @@ function logDeviceNames(devices, localName) {
 }
 function escapeMarkup(t) { return String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;") }
 function deviceNameMarkup(text, names, color, boldName) {
-  var safe = escapeMarkup(text), bold = escapeMarkup(String(boldName || "").trim())
-  var pat = (names || []).concat(boldName || []).map(function (n) { return escapeMarkup(String(n || "").trim()) })
+  var raw = String(text || ""), bold = String(boldName || "").trim()
+  var safeColor = escapeMarkup(String(color || ""))
+  var pat = (names || []).concat(bold ? [bold] : []).map(function (n) { return String(n || "").trim() })
     .filter(function (n, i, all) { return n && all.indexOf(n) === i }).sort(function (a, b) { return b.length - a.length })
     .map(function (n) { return n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") })
-  return !pat.length ? safe : safe.replace(new RegExp("(^|[^A-Za-z0-9_-])(" + pat.join("|") + ")(?![A-Za-z0-9_-])", "g"),
-    function (_, b, name) { return b + (name === bold ? "<b>" + name + "</b>" : '<font color="' + color + '">' + name + "</font>") })
+  if (!pat.length) return escapeMarkup(raw)
+  var re = new RegExp("(^|[^A-Za-z0-9_-])(" + pat.join("|") + ")(?![A-Za-z0-9_-])", "g")
+  var out = "", last = 0, m
+  while ((m = re.exec(raw)) !== null) {
+    out += escapeMarkup(raw.slice(last, m.index + m[1].length))
+    var matched = m[2], escaped = escapeMarkup(matched)
+    out += matched === bold ? "<b>" + escaped + "</b>" : '<font color="' + safeColor + '">' + escaped + "</font>"
+    last = re.lastIndex
+  }
+  return out + escapeMarkup(raw.slice(last))
 }
 function accessoryLabel(s) { s = s || {}; return String(s.modelName || "").trim() || String(s.deviceName || "").trim() || (s.isHeadset ? "AirPods Max" : "AirPods") }
 function accessoryEvent(ev, acc) { return ev && acc && acc !== "AirPods" ? Object.assign({}, ev, { accessory: ev.accessory || acc }) : ev }

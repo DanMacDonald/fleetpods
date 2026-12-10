@@ -433,7 +433,9 @@ impl Session {
                             });
                         }
                         Effect::WriteKeyring(fleet) => self.secret(SecretJob::Fleet(fleet.clone())),
-                        Effect::SyncFleet(fleet) => self.secret(SecretJob::SyncFleet(fleet.clone())),
+                        Effect::SyncFleet(fleet) => {
+                            self.secret(SecretJob::SyncFleet(fleet.clone()))
+                        }
                         Effect::Advertise(bytes) => self.radio(Job::Air(Some(bytes.clone()))),
                         Effect::ReleaseAir => self.radio(Job::Air(None)),
                         Effect::Listen => self.radio(Job::Scan(true)),
@@ -497,12 +499,19 @@ impl Drop for Session {
 }
 
 fn store_state(path: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
     let tmp = path.with_extension("tmp");
-    let Ok(mut file) = fs::File::create(&tmp) else { return };
+    let Ok(mut file) =
+        fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)
+    else {
+        return;
+    };
     if file.write_all(bytes).is_err() {
+        let _ = fs::remove_file(&tmp);
         return;
     }
     let _ = file.sync_all();
@@ -764,6 +773,9 @@ impl Radio {
                 self.bluez_returned(self.bus.inventory().ok());
             }
             self.observe_foreign_pairing_devices(Instant::now());
+            if self.live.air.pairable_enabled {
+                self.observe_pairing(None);
+            }
             if self.live.air.want_scan {
                 self.verify_scan();
                 self.ensure_scan();
@@ -1356,10 +1368,7 @@ impl Radio {
             self.emit(Input::KnownAccessory { address, name, connected: false });
         }
         for dev in &self.live.devices {
-            if !dev.has_pairing()
-                || !bluez::looks_like_pods(dev)
-                || selected == Some(dev.address)
-            {
+            if !dev.has_pairing() || !bluez::looks_like_pods(dev) || selected == Some(dev.address) {
                 continue;
             }
             let state = (dev.name.clone(), dev.connected);
@@ -1445,17 +1454,29 @@ impl Radio {
             }
             self.service_advertisement();
         }
-        if bonded
-            || !self.live.air.hold.pairing_active(now)
-            || self.live.air.pairing_prepare_at.is_some_and(|at| now < at)
-        {
+        if bonded || !self.live.air.hold.pairing_active(now) {
+            self.restore_pairable();
+            return;
+        }
+        if self.live.air.pairing_prepare_at.is_some_and(|at| now < at) {
             return;
         }
         let Some(adapter) = self.live.adapter_path.as_deref() else { return };
         self.live.air.pairing_prepare_at = match self.bus.enable_pairing(adapter) {
-            Ok(()) => self.live.air.hold.pairing_until,
+            Ok(changed) => {
+                self.live.air.pairable_enabled |= changed;
+                self.live.air.hold.pairing_until
+            }
             Err(_) => Some(now + Duration::from_secs(5)),
         };
+    }
+    fn restore_pairable(&mut self) {
+        if !std::mem::take(&mut self.live.air.pairable_enabled) {
+            return;
+        }
+        if let Some(adapter) = self.live.adapter_path.as_deref() {
+            let _ = self.bus.disable_pairing(adapter);
+        }
     }
     fn observe_foreign_pairing_devices(&mut self, now: Instant) {
         let mut present = HashSet::new();
@@ -1568,6 +1589,7 @@ impl Radio {
         Ok(())
     }
     fn release_air(&mut self) {
+        self.restore_pairable();
         self.live.air.release_advertisement();
         self.service_advertisement();
         self.live.air.want_scan = false;
@@ -1895,6 +1917,7 @@ pub struct Air {
     scan_duty: Option<ScanDuty>,
     scan_until: Option<Instant>,
     pairing_prepare_at: Option<Instant>,
+    pairable_enabled: bool,
     hold: RadioHold,
     advertisement: AdvTask,
     removal: Option<Task>,
@@ -2133,14 +2156,7 @@ fn configured_accessory() -> Option<Address> {
 fn store_configured_accessory(address: Option<Address>) {
     let Some(path) = accessory_file() else { return };
     match address {
-        Some(addr) => {
-            if let Some(p) = path.parent() {
-                let _ = fs::create_dir_all(p);
-            }
-            if let Err(err) = fs::write(&path, format!("{}\n", addr.display())) {
-                eprintln!("fleetpodsd: could not save selected accessory: {err}");
-            }
-        }
+        Some(addr) => store_state(&path, format!("{}\n", addr.display()).as_bytes()),
         None => {
             let _ = fs::remove_file(&path);
         }

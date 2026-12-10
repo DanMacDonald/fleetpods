@@ -6,6 +6,13 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::types::{valid_name, Address, FleetId};
 
 pub const MEMBER_LIMIT: usize = 32;
+pub const REMOVED_LIMIT: usize = MEMBER_LIMIT * 2;
+
+pub fn cap_removed(removed: &mut BTreeSet<Address>) {
+    while removed.len() > REMOVED_LIMIT {
+        removed.pop_first();
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct GroupKey([u8; 32]);
@@ -92,6 +99,7 @@ impl Membership {
         if let Store::Open(fleet) = &mut self.store {
             fleet.members.retain(|m| m.address != address);
             fleet.removed.insert(address);
+            cap_removed(&mut fleet.removed);
         }
     }
     pub fn accessory_for_advertiser(
@@ -136,6 +144,7 @@ impl Membership {
             Store::Open(c) => {
                 let mut merged = c.clone();
                 merged.removed.extend(proposal.removed);
+                merged.members.retain(|m| !merged.removed.contains(&m.address));
                 merged
             }
         };
@@ -143,6 +152,7 @@ impl Membership {
             base.removed.remove(&member.address);
             upsert(&mut base.members, member)?;
         }
+        cap_removed(&mut base.removed);
         Ok(base)
     }
     pub fn apply(&mut self, proposal: Proposal) -> Result<&Fleet, Reject> {
@@ -232,5 +242,27 @@ mod tests {
             m.accessory_keys.contains_key(&addr(2)) && !m.accessory_keys.contains_key(&addr(3))
         );
         assert_eq!(m.accessory_for_advertiser(addr(7), |irk, _| *irk == [3; 16]), Some(addr(2)));
+    }
+
+    #[test]
+    fn removed_set_is_capped_and_pruned_on_merge() {
+        let mut m = Membership::default();
+        m.apply(proposal(1, 9, vec![member(1, "xps"), member(2, "gram")])).unwrap();
+        let mut removed = BTreeSet::new();
+        for n in 10u8..90 {
+            removed.insert(addr(n));
+        }
+        removed.insert(addr(2));
+        let updated = m
+            .apply(Proposal {
+                id: FleetId::new([1; 16]),
+                key: GroupKey::new([9; 32]),
+                members: vec![member(1, "xps")],
+                removed,
+            })
+            .unwrap();
+        assert!(updated.removed.len() <= REMOVED_LIMIT);
+        assert!(updated.members.iter().all(|m| m.address != addr(2)));
+        assert!(updated.members.iter().all(|m| !updated.removed.contains(&m.address)));
     }
 }

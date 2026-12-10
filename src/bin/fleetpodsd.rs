@@ -1,8 +1,8 @@
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -108,7 +108,8 @@ fn session_paths() -> Result<SessionPaths, String> {
             .filter(|v| !v.is_empty())
             .ok_or_else(|| paths::PathError::RuntimeMissing.to_string())?,
     );
-    let meta = fs::metadata(&runtime).map_err(|_| paths::PathError::RuntimeMissing.to_string())?;
+    let meta =
+        fs::symlink_metadata(&runtime).map_err(|_| paths::PathError::RuntimeMissing.to_string())?;
     let state = os::xdg_dir("XDG_STATE_HOME", ".local/state")
         .ok_or_else(|| paths::PathError::StateMissing.to_string())?;
     paths::resolve(&runtime, &meta, &state).map_err(|err| err.to_string())
@@ -143,7 +144,8 @@ fn publish(path: &Path, body: &str, previous: &mut String) -> io::Result<()> {
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
     let tmp = path.with_extension("json.tmp");
-    let mut file = File::create(&tmp)?;
+    let mut file =
+        OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
     file.write_all(body.as_bytes())?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     fs::rename(&tmp, path)?;

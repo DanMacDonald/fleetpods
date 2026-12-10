@@ -278,7 +278,11 @@ pub struct Daemon {
     pub(crate) activity_preference: ActivityPref,
     pub(crate) pod_state: Sharing,
     pub(crate) route_air: RouteAirState,
+    pub(crate) panel_open_until: Option<MonoMs>,
+    pub(crate) presence_public_next: bool,
 }
+
+pub const PANEL_OPEN_TTL_MS: u64 = 300_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Promotion {
@@ -533,6 +537,14 @@ impl Daemon {
             Command::ScanPause | Command::ScanResume => {
                 reply_line("error: discovery control is not available")
             }
+            Command::PanelOpen => {
+                self.panel_open_until = Some(now.mono.saturating_add(PANEL_OPEN_TTL_MS));
+                None
+            }
+            Command::PanelClosed => {
+                self.panel_open_until = None;
+                None
+            }
             Command::Disconnect => {
                 self.effects.drop_link = true;
                 self.interrupt(InterruptReason::Disconnect, now);
@@ -612,6 +624,14 @@ impl Daemon {
             self.discovery.observe(from, name, now.unix, false, None);
         }
     }
+    pub(crate) fn panel_open(&self, now: MonoMs) -> bool {
+        self.panel_open_until.is_some_and(|until| now <= until)
+    }
+    pub(crate) fn accepts_unsolicited_invite(&self, now: MonoMs) -> bool {
+        !self.keyring_locked
+            && !matches!(self.membership.store, crate::fleet::members::Store::Unavailable)
+            && (self.membership.fleet().is_none() || self.panel_open(now))
+    }
     pub(crate) fn offer_presence(&mut self, now: Clock) {
         let Some(address) = self.local_address else {
             self.outbound.presence = None;
@@ -630,9 +650,36 @@ impl Daemon {
         }
         let frame = match self.fleet_keys().filter(|_| mark.fleet.is_some()) {
             Some(keys) => {
-                presence::advertise_sealed(address, &self.local_name, now.unix, &keys, mark.session)
+                if mark.public_setup {
+                    if self.presence_air.mark.as_ref().is_none_or(|m| !m.public_setup) {
+                        self.presence_public_next = true;
+                    }
+                    if self.presence_public_next {
+                        presence::advertise_setup(address, &self.local_name, now.unix, Some(true))
+                    } else {
+                        presence::advertise_sealed(
+                            address,
+                            &self.local_name,
+                            now.unix,
+                            &keys,
+                            mark.session,
+                        )
+                    }
+                } else {
+                    self.presence_public_next = false;
+                    presence::advertise_sealed(
+                        address,
+                        &self.local_name,
+                        now.unix,
+                        &keys,
+                        mark.session,
+                    )
+                }
             }
-            None => presence::advertise_setup(address, &self.local_name, now.unix, Some(false)),
+            None => {
+                self.presence_public_next = false;
+                presence::advertise_setup(address, &self.local_name, now.unix, Some(false))
+            }
         };
         self.outbound.presence = frame.map(|f| (f, mark.handoff));
     }
@@ -641,7 +688,15 @@ impl Daemon {
         let session = fleet.map(|id| self.routing_session(Some(id)));
         let handoff = self.routing.phase.busy()
             || self.outbound.route.as_ref().is_some_and(|r| now <= r.until);
-        PresenceMark { address, name: self.local_name.clone(), fleet, session, handoff }
+        let public_setup = fleet.is_some() && !handoff && self.panel_open(now);
+        PresenceMark {
+            address,
+            name: self.local_name.clone(),
+            fleet,
+            session,
+            handoff,
+            public_setup,
+        }
     }
     fn routing_session(&mut self, fleet: Option<FleetId>) -> [u8; 16] {
         if self.session_fleet != fleet {
@@ -1084,6 +1139,9 @@ impl Daemon {
             self.hear_request(msg, now);
             return;
         }
+        if self.config.accessory != Some(msg.accessory) {
+            return;
+        }
         let tx = u64::from_be_bytes(msg.transaction);
         if self.routing.tx != tx || self.routing.peer != Some(msg.source) {
             return;
@@ -1171,7 +1229,7 @@ impl Daemon {
         let (answer, retain, take) =
             if self.routing_busy() || self.selected.priority_until.is_some() {
                 (Answer::Busy, None, false)
-            } else if !self.ready() {
+            } else if !self.ready() || self.config.accessory != Some(msg.accessory) {
                 (Answer::Unavailable, None, false)
             } else if let Holder::Remote { address: Some(peer), playing: true } = holder {
                 if self.pod_peers_known()
@@ -1353,6 +1411,7 @@ impl Daemon {
         };
         fleet.members.retain(|m| m.address != peer);
         fleet.removed.insert(peer);
+        crate::fleet::members::cap_removed(&mut fleet.removed);
         if fleet.members.is_empty() {
             return Err("use fleet reset to clear the last saved fleet member");
         }
@@ -1485,11 +1544,18 @@ impl Daemon {
             });
             if let Some(owner) = paired_owner {
                 if Some(owner) == selected {
-                    if self.membership.accessory_keys.contains_key(&owner) {
-                        self.accessory.pairing_at = Some(now.mono);
-                        self.enforce_connection_admission(now.mono);
+                    if let Some(keys) = self.membership.accessory_keys.get(&owner) {
+                        if air::resolves(&keys.irk, address) {
+                            self.accessory.pairing_at = Some(now.mono);
+                            self.enforce_connection_admission(now.mono);
+                        }
                     }
-                } else {
+                } else if self
+                    .membership
+                    .accessory_keys
+                    .get(&owner)
+                    .is_none_or(|keys| air::resolves(&keys.irk, address))
+                {
                     self.tracked.entry(owner).or_default().pairing_at = Some(now.mono);
                 }
             } else {
@@ -2873,8 +2939,15 @@ mod tests {
             daemon.step(Input::Proximity { address: other_rpa, payload: pro_pairing.clone() }, t0);
         assert!(out.effects.iter().any(|e| matches!(e, Effect::PauseForPairing)));
 
-        // The already-bonded selected pair entering pairing mode suppresses reconnects without pausing.
-        let out = daemon.step(Input::Proximity { address: max, payload: pro_pairing }, t0);
+        // Spoofed pairing beacon claiming the public BR/EDR MAC cannot authenticate via IRK and is ignored.
+        let out = daemon.step(Input::Proximity { address: max, payload: pro_pairing.clone() }, t0);
+        assert!(!out.effects.iter().any(|e| matches!(e, Effect::PauseForPairing)));
+        assert_eq!(daemon.accessory.pairing_at, None);
+
+        // The already-bonded selected pair entering pairing mode via its IRK-resolved RPA suppresses reconnects without pausing.
+        let max_rpa = crate::pods::air::rpa_for_irk(&[1; 16], [0x41, 0x22, 0x33]);
+        assert!(crate::pods::air::resolves(&[1; 16], max_rpa));
+        let out = daemon.step(Input::Proximity { address: max_rpa, payload: pro_pairing }, t0);
         assert!(!out.effects.iter().any(|e| matches!(e, Effect::PauseForPairing)));
         assert_eq!(daemon.accessory.pairing_at, Some(t0.mono));
     }
@@ -2961,10 +3034,10 @@ mod tests {
         let pro = Address::parse("CC:22:FE:54:DF:C7").unwrap();
         let max = Address::parse("70:F9:4A:BA:19:81").unwrap();
         let mut daemon = make_daemon("mbp", 1, None, Some(pro));
-        daemon.membership.accessory_keys.insert(
-            max,
-            AccessoryKeys { irk: [3; 16], encryption: [4; 16] },
-        );
+        daemon
+            .membership
+            .accessory_keys
+            .insert(max, AccessoryKeys { irk: [3; 16], encryption: [4; 16] });
         let t0 = Clock::new(1000, 1000);
         daemon.effects.queued.clear();
         // Passive BlueZ connect of an already-known unworn headset stays tracked in background.
@@ -2989,10 +3062,10 @@ mod tests {
         let mbp = addr(2);
         let iphone = addr(9);
         let mut daemon = make_daemon("mbp", 2, Some((5, 6)), Some(max));
-        daemon.membership.accessory_keys.insert(
-            pro,
-            AccessoryKeys { irk: [1; 16], encryption: [2; 16] },
-        );
+        daemon
+            .membership
+            .accessory_keys
+            .insert(pro, AccessoryKeys { irk: [1; 16], encryption: [2; 16] });
         daemon.tracked.insert(pro, Accessory::default());
         let keys = daemon.fleet_keys().unwrap();
         let t0 = Clock::new(10_000, 1_700_000_010_000);
@@ -3065,22 +3138,27 @@ mod tests {
 
         // Authenticated sealed presence queues SyncFleet; a failed keyring write must not mutate membership.
         let t1 = Clock::new(11_000, 1_700_000_011_000);
-        let sealed = presence::advertise_sealed(mbp, "omarchy-mbp", t1.unix, &keys, Some([8; 16]))
-            .unwrap();
+        let sealed =
+            presence::advertise_sealed(mbp, "omarchy-mbp", t1.unix, &keys, Some([8; 16])).unwrap();
         let out = gram.step(Input::Advertisement(sealed.clone()), t1);
-        assert!(out.effects.iter().any(|e| matches!(e, Effect::SyncFleet(f) if f.members.iter().any(|m| m.address == mbp))));
+        assert!(out.effects.iter().any(
+            |e| matches!(e, Effect::SyncFleet(f) if f.members.iter().any(|m| m.address == mbp))
+        ));
         assert!(!gram.membership.contains(mbp));
         gram.step(Input::FleetSyncFailed, t1);
         assert!(!gram.membership.contains(mbp));
 
-        // Confirmed keyring sync adopts mbp, prunes stale Apple label, and updates status.
-        let out = gram.step(Input::Advertisement(sealed), t1);
+        // Confirmed keyring sync on a fresh presence frame adopts mbp, prunes stale Apple label, and updates status.
+        let t1_retry = Clock::new(11_500, 1_700_000_011_500);
+        let sealed_retry =
+            presence::advertise_sealed(mbp, "omarchy-mbp", t1_retry.unix, &keys, Some([8; 16]))
+                .unwrap();
+        let out = gram.step(Input::Advertisement(sealed_retry), t1_retry);
         assert!(out.effects.iter().any(|e| matches!(e, Effect::SyncFleet(_))));
-        gram.step(Input::FleetSynced, t1);
+        gram.step(Input::FleetSynced, t1_retry);
         assert!(gram.membership.contains(mbp));
         assert!(!gram.apple_labels.contains_key(&mbp));
-        let parsed: serde_json::Value =
-            serde_json::from_str(&gram.status_line(t1)).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&gram.status_line(t1)).unwrap();
         let devices = parsed["devices"].as_array().unwrap().clone();
         let mbp_row = devices.iter().find(|d| d["address"] == mbp.display()).unwrap();
         assert_eq!(mbp_row["discovered"], false);
@@ -3093,12 +3171,13 @@ mod tests {
         let stored = crate::linux::keyring::KeyringStoredFleet::for_test();
         gram.remove_fleet_member(mbp, stored);
         assert!(!gram.membership.contains(mbp));
-        let persisted = crate::linux::keyring::decode(&crate::linux::keyring::encode(&without)).unwrap();
+        let persisted =
+            crate::linux::keyring::decode(&crate::linux::keyring::encode(&without)).unwrap();
         let mut restarted = make_daemon("gram", 2, None, None);
         restarted.restore_fleet(persisted);
         let t2 = Clock::new(12_000, 1_700_000_012_000);
-        let sealed2 = presence::advertise_sealed(mbp, "omarchy-mbp", t2.unix, &keys, Some([8; 16]))
-            .unwrap();
+        let sealed2 =
+            presence::advertise_sealed(mbp, "omarchy-mbp", t2.unix, &keys, Some([8; 16])).unwrap();
         let out = restarted.step(Input::Advertisement(sealed2), t2);
         assert!(!out.effects.iter().any(|e| matches!(e, Effect::SyncFleet(_))));
         assert!(!restarted.membership.contains(mbp));
@@ -3129,10 +3208,7 @@ mod tests {
             Effect::SyncFleet(f) if f.members[0].label == "omarchy-mbp"
         )));
         renamed.step(Input::FleetSynced, t2);
-        assert_eq!(
-            renamed.saved_fleet().unwrap().members[0].label,
-            "omarchy-mbp"
-        );
+        assert_eq!(renamed.saved_fleet().unwrap().members[0].label, "omarchy-mbp");
     }
 
     #[test]
@@ -3204,5 +3280,69 @@ mod tests {
         );
         assert_eq!(daemon.config.accessory, Some(max));
         assert!(daemon.output.wants_output());
+    }
+
+    #[test]
+    fn replayed_sealed_presence_cannot_roll_back_member_label_and_mismatched_route_is_unavailable()
+    {
+        let local = addr(1);
+        let peer = addr(2);
+        let pods_a = addr(10);
+        let pods_b = addr(11);
+        let mut daemon = make_daemon("xps", 1, Some((1, 9)), Some(pods_a));
+        daemon.restore_fleet(Fleet {
+            id: FleetId::new([1; 16]),
+            key: crate::fleet::members::GroupKey::new([9; 32]),
+            members: vec![
+                Member { address: local, label: "xps".into() },
+                Member { address: peer, label: "gram-new".into() },
+            ],
+            removed: Default::default(),
+        });
+        let keys = daemon.fleet_keys().unwrap();
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        let t1 = Clock::new(11_000, 1_700_000_011_000);
+        let old_frame =
+            presence::advertise_sealed(peer, "gram-old", t0.unix, &keys, Some([5; 16])).unwrap();
+        let new_frame =
+            presence::advertise_sealed(peer, "gram-new", t1.unix, &keys, Some([5; 16])).unwrap();
+
+        let _ = daemon.step(Input::Advertisement(new_frame), t1);
+        // Replay older sealed presence: must NOT trigger SyncFleet to roll back label.
+        let out = daemon.step(Input::Advertisement(old_frame), t1);
+        assert!(out.effects.iter().all(|e| !matches!(e, Effect::SyncFleet(_))));
+
+        // Cross-accessory route request must reply Unavailable without dropping link.
+        let t2 = Clock::new(12_000, 1_700_000_012_000);
+        let target_session = daemon.routing_session(Some(FleetId::new([1; 16])));
+        let gen = daemon.connection.generation;
+        daemon.connection.mark_ready(gen);
+        let req = route_air::advertise(
+            &RouteMessage {
+                kind: RouteKind::Request,
+                result: Answer::Ok,
+                source: peer,
+                target: local,
+                source_session: [5; 16],
+                target_session,
+                sequence: 1,
+                transaction: 42u64.to_be_bytes(),
+                sent: t2.unix,
+                accessory: pods_b,
+                retain: None,
+            },
+            &keys,
+        )
+        .unwrap();
+        let out = daemon.step(Input::Advertisement(req), t2);
+        assert!(!daemon.effects.drop_link);
+        let reply = out.effects.iter().find_map(|e| match e {
+            Effect::Advertise(b) => route_air::read(b, &keys),
+            _ => None,
+        });
+        assert_eq!(
+            reply.map(|m| (m.kind, m.result)),
+            Some((RouteKind::Admission, Answer::Unavailable))
+        );
     }
 }

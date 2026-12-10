@@ -13,6 +13,7 @@ pub struct PresenceMark {
     pub fleet: Option<FleetId>,
     pub session: Option<[u8; 16]>,
     pub handoff: bool,
+    pub public_setup: bool,
 }
 
 #[derive(Default)]
@@ -91,7 +92,7 @@ struct Assembly {
 
 #[derive(Default)]
 pub struct Inbox {
-    pending: BTreeMap<[u8; 14], Assembly>,
+    pending: BTreeMap<[u8; 22], Assembly>,
     done: VecDeque<[u8; 14]>,
 }
 
@@ -128,26 +129,33 @@ impl Inbox {
             return None;
         }
         let digest = r.take::<8>()?;
-        if !self.pending.contains_key(&id) && self.pending.len() >= MAX_PENDING {
-            self.pending.pop_first();
+        let mut pending_key = [0u8; 22];
+        pending_key[..14].copy_from_slice(&id);
+        pending_key[14..].copy_from_slice(&digest);
+        if !self.pending.contains_key(&pending_key) && self.pending.len() >= MAX_PENDING {
+            if let Some(oldest) = self.pending.iter().min_by_key(|(_, a)| a.seen).map(|(k, _)| *k) {
+                self.pending.remove(&oldest);
+            }
         }
-        if self.pending.get(&id).is_some_and(|e| e.count != count || e.digest != digest) {
-            self.pending.remove(&id);
+        if self.pending.get(&pending_key).is_some_and(|e| e.count != count) {
+            self.pending.remove(&pending_key);
             return None;
         }
-        let a = self.pending.entry(id).or_default();
+        let a = self.pending.entry(pending_key).or_default();
         (a.count, a.digest, a.seen) = (count, digest, now);
         a.parts.insert(part, r.rest().to_vec());
         if a.parts.len() != count as usize {
             return None;
         }
-        let payload: Vec<u8> = self.pending.remove(&id)?.parts.into_values().flatten().collect();
+        let payload: Vec<u8> =
+            self.pending.remove(&pending_key)?.parts.into_values().flatten().collect();
         if payload.is_empty()
             || payload.len() > MAX_FRAME
             || Sha256::digest(&payload)[..8] != digest
         {
             return None;
         }
+        self.pending.retain(|k, _| k[..14] != id);
         self.done.push_back(id);
         if self.done.len() > MAX_DONE {
             self.done.pop_front();
@@ -431,5 +439,19 @@ mod tests {
         sched.stop_non_terminal_repeat();
         assert!(matches!(sched.due(MonoMs(2_000 + AIR_MS)), Duty::Publish(Item::Letter(_))));
         assert_eq!(sched.due(MonoMs(2_000 + TERMINAL_REPEAT_MS + 1)), Duty::Release);
+    }
+
+    #[test]
+    fn spoofed_fragment_with_mismatched_digest_does_not_evict_valid_assembly() {
+        let frame = vec![7u8; 200];
+        let parts = fragments(&frame, addr(1), addr(2), [9; 8]);
+        assert_eq!(parts.len(), 2);
+        let mut spoofed = parts[0].clone();
+        spoofed[23] ^= 0xff;
+        let mut inbox = Inbox::default();
+        assert!(inbox.accept(&parts[0], Some(addr(2)), MonoMs(0)).is_none());
+        assert!(inbox.accept(&spoofed, Some(addr(2)), MonoMs(5)).is_none());
+        let got = inbox.accept(&parts[1], Some(addr(2)), MonoMs(10)).unwrap();
+        assert_eq!(got, (addr(1), frame));
     }
 }

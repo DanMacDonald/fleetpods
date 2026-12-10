@@ -161,7 +161,7 @@ impl Enrollment {
         id: InvitationId,
         now: MonoMs,
     ) -> bool {
-        if self.current.as_ref().is_some_and(|e| e.initiator)
+        if self.current.as_ref().is_some_and(|e| e.initiator && e.peer == peer)
             && peer.bytes() < local.bytes()
             && self.early()
         {
@@ -299,7 +299,7 @@ impl Enrollment {
 impl Exchange {
     fn finish(&mut self, phase: Phase) {
         (self.code, self.proposal, self.confirm, self.offer) = (None, None, None, None);
-        if phase != Phase::Success {
+        if phase == Phase::Expired {
             self.pake = None;
         }
         self.phase = phase;
@@ -341,5 +341,28 @@ mod tests {
         assert!(e.auth_rejected(id, 4));
         assert_eq!(e.phase(), Phase::Error);
         assert!(e.current.as_ref().unwrap().proposal.is_none() && e.displayed_code().is_none());
+    }
+
+    #[test]
+    fn third_party_invite_cannot_displace_active_outgoing_invite() {
+        let mut e = Enrollment::default();
+        let id = InvitationId::new([9; 16]);
+        assert!(e.begin_invite(
+            addr(5),
+            addr(6),
+            "gram",
+            Code::parse("012345").unwrap(),
+            id,
+            MonoMs(0)
+        ));
+        assert!(!e.receive_invite(
+            addr(5),
+            addr(1),
+            "spoof",
+            InvitationId::new([2; 16]),
+            MonoMs(10)
+        ));
+        assert_eq!(e.peer(), Some((addr(6), "gram")));
+        assert_eq!(e.phase(), Phase::Connecting);
     }
 }

@@ -119,5 +119,16 @@ hold = Model.seatPairHold(hold, [pair[1]], true)
 const stood = Model.seatedDevices([pair[1]], hold, true)
 check("seatPairHold inserts standIn for departed member during reconnect", [stood.length, stood[0].standIn, stood[1].address], [2, true, peerAddr])
 
+check(
+  "deviceNameMarkup does not corrupt HTML entities when device name is lt or amp",
+  Model.deviceNameMarkup('Connected to <lt> & "amp"', ["lt", "amp"], '#a"b'),
+  'Connected to &lt;<font color="#a&quot;b">lt</font>&gt; &amp; &quot;<font color="#a&quot;b">amp</font>&quot;'
+)
+check(
+  "stateRoot requires absolute paths",
+  [Model.stateRoot("/run/state/", "/home/u"), Model.stateRoot("relative", "/home/u"), Model.stateRoot("", "")],
+  ["/run/state", "/home/u/.local/state", ""]
+)
+
 if (failures > 0) Deno.exit(1)
 console.log("model.test.js: all checks passed")

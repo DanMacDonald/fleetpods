@@ -55,7 +55,6 @@ function invitePresentation(s, prev) {
   var peer = s.peer || "A nearby machine", body = peer + " is inviting you to join their fleet"
   return { episode: s.episode, visible: true, phase: "invite", name: "Fleet invitation", variant: "fleet",
     battery: -1, volume: -1, artworkProgress: 1, animating: false, preview: prev, sticky: true,
-    execArgv: ["omarchy-shell", "fleetpods", "open"],
     text: { summary: "Fleet invitation", body: body, detail: body } }
 }
 

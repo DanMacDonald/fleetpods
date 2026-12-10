@@ -156,6 +156,7 @@ fn a09_a_lost_final_ack_survives_restart() {
     w.restart("xps");
     w.run_for(12_000);
     assert!(both_hold_each_other(&w));
+    w.command("xps", "panel:open");
     w.enroll("gram", "xps");
     assert!(both_hold_each_other(&w));
     for host in ["gram", "xps"] {

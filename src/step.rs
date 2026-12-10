@@ -401,6 +401,17 @@ impl Daemon {
                 if matches!(letter, crate::fleet::cppmsg::Letter::JoinRequest { .. }) {
                     return;
                 }
+                if matches!(letter, crate::fleet::cppmsg::Letter::Hello { .. })
+                    && !self.accepts_unsolicited_invite(now.mono)
+                    && !self.enrollment.current.as_ref().is_some_and(|e| {
+                        !e.initiator
+                            && e.id == letter.id()
+                            && e.peer == source
+                            && e.phase == crate::fleet::enroll::Phase::WaitingOffer
+                    })
+                {
+                    return;
+                }
                 self.note_letter_peer(source, name, false, now);
                 self.deliver(source, letter, now);
             }
@@ -410,27 +421,36 @@ impl Daemon {
             now.unix,
             self.fleet_keys().as_ref(),
         ) {
-            if sight.authenticated {
-                self.sync_authenticated_member(sight.address, &sight.name);
-            }
             if sight.authenticated
                 || sight.enrolled == Some(false)
                 || !self.membership.contains(sight.address)
             {
-                self.discovery.observe_presence(sight);
+                let (authenticated, address, name) =
+                    (sight.authenticated, sight.address, sight.name.clone());
+                if self.discovery.observe_presence(sight) && authenticated {
+                    self.sync_authenticated_member(address, &name);
+                }
             }
         } else if let Some(keys) = self.fleet_keys() {
             let local = self.local_address;
             if bytes.first() == Some(&crate::fleet::pod_state::VERSION) && !self.keyring_locked {
                 if let (Some(f), Some(a)) = (self.membership.fleet(), self.config.accessory) {
-                    self.pod_state.hear(bytes, &keys, a, now, |r| {
-                        Some(r) != local && f.members.iter().any(|m| m.address == r)
-                    });
+                    let discovery = &self.discovery;
+                    self.pod_state.hear(
+                        bytes,
+                        &keys,
+                        a,
+                        now,
+                        |r| Some(r) != local && f.members.iter().any(|m| m.address == r),
+                        |r, s| discovery.has_authenticated_session(r, s),
+                    );
                 }
-            } else if bytes.first() == Some(&crate::fleet::activity::VERSION) {
+            } else if bytes.first() == Some(&crate::fleet::activity::VERSION)
+                && !self.keyring_locked
+            {
                 if let (Some(f), Some(a)) = (self.membership.fleet(), self.config.accessory) {
-                    self.activity_preference.hear(bytes, &keys, a, now.unix, |a| {
-                        Some(a) == local || f.members.iter().any(|m| m.address == a)
+                    self.activity_preference.hear(bytes, &keys, a, local, now.unix, |addr| {
+                        Some(addr) == local || f.members.iter().any(|m| m.address == addr)
                     });
                 }
             } else if let Some(s) = crate::fleet::roster::read(bytes, &keys) {
@@ -577,6 +597,8 @@ impl Daemon {
                 Duty::Publish(Item::Presence(b)) => {
                     if let Some(address) = self.local_address {
                         let mark = self.presence_plan(address, now.mono);
+                        self.presence_public_next =
+                            mark.public_setup && !crate::fleet::presence::is_public(&b);
                         (self.presence_air.aired, self.presence_air.mark) =
                             (Some(now.mono), Some(mark));
                     }

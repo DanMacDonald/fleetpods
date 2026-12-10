@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 pub use super::crypto::FleetKeys;
 use super::crypto::{fresh_within, Reader, PRESENCE_DOMAIN};
 use crate::types::{valid_name, Address, UnixMs};
@@ -75,7 +77,7 @@ pub fn observe(
     };
     let owned;
     let body = if authenticated {
-        owned = keys?.open(PRESENCE_DOMAIN, &data[1..])?;
+        owned = keys?.open(version, PRESENCE_DOMAIN, &data[1..])?;
         owned.as_slice()
     } else {
         &data[if version == SETUP { 2 } else { 1 }..]
@@ -132,6 +134,7 @@ pub struct Nearby {
 #[derive(Default)]
 pub struct Discovery {
     hosts: Vec<Nearby>,
+    seen_authenticated: BTreeMap<Address, UnixMs>,
 }
 
 impl Discovery {
@@ -143,6 +146,10 @@ impl Discovery {
         authenticated: bool,
         session: Option<[u8; 16]>,
     ) -> bool {
+        if authenticated && self.seen_authenticated.get(&address).is_some_and(|&prev| sent <= prev)
+        {
+            return false;
+        }
         let name = name.into();
         let beats = |old: &Nearby| (authenticated, sent) > (old.authenticated, old.sent);
         if let Some(e) = self.hosts.iter_mut().find(|item| item.address == address) {
@@ -151,6 +158,9 @@ impl Discovery {
             }
             (e.name, e.fresh, e.sent, e.authenticated, e.session) =
                 (name, e.fresh.max(sent), sent, authenticated, session);
+            if authenticated {
+                self.seen_authenticated.insert(address, sent);
+            }
             return true;
         }
         if self.hosts.len() >= MAX_HOSTS {
@@ -173,14 +183,32 @@ impl Discovery {
             session,
             enrolled: authenticated.then_some(true),
         });
+        if authenticated {
+            if !self.seen_authenticated.contains_key(&address)
+                && self.seen_authenticated.len() >= MAX_HOSTS * 2
+            {
+                if let Some((&oldest, _)) = self.seen_authenticated.iter().min_by_key(|(_, &t)| t) {
+                    self.seen_authenticated.remove(&oldest);
+                }
+            }
+            self.seen_authenticated.insert(address, sent);
+        }
         true
     }
-    pub fn observe_presence(&mut self, sight: Sight) {
-        if self.observe(sight.address, sight.name, sight.sent, sight.authenticated, sight.session) {
-            if let Some(peer) = self.hosts.iter_mut().find(|p| p.address == sight.address) {
-                peer.enrolled = sight.enrolled;
-            }
+    pub fn observe_presence(&mut self, sight: Sight) -> bool {
+        if !self.observe(sight.address, sight.name, sight.sent, sight.authenticated, sight.session)
+        {
+            return false;
         }
+        if let Some(peer) = self.hosts.iter_mut().find(|p| p.address == sight.address) {
+            peer.enrolled = sight.enrolled;
+        }
+        true
+    }
+    pub fn has_authenticated_session(&self, address: Address, session: [u8; 16]) -> bool {
+        self.hosts
+            .iter()
+            .any(|h| h.address == address && h.authenticated && h.session == Some(session))
     }
     pub fn expire(&mut self, now: UnixMs) {
         self.hosts.retain(|h| h.fresh.0.saturating_add(FRESH_MS) >= now.0);
@@ -204,6 +232,7 @@ impl Discovery {
     }
     pub(crate) fn forget(&mut self, address: Address) {
         self.hosts.retain(|h| h.address != address);
+        self.seen_authenticated.remove(&address);
     }
 }
 
@@ -294,5 +323,23 @@ mod tests {
         assert_eq!(mixed.hosts().len(), MAX_HOSTS);
         assert!(mixed.hosts().iter().all(|h| h.address != addr(1)));
         assert!(!sealed.observe(addr(90), "n", UnixMs(10_000), false, None));
+    }
+
+    #[test]
+    fn sealed_presence_rejects_version_flip_and_post_expiry_replay() {
+        let now = UnixMs(1_700_000_000_000);
+        let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
+        let mut with_session = advertise_sealed(addr(2), "xps", now, &keys, Some([9; 16])).unwrap();
+        assert_eq!(with_session[0], SEALED_SESSION);
+        with_session[0] = SEALED;
+        assert!(observe(&with_session, Some(addr(1)), now, Some(&keys)).is_none());
+
+        let mut d = Discovery::default();
+        assert!(d.observe(addr(2), "fresh", UnixMs(5_000), true, Some([1; 16])));
+        d.expire(UnixMs(5_000 + FRESH_MS + 1));
+        assert!(d.hosts().is_empty());
+        assert!(!d.observe(addr(2), "stale", UnixMs(5_000), true, Some([1; 16])));
+        assert!(!d.observe(addr(2), "older", UnixMs(4_000), true, Some([1; 16])));
+        assert!(d.observe(addr(2), "newer", UnixMs(6_000), true, Some([2; 16])));
     }
 }

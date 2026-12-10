@@ -14,6 +14,7 @@ impl Daemon {
                 !e.initiator && e.id == id && e.peer == from && e.phase == Phase::WaitingOffer
             });
             let fresh = !requested
+                && self.accepts_unsolicited_invite(now.mono)
                 && self.enrollment.receive_invite(
                     self.local_address.unwrap_or(from),
                     from,
@@ -402,5 +403,82 @@ mod tests {
             assert!(host.outbox.is_empty());
             assert!(host.discovery.hosts().is_empty());
         }
+    }
+
+    #[test]
+    fn enrolled_host_only_accepts_invites_and_public_setup_when_panel_open() {
+        let t0 = Clock::new(1000, 1_700_000_001_000);
+        let id = InvitationId::new([8; 16]);
+        let hello = crate::fleet::cppmsg::encode(
+            address(3),
+            address(1),
+            "stranger",
+            &Letter::Hello { id, name: "stranger".into() },
+            None,
+        )
+        .unwrap();
+        let parts = crate::fleet::radio::fragments(&hello, address(3), address(1), [2; 8]);
+
+        // Enrolled with panel closed: drops unsolicited Hello and only emits sealed presence.
+        let mut host = Daemon::new("xps");
+        host.set_local_address(Some(address(1)));
+        host.restore_fleet(fleet(1, 1));
+        let mut closed_advs = Vec::new();
+        for part in &parts {
+            let out = host.step(Input::Advertisement(part.clone()), t0);
+            assert!(out.effects.iter().all(|e| !matches!(e, Effect::Send { .. })));
+            for e in out.effects {
+                if let Effect::Advertise(b) = e {
+                    closed_advs.push(b);
+                }
+            }
+        }
+        assert_eq!(host.enrollment.phase(), Phase::Idle);
+        assert!(host.discovery.hosts().is_empty());
+
+        let out = host.step(Input::Tick, t0);
+        for e in out.effects {
+            if let Effect::Advertise(b) = e {
+                closed_advs.push(b);
+            }
+        }
+        assert!(!closed_advs.is_empty());
+        assert!(closed_advs.iter().all(|b| !crate::fleet::presence::is_public(b)));
+
+        // Opening the panel makes enrolled host advertise public setup (Some(true)) and accept invites.
+        let t1 = Clock::new(5000, 1_700_000_005_000);
+        let open_out = host.step(Input::Command(crate::panel::ipc::Command::PanelOpen), t1);
+        let setup_adv = open_out.effects.iter().find_map(|e| match e {
+            Effect::Advertise(b) if crate::fleet::presence::is_public(b) => Some(b.clone()),
+            _ => None,
+        });
+        let sight = crate::fleet::presence::observe(
+            &setup_adv.expect("public setup advertised when panel open"),
+            Some(address(3)),
+            t1.unix,
+            None,
+        )
+        .unwrap();
+        assert_eq!(sight.enrolled, Some(true));
+
+        let parts2 = crate::fleet::radio::fragments(&hello, address(3), address(1), [3; 8]);
+        let mut sent_ack = false;
+        for part in &parts2 {
+            let out = host.step(Input::Advertisement(part.clone()), t1);
+            sent_ack |= out.effects.iter().any(|e| matches!(e, Effect::Send { .. }));
+        }
+        assert!(sent_ack);
+        assert_eq!(host.enrollment.phase(), Phase::WaitingOffer);
+
+        // Keyring locked unenrolled host also ignores unsolicited Hello.
+        let mut locked = Daemon::new("gram");
+        locked.set_local_address(Some(address(1)));
+        locked.keyring_locked = true;
+        let parts3 = crate::fleet::radio::fragments(&hello, address(3), address(1), [4; 8]);
+        for part in &parts3 {
+            let out = locked.step(Input::Advertisement(part.clone()), t1);
+            assert!(out.effects.iter().all(|e| !matches!(e, Effect::Send { .. })));
+        }
+        assert_eq!(locked.enrollment.phase(), Phase::Idle);
     }
 }

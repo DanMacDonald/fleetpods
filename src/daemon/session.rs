@@ -1164,10 +1164,8 @@ impl Daemon {
                 prev.default_sink != graph.default_sink
                     && graph.sinks.iter().any(|s| s.name == prev.default_sink)
             });
-        let playing_on_default = graph
-            .streams
-            .iter()
-            .any(|s| s.sink == graph.default_sink && !s.corked && !s.mute);
+        let playing_on_default =
+            graph.streams.iter().any(|s| s.sink == graph.default_sink && !s.corked && !s.mute);
         let sink_existed = self
             .last_graph
             .as_ref()

@@ -416,7 +416,7 @@ Item {
             text: waitingDevice.device.fleetEnrolled === true ? "Join fleet" : "+ Add to fleet"; hoverEnabled: true
             HoverHandler { cursorShape: Qt.PointingHandCursor }
             onClicked: root.enrollClicked(waitingDevice.device.address, waitingDevice.label, waitingDevice.device.fleetEnrolled === true)
-            contentItem: Text { text: enrollButton.text; color: root.foreground; font { family: root.fontFamily; pixelSize: 8 } horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+            contentItem: Text { textFormat: Text.PlainText; text: enrollButton.text; color: root.foreground; font { family: root.fontFamily; pixelSize: 8 } horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
             background: Rectangle { radius: 4; color: Qt.alpha(root.accent, enrollButton.down ? 0.3 : enrollButton.hovered ? 0.23 : 0.15); border { color: root.accent; width: enrollButton.activeFocus ? 2 : 1 } }
           }
           Glide { id: motion; icon: waitingIcon; labelItem: waitingLabel; address: waitingDevice.key; shouldRecenter: function () { return waitingStack.shrank }; onRising: waitingStack.revealNow() }
@@ -484,16 +484,16 @@ Item {
       Occupant { id: secondPerson; x: parent.width / 2 + iconStack.centerDistance / 2 - iconWidth / 2; channel: seat; visible: !!seat.occupantTwo && !seat.occupantTwo.standIn; label: seat.occupantTwo ? seat.occupantTwoLabel : (seat.incomingDevice ? String(seat.incomingDevice.label || "") : ""); phone: Model.isPhone(seat.occupantTwoLabel); onAcl: seat.occupantTwo ? seat.occupantTwo.onAcl !== false : false; deviceIndex: 1; address: seat.occupantTwo ? seat.occupantTwo.address || "" : "" }
     }
 
-    Text { objectName: "seatAction" + seat.title; visible: !seat.occupant && text !== ""; z: 8; anchors.horizontalCenter: parent.horizontalCenter; y: seat.ellipseCenter - height / 2; text: seat.actionLabel; color: root.foreground; opacity: seat.actionEnabled ? 1 : seat.ellipseOpacity; font { family: root.fontFamily; pixelSize: 12 } }
+    Text { objectName: "seatAction" + seat.title; textFormat: Text.PlainText; visible: !seat.occupant && text !== ""; z: 8; anchors.horizontalCenter: parent.horizontalCenter; y: seat.ellipseCenter - height / 2; text: seat.actionLabel; color: root.foreground; opacity: seat.actionEnabled ? 1 : seat.ellipseOpacity; font { family: root.fontFamily; pixelSize: 12 } }
     Text {
-      objectName: "seatStatus" + seat.title; z: 8; anchors.horizontalCenter: parent.horizontalCenter; y: seat.ellipseCenter - height / 2; text: seat.statusText; color: root.foreground; font { family: root.fontFamily; pixelSize: 12 } horizontalAlignment: Text.AlignHCenter
+      objectName: "seatStatus" + seat.title; textFormat: Text.PlainText; z: 8; anchors.horizontalCenter: parent.horizontalCenter; y: seat.ellipseCenter - height / 2; text: seat.statusText; color: root.foreground; font { family: root.fontFamily; pixelSize: 12 } horizontalAlignment: Text.AlignHCenter
       property real shown: seat.statusText && !seat.occupant ? 1 : 0; Behavior on shown { NumberAnimation { duration: 200; easing.type: Easing.OutSine } }
       opacity: shown * seat.ellipseOpacity; visible: shown > 0
     }
     Column {
       id: seatTitle; anchors.horizontalCenter: parent.horizontalCenter; y: root.seatsHeight
-      Text { anchors.horizontalCenter: parent.horizontalCenter; text: seat.title; color: seat.ink; font { family: root.fontFamily; pixelSize: 13 } horizontalAlignment: Text.AlignHCenter }
-      Text { objectName: seat.objectName + "FleetLabel"; anchors.horizontalCenter: parent.horizontalCenter; text: "FLEET"; color: root.dim; font { family: root.fontFamily; pixelSize: 8; letterSpacing: 1.5 } horizontalAlignment: Text.AlignHCenter }
+      Text { textFormat: Text.PlainText; anchors.horizontalCenter: parent.horizontalCenter; text: seat.title; color: seat.ink; font { family: root.fontFamily; pixelSize: 13 } horizontalAlignment: Text.AlignHCenter }
+      Text { objectName: seat.objectName + "FleetLabel"; textFormat: Text.PlainText; anchors.horizontalCenter: parent.horizontalCenter; text: "FLEET"; color: root.dim; font { family: root.fontFamily; pixelSize: 8; letterSpacing: 1.5 } horizontalAlignment: Text.AlignHCenter }
     }
     MouseArea { objectName: "seatClick" + seat.title; z: 10; anchors.fill: parent; enabled: !seat.clickSuspended && (!seat.actionLabel || seat.actionEnabled); preventStealing: true; cursorShape: Qt.PointingHandCursor; onClicked: seat.clicked() }
   }
@@ -567,6 +567,6 @@ Item {
       id: iconSlot; width: person.iconWidth; height: person.channel.stackChipH
       DeviceIcon { id: device; objectName: "device" + person.channel.title + person.deviceIndex; level: !person.onAcl ? 0 : person.lit ? 2 : 1; playing: root.audioPlaying; anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom } scale: motion.iconGrow; transformOrigin: Item.Bottom; phone: person.phone; lineColor: person.onAcl ? person.channel.ink : root.dim; screenFill: root.screenFill }
     }
-    Text { id: name; objectName: "name" + person.channel.title + person.deviceIndex; anchors { horizontalCenter: iconSlot.horizontalCenter; top: iconSlot.bottom; topMargin: person.labelGap } text: person.label; color: person.onAcl ? person.channel.ink : root.dim; opacity: person.onAcl ? (device.level >= 2 ? 1 : device.level === 1 ? 0.75 : 0.5) : 1; font { family: root.fontFamily; pixelSize: 11 } scale: motion.labelGrow; transformOrigin: Item.Top }
+    Text { id: name; objectName: "name" + person.channel.title + person.deviceIndex; textFormat: Text.PlainText; anchors { horizontalCenter: iconSlot.horizontalCenter; top: iconSlot.bottom; topMargin: person.labelGap } text: person.label; color: person.onAcl ? person.channel.ink : root.dim; opacity: person.onAcl ? (device.level >= 2 ? 1 : device.level === 1 ? 0.75 : 0.5) : 1; font { family: root.fontFamily; pixelSize: 11 } scale: motion.labelGrow; transformOrigin: Item.Top }
   }
 }

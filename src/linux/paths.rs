@@ -56,7 +56,7 @@ pub fn validate_runtime(path: &Path, meta: &Metadata) -> Result<(), PathError> {
     if path == Path::new("/tmp") || path.starts_with("/tmp/") {
         return Err(PathError::RuntimeUnsafe);
     }
-    if meta.mode() & 0o022 != 0 {
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
         return Err(PathError::RuntimeUnsafe);
     }
     Ok(())

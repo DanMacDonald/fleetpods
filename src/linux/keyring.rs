@@ -175,7 +175,7 @@ pub(super) fn store_secret(name: &str, bytes: &[u8]) -> Result<(), String> {
         proxy(&bus, "/org/freedesktop/secrets/aliases/default")
             .method_call("org.freedesktop.Secret.Collection", "CreateItem", (props, secret, true))
             .map_err(|e| e.to_string())?;
-    if item.as_str() == Some("/") && prompt.as_str() != Some("/") {
+    if item.as_str() == Some("/") || prompt.as_str() != Some("/") {
         return Err("keyring is locked".into());
     }
     Ok(())

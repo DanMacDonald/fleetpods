@@ -87,6 +87,9 @@ impl Pake {
         self.state = PakeState::Ready(key);
         true
     }
+    pub fn is_ready(&self) -> bool {
+        matches!(self.state, PakeState::Ready(_))
+    }
     fn key(&self) -> Option<&[u8; 32]> {
         match &self.state {
             PakeState::Ready(key) => Some(key),
@@ -125,14 +128,14 @@ pub struct FleetKeys {
 
 impl FleetKeys {
     pub fn seal(&self, version: u8, domain: &[u8], body: &[u8]) -> Option<Vec<u8>> {
-        let ctx = [domain, self.id.as_slice()].concat();
+        let ctx = [domain, &[version], self.id.as_slice()].concat();
         Some(
             [&[version][..], &hkdf_aead(Some(&self.id), &self.key, &ctx, &ctx, true, body)?]
                 .concat(),
         )
     }
-    pub fn open(&self, domain: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
-        let ctx = [domain, self.id.as_slice()].concat();
+    pub fn open(&self, version: u8, domain: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+        let ctx = [domain, &[version], self.id.as_slice()].concat();
         hkdf_aead(Some(&self.id), &self.key, &ctx, &ctx, false, sealed)
     }
     pub fn open_fixed(
@@ -145,7 +148,7 @@ impl FleetKeys {
         if packet.len() != body_len + 29 || packet.first() != Some(&version) {
             return None;
         }
-        self.open(domain, &packet[1..]).filter(|b| b.len() == body_len)
+        self.open(version, domain, &packet[1..]).filter(|b| b.len() == body_len)
     }
 }
 
@@ -242,5 +245,13 @@ mod tests {
         let (mut inv, offer) = Pake::start(true, b"012345", &from_inviter);
         let (mut join, resp) = Pake::start(false, b"999999", &from_inviter);
         assert!(join.finish(&offer) && inv.finish(&resp) && !inv.verify(&join.confirm().unwrap()));
+    }
+
+    #[test]
+    fn fleet_keys_bind_version_byte_into_aead() {
+        let keys = FleetKeys { id: [7; 16], key: [0x42; 32] };
+        let packet = keys.seal(3, PRESENCE_DOMAIN, b"payload").unwrap();
+        assert_eq!(keys.open(3, PRESENCE_DOMAIN, &packet[1..]).as_deref(), Some(&b"payload"[..]));
+        assert!(keys.open(4, PRESENCE_DOMAIN, &packet[1..]).is_none());
     }
 }

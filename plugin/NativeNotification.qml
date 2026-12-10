@@ -10,6 +10,7 @@ Item {
   id: root
   property var bar: null
   property bool notificationsEnabled: true
+  property bool underFullscreen: false
   property bool doNotDisturb: false
   property bool policyKnown: false
   property var presentation: ({ visible: false, episode: 0 })
@@ -24,7 +25,7 @@ Item {
   signal changed()
   signal activated()
 
-  readonly property bool blocked: !notificationsEnabled || doNotDisturb || !!(bar && bar.sessionLocked)
+  readonly property bool blocked: !notificationsEnabled || doNotDisturb || underFullscreen || !!(bar && bar.sessionLocked)
   readonly property bool quieted: blocked || !policyKnown
   readonly property string barPosition: bar && bar.position ? String(bar.position) : "top"
   readonly property int barThickness: bar && bar.barHidden ? 0

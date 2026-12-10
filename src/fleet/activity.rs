@@ -25,6 +25,7 @@ pub struct Offer {
 #[derive(Default)]
 pub struct Preference {
     record: Option<Record>,
+    floor: Option<([u8; 16], Address, UnixMs)>,
     dirty: bool,
     offered_at: Option<MonoMs>,
     available_since: Option<MonoMs>,
@@ -35,12 +36,24 @@ impl Preference {
     pub fn record(&self, fleet: [u8; 16], accessory: Address) -> Option<Record> {
         self.record.filter(|r| r.fleet == fleet && r.accessory == accessory)
     }
+    fn floor_for(&self, fleet: [u8; 16], accessory: Address) -> Option<UnixMs> {
+        self.floor.filter(|&(f, a, _)| f == fleet && a == accessory).map(|(_, _, at)| at)
+    }
     pub fn note_local(&mut self, fleet: [u8; 16], accessory: Address, owner: Address, now: UnixMs) {
-        let previous = self.record(fleet, accessory).map(|r| r.at.0).unwrap_or(0);
+        let previous = self
+            .record(fleet, accessory)
+            .map(|r| r.at.0)
+            .max(self.floor_for(fleet, accessory).map(|at| at.0))
+            .unwrap_or(0);
         let at = UnixMs(now.0.max(previous.saturating_add(1)));
         self.merge(Record { fleet, accessory, owner, at });
     }
     fn merge(&mut self, record: Record) -> bool {
+        if self.floor_for(record.fleet, record.accessory).is_some_and(|floor| {
+            record.at <= floor && self.record(record.fleet, record.accessory).is_none()
+        }) {
+            return false;
+        }
         if self
             .record(record.fleet, record.accessory)
             .is_some_and(|old| (old.at, old.owner.bytes()) >= (record.at, record.owner.bytes()))
@@ -48,12 +61,27 @@ impl Preference {
             return false;
         }
         self.record = Some(record);
+        self.floor = Some((
+            record.fleet,
+            record.accessory,
+            self.floor_for(record.fleet, record.accessory).map_or(record.at, |f| f.max(record.at)),
+        ));
         self.dirty = true;
         self.offered_at = None;
         true
     }
     pub fn clear(&mut self) {
-        *self = Self { dirty: true, ..Self::default() };
+        let floor = self
+            .record
+            .map(|r| {
+                (
+                    r.fleet,
+                    r.accessory,
+                    self.floor_for(r.fleet, r.accessory).map_or(r.at, |f| f.max(r.at)),
+                )
+            })
+            .or(self.floor);
+        *self = Self { dirty: true, floor, ..Self::default() };
     }
     pub fn select_accessory(&mut self, accessory: Option<Address>) {
         if accessory.is_none() || self.record.is_some_and(|r| Some(r.accessory) != accessory) {
@@ -106,6 +134,7 @@ impl Preference {
         bytes: &[u8],
         keys: &FleetKeys,
         accessory: Address,
+        local: Option<Address>,
         now: UnixMs,
         member: impl Fn(Address) -> bool,
     ) -> bool {
@@ -114,7 +143,8 @@ impl Preference {
             let mut r = Reader::new(&body);
             let (sender, pods, owner, at, sent) =
                 (r.addr()?, r.addr()?, r.addr()?, r.unix()?, r.unix()?);
-            (pods == accessory
+            (Some(sender) != local
+                && pods == accessory
                 && sender != pods
                 && owner != pods
                 && member(sender)
@@ -185,21 +215,53 @@ mod tests {
         let mut p = Preference::default();
         let mut bad = valid.clone();
         bad[20] ^= 1;
-        assert!(!p.hear(&bad, &keys(), addr(9), UnixMs(1_000), |_| true));
+        assert!(!p.hear(&bad, &keys(), addr(9), Some(addr(2)), UnixMs(1_000), |_| true));
         assert!(!p.hear(
             &valid,
             &FleetKeys { id: [4; 16], key: [7; 32] },
             addr(9),
+            Some(addr(2)),
             UnixMs(1_000),
             |_| true
         ));
-        assert!(!p.hear(&valid, &keys(), addr(8), UnixMs(1_000), |_| true));
+        assert!(!p.hear(&valid, &keys(), addr(8), Some(addr(2)), UnixMs(1_000), |_| true));
         for excluded in [addr(1), addr(2)] {
-            assert!(!p.hear(&valid, &keys(), addr(9), UnixMs(1_000), |a| a != excluded));
+            assert!(
+                !p.hear(&valid, &keys(), addr(9), Some(addr(3)), UnixMs(1_000), |a| a != excluded)
+            );
         }
-        assert!(!p.hear(&valid, &keys(), addr(9), UnixMs(16_000), |_| true));
-        assert!(!p.hear(&frame(2, 9_000, 9_000), &keys(), addr(9), UnixMs(1_000), |_| true));
-        assert!(!p.hear(&frame(2, 9_000, 1_000), &keys(), addr(9), UnixMs(1_000), |_| true));
+        assert!(!p.hear(&valid, &keys(), addr(9), Some(addr(2)), UnixMs(16_000), |_| true));
+        assert!(!p.hear(
+            &frame(2, 9_000, 9_000),
+            &keys(),
+            addr(9),
+            Some(addr(2)),
+            UnixMs(1_000),
+            |_| true
+        ));
+        assert!(!p.hear(
+            &frame(2, 9_000, 1_000),
+            &keys(),
+            addr(9),
+            Some(addr(2)),
+            UnixMs(1_000),
+            |_| true
+        ));
         assert!(p.record(keys().id, addr(9)).is_none());
+    }
+
+    #[test]
+    fn rejects_self_sender_and_replays_below_cleared_floor() {
+        let mut p = Preference::default();
+        let valid = frame(2, 1_000, 1_000);
+        // Self-sender (addr(1)) is rejected.
+        assert!(!p.hear(&valid, &keys(), addr(9), Some(addr(1)), UnixMs(1_000), |_| true));
+        // Another peer accepts it, then clears; replaying the old timestamp is rejected.
+        assert!(p.hear(&valid, &keys(), addr(9), Some(addr(2)), UnixMs(1_000), |_| true));
+        p.clear();
+        assert!(!p.hear(&valid, &keys(), addr(9), Some(addr(2)), UnixMs(1_500), |_| true));
+        // Strictly newer timestamp is accepted.
+        let newer = frame(2, 2_000, 2_000);
+        assert!(p.hear(&newer, &keys(), addr(9), Some(addr(2)), UnixMs(2_000), |_| true));
     }
 }

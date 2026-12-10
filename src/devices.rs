@@ -1,5 +1,7 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::types::Address;
@@ -88,6 +90,7 @@ fn merge(labels: &mut HashMap<Address, String>, path: &Path, fill_gaps: bool) {
 fn save(path: &Path, labels: &HashMap<Address, String>) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     let mut rows: Vec<_> = labels
         .iter()
@@ -97,7 +100,10 @@ fn save(path: &Path, labels: &HashMap<Address, String>) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(&serde_json::json!({ "devices": rows }))
         .unwrap_or_else(|_| "{}".to_string());
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text)?;
+    let mut file =
+        OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     fs::rename(tmp, path)
 }
 

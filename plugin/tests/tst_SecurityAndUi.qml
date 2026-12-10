@@ -8,6 +8,7 @@ TestCase {
   id: test; name: "SecurityAndUi"; when: windowShown; visible: true; width: 460; height: 380
   property int destroyedOverlays: 0
   Component { id: choice; Pods.FleetChoice { width: 420; peerName: "lg-gram" } }
+  Component { id: seatsComp; Pods.SeatsView { width: 420 } }
   Component { id: icon; Pods.DeviceIcon { lineColor: "white"; screenFill: "black" } }
   Component { id: adapter; Pods.NativeNotification {} }
   Component { id: overlayComp; Pods.NotificationOverlay { Component.onDestruction: test.destroyedOverlays++ } }
@@ -178,5 +179,32 @@ TestCase {
     wait(20)
     compare(max.budsIn, 1)
     compare(findChild(max, "artworkMotion").y, 0)
+  }
+
+  function test_occupantNameIsPlainTextAndUnderFullscreenSuppressesToast() {
+    var view = createTemporaryObject(seatsComp, this, {
+      presentation: {
+        seats: {
+          apple: [{ address: "AA:BB:CC:DD:EE:01", label: "<img src='bad'>", onAcl: true }],
+          omarchy: [{ address: "11:22:33:44:55:02", label: "<b>xps</b>", onAcl: true }]
+        },
+        availableApple: [], availableOmarchy: [],
+        appleOwnsAudio: false, omarchyOwnsAudio: true, audioPlaying: false,
+        connectedToOmarchy: true, appleSeatUnknown: false, audioSubtitle: "", audioDeviceAddress: "",
+        omarchyTransitionLabel: "", attempt: { kind: "none" }
+      }
+    })
+    wait(20)
+    var appleName = findChild(view, "nameApple0")
+    var omarchyName = findChild(view, "nameOmarchy0")
+    verify(appleName !== null && omarchyName !== null)
+    compare(appleName.textFormat, Text.PlainText)
+    compare(omarchyName.textFormat, Text.PlainText)
+    compare(appleName.text, "<img src='bad'>")
+    compare(omarchyName.text, "<b>xps</b>")
+
+    var toast = createTemporaryObject(adapter, this, { notificationsEnabled: true, underFullscreen: true })
+    compare(toast.blocked, true)
+    compare(toast.quieted, true)
   }
 }

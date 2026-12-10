@@ -121,6 +121,17 @@ pub fn resolves(irk: &[u8; 16], address: Address) -> bool {
     hashed[0] == bytes[5] && hashed[1] == bytes[4] && hashed[2] == bytes[3]
 }
 
+#[cfg(test)]
+pub(crate) fn rpa_for_irk(irk: &[u8; 16], prand: [u8; 3]) -> Address {
+    let (mut secret, mut block) = (*irk, [0u8; 16]);
+    let b0 = (prand[0] & 0x3f) | 0x40;
+    (block[15], block[14], block[13]) = (prand[2], prand[1], b0);
+    secret.reverse();
+    let mut hashed = aes_block(&secret, &block, true);
+    hashed.reverse();
+    Address::new([b0, prand[1], prand[2], hashed[2], hashed[1], hashed[0]]).unwrap()
+}
+
 pub fn open_block(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
     aes_block(key, block, false)
 }

@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use serde_json::{json, Value};
 
 use super::crypto::Pake;
-use super::members::{Fleet, GroupKey, Member, Proposal, MEMBER_LIMIT};
+use super::members::{Fleet, GroupKey, Member, Proposal, MEMBER_LIMIT, REMOVED_LIMIT};
 use crate::types::{Address, FleetId, InvitationId};
 
 #[derive(Debug)]
@@ -76,7 +76,10 @@ pub fn encode(
         Letter::Done { id } => {
             json!({"id": id.hex(), "sealed": b64(&pake?.seal(b"done")?), "type": "done"})
         }
-        Letter::Cancel { id } => json!({"id": id.hex(), "type": "cancel"}),
+        Letter::Cancel { id } => match pake.and_then(|p| p.seal(b"cancel")) {
+            Some(sealed) => json!({"id": id.hex(), "sealed": b64(&sealed), "type": "cancel"}),
+            None => json!({"id": id.hex(), "type": "cancel"}),
+        },
         Letter::Rejected { id, attempt } => {
             json!({"attempt": attempt, "id": id.hex(), "type": "code_rejected"})
         }
@@ -97,7 +100,7 @@ pub fn decode(payload: &[u8], pake: Option<&Pake>) -> Option<(Letter, Option<Str
     let letter = match v.get("type")?.as_str()? {
         "join_request" => Letter::JoinRequest { id, name: sender_name.clone()? },
         "invite" if v.get("version")?.as_i64()? == 1 => {
-            Letter::Hello { id, name: v.get("name")?.as_str()?.to_string() }
+            Letter::Hello { id, name: sender_name.clone()? }
         }
         "ready" => Letter::Ack { id },
         "offer" => Letter::Offer { id, attempt: attempt(&v), public: field_b64("public")? },
@@ -123,7 +126,12 @@ pub fn decode(payload: &[u8], pake: Option<&Pake>) -> Option<(Letter, Option<Str
         }
         "commit" if open("sealed")? == b"commit" => Letter::Commit { id },
         "done" if open("sealed")? == b"done" => Letter::Done { id },
-        "cancel" => Letter::Cancel { id },
+        "cancel" => {
+            if pake.is_some_and(Pake::is_ready) && open("sealed").as_deref() != Some(b"cancel") {
+                return None;
+            }
+            Letter::Cancel { id }
+        }
         "code_rejected" => Letter::Rejected { id, attempt: attempt(&v) },
         _ => return None,
     };
@@ -155,7 +163,7 @@ pub fn decode_fleet(bytes: &[u8]) -> Option<Fleet> {
         None => BTreeSet::new(),
         Some(raw) => {
             let list = raw.as_array()?;
-            if list.len() > MEMBER_LIMIT * 2 {
+            if list.len() > REMOVED_LIMIT {
                 return None;
             }
             list.iter()
@@ -163,6 +171,9 @@ pub fn decode_fleet(bytes: &[u8]) -> Option<Fleet> {
                 .collect::<Option<BTreeSet<_>>>()?
         }
     };
+    if members.iter().any(|m| removed.contains(&m.address)) {
+        return None;
+    }
     (members.len() <= MEMBER_LIMIT).then_some(Fleet {
         id: FleetId::parse_hex(v.get("id")?.as_str()?)?,
         key: GroupKey::new(unb64(v.get("key")?.as_str()?)?.try_into().ok()?),
@@ -224,4 +235,49 @@ pub(crate) fn unb64(text: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::crypto::{enrollment_context, Pake};
+
+    fn addr(b: u8) -> Address {
+        Address::new([b, 1, 2, 3, 4, 5]).unwrap()
+    }
+
+    #[test]
+    fn invite_requires_valid_name_cancel_requires_seal_post_pake_and_fleet_disjoint() {
+        let id = InvitationId::new([7; 16]);
+        let bad_invite = encode(
+            addr(1),
+            addr(2),
+            "bad\nname",
+            &Letter::Hello { id, name: "bad\nname".into() },
+            None,
+        )
+        .unwrap();
+        assert!(decode(&bad_invite, None).is_none());
+
+        let ctx = enrollment_context(id, true, addr(1), addr(2), "xps", "gram", 0);
+        let (mut inv, offer) = Pake::start(true, b"123456", &ctx);
+        let (mut join, resp) = Pake::start(false, b"123456", &ctx);
+        assert!(join.finish(&offer) && inv.finish(&resp));
+        let plain_cancel = encode(addr(1), addr(2), "xps", &Letter::Cancel { id }, None).unwrap();
+        assert!(decode(&plain_cancel, None).is_some());
+        assert!(decode(&plain_cancel, Some(&join)).is_none());
+        let sealed_cancel =
+            encode(addr(1), addr(2), "xps", &Letter::Cancel { id }, Some(&inv)).unwrap();
+        assert!(matches!(decode(&sealed_cancel, Some(&join)), Some((Letter::Cancel { .. }, _))));
+
+        let mut overlap = Fleet {
+            id: FleetId::new([1; 16]),
+            key: GroupKey::new([2; 32]),
+            members: vec![Member { address: addr(1), label: "xps".into() }],
+            removed: BTreeSet::from([addr(1)]),
+        };
+        assert!(decode_fleet(&encode_fleet(&overlap)).is_none());
+        overlap.removed.clear();
+        assert!(decode_fleet(&encode_fleet(&overlap)).is_some());
+    }
 }

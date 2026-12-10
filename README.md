@@ -68,7 +68,7 @@ Version 1.0 targets:
 - **Matching artwork:** Model-specific artwork for standard AirPods, which still show an outline icon.
 - **An explicit animation state machine:** Boil the plugin's accumulated animation rules down to a clear set of seat and connection states, with named actions for the transitions between them, replacing the transition logic that grew rule by rule.
 
-**On hold: magic pairing.** Pairing the AirPods with one fleet machine so that every other member can use them without pairing again would mean installing a plugin into the system Bluetooth service, which needs root. FleetPods installs for your user only, without `sudo`, so this is paused. The investigation is kept on the `fleet-pairing` branch.
+**On hold: magic pairing.** Pairing the AirPods with one fleet machine so that every other member can use them without pairing again would mean installing a plugin into the system Bluetooth service, which needs root. FleetPods' daemon and plugin run purely in user space, so this is paused. The investigation is kept on the `fleet-pairing` branch.
 
 Future versions may also include a macOS daemon that brings Apple computers into the FleetPods protocol, so every machine in the fleet can request and yield the AirPods the same way.
 
@@ -116,14 +116,14 @@ On Omarchy with shell plugin support, install Rust and Cargo and the [build depe
 
 This builds FleetPods, installs its user service and microphone support, and enables the plugin in the bar. Open the FleetPods icon to get started. Pair your AirPods through Bluetooth if this is their first connection to the machine.
 
-Setup does not need `sudo`. Everything is installed for your user only:
+All FleetPods runtime files install for your user only:
 
 - the binaries go to `~/.local/bin`;
 - the daemon becomes a `systemctl --user` service;
 - the plugin goes to `~/.config/omarchy/plugins`;
 - the microphone support goes to your WirePlumber config under `~/.local/share` and `~/.config`.
 
-Nothing is written to `/etc` or `/usr`, and there are no udev rules, group changes, or file capabilities. The daemon uses Bluetooth, PipeWire, media players, and the keyring with your session's normal permissions. You need `sudo` only to install a missing build dependency with `pacman`. `./setup --bin-dir DIRECTORY` installs already-built binaries and skips the build and its dependency checks.
+During `./setup`, if `/etc/bluetooth/main.conf` is missing FleetPods' Bluetooth settings (`DeviceID = bluetooth:004C:0000:0000` for AirPods multi-host sharing, LE scan intervals, and—on Linux kernels before `6.12.120` / `6.18.66` / `7.3.7` / `7.4`—disabling `Privacy = device` to avoid CVE-2026-143309), `./setup` asks before applying them with `sudo` (backing up the previous file first). If you decline or run non-interactively, it prints the settings so you can apply them yourself. `./setup --bin-dir DIRECTORY` installs already-built binaries and skips the build and its dependency checks.
 
 See the [installation guide](docs/installation.md) for cloning, first pairing, joining a fleet, and upgrades. See [support and known limitations](docs/support.md) for compatibility and troubleshooting.
 

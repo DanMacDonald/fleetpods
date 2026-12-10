@@ -13,17 +13,23 @@ import "ConnectionToast.js" as Toast
 Panel {
   id: root
   moduleName: "io.github.danmacdonald.fleetpods"; ipcTarget: "fleetpods"; manageIpc: false
+  property bool underFullscreen: false
+  readonly property bool acceptsUnderFullscreen: true
 
   property string pluginVersion: ""; property var seatOrders: ({}); property bool seatOrdersRead: false
+  readonly property string seatOrderPath: {
+    var dir = Model.stateRoot(Quickshell.env("XDG_STATE_HOME"), Quickshell.env("HOME"))
+    return dir ? dir + "/fleetpods/panel-seats.json" : ""
+  }
   FileView { path: Qt.resolvedUrl("../manifest.json"); printErrors: false; onLoaded: { try { root.pluginVersion = String(JSON.parse(text()).version || "") } catch (e) { root.pluginVersion = "" } } }
   FileView {
-    id: seatOrderFile; path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/fleetpods/panel-seats.json"
-    blockLoading: true; printErrors: false
+    id: seatOrderFile; path: root.seatOrderPath
+    blockLoading: true; atomicWrites: true; printErrors: false
     onLoaded: { try { root.seatOrders = JSON.parse(text()) || {} } catch (e) { root.seatOrders = {} }; root.seatOrdersRead = true }
     onLoadFailed: root.seatOrdersRead = true
   }
   function saveSeatOrder(seatName, slot, keys) {
-    if (!seatOrdersRead) return
+    if (!seatOrdersRead || !seatOrderFile.path) return
     Qt.callLater(function() {
       const cur = seatOrders && seatOrders[seatName] && seatOrders[seatName][slot]
       if (cur && JSON.stringify(cur) === JSON.stringify(keys)) return
@@ -106,6 +112,13 @@ Panel {
     }
     return !excludeSelf && root.foreignPopoutOpen
   }
+  function anyPanelOpen(excludeSelf) {
+    var items = bar && typeof bar.moduleWidgets === "function" ? bar.moduleWidgets(moduleName) : [root]
+    for (var i = 0; i < items.length; i++) {
+      if (items[i] && (!excludeSelf || items[i] !== root) && items[i].opened === true) return true
+    }
+    return !excludeSelf && root.opened
+  }
   onForeignPopoutOpenChanged: {
     if (foreignPopoutOpen) { foreignScanResume.stop(); pods.setScanPaused(true) }
     else if (!anyForeignPopout(false)) foreignScanResume.restart()
@@ -113,10 +126,16 @@ Panel {
   Component.onCompleted: {
     console.log("fleetpods-ring panel-ready fade_ms=200 activity_hold_ms=" + pods.activityHoldMs + " keys=arrows-enter activity=fresh-input audio=domain roster=fleet local-link=explicit caption=local")
     if (foreignPopoutOpen) pods.setScanPaused(true)
+    if (opened) pods.setPanelOpen(true)
   }
-  Component.onDestruction: if ((foreignPopoutOpen || foreignScanResume.running) && !anyForeignPopout(true)) pods.setScanPaused(false)
+  Component.onDestruction: {
+    if ((foreignPopoutOpen || foreignScanResume.running) && !anyForeignPopout(true)) pods.setScanPaused(false)
+    if (opened && !anyPanelOpen(true)) pods.setPanelOpen(false)
+  }
   onOpenedChanged: {
     connectionNotification.tick()
+    if (opened) pods.setPanelOpen(true)
+    else if (!anyPanelOpen(false)) pods.setPanelOpen(false)
     if (!opened) return
     statusConsole.expanded = false; cursor = -1; pods.refresh()
     if (!fleetVisible) pods.requestActivity("panel-opened", Date.now())
@@ -133,7 +152,7 @@ Panel {
     readonly property string publisher: Toast.token()
     readonly property int artworkDuration: Motion.duration(Style, 1000)
     readonly property bool toastEnabled: root.setting("connectionNotifications", true) !== false
-    readonly property bool toastAllowed: toastEnabled && !nativeCard.doNotDisturb && !(root.bar && root.bar.sessionLocked)
+    readonly property bool toastAllowed: toastEnabled && !nativeCard.doNotDisturb && !root.underFullscreen && !(root.bar && root.bar.sessionLocked)
     property bool ready: false
     property var presentation: Object.assign(Toast.presentation(Toast.initial(), 0, artworkDuration), { preview: false })
     function tick() {
@@ -143,18 +162,19 @@ Panel {
       nativeCard.sync(presentation, now)
       Toast.diagnostic = Object.assign(nativeCard.diagnostics(), { phase: presentation.phase, visible: presentation.visible, preview: presentation.preview, publisher: publisher })
     }
-    NativeNotification { id: nativeCard; bar: root.bar; notificationsEnabled: connectionNotification.toastEnabled; onChanged: Qt.callLater(connectionNotification.tick); onActivated: root.open() }
+    NativeNotification { id: nativeCard; bar: root.bar; notificationsEnabled: connectionNotification.toastEnabled; underFullscreen: root.underFullscreen; onChanged: Qt.callLater(connectionNotification.tick); onActivated: root.open() }
     Timer { interval: connectionNotification.presentation.animating ? 33 : 250; running: true; repeat: true; onTriggered: connectionNotification.tick() }
     Connections { target: pods; function onStatusLogStateChanged() { connectionNotification.tick() } function onDaemonReachableChanged() { connectionNotification.tick() } }
     onToastAllowedChanged: tick()
     Component.onCompleted: { ready = true; tick() }
     Component.onDestruction: Toast.release(publisher)
   }
+  Timer { id: panelOpenKeepalive; interval: 180000; repeat: true; running: root.opened; onTriggered: pods.setPanelOpen(true) }
   Timer { id: foreignScanKeepalive; interval: 60000; repeat: true; running: root.foreignPopoutOpen; onTriggered: pods.setScanPaused(true) }
   Timer { id: foreignScanResume; interval: 1500; repeat: false; onTriggered: if (!root.anyForeignPopout(false)) pods.setScanPaused(false) }
   Timer { interval: 2000; running: true; repeat: true; onTriggered: { pods.refresh(); pods.tickCaseIcon(); root.nearbyTick++ } }
 
-  IpcHandler {
+  ShellIpc {
     target: root.ipcTarget
     function open(): void { root.open() }
     function close(): void { root.close() }
@@ -330,7 +350,7 @@ Panel {
             }
             FleetPairing {
               id: fleetPane; visible: root.fleetChoicePeer === null; width: parent.width; pairing: pods.view.fleet
-              foreground: root.foreground; background: Commons.Color.popups.background; accent: Commons.Color.accent; urgent: root.urgent; codeFontFamily: root.fontFamily; busy: pods.fleetBusy
+              foreground: root.foreground; background: Commons.Color.popups.background; accent: Commons.Color.accent; urgent: root.urgent; fontFamily: root.fontFamily; codeFontFamily: root.fontFamily; busy: pods.fleetBusy
               onSubmit: function(code) { pods.fleetCommand({ action: "submit", id: pods.view.fleet.id, code: code }) }
               onCancel: pods.fleetCommand({ action: "cancel", id: pods.view.fleet.id })
               onDismiss: {

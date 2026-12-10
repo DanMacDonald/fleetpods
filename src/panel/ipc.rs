@@ -43,6 +43,8 @@ pub enum Command {
     HandoffRelease,
     ScanPause,
     ScanResume,
+    PanelOpen,
+    PanelClosed,
     Solo,
     Priority(String),
     Incoming(Result<Value, ()>),
@@ -94,6 +96,8 @@ const SIMPLE: &[Verb] = &[
     ("handoff:release", true, || Command::HandoffRelease),
     ("scan:pause", true, || Command::ScanPause),
     ("scan:resume", true, || Command::ScanResume),
+    ("panel:open", false, || Command::PanelOpen),
+    ("panel:closed", false, || Command::PanelClosed),
     ("solo", false, || Command::Solo),
 ];
 

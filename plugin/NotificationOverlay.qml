@@ -64,13 +64,13 @@ Item {
       x: device.width + Commons.Style.space(12); y: device.y + (device.height - height) / 2
       width: Math.max(0, root.width - x - (loudness.visible ? loudness.width + Commons.Style.space(12) : charge.visible ? charge.width + Commons.Style.space(12) : 0))
       spacing: Commons.Style.space(3)
-      Text { width: parent.width; text: root.presentation.name; textFormat: Text.PlainText; elide: Text.ElideRight; color: Commons.Color.notifications.text; font { family: "Liberation Sans"; pixelSize: Commons.Style.font.title; bold: true } }
-      Text { width: parent.width; text: root.presentation.text.detail; visible: text !== ""; textFormat: Text.PlainText; wrapMode: root.invite ? Text.Wrap : Text.NoWrap; maximumLineCount: root.invite ? 2 : 1; elide: Text.ElideRight; color: Commons.Color.notifications.text; opacity: 0.8; font { family: "Liberation Sans"; pixelSize: Commons.Style.font.body } }
+      Text { width: parent.width; text: root.presentation.name; textFormat: Text.PlainText; elide: Text.ElideRight; color: Commons.Color.notifications.text; font { family: Commons.Style.font.family; pixelSize: Commons.Style.font.title; bold: true } }
+      Text { width: parent.width; text: root.presentation.text.detail; visible: text !== ""; textFormat: Text.PlainText; wrapMode: root.invite ? Text.Wrap : Text.NoWrap; maximumLineCount: root.invite ? 2 : 1; elide: Text.ElideRight; color: Commons.Color.notifications.text; opacity: 0.8; font { family: Commons.Style.font.family; pixelSize: Commons.Style.font.body } }
     }
     BatteryIndicator {
       id: charge; objectName: "notificationBattery"; anchors.right: parent.right; y: device.y; width: ringSize; height: ringSize
       ringSize: root.iconSize; captionInside: true; level: root.presentation.battery; visible: level >= 0 && !root.volume && !root.invite
-      foreground: Commons.Color.notifications.text; lowColor: Commons.Color.urgent; fontFamily: "Liberation Sans"
+      foreground: Commons.Color.notifications.text; lowColor: Commons.Color.urgent; fontFamily: Commons.Style.font.family
     }
     Column {
       id: loudness; objectName: "notificationVolume"
@@ -79,8 +79,8 @@ Item {
       width: Math.min(Commons.Style.space(112), root.width * 0.36); spacing: Commons.Style.space(6)
       Item {
         width: parent.width; height: caption.height
-        Text { id: caption; text: "Volume"; color: Commons.Color.notifications.text; opacity: 0.8; font { family: "Liberation Sans"; pixelSize: Commons.Style.font.body } }
-        Text { anchors.right: parent.right; text: Math.round(loudness.fraction * 100) + "%"; color: Commons.Color.notifications.text; font { family: "Liberation Sans"; pixelSize: Commons.Style.font.body; bold: true } }
+        Text { id: caption; textFormat: Text.PlainText; text: "Volume"; color: Commons.Color.notifications.text; opacity: 0.8; font { family: Commons.Style.font.family; pixelSize: Commons.Style.font.body } }
+        Text { anchors.right: parent.right; textFormat: Text.PlainText; text: Math.round(loudness.fraction * 100) + "%"; color: Commons.Color.notifications.text; font { family: Commons.Style.font.family; pixelSize: Commons.Style.font.body; bold: true } }
       }
       Rectangle {
         width: parent.width; height: Commons.Style.space(6); radius: height / 2

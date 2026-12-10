@@ -59,13 +59,8 @@ pub fn advertise(s: &Snapshot, keys: &FleetKeys) -> Option<Vec<u8>> {
     }
     body.extend(s.audio_source.map_or([0; 6], |a| a.bytes()));
     body.extend(s.last_use.0.to_be_bytes());
-    let version = if s.flag == RosterFlag::Plain {
-        VERSION
-    } else {
-        body.push(s.flag as u8);
-        FLAGGED
-    };
-    keys.seal(version, ROSTER_DOMAIN, &body)
+    body.push(s.flag as u8);
+    keys.seal(FLAGGED, ROSTER_DOMAIN, &body)
 }
 
 pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Snapshot> {
@@ -100,6 +95,7 @@ pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Snapshot> {
     let last_use = if version == LEGACY { UnixMs(0) } else { r.unix()? };
     let flag = if version == FLAGGED {
         match r.u8()? {
+            0 => RosterFlag::Plain,
             1 => RosterFlag::Pending,
             2 => RosterFlag::AudioIdle,
             3 => RosterFlag::Intent,
@@ -207,9 +203,7 @@ impl Peers {
         accessory: Address,
         reporter: Address,
     ) -> Option<&RosterReport> {
-        self.latest
-            .get(&reporter)
-            .filter(|r| r.accessory == accessory && fresh(r.sent, now.unix))
+        self.latest.get(&reporter).filter(|r| r.accessory == accessory && fresh(r.sent, now.unix))
     }
     pub fn invalidate(&mut self) {
         self.latest.clear();
@@ -342,7 +336,8 @@ mod tests {
         let mut plain = sample(RosterFlag::Plain);
         plain.audio_source = None;
         let pf = advertise(&plain, &keys).unwrap();
-        assert_eq!((pf[0], pf.len()), (VERSION, 100));
+        assert_eq!((pf[0], pf.len()), (FLAGGED, 101));
+        assert_eq!(read(&pf, &keys).unwrap().flag, RosterFlag::Plain);
         plain.sequence = 0;
         assert!(advertise(&plain, &keys).is_none());
         (plain.sequence, plain.peers) = (4, vec![addr(2)]);

@@ -121,7 +121,10 @@ impl World {
             let mut keys = BTreeMap::new();
             keys.insert(
                 address,
-                fleetpods::fleet::members::AccessoryKeys { irk: [0x22; 16], encryption: [0x33; 16] },
+                fleetpods::fleet::members::AccessoryKeys {
+                    irk: [0x22; 16],
+                    encryption: [0x33; 16],
+                },
             );
             self.hosts.get_mut(&host).unwrap().daemon.restore_accessory_keys(keys);
             self.step_host(

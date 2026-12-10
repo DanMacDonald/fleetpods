@@ -28,9 +28,38 @@ done
 systemctl --user show-environment >/dev/null
 omarchy plugin validate "$root"
 
+kernel_rpa_bug_affected() {
+  [[ ${FLEETPODS_ALLOW_PRIVACY:-0} == 1 ]] && return 1
+  local rel major minor patch
+  rel=$(uname -r)
+  if [[ $rel =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))? ]]; then
+    major=$((10#${BASH_REMATCH[1]}))
+    minor=$((10#${BASH_REMATCH[2]}))
+    patch=$((10#${BASH_REMATCH[4]:-0}))
+    if (( major > 7 || (major == 7 && minor >= 4) \
+       || (major == 7 && minor == 3 && patch >= 7) \
+       || (major == 6 && minor == 18 && patch >= 66) \
+       || (major == 6 && minor == 12 && patch >= 120) )); then
+      return 1
+    fi
+  fi
+  return 0
+}
+
 configure_bluetooth_main_conf() {
   local conf="${FLEETPODS_BLUETOOTH_CONF:-/etc/bluetooth/main.conf}"
+  local custom_conf=0
+  [[ -n ${FLEETPODS_BLUETOOTH_CONF:-} ]] && custom_conf=1
+  local need_privacy_fix=0
+  kernel_rpa_bug_affected && need_privacy_fix=1
   local have_did=0 have_int=0 have_win=0 bad_privacy=0
+
+  if [[ -e $conf && ! -r $conf ]]; then
+    echo "Warning: $conf exists but is not readable by $(id -un); refusing to overwrite it." >&2
+    echo "Review and update $conf manually, then run: sudo systemctl restart bluetooth.service" >&2
+    return 0
+  fi
+
   if [[ -r $conf ]]; then
     read -r have_did have_int have_win bad_privacy < <(awk '
       {
@@ -48,7 +77,7 @@ configure_bluetooth_main_conf() {
       sec == "general" && low ~ /^[[:space:]]*privacy[[:space:]]*=/ {
         val = low
         sub(/^[[:space:]]*privacy[[:space:]]*=[[:space:]]*/, "", val)
-        sub(/[[:space:]]*#.*$/, "", val)
+        sub(/[[:space:]]*[#;].*$/, "", val)
         sub(/[[:space:]]+$/, "", val)
         priv = (val != "" && val != "off") ? 1 : 0
       }
@@ -56,14 +85,16 @@ configure_bluetooth_main_conf() {
       sec == "le" && low ~ /^[[:space:]]*scanwindowdiscovery[[:space:]]*=[[:space:]]*[0-9]+/ { sw = 1 }
       END { printf "%d %d %d %d\n", did + 0, si + 0, sw + 0, priv + 0 }
     ' "$conf")
-    if (( have_did && have_int && have_win && !bad_privacy )); then
+    if (( have_did && have_int && have_win && (!need_privacy_fix || !bad_privacy) )); then
       return 0
     fi
   fi
 
-  local tmp
+  local tmp=""
   tmp=$(mktemp)
-  awk -v have_did="$have_did" -v have_int="$have_int" -v have_win="$have_win" '
+  trap 'rm -f -- "${tmp:-}"' RETURN
+  awk -v have_did="$have_did" -v have_int="$have_int" -v have_win="$have_win" \
+      -v fix_privacy="$need_privacy_fix" '
     function flush_section() {
       if (sec == "general" && !have_did) {
         print "DeviceID = bluetooth:004C:0000:0000"
@@ -88,10 +119,10 @@ configure_bluetooth_main_conf() {
       print line
       next
     }
-    sec == "general" && low ~ /^[[:space:]]*privacy[[:space:]]*=/ {
+    fix_privacy && sec == "general" && low ~ /^[[:space:]]*privacy[[:space:]]*=/ {
       val = low
       sub(/^[[:space:]]*privacy[[:space:]]*=[[:space:]]*/, "", val)
-      sub(/[[:space:]]*#.*$/, "", val)
+      sub(/[[:space:]]*[#;].*$/, "", val)
       sub(/[[:space:]]+$/, "", val)
       if (val != "" && val != "off") {
         print "#" line
@@ -133,25 +164,44 @@ configure_bluetooth_main_conf() {
         print "ScanWindowDiscovery=18"
       }
     }
-  ' <( [[ -r $conf ]] && cat "$conf" || true ) >"$tmp"
+  ' <( [[ -r $conf ]] && cat -- "$conf" || true ) >"$tmp"
 
   local applied=false
-  if [[ -t 0 ]] && command -v sudo >/dev/null; then
-    echo "Configuring $conf for AirPods multi-host sharing (DeviceID 004C, Privacy off) and LE scan intervals."
-    if sudo install -m 0644 "$tmp" "$conf" && sudo systemctl restart bluetooth.service; then
-      applied=true
+  if (( custom_conf )); then
+    if [[ -w $conf || (! -e $conf && -w $(dirname -- "$conf")) ]]; then
+      install -m 0644 -- "$tmp" "$conf" && applied=true
+    fi
+  elif [[ -t 0 ]] && command -v sudo >/dev/null; then
+    local mode="0644"
+    [[ -e $conf ]] && mode=$(stat -c '%a' -- "$conf" 2>/dev/null || echo "0644")
+    if (( need_privacy_fix && bad_privacy )); then
+      echo "FleetPods wants to update $conf (DeviceID 004C, comment out Privacy on kernel $(uname -r), LE scan intervals)."
+    else
+      echo "FleetPods wants to update $conf (DeviceID 004C and LE scan intervals)."
+    fi
+    local reply=""
+    read -r -p "Apply with sudo and restart bluetooth.service? [y/N] " reply
+    if [[ $reply =~ ^[Yy]$ ]]; then
+      if [[ -e $conf ]]; then
+        sudo cp -a -- "$conf" "$conf.fleetpods.bak"
+      fi
+      if sudo install -m "$mode" -- "$tmp" "$conf" && sudo systemctl restart bluetooth.service; then
+        applied=true
+      fi
     fi
   fi
-  rm -f "$tmp"
+  rm -f -- "$tmp"
+  trap - RETURN
 
   if ! $applied; then
     cat >&2 <<'EOF'
 Warning: /etc/bluetooth/main.conf needs FleetPods Bluetooth settings.
 Without DeviceID = bluetooth:004C:0000:0000, AirPods treat this computer as a
 non-Apple host and disconnect other Omarchy laptops instead of sharing a seat.
-Also disable Privacy = device (comment it out or set Privacy = off) to avoid
-Bluetooth LE Privacy RPA timer issues on affected Linux kernels when updating
-BLE advertisements; fleetpodsd disables BLE advertising while Privacy is active.
+On Linux kernels prior to 6.12.120 / 6.18.66 / 7.3.7 / 7.4, also disable
+Privacy = device (comment it out or set Privacy = off) to avoid CVE-2026-143309
+BLE advertising RPA timer crashes; fleetpodsd disables BLE advertising on
+affected kernels while Privacy is active.
 Update /etc/bluetooth/main.conf, then run: sudo systemctl restart bluetooth.service
 
   [General]
@@ -173,6 +223,12 @@ if [[ -z $bin_dir ]]; then
   for library in libavcodec libavutil libpipewire-0.3 dbus-1 libpulse; do
     pkg-config --exists "$library" || { echo "Build dependency missing: $library" >&2; exit 1; }
   done
+  if [[ -z ${CARGO_TARGET_DIR:-} ]]; then
+    plugins_root=$(realpath -m "$config/omarchy/plugins")
+    if [[ $(realpath -m "$root") == "$plugins_root"/* ]]; then
+      export CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/fleetpods/target"
+    fi
+  fi
   cargo build --manifest-path "$root/Cargo.toml" --release --bins --locked
   bin_dir="${CARGO_TARGET_DIR:-$root/target}/release"
 fi
@@ -194,10 +250,15 @@ plugin_changed=false
 mkdir -p "$plugin_dir"
 if [[ $(realpath "$root") != $(realpath "$plugin_dir") ]]; then
   if [[ -d $plugin_dir/plugin ]]; then
-    diff -rq "$root/plugin" "$plugin_dir/plugin" >/dev/null 2>&1 || plugin_changed=true
+    diff -rq -x tests "$root/plugin" "$plugin_dir/plugin" >/dev/null 2>&1 || plugin_changed=true
   fi
   rm -rf "$plugin_dir/plugin"
-  cp -a "$root/plugin" "$plugin_dir/"
+  mkdir -p "$plugin_dir/plugin"
+  for entry in "$root/plugin"/*; do
+    [[ -e $entry ]] || continue
+    [[ $(basename -- "$entry") == tests ]] && continue
+    cp -a -- "$entry" "$plugin_dir/plugin/"
+  done
   install -m644 "$root/manifest.json" "$root/preview.png" "$root/LICENSE" \
     "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$plugin_dir/"
 fi

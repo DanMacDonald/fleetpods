@@ -103,7 +103,7 @@ pub fn main_conf_privacy_enabled(contents: &str) -> Option<String> {
         }
         if let Some((key, val)) = line.split_once('=') {
             if key.trim().eq_ignore_ascii_case("Privacy") {
-                let value = val.split('#').next().unwrap_or("").trim();
+                let value = val.split(['#', ';']).next().unwrap_or("").trim();
                 privacy = (!value.is_empty() && !value.eq_ignore_ascii_case("off"))
                     .then(|| value.to_string());
             }
@@ -112,7 +112,40 @@ pub fn main_conf_privacy_enabled(contents: &str) -> Option<String> {
     privacy
 }
 
+/// Returns true if the running Linux kernel is affected by CVE-2026-143309
+/// (null-pointer dereference in hci_adv_instance_rpa_expired when BLE
+/// advertising is used with BlueZ `Privacy = device`).
+/// Upstream fix ("Bluetooth: hci_core: Initialize advertising RPA work only once")
+/// landed in 6.12.120+, 6.18.66+, 7.3.7+, and 7.4+.
+pub fn kernel_rpa_bug_affected(release: &str) -> bool {
+    let mut parts = release.split('.');
+    let parse = |s: Option<&str>| -> Option<u32> {
+        let digits: String = s?.chars().take_while(char::is_ascii_digit).collect();
+        (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
+    };
+    let (Some(major), Some(minor)) = (parse(parts.next()), parse(parts.next())) else {
+        return true;
+    };
+    let patch = parse(parts.next()).unwrap_or(0);
+    let fixed = major > 7
+        || (major == 7 && minor >= 4)
+        || (major == 7 && minor == 3 && patch >= 7)
+        || (major == 6 && minor == 18 && patch >= 66)
+        || (major == 6 && minor == 12 && patch >= 120);
+    !fixed
+}
+
+pub fn running_kernel_release() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|s| s.trim().to_string())
+}
+
 pub fn bluetooth_privacy_active() -> Option<String> {
+    if std::env::var("FLEETPODS_ALLOW_PRIVACY").as_deref() == Ok("1") {
+        return None;
+    }
+    if running_kernel_release().is_some_and(|r| !kernel_rpa_bug_affected(&r)) {
+        return None;
+    }
     let text = std::fs::read_to_string("/etc/bluetooth/main.conf").ok()?;
     main_conf_privacy_enabled(&text)
 }
@@ -166,13 +199,17 @@ impl Bus {
     pub fn connected(&self, path: &str) -> Result<bool, String> {
         self.get_bool(path, "org.bluez.Device1", "Connected")
     }
-    pub fn enable_pairing(&self, adapter: &str) -> Result<(), String> {
+    pub fn enable_pairing(&self, adapter: &str) -> Result<bool, String> {
         if !self.get_bool(adapter, "org.bluez.Adapter1", "Pairable")? {
             self.proxy(adapter)
                 .set("org.bluez.Adapter1", "Pairable", true)
                 .map_err(|e| e.to_string())?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
+    }
+    pub fn disable_pairing(&self, adapter: &str) -> Result<(), String> {
+        self.proxy(adapter).set("org.bluez.Adapter1", "Pairable", false).map_err(|e| e.to_string())
     }
     pub fn name_owner(&self, name: &str) -> Option<String> {
         name_owner(&self.connection, name, 2_000)
@@ -557,12 +594,33 @@ mod tests {
             main_conf_privacy_enabled("[General]\nprivacy = network/on # comment\n"),
             Some("network/on".into())
         );
+        assert_eq!(main_conf_privacy_enabled("[General]\nPrivacy = off ; inline comment\n"), None);
         assert_eq!(main_conf_privacy_enabled("[General]\n#Privacy = device\n"), None);
         assert_eq!(main_conf_privacy_enabled("[General]\nPrivacy = off\n"), None);
-        assert_eq!(
-            main_conf_privacy_enabled("[General]\nPrivacy = device\nPrivacy = off\n"),
-            None
-        );
+        assert_eq!(main_conf_privacy_enabled("[General]\nPrivacy = device\nPrivacy = off\n"), None);
         assert_eq!(main_conf_privacy_enabled("[LE]\nPrivacy = device\n"), None);
+    }
+
+    #[test]
+    fn kernel_rpa_bug_affected_retires_on_patched_kernels() {
+        for affected in [
+            "6.12.119-1-lts",
+            "6.18.65-1-arch",
+            "7.3.6-13-omarchy",
+            "6.19.2-arch1-1",
+            "unparseable",
+        ] {
+            assert!(kernel_rpa_bug_affected(affected), "expected {affected} to be affected");
+        }
+        for fixed in [
+            "6.12.120-1-lts",
+            "6.18.66-1-arch",
+            "7.3.7-1-omarchy",
+            "7.4.0-rc1",
+            "7.4.1-arch1",
+            "8.0.0",
+        ] {
+            assert!(!kernel_rpa_bug_affected(fixed), "expected {fixed} to be patched");
+        }
     }
 }

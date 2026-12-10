@@ -52,6 +52,16 @@ Item {
     id: scanPauseProcess; property string verb: ""; command: [root.ctlPath, verb]
     onExited: { if (!root.scanPausePending) return; verb = root.scanPausePending; root.scanPausePending = ""; running = true }
   }
+  property string panelOpenPending: ""
+  function setPanelOpen(open) {
+    var verb = open ? "panel:open" : "panel:closed"
+    if (panelOpenProcess.running) panelOpenPending = verb
+    else { panelOpenProcess.verb = verb; panelOpenProcess.running = true }
+  }
+  Process {
+    id: panelOpenProcess; property string verb: ""; command: [root.ctlPath, verb]
+    onExited: { if (!root.panelOpenPending) return; verb = root.panelOpenPending; root.panelOpenPending = ""; running = true }
+  }
   Process {
     id: screensaverCheck; property real observedMs: 0
     command: ["sh", "-c", "up() { hyprctl clients -j | grep -q '\"class\": \"org.omarchy.screensaver\"'; }; up || exit 0; for i in $(seq 12); do sleep 0.25; up || exit 0; done; exit 1"]
@@ -90,7 +100,10 @@ Item {
   property int noiseMode: Model.NOISE_UNKNOWN; property string caseIconState: "closed"; property bool caseIconReady: false
   property bool lastAnyInEar: false; property var rememberedPlacement: ({ left: null, right: null }); property bool schemaUnsupported: false
   readonly property string ctlPath: String(setting("ctlPath", "") || "fleetpods"); readonly property bool busy: commandProcess.running
-  readonly property string statePath: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/fleetpods/status.json"
+  readonly property string statePath: {
+    var dir = Model.stateRoot(Quickshell.env("XDG_STATE_HOME"), Quickshell.env("HOME"))
+    return dir ? dir + "/fleetpods/status.json" : ""
+  }
   onConnectedChanged: if (connected) releaseActivityHold()
   property int _pendingNoise: Model.NOISE_UNKNOWN; property var _queued: null
 
