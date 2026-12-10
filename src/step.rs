@@ -403,6 +403,9 @@ impl Daemon {
             now.unix,
             self.fleet_keys().as_ref(),
         ) {
+            if sight.authenticated {
+                self.sync_authenticated_member(sight.address, &sight.name);
+            }
             if sight.authenticated
                 || sight.enrolled == Some(false)
                 || !self.membership.contains(sight.address)

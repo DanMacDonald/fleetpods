@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -270,6 +270,7 @@ pub struct Daemon {
     roster_probe_after: Option<MonoMs>,
     pub(crate) apple_labels: HashMap<Address, String>,
     pub(crate) apple_labels_dirty: bool,
+    removed_members: BTreeSet<Address>,
     peer_playback: HashMap<Address, (bool, MonoMs)>,
     idle_claimed: Option<(Address, MonoMs)>,
     activity_at: Option<MonoMs>,
@@ -392,6 +393,42 @@ impl Daemon {
         self.local_address = address;
         if let Some(source) = address {
             self.outbound.note_source(source, os::random_array);
+            self.sync_local_member_label(source);
+        }
+    }
+    fn sync_local_member_label(&mut self, local: Address) {
+        if self.membership.contains(local) {
+            let label = self.local_name.clone();
+            self.sync_authenticated_member(local, &label);
+        }
+    }
+    pub(crate) fn sync_authenticated_member(&mut self, address: Address, label: &str) {
+        if self.keyring_locked
+            || self.enrollment.phase().active()
+            || self.enrollment.pending_fleet().is_some()
+            || self.effects.keyring_dirty
+            || self.removed_members.contains(&address)
+            || !crate::types::valid_name(label)
+        {
+            return;
+        }
+        let Some(fleet) = self.membership.fleet() else { return };
+        if fleet.members.iter().any(|m| m.address == address && m.label == label) {
+            return;
+        }
+        let proposal = Fleet {
+            id: fleet.id,
+            key: fleet.key.clone(),
+            members: vec![crate::fleet::members::Member { address, label: label.to_string() }],
+        };
+        if let Ok(updated) = self.membership.apply(proposal) {
+            let bytes = crate::linux::keyring::encode(updated);
+            self.discovery.clear_unjoined(address);
+            self.apple_labels_dirty |= self.apple_labels.remove(&address).is_some();
+            self.effects.queued.push(crate::step::Effect::WriteSecret {
+                name: crate::linux::keyring::FLEET_ITEM.into(),
+                bytes,
+            });
         }
     }
     pub fn set_identity(&mut self, name: impl Into<String>, sku: &str) {
@@ -1240,6 +1277,7 @@ impl Daemon {
         let addresses: Vec<Address> = proposal.members.iter().map(|m| m.address).collect();
         self.membership.apply(proposal)?;
         for address in addresses {
+            self.removed_members.remove(&address);
             self.discovery.clear_unjoined(address);
             self.apple_labels_dirty |= self.apple_labels.remove(&address).is_some();
         }
@@ -1307,6 +1345,7 @@ impl Daemon {
         if self.preferred_connector().is_some_and(|r| r.owner == peer) {
             self.activity_preference.clear();
         }
+        self.removed_members.insert(peer);
         self.membership.remove(peer);
         self.discovery.forget(peer);
         self.peers.forget(peer);
@@ -1345,6 +1384,7 @@ impl Daemon {
         Ok(())
     }
     pub(crate) fn reset_fleet(&mut self, _cleared: KeyringCleared) {
+        self.removed_members.clear();
         self.membership.mark_unlocked();
         self.membership.mark_confirmed_empty();
         (self.keyring_locked, self.effects.keyring_dirty) = (false, false);
@@ -1376,6 +1416,9 @@ impl Daemon {
         if self.membership.apply(fleet).is_ok() {
             for address in addresses {
                 self.apple_labels_dirty |= self.apple_labels.remove(&address).is_some();
+            }
+            if let Some(local) = self.local_address {
+                self.sync_local_member_label(local);
             }
         }
     }
@@ -2954,5 +2997,64 @@ mod tests {
         daemon.step(Input::Advertisement(max_frame), t1);
         assert_eq!(daemon.config.accessory, Some(pro));
         let _ = mbp;
+    }
+
+    #[test]
+    fn authenticated_presence_adopts_third_member_syncs_rename_and_respects_removal() {
+        let mbp = Address::parse("70:13:84:E6:89:84").unwrap();
+        let mut gram = make_daemon("lg-gram", 2, Some((5, 6)), None);
+        gram.apple_labels.insert(mbp, "MacBook Pro".into());
+        let keys = gram.fleet_keys().unwrap();
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        gram.effects.queued.clear();
+
+        // Unauthenticated setup presence from a third host must not adopt it into membership.
+        let unauth = presence::advertise_setup(mbp, "omarchy-mbp", t0.unix, Some(true)).unwrap();
+        let out = gram.step(Input::Advertisement(unauth), t0);
+        assert!(!gram.membership.contains(mbp));
+        assert!(!out.effects.iter().any(|e| matches!(e, Effect::WriteSecret { .. })));
+
+        // Authenticated sealed presence from mbp (invited by xps with the same fleet key)
+        // adopts mbp into gram's membership, prunes stale Apple label, and persists fleet-v1.
+        let t1 = Clock::new(11_000, 1_700_000_011_000);
+        let sealed = presence::advertise_sealed(mbp, "omarchy-mbp", t1.unix, &keys, Some([8; 16]))
+            .unwrap();
+        let out = gram.step(Input::Advertisement(sealed), t1);
+        assert!(gram.membership.contains(mbp));
+        assert!(!gram.apple_labels.contains_key(&mbp));
+        assert!(out.effects.iter().any(|e| matches!(
+            e,
+            Effect::WriteSecret { name, .. } if name == crate::linux::keyring::FLEET_ITEM
+        )));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&gram.status_line(t1)).unwrap();
+        let devices = parsed["devices"].as_array().unwrap().clone();
+        let mbp_row = devices.iter().find(|d| d["address"] == mbp.display()).unwrap();
+        assert_eq!(mbp_row["discovered"], false);
+        assert_eq!(mbp_row["nearby"], true);
+        assert_eq!(mbp_row["label"], "omarchy-mbp");
+
+        // Explicitly removing mbp prevents its still-nearby sealed presence from re-adding it.
+        let stored = crate::linux::keyring::KeyringStoredFleet::for_test();
+        gram.remove_fleet_member(mbp, stored);
+        assert!(!gram.membership.contains(mbp));
+        let t2 = Clock::new(12_000, 1_700_000_012_000);
+        let sealed2 = presence::advertise_sealed(mbp, "omarchy-mbp", t2.unix, &keys, Some([8; 16]))
+            .unwrap();
+        gram.step(Input::Advertisement(sealed2), t2);
+        assert!(!gram.membership.contains(mbp));
+
+        // Renaming a local host updates its own saved member label on restore.
+        let mut renamed = make_daemon("omarchy-mbp", 1, None, None);
+        renamed.effects.queued.clear();
+        renamed.restore_fleet(Fleet {
+            id: FleetId::new([5; 16]),
+            key: GroupKey::new([6; 32]),
+            members: vec![Member { address: addr(1), label: "dmac-apple-macbookpro".into() }],
+        });
+        assert_eq!(
+            renamed.saved_fleet().unwrap().members[0].label,
+            "omarchy-mbp"
+        );
     }
 }

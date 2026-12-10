@@ -13,7 +13,7 @@ use crate::fleet::members::{AccessoryKeys, Fleet};
 use crate::linux::bluez::Props;
 use crate::types::Address;
 
-const ITEM: &str = "fleet-v1";
+pub const FLEET_ITEM: &str = "fleet-v1";
 const SERVICE: &str = "org.freedesktop.secrets";
 const TIMEOUT: Duration = Duration::from_secs(5);
 pub const IRK_ITEM: &str = "magic-acc-irk";
@@ -86,7 +86,7 @@ fn load_item(name: &str) -> Result<SecretLoad, String> {
 }
 
 pub fn load() -> Result<Load, String> {
-    match load_item(ITEM)? {
+    match load_item(FLEET_ITEM)? {
         SecretLoad::Missing => Ok(Load::Missing),
         SecretLoad::Locked => Ok(Load::Locked),
         SecretLoad::Found(secret) => {
@@ -105,13 +105,20 @@ impl KeyringCleared {
     }
 }
 
+#[cfg(test)]
+impl KeyringStoredFleet {
+    pub(crate) fn for_test() -> Self {
+        Self(())
+    }
+}
+
 pub(super) fn store(fleet: &Fleet) -> Result<KeyringStoredFleet, String> {
-    store_secret(ITEM, &encode(fleet)).map(|()| KeyringStoredFleet(()))
+    store_secret(FLEET_ITEM, &encode(fleet)).map(|()| KeyringStoredFleet(()))
 }
 
 pub(super) fn clear_fleet() -> Result<KeyringCleared, String> {
     let bus = session_bus()?;
-    let (unlocked, locked) = search(&bus, ITEM)?;
+    let (unlocked, locked) = search(&bus, FLEET_ITEM)?;
     if !locked.is_empty() {
         return Err("fleet keyring item is locked; unlock the keyring and retry".into());
     }
@@ -123,7 +130,7 @@ pub(super) fn clear_fleet() -> Result<KeyringCleared, String> {
             return Err("fleet deletion requires keyring confirmation; unlock and retry".into());
         }
     }
-    let (unlocked, locked) = search(&bus, ITEM)?;
+    let (unlocked, locked) = search(&bus, FLEET_ITEM)?;
     if !unlocked.is_empty() || !locked.is_empty() {
         return Err("fleet keyring item still exists; retry the reset".into());
     }
@@ -199,7 +206,7 @@ mod tests {
 
     #[test]
     fn fleet_deletion_attributes_cannot_match_accessory_keys() {
-        let fleet = attributes(ITEM);
+        let fleet = attributes(FLEET_ITEM);
         assert_eq!(fleet.get("application").map(String::as_str), Some(KEYRING_APP));
         assert_eq!(fleet.get("name").map(String::as_str), Some("fleet-v1"));
         assert_eq!(fleet.get("xdg:schema").map(String::as_str), Some(KEYRING_SCHEMA));
