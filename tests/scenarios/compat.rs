@@ -39,6 +39,7 @@ fn a30_roster_and_route_run_both_directions() {
             Member { address: host(1), label: "gram".into() },
             Member { address: host(2), label: "xps".into() },
         ],
+        removed: Default::default(),
     };
     let pods = Address::parse("A0:00:00:00:00:03").unwrap();
     let phone = Address::parse("28:02:2E:BF:7F:7D").unwrap();

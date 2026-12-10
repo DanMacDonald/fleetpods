@@ -241,6 +241,7 @@ mod tests {
                 address: Address::parse("10:00:00:00:00:01").unwrap(),
                 label: "gram".into(),
             }],
+            removed: [Address::parse("10:00:00:00:00:02").unwrap()].into_iter().collect(),
         };
         let bytes = encode(&fleet);
         let text = std::str::from_utf8(&bytes).unwrap();

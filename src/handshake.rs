@@ -197,14 +197,20 @@ impl Daemon {
             Member { address: local, label: self.local_name.clone() },
             Member { address: peer, label: peer_name.to_string() },
         ];
-        let (id, key) = match self.membership.fleet() {
-            Some(fleet) => (fleet.id, fleet.key.clone()),
+        let (id, key, removed) = match self.membership.fleet() {
+            Some(fleet) => {
+                let mut removed = fleet.removed.clone();
+                removed.remove(&local);
+                removed.remove(&peer);
+                (fleet.id, fleet.key.clone(), removed)
+            }
             None => (
                 FleetId::new(os::random_array()?),
                 crate::fleet::members::GroupKey::new(os::random_array()?),
+                std::collections::BTreeSet::new(),
             ),
         };
-        Some(Proposal { id, key, members })
+        Some(Proposal { id, key, members, removed })
     }
     fn pake_context(&self) -> Vec<u8> {
         let (Some(e), Some(local)) = (self.enrollment.current.as_ref(), self.local_address) else {
@@ -241,6 +247,7 @@ mod tests {
             id: FleetId::new([id; 16]),
             key: GroupKey::new([key; 32]),
             members: vec![Member { address: address(2), label: "gram".into() }],
+            removed: std::collections::BTreeSet::new(),
         }
     }
     fn transfer(from: &mut Daemon, to: &mut Daemon, now: Clock) {

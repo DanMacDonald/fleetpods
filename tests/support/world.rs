@@ -511,6 +511,15 @@ impl World {
                 };
                 self.step_host(name, input);
             }
+            Effect::SyncFleet(fleet) => {
+                let input = if self.locked.contains(name) {
+                    Input::FleetSyncFailed
+                } else {
+                    self.saved.insert(name.into(), fleet);
+                    Input::FleetSynced
+                };
+                self.step_host(name, input);
+            }
             Effect::WriteControl { generation, bytes, .. } => {
                 self.answer_accessory(name, generation, &bytes)
             }

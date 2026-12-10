@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -270,7 +270,7 @@ pub struct Daemon {
     roster_probe_after: Option<MonoMs>,
     pub(crate) apple_labels: HashMap<Address, String>,
     pub(crate) apple_labels_dirty: bool,
-    removed_members: BTreeSet<Address>,
+    fleet_sync_pending: Option<Fleet>,
     peer_playback: HashMap<Address, (bool, MonoMs)>,
     idle_claimed: Option<(Address, MonoMs)>,
     activity_at: Option<MonoMs>,
@@ -411,45 +411,46 @@ impl Daemon {
             self.sync_authenticated_member(local, &label);
         }
     }
-    fn apply_fleet(&mut self, fleet: Fleet, persist: bool) -> Result<(), Reject> {
+    fn apply_fleet(&mut self, fleet: Fleet) -> Result<(), Reject> {
         let addresses: Vec<Address> = fleet.members.iter().map(|m| m.address).collect();
-        let bytes = {
-            let updated = self.membership.apply(fleet)?;
-            persist.then(|| crate::linux::keyring::encode(updated))
-        };
+        self.membership.apply(fleet)?;
         for address in addresses {
-            self.removed_members.remove(&address);
             self.discovery.clear_unjoined(address);
             self.apple_labels_dirty |= self.apple_labels.remove(&address).is_some();
         }
-        if let Some(bytes) = bytes {
-            self.effects.queued.push(crate::step::Effect::WriteSecret {
-                name: crate::linux::keyring::FLEET_ITEM.into(),
-                bytes,
-            });
-        }
         Ok(())
+    }
+    pub(crate) fn finish_fleet_sync(&mut self, ok: bool) {
+        let Some(fleet) = self.fleet_sync_pending.take() else { return };
+        if ok {
+            let _ = self.apply_fleet(fleet);
+        }
     }
     pub(crate) fn sync_authenticated_member(&mut self, address: Address, label: &str) {
         if self.keyring_locked
             || self.enrollment.phase().active()
             || self.enrollment.pending_fleet().is_some()
             || self.effects.keyring_dirty
-            || self.removed_members.contains(&address)
+            || self.fleet_sync_pending.is_some()
             || !crate::types::valid_name(label)
         {
             return;
         }
         let Some(fleet) = self.membership.fleet() else { return };
-        if fleet.members.iter().any(|m| m.address == address && m.label == label) {
+        if fleet.removed.contains(&address)
+            || fleet.members.iter().any(|m| m.address == address && m.label == label)
+        {
             return;
         }
         let proposal = Fleet {
             id: fleet.id,
             key: fleet.key.clone(),
             members: vec![crate::fleet::members::Member { address, label: label.to_string() }],
+            removed: Default::default(),
         };
-        let _ = self.apply_fleet(proposal, true);
+        let Ok(updated) = self.membership.prepare(proposal) else { return };
+        self.fleet_sync_pending = Some(updated.clone());
+        self.effects.queued.push(crate::step::Effect::SyncFleet(updated));
     }
     pub fn set_identity(&mut self, name: impl Into<String>, sku: &str) {
         self.accessory.set_identity(name, sku);
@@ -1292,7 +1293,8 @@ impl Daemon {
             .as_ref()
             .and_then(|e| e.proposal.clone())
             .ok_or(Reject::Empty)?;
-        self.apply_fleet(proposal, false)?;
+        self.fleet_sync_pending = None;
+        self.apply_fleet(proposal)?;
         self.enrollment.note_persisted(id).then_some(()).ok_or(Reject::Empty)
     }
     pub fn saved_fleet(&self) -> Option<Fleet> {
@@ -1340,6 +1342,7 @@ impl Daemon {
         if self.enrollment.phase().active()
             || self.enrollment.pending_fleet().is_some()
             || self.effects.keyring_dirty
+            || self.fleet_sync_pending.is_some()
             || self.routing.phase.busy()
         {
             return Err("finish or cancel the current fleet operation, then retry");
@@ -1348,6 +1351,7 @@ impl Daemon {
             return Ok(None);
         };
         fleet.members.retain(|m| m.address != peer);
+        fleet.removed.insert(peer);
         if fleet.members.is_empty() {
             return Err("use fleet reset to clear the last saved fleet member");
         }
@@ -1357,7 +1361,7 @@ impl Daemon {
         if self.preferred_connector().is_some_and(|r| r.owner == peer) {
             self.activity_preference.clear();
         }
-        self.removed_members.insert(peer);
+        self.fleet_sync_pending = None;
         self.membership.remove(peer);
         self.discovery.forget(peer);
         self.peers.forget(peer);
@@ -1396,7 +1400,7 @@ impl Daemon {
         Ok(())
     }
     pub(crate) fn reset_fleet(&mut self, _cleared: KeyringCleared) {
-        self.removed_members.clear();
+        self.fleet_sync_pending = None;
         self.membership.mark_unlocked();
         self.membership.mark_confirmed_empty();
         (self.keyring_locked, self.effects.keyring_dirty) = (false, false);
@@ -1424,7 +1428,7 @@ impl Daemon {
         self.routing_session(None);
     }
     pub fn restore_fleet(&mut self, fleet: Fleet) {
-        if self.apply_fleet(fleet, false).is_ok() {
+        if self.apply_fleet(fleet).is_ok() {
             if let Some(local) = self.local_address {
                 self.sync_local_member_label(local);
             }
@@ -2221,6 +2225,7 @@ mod tests {
                 Member { address: addr(1), label: "xps".into() },
                 Member { address: addr(2), label: "gram".into() },
             ],
+            removed: Default::default(),
         }
     }
     fn advertised(effects: &[Effect]) -> &[u8] {
@@ -2430,6 +2435,7 @@ mod tests {
                 Member { address: addr(1), label: "xps".into() },
                 Member { address: peer, label: "gram".into() },
             ],
+            removed: Default::default(),
         };
         assert!(d.enrollment.auth_accepted(id, proposal, [5; 32]));
         d.persist_enrollment(id).unwrap();
@@ -2936,6 +2942,7 @@ mod tests {
                 Member { address: addr(1), label: "omarchy-xps".into() },
                 Member { address: mbp, label: "omarchy-mbp".into() },
             ],
+            removed: Default::default(),
         });
         assert!(!daemon.apple_labels.contains_key(&mbp));
         assert_eq!(daemon.apple_labels.get(&iphone).map(String::as_str), Some("iPhone"));
@@ -3037,7 +3044,7 @@ mod tests {
     #[test]
     fn authenticated_presence_adopts_third_member_syncs_rename_and_respects_removal() {
         let mbp = Address::parse("70:13:84:E6:89:84").unwrap();
-        let mut gram = make_daemon("lg-gram", 2, Some((5, 6)), None);
+        let mut gram = make_daemon("gram", 2, Some((5, 6)), None);
         gram.apple_labels.insert(mbp, "MacBook Pro".into());
         let keys = gram.fleet_keys().unwrap();
         let t0 = Clock::new(10_000, 1_700_000_010_000);
@@ -3047,20 +3054,24 @@ mod tests {
         let unauth = presence::advertise_setup(mbp, "omarchy-mbp", t0.unix, Some(true)).unwrap();
         let out = gram.step(Input::Advertisement(unauth), t0);
         assert!(!gram.membership.contains(mbp));
-        assert!(!out.effects.iter().any(|e| matches!(e, Effect::WriteSecret { .. })));
+        assert!(!out.effects.iter().any(|e| matches!(e, Effect::SyncFleet(_))));
 
-        // Authenticated sealed presence from mbp (invited by xps with the same fleet key)
-        // adopts mbp into gram's membership, prunes stale Apple label, and persists fleet-v1.
+        // Authenticated sealed presence queues SyncFleet; a failed keyring write must not mutate membership.
         let t1 = Clock::new(11_000, 1_700_000_011_000);
         let sealed = presence::advertise_sealed(mbp, "omarchy-mbp", t1.unix, &keys, Some([8; 16]))
             .unwrap();
+        let out = gram.step(Input::Advertisement(sealed.clone()), t1);
+        assert!(out.effects.iter().any(|e| matches!(e, Effect::SyncFleet(f) if f.members.iter().any(|m| m.address == mbp))));
+        assert!(!gram.membership.contains(mbp));
+        gram.step(Input::FleetSyncFailed, t1);
+        assert!(!gram.membership.contains(mbp));
+
+        // Confirmed keyring sync adopts mbp, prunes stale Apple label, and updates status.
         let out = gram.step(Input::Advertisement(sealed), t1);
+        assert!(out.effects.iter().any(|e| matches!(e, Effect::SyncFleet(_))));
+        gram.step(Input::FleetSynced, t1);
         assert!(gram.membership.contains(mbp));
         assert!(!gram.apple_labels.contains_key(&mbp));
-        assert!(out.effects.iter().any(|e| matches!(
-            e,
-            Effect::WriteSecret { name, .. } if name == crate::linux::keyring::FLEET_ITEM
-        )));
         let parsed: serde_json::Value =
             serde_json::from_str(&gram.status_line(t1)).unwrap();
         let devices = parsed["devices"].as_array().unwrap().clone();
@@ -3069,24 +3080,48 @@ mod tests {
         assert_eq!(mbp_row["nearby"], true);
         assert_eq!(mbp_row["label"], "omarchy-mbp");
 
-        // Explicitly removing mbp prevents its still-nearby sealed presence from re-adding it.
+        // Explicitly removing mbp persists the tombstone in fleet-v1 across daemon restarts.
+        let without = gram.fleet_without(mbp).unwrap().unwrap();
+        assert!(without.removed.contains(&mbp));
         let stored = crate::linux::keyring::KeyringStoredFleet::for_test();
         gram.remove_fleet_member(mbp, stored);
         assert!(!gram.membership.contains(mbp));
+        let persisted = crate::linux::keyring::decode(&crate::linux::keyring::encode(&without)).unwrap();
+        let mut restarted = make_daemon("gram", 2, None, None);
+        restarted.restore_fleet(persisted);
         let t2 = Clock::new(12_000, 1_700_000_012_000);
         let sealed2 = presence::advertise_sealed(mbp, "omarchy-mbp", t2.unix, &keys, Some([8; 16]))
             .unwrap();
-        gram.step(Input::Advertisement(sealed2), t2);
-        assert!(!gram.membership.contains(mbp));
+        let out = restarted.step(Input::Advertisement(sealed2), t2);
+        assert!(!out.effects.iter().any(|e| matches!(e, Effect::SyncFleet(_))));
+        assert!(!restarted.membership.contains(mbp));
 
-        // Renaming a local host updates its own saved member label on restore.
+        // Explicitly re-enrolling mbp clears its persisted removal tombstone.
+        restarted
+            .apply_fleet(Fleet {
+                id: FleetId::new([5; 16]),
+                key: GroupKey::new([6; 32]),
+                members: vec![Member { address: mbp, label: "omarchy-mbp".into() }],
+                removed: Default::default(),
+            })
+            .unwrap();
+        assert!(restarted.membership.contains(mbp));
+        assert!(!restarted.saved_fleet().unwrap().removed.contains(&mbp));
+
+        // Renaming a local host queues SyncFleet and updates its own saved member label once confirmed.
         let mut renamed = make_daemon("omarchy-mbp", 1, None, None);
         renamed.effects.queued.clear();
         renamed.restore_fleet(Fleet {
             id: FleetId::new([5; 16]),
             key: GroupKey::new([6; 32]),
             members: vec![Member { address: addr(1), label: "dmac-apple-macbookpro".into() }],
+            removed: Default::default(),
         });
+        assert!(renamed.effects.queued.iter().any(|e| matches!(
+            e,
+            Effect::SyncFleet(f) if f.members[0].label == "omarchy-mbp"
+        )));
+        renamed.step(Input::FleetSynced, t2);
         assert_eq!(
             renamed.saved_fleet().unwrap().members[0].label,
             "omarchy-mbp"

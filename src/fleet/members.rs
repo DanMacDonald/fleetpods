@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt;
 
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -58,6 +59,7 @@ pub struct Fleet {
     pub id: FleetId,
     pub key: GroupKey,
     pub members: Vec<Member>,
+    pub removed: BTreeSet<Address>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +91,7 @@ impl Membership {
     pub(crate) fn remove(&mut self, address: Address) {
         if let Store::Open(fleet) = &mut self.store {
             fleet.members.retain(|m| m.address != address);
+            fleet.removed.insert(address);
         }
     }
     pub fn accessory_for_advertiser(
@@ -122,14 +125,22 @@ impl Membership {
         }
         let mut base = match &self.store {
             Store::Unavailable => return Err(Reject::Unavailable),
-            Store::Unloaded | Store::None => {
-                Fleet { id: proposal.id, key: proposal.key, members: Vec::new() }
-            }
+            Store::Unloaded | Store::None => Fleet {
+                id: proposal.id,
+                key: proposal.key,
+                members: Vec::new(),
+                removed: proposal.removed,
+            },
             Store::Open(c) if c.id != proposal.id => return Err(Reject::ForeignFleet),
             Store::Open(c) if c.key != proposal.key => return Err(Reject::KeyMismatch),
-            Store::Open(c) => c.clone(),
+            Store::Open(c) => {
+                let mut merged = c.clone();
+                merged.removed.extend(proposal.removed);
+                merged
+            }
         };
         for member in proposal.members {
+            base.removed.remove(&member.address);
             upsert(&mut base.members, member)?;
         }
         Ok(base)
@@ -163,7 +174,12 @@ mod tests {
         Member { address: addr(n), label: label.into() }
     }
     fn proposal(id: u8, key: u8, members: Vec<Member>) -> Proposal {
-        Proposal { id: FleetId::new([id; 16]), key: GroupKey::new([key; 32]), members }
+        Proposal {
+            id: FleetId::new([id; 16]),
+            key: GroupKey::new([key; 32]),
+            members,
+            removed: BTreeSet::new(),
+        }
     }
 
     #[test]

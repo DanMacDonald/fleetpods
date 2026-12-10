@@ -26,6 +26,8 @@ pub enum Input {
     Accessory { generation: Generation, packet: Vec<u8> },
     KeyringStored,
     KeyringFailed,
+    FleetSynced,
+    FleetSyncFailed,
     KeyringUnlocked { fleet: Option<Fleet>, keys: Option<BTreeMap<Address, AccessoryKeys>> },
     Controller(Address),
     KnownAccessory { address: Address, name: String, connected: bool },
@@ -84,6 +86,7 @@ pub enum Effect {
     StoreDevices(HashMap<Address, String>),
     Restore(Vec<StreamSnap>),
     WriteKeyring(Fleet),
+    SyncFleet(Fleet),
     WriteControl { accessory: Address, generation: Generation, bytes: Vec<u8> },
     SelectProfile { id: RequestId, card: String, profile: String },
     ConnectTransport { accessory: Address, id: RequestId },
@@ -284,6 +287,8 @@ impl Daemon {
                     let _ = self.enrollment.fail(id, "keyring write failed");
                 }
             }
+            Input::FleetSynced => self.finish_fleet_sync(true),
+            Input::FleetSyncFailed => self.finish_fleet_sync(false),
             Input::ProfilePending(pending) => self.connection.profile_pending = pending,
             Input::Observation(obs) => self.apply_observation(obs, self.connection.generation, now),
             Input::Profiles(profiles) => self.audio.offers = profiles,

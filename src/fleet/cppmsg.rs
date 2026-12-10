@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde_json::{json, Value};
 
 use super::crypto::Pake;
@@ -133,10 +135,13 @@ fn attempt(v: &Value) -> u8 {
 }
 
 pub fn encode_fleet(f: &Fleet) -> Vec<u8> {
-    serde_json::to_vec(
-        &json!({"id": f.id.hex(), "key": b64(f.key.as_bytes()), "members": member_json(&f.members)}),
-    )
-    .unwrap_or_default()
+    let mut obj =
+        json!({"id": f.id.hex(), "key": b64(f.key.as_bytes()), "members": member_json(&f.members)});
+    if !f.removed.is_empty() {
+        let removed: Vec<Value> = f.removed.iter().map(|a| json!(a.display())).collect();
+        obj["removed"] = Value::Array(removed);
+    }
+    serde_json::to_vec(&obj).unwrap_or_default()
 }
 
 fn member_json(members: &[Member]) -> Vec<Value> {
@@ -146,10 +151,23 @@ fn member_json(members: &[Member]) -> Vec<Value> {
 pub fn decode_fleet(bytes: &[u8]) -> Option<Fleet> {
     let v: Value = serde_json::from_slice(bytes).ok()?;
     let members = parse_members(v.get("members")?)?;
+    let removed = match v.get("removed") {
+        None => BTreeSet::new(),
+        Some(raw) => {
+            let list = raw.as_array()?;
+            if list.len() > MEMBER_LIMIT * 2 {
+                return None;
+            }
+            list.iter()
+                .map(|item| Address::parse(item.as_str()?))
+                .collect::<Option<BTreeSet<_>>>()?
+        }
+    };
     (members.len() <= MEMBER_LIMIT).then_some(Fleet {
         id: FleetId::parse_hex(v.get("id")?.as_str()?)?,
         key: GroupKey::new(unb64(v.get("key")?.as_str()?)?.try_into().ok()?),
         members,
+        removed,
     })
 }
 

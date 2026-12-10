@@ -73,6 +73,7 @@ enum SecretJob {
     ResetFleet(Sender<Result<KeyringCleared, String>>),
     ReplaceFleet { fleet: Fleet, reply: Sender<Result<KeyringStoredFleet, String>> },
     Fleet(Fleet),
+    SyncFleet(Fleet),
     Item { name: String, bytes: Vec<u8> },
     Reload,
     Stop,
@@ -262,7 +263,10 @@ impl Session {
     fn drain_prior_keyring_reports(&mut self, now: Clock) {
         for input in self.reports.try_iter().collect::<Vec<_>>() {
             match input {
-                Input::KeyringStored | Input::KeyringFailed => {}
+                Input::KeyringStored
+                | Input::KeyringFailed
+                | Input::FleetSynced
+                | Input::FleetSyncFailed => {}
                 Input::KeyringUnlocked { keys: Some(keys), .. }
                     if self.daemon.membership.accessory_keys.is_empty() =>
                 {
@@ -429,6 +433,7 @@ impl Session {
                             });
                         }
                         Effect::WriteKeyring(fleet) => self.secret(SecretJob::Fleet(fleet.clone())),
+                        Effect::SyncFleet(fleet) => self.secret(SecretJob::SyncFleet(fleet.clone())),
                         Effect::Advertise(bytes) => self.radio(Job::Air(Some(bytes.clone()))),
                         Effect::ReleaseAir => self.radio(Job::Air(None)),
                         Effect::Listen => self.radio(Job::Scan(true)),
@@ -584,6 +589,16 @@ fn spawn_secrets(reports: Sender<Input>) -> (Option<Sender<SecretJob>>, Option<J
                             Err(err) => {
                                 eprintln!("fleetpodsd: could not store the fleet: {err}");
                                 Input::KeyringFailed
+                            }
+                        };
+                        let _ = reports.send(input);
+                    }
+                    SecretJob::SyncFleet(fleet) => {
+                        let input = match keyring::store(&fleet) {
+                            Ok(_) => Input::FleetSynced,
+                            Err(err) => {
+                                eprintln!("fleetpodsd: could not sync fleet members: {err}");
+                                Input::FleetSyncFailed
                             }
                         };
                         let _ = reports.send(input);
@@ -2135,6 +2150,7 @@ mod fleet_reset_tests {
                 address: Address::parse("02:00:00:00:00:01").unwrap(),
                 label: "test-peer".into(),
             }],
+            removed: std::collections::BTreeSet::new(),
         }
     }
 
