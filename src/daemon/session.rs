@@ -13,7 +13,8 @@ const REBOUND_WINDOW_MS: u64 = 10_000;
 const INPUT_INTENT_MS: u64 = 15_000;
 const INTENT_HOLD_MS: u64 = 12_000;
 const INTENT_AIR_MS: u64 = 15_000;
-const APPLE_RECONNECT_SETTLE_MS: u64 = 2_000;
+const APPLE_RECONNECT_DROP_GUARD_MS: u64 = 1_000;
+const APPLE_RECONNECT_SETTLE_MS: u64 = 4_500;
 const APPLE_RECONNECT_WAIT_MS: u64 = 300_000;
 const UNWORN_PLAY_GRACE_MS: u64 = 800;
 const RESUMED_ECHO_TTL_MS: u64 = 5_000;
@@ -133,6 +134,12 @@ impl OutputRecovery {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AppleReconnectWait {
+    dropped_at: MonoMs,
+    apple_seen_at: Option<MonoMs>,
+}
+
 #[derive(Default)]
 pub(crate) struct Session {
     pub(super) rejoin: Option<Rejoin>,
@@ -157,7 +164,7 @@ pub(crate) struct Session {
     pub(super) stem_pause: Option<(String, Option<MonoMs>)>,
     pub(super) desk: Option<(bool, MonoMs)>,
     unworn_play: Option<(String, MonoMs)>,
-    apple_reconnect_dropped_at: Option<MonoMs>,
+    apple_reconnect_wait: Option<AppleReconnectWait>,
 }
 
 impl Session {
@@ -373,7 +380,8 @@ impl Daemon {
             Advance::DropLink => self.effects.drop_link = true,
             Advance::Done => {
                 self.seat.updated = Some(now.unix);
-                self.session.apple_reconnect_dropped_at = Some(now.mono);
+                self.session.apple_reconnect_wait =
+                    Some(AppleReconnectWait { dropped_at: now.mono, apple_seen_at: None });
                 self.hold.mark_displaced(Some(MonoMs(u64::MAX)));
             }
             Advance::Fail(reason) => {
@@ -391,16 +399,15 @@ impl Daemon {
         self.advance_apple_reconnect_rejoin(now);
     }
     fn advance_apple_reconnect_rejoin(&mut self, now: Clock) {
-        let Some(dropped_at) = self.session.apple_reconnect_dropped_at else { return };
+        let Some(wait) = self.session.apple_reconnect_wait else { return };
         if self.ready()
             || self.accessory.stowed()
-            || now.mono.saturating_since(dropped_at) > APPLE_RECONNECT_WAIT_MS
+            || now.mono.saturating_since(wait.dropped_at) > APPLE_RECONNECT_WAIT_MS
         {
-            self.session.apple_reconnect_dropped_at = None;
+            self.session.apple_reconnect_wait = None;
             return;
         }
-        if now.mono.saturating_since(dropped_at) < APPLE_RECONNECT_SETTLE_MS
-            || self.radio_quiet()
+        if self.radio_quiet()
             || self.routing_busy()
             || self.pairing_elsewhere(now.mono)
             || self.disconnected()
@@ -410,12 +417,23 @@ impl Daemon {
             return;
         }
         let fresh_after_drop = self.accessory.advertised_at.is_some_and(|at| {
-            at.0 > dropped_at.saturating_add(1_000).0 && now.mono.saturating_since(at) < 20_000
+            at.0 > wait.dropped_at.saturating_add(APPLE_RECONNECT_DROP_GUARD_MS).0
+                && now.mono.saturating_since(at) < 20_000
         });
         let connected_elsewhere =
             self.accessory.ble_connection.is_some_and(|state| matches!(state, 4..=7 | 9 | 13));
-        if fresh_after_drop && connected_elsewhere {
-            self.session.apple_reconnect_dropped_at = None;
+        if !fresh_after_drop || !connected_elsewhere {
+            if let Some(w) = &mut self.session.apple_reconnect_wait {
+                w.apple_seen_at = None;
+            }
+            return;
+        }
+        let seen_at = match self.session.apple_reconnect_wait.as_mut() {
+            Some(w) => *w.apple_seen_at.get_or_insert(now.mono),
+            None => return,
+        };
+        if now.mono.saturating_since(seen_at) >= APPLE_RECONNECT_SETTLE_MS {
+            self.session.apple_reconnect_wait = None;
             self.session.background_requested = true;
             self.begin_direct_open(now);
         }
@@ -689,7 +707,7 @@ impl Daemon {
         if new_stream {
             self.remember_activity(now);
         }
-        self.session.apple_reconnect_dropped_at = None;
+        self.session.apple_reconnect_wait = None;
         self.connection.cancel_apple_reconnect();
         self.hold.clear_displacement();
         self.claim_seat(now, false);
@@ -781,7 +799,7 @@ impl Daemon {
         if self.config.accessory.is_none() {
             return "error: no paired AirPods address";
         }
-        self.session.apple_reconnect_dropped_at = None;
+        self.session.apple_reconnect_wait = None;
         self.hold.clear_displacement();
         self.session.manual_output = false;
         self.routing.claim_audio();
@@ -940,6 +958,7 @@ impl Daemon {
         }
         match self.connection.begin_apple_reconnect(now.mono) {
             Ok(()) => {
+                self.session.apple_reconnect_wait = None;
                 self.session.background_requested = false;
                 self.session.rejoin = None;
                 self.release_playback(Release::Handoff, now);
@@ -991,7 +1010,7 @@ impl Daemon {
                 && (self.seat.yielded()
                     || self.accessory.ownership.as_fresh() == Some(&false)
                     || self.accessory.source.as_fresh().is_some_and(|s| !s.local)));
-        self.session.apple_reconnect_dropped_at = None;
+        self.session.apple_reconnect_wait = None;
         self.connection.cancel_apple_reconnect();
         self.hold.clear_displacement();
         self.claim_seat(now, false);
