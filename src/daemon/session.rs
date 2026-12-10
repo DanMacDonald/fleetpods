@@ -368,8 +368,10 @@ impl Daemon {
                 }
             }
             Advance::DropLink => self.effects.drop_link = true,
-            Advance::Rejoin => self.session.background_requested = true,
-            Advance::Done => self.seat.updated = Some(now.unix),
+            Advance::Done => {
+                self.seat.updated = Some(now.unix);
+                self.hold.mark_displaced(Some(MonoMs(u64::MAX)));
+            }
             Advance::Fail(reason) => {
                 self.session.background_requested = false;
                 self.seat.note_failure(reason, now);
@@ -428,6 +430,7 @@ impl Daemon {
             || self.disconnected()
             || !self.preferred_connection_allowed()
             || self.outside_device_playing(now)
+            || self.hold.is_displaced()
             || self.accessory.playback_blocked()
         {
             self.session.rejoin = None;
@@ -651,6 +654,7 @@ impl Daemon {
         if new_stream {
             self.remember_activity(now);
         }
+        self.hold.clear_displacement();
         self.claim_seat(now, false);
     }
     pub(crate) fn attach_available(&mut self, generation: Generation, now: MonoMs) {
@@ -750,7 +754,7 @@ impl Daemon {
         if generation != self.connection.generation {
             return;
         }
-        if self.connection.apple_reconnect_releasing() {
+        if self.connection.apple_reconnect() {
             self.connection.note_socket(false, generation);
             return;
         }
@@ -899,6 +903,7 @@ impl Daemon {
         match self.connection.begin_apple_reconnect(now.mono) {
             Ok(()) => {
                 self.session.background_requested = false;
+                self.session.rejoin = None;
                 self.release_playback(Release::Handoff, now);
                 "accepted"
             }
@@ -948,6 +953,7 @@ impl Daemon {
                 && (self.seat.yielded()
                     || self.accessory.ownership.as_fresh() == Some(&false)
                     || self.accessory.source.as_fresh().is_some_and(|s| !s.local)));
+        self.hold.clear_displacement();
         self.claim_seat(now, false);
         if !busy_unlinked {
             self.open_connection(now.mono);
@@ -994,6 +1000,7 @@ impl Daemon {
             return;
         };
         if !self.outside_device_playing(now) {
+            self.hold.clear_displacement();
             self.claim_seat(now, false);
             self.queue_resume(players);
         }
@@ -1005,7 +1012,7 @@ impl Daemon {
             generation: self.connection.generation,
             control: self.connection.stage(),
             bluetooth: self.connection.bluez,
-            may_open: (self.preferred_connection_allowed() || self.connection.apple_reconnect())
+            may_open: self.preferred_connection_allowed()
                 && !self.pairing_elsewhere(now)
                 && self.connection.may_open(now),
             intent: if self.output.wants_output() {

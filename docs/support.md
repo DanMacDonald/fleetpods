@@ -25,9 +25,9 @@ Pressing Play in a supported media player requests ownership. Browser Play/Pause
 
 Apps that only create an audio stream, without media-player Play events, cannot initiate automatic takeover today. They can play through an already-owned connection. Take the Omarchy seat in FleetPods, or run `fleetpods connect`, before starting that playback.
 
-AirPods have two connections. Apple switching still depends on which Apple device retains a connection; selecting the AirPods manually in Apple's Bluetooth menu can be necessary. **Reconnect** on the Apple seat briefly releases the Omarchy connections, then reconnects the Omarchy computer that initiated it. It keeps the saved Bluetooth pairing.
+AirPods have two connections. Apple switching still depends on which Apple device retains a connection; selecting the AirPods manually in Apple's Bluetooth menu can be necessary. **Reconnect** on the Apple seat releases the Omarchy connections and leaves the AirPods with the Apple device instead of rejoining automatically; play audio or click the Omarchy seat when you want them back. It keeps the saved Bluetooth pairing.
 
-Reconnect can take several seconds and may retry. All six repeated hardware checks completed, with one recovered transport failure taking about 15 seconds. This release does not promise instant or retry-free reconnects.
+Reconnect takes a few seconds: up to 3 s for audio here to pause and up to 5 s each for other Omarchy computers to leave and for the link to drop. The iPhone or Mac then reconnects on its own schedule; selecting the AirPods in its Bluetooth menu can speed that up. If a step fails, the error names it and any link that is still up is left as it is.
 
 If playback goes silent while this computer still owns the AirPods, `fleetpods audio reset` briefly reopens its audio output without changing pairing or fleet membership. The daemon also does this automatically when an unmuted playing stream remains on an idle, suspended or failed output for three seconds. Recovery has a 30-second cooldown and a maximum of three attempts per sustained failure. It skips sleep, handoffs, pauses and muted playback. An output that incorrectly reports itself as running can still need the command; the daemon cannot verify what the listener hears. Reset completion confirms the output commands succeeded, not that sound reached the buds.
 

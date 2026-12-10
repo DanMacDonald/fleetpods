@@ -234,6 +234,28 @@ fn a19_apple_reconnect_drop_is_not_an_unexpected_failure() {
 }
 
 #[test]
+fn a19_b_apple_reconnect_leaves_the_airpods_with_the_apple_device() {
+    let mut w = World::single();
+    w.set_case(true);
+    w.command("gram", "connect");
+    w.settle();
+    assert_eq!(w.stage("gram"), "ready");
+    assert_eq!(w.command("gram", "reconnect-peer").trim(), "accepted");
+    w.run_for(10_000);
+    assert_ne!(w.stage("gram"), "ready");
+    let attempts = w.connect_attempts("gram");
+    w.command("gram", "activity");
+    w.run_for(60_000);
+    assert_eq!(w.connect_attempts("gram"), attempts);
+    assert_eq!(w.status("gram")["control_connection"]["peer_reconnect"], false);
+    assert_eq!(w.status("gram")["control_connection"]["peer_reconnect_error"], "");
+    assert_eq!(w.status("gram")["waiting_for_playback"], true);
+    w.command("gram", "connect");
+    w.settle();
+    assert_eq!(w.stage("gram"), "ready");
+}
+
+#[test]
 fn a20_stale_and_malformed_fleet_traffic_does_not_stick() {
     let mut w = World::joined_pair();
     w.open_case_on("xps");

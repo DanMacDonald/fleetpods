@@ -14,8 +14,6 @@ const BACKGROUND_REOPEN_LIMIT: u8 = 3;
 const PAUSE_WAIT_MS: u64 = 3_000;
 const PEER_LEAVE_MS: u64 = 5_000;
 const DROP_WAIT_MS: u64 = 5_000;
-const REJOIN_DELAY_MS: u64 = 5_000;
-const RETURN_WAIT_MS: u64 = 15_000;
 const PEER_STAYED: &str =
     "Omarchy peer did not disconnect; update that peer or disconnect it manually";
 
@@ -95,7 +93,7 @@ pub enum Advance {
     None,
     SendRequests,
     DropLink,
-    Rejoin,
+    /// The link is down and the Apple device can take the AirPods; this computer does not rejoin.
     Done,
     Fail(&'static str),
 }
@@ -104,15 +102,9 @@ pub enum Advance {
 enum Reconnect {
     #[default]
     Idle,
-    Complete,
     Pausing(MonoMs),
     Awaiting(MonoMs),
     Dropping(MonoMs),
-    Waiting {
-        rejoin_at: MonoMs,
-        until: MonoMs,
-        sent: bool,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -184,16 +176,7 @@ pub struct Connection {
 
 impl Connection {
     pub fn apple_reconnect(&self) -> bool {
-        !matches!(self.reconnect, Reconnect::Idle | Reconnect::Complete)
-    }
-    pub fn apple_reconnect_releasing(&self) -> bool {
-        matches!(
-            self.reconnect,
-            Reconnect::Pausing(_)
-                | Reconnect::Awaiting(_)
-                | Reconnect::Dropping(_)
-                | Reconnect::Waiting { sent: false, .. }
-        )
+        self.reconnect != Reconnect::Idle
     }
     pub fn stage(&self) -> Stage {
         match self.live {
@@ -365,9 +348,6 @@ impl Connection {
         }
         self.task.0.observed_success();
         self.live = Live::Ready;
-        if self.apple_reconnect() {
-            self.reconnect = Reconnect::Complete;
-        }
         self.peer_reconnect_error = "";
         true
     }
@@ -379,7 +359,7 @@ impl Connection {
         if up {
             return false;
         }
-        if self.apple_reconnect_releasing() {
+        if self.apple_reconnect() {
             if matches!(self.live, Live::Ready | Live::Setup { .. }) {
                 self.task.0.reset();
                 self.live = Live::Releasing;
@@ -481,18 +461,12 @@ impl Connection {
         self.peer_reconnect_error = "";
         Ok(())
     }
+    /// Advances the Apple reconnect: pause local audio, ask fleet peers to leave, then drop this
+    /// computer's link so the Apple device can take the AirPods. This computer does not rejoin.
     pub fn advance_reconnect(&mut self, now: MonoMs, quiet: bool, peers_left: bool) -> Advance {
-        let s = self.stage();
         let link_down = self.socket != Some(true) || self.bluez == Some(false);
-        let link_ready =
-            s == Stage::Ready && self.socket == Some(true) && self.bluez != Some(false);
-        let attempting = s.is_attempting();
         let action = match self.reconnect {
             Reconnect::Idle => Advance::None,
-            Reconnect::Complete => {
-                self.reconnect = Reconnect::Idle;
-                Advance::Done
-            }
             Reconnect::Pausing(until) if !quiet && now.0 < until.0 => Advance::None,
             Reconnect::Pausing(_) if !quiet => Advance::Fail("local audio did not pause"),
             Reconnect::Pausing(_) => {
@@ -505,33 +479,12 @@ impl Connection {
             }
             Reconnect::Awaiting(until) if now.0 >= until.0 => Advance::Fail(PEER_STAYED),
             Reconnect::Awaiting(_) => Advance::None,
-            Reconnect::Dropping(_) if link_down => {
-                self.reconnect = Reconnect::Waiting {
-                    rejoin_at: now.saturating_add(REJOIN_DELAY_MS),
-                    until: now.saturating_add(RETURN_WAIT_MS),
-                    sent: false,
-                };
-                Advance::None
-            }
+            Reconnect::Dropping(_) if link_down => Advance::Done,
             Reconnect::Dropping(until) if now.0 >= until.0 => Advance::Fail("link did not drop"),
             Reconnect::Dropping(_) => Advance::None,
-            Reconnect::Waiting { .. } if link_ready => {
-                self.reconnect = Reconnect::Idle;
-                Advance::Done
-            }
-            Reconnect::Waiting { rejoin_at, until, sent: false } if now.0 >= rejoin_at.0 => {
-                self.reconnect = Reconnect::Waiting { rejoin_at, until, sent: true };
-                Advance::Rejoin
-            }
-            Reconnect::Waiting { until, .. } if now.0 >= until.0 && !attempting => {
-                Advance::Fail("link did not return")
-            }
-            Reconnect::Waiting { .. } => Advance::None,
         };
         match action {
-            Advance::Rejoin => {
-                self.launch_fresh(RETRY_LIMIT, Generation(self.generation.0 + 1), now, now);
-            }
+            Advance::Done => self.reset_live(Live::Idle, false),
             Advance::Fail(reason) => {
                 self.reconnect = Reconnect::Idle;
                 if self.socket != Some(true) {
