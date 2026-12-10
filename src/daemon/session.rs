@@ -454,9 +454,10 @@ impl Daemon {
             at.0 > wait.dropped_at.saturating_add(APPLE_RECONNECT_DROP_GUARD_MS).0
                 && now.mono.saturating_since(at) < 20_000
         });
-        // AirPods Pro 3 broadcasts 0x04 / 0x05 even while disconnected; require bit 3 (8/9/13).
+        // AirPods Pro 3 UTP byte: 0/4 = disconnected, 8 = non-Apple host alone,
+        // 5 = Apple device alone, 9 = Apple + second host, 13 = Apple active/call.
         let connected_elsewhere =
-            self.accessory.ble_connection.is_some_and(|state| matches!(state, 8 | 9 | 13));
+            self.accessory.ble_connection.is_some_and(|state| matches!(state, 5 | 7 | 9 | 13));
         if !fresh_after_drop || !connected_elsewhere {
             if let Some(w) = &mut self.session.apple_reconnect_wait {
                 w.apple_seen_at = None;
