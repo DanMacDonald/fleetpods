@@ -52,6 +52,10 @@ eq(T.step(s, p(linking), 2100, {episode: 1000, failed: true}).visible, false, 'C
 
 s = T.step(T.step(T.initial(), p(idle), 1000), p(playing), 1100, att)
 eq([s.visible, s.phase, T.step(s, p(playing), 3600, att).visible], [true, 'playing', false], 'Fast takeover notifies then dismisses')
+s = T.step(T.step(T.initial(), p(idle), 1000), p(waiting), 1100, att)
+eq(s.visible, false, 'Brief audio that already finished into waiting stays quiet')
+s = T.step(s, p(playing), 2000, att)
+eq([s.visible, s.phase], [true, 'playing'], 'Real playback after quiet waiting still notifies')
 const bg = {...idle, connected: false, ownershipIntent: 'none', wantOmarchySeat: false, connectionLifecycle: {state: 'availability', waiting_for: 'link_admission'}, fleet: {routing: {phase: 'waiting_admission', busy: true}}}
 s = T.step(T.step(T.initial(), p(idle), 1000), p(bg), 2000); eq(s.visible, false, 'Background join stays quiet')
 const adm = {...bg, ownershipIntent: 'claim', wantOmarchySeat: true}
