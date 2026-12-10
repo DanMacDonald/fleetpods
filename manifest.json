@@ -6,7 +6,7 @@
   "author": "DMac",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://github.com/DanMacDonald/fleetpods",
-  "description": "Native Apple-style AirPods switching for Omarchy. Press play on any machine in your fleet and your AirPods follow automatically over encrypted BLE alongside iPhone and Mac, without leaking audio to speakers. Shows live multi-device seats, playback, and battery in the bar, tracks multiple AirPods pairs with ear detection, and unlocks the 64 kHz microphone with full stereo playback. Includes a user daemon; tested on AirPods Pro 3, Max 2, and Pro 2.",
+  "description": "Native Apple-style AirPods switching for Omarchy. Your AirPods switch between your iPhone and Omarchy laptop the way they do between an iPhone and a Mac. Also supports fleets of Omarchy devices with seamless Bluetooth connection handoffs—press play on any machine and the AirPods follow without leaking to speakers. See live connection and battery status in the plugin, track multiple pairs of AirPods with ear detection, and unlock 64 kHz mic in stereo. Includes a user daemon to handle it all.",
   "kinds": [
     "bar-widget"
   ],
@@ -20,7 +20,7 @@
       "pods",
       "earbuds"
     ],
-    "description": "Automatic AirPods switching across Omarchy and Apple devices, live seats and battery, multi-pair ear detection, and a 64 kHz mic with full stereo playback.",
+    "description": "Automatic AirPods switching across Omarchy and Apple devices, live connection status and battery, multi-pair ear detection, and a 64 kHz mic with full stereo playback.",
     "category": "Audio",
     "allowMultiple": false,
     "defaultSection": "right",
