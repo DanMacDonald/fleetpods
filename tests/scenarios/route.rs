@@ -276,9 +276,10 @@ fn a19_b_apple_reconnect_waits_for_apple_ble_or_local_play() {
     w.run_for(3_000);
     assert_eq!(w.connect_attempts("gram"), after_drop);
     w.defer_input("gram", Input::Proximity { address: pods, payload: ble_frame(0x05) });
-    w.run_for(2_000);
+    w.run_for(1_000);
     assert_eq!(w.connect_attempts("gram"), after_drop);
-    w.run_for(5_000);
+    assert_eq!(w.status("gram")["control_connection"]["stage"], "connecting");
+    w.run_for(3_500);
     assert_eq!(w.stage("gram"), "ready");
     assert_ne!(w.status("gram")["ownership_intent"], "claim");
 }

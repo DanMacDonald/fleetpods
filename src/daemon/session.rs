@@ -15,7 +15,7 @@ const INPUT_INTENT_MS: u64 = 15_000;
 const INTENT_HOLD_MS: u64 = 12_000;
 const INTENT_AIR_MS: u64 = 15_000;
 const APPLE_RECONNECT_DROP_GUARD_MS: u64 = 2_000;
-const APPLE_RECONNECT_SETTLE_MS: u64 = 4_500;
+const APPLE_RECONNECT_SETTLE_MS: u64 = 2_500;
 const APPLE_RECONNECT_WAIT_MS: u64 = 300_000;
 const UNWORN_PLAY_GRACE_MS: u64 = 800;
 const RESUMED_ECHO_TTL_MS: u64 = 5_000;
@@ -430,6 +430,9 @@ impl Daemon {
             }
         }
         self.advance_apple_reconnect_rejoin(now);
+    }
+    pub(crate) fn apple_reconnect_rejoining(&self) -> bool {
+        self.session.apple_reconnect_wait.is_some_and(|w| w.apple_seen_at.is_some())
     }
     fn advance_apple_reconnect_rejoin(&mut self, now: Clock) {
         let Some(wait) = self.session.apple_reconnect_wait else { return };

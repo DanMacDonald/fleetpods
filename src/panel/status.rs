@@ -18,7 +18,9 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
     let model = acc.model;
     let (retry, limit) = d.connection.retry();
     let mut control = json!({
-        "stage": if d.connection.stage() == Stage::Waiting && acc.connection_available(now.mono) {
+        "stage": if d.apple_reconnect_rejoining() {
+            "connecting"
+        } else if d.connection.stage() == Stage::Waiting && acc.connection_available(now.mono) {
             "idle"
         } else {
             d.connection.stage().wire()
