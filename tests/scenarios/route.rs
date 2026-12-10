@@ -372,6 +372,30 @@ fn three_node_fleet_roster_keeps_connected_peers_stable_beside_disconnected_thir
 }
 
 #[test]
+fn three_node_play_routes_through_idle_seated_peer_when_both_slots_are_full() {
+    let mut w = World::joined_trio();
+    w.open_case_on("mbp");
+    w.command("mbp", "connect");
+    w.run_for(6_000);
+    w.command("xps", "connect");
+    w.run_for(6_000);
+    assert!(w.seat_up("mbp") && w.seat_up("xps") && !w.seat_up("gram"));
+
+    w.play("mbp");
+    w.run_for(6_000);
+    assert_eq!(w.holder("mbp"), "local");
+
+    // Both Bluetooth slots are occupied by mbp (playing) and xps (idle).
+    // Pressing Play on gram must route through xps to free its slot, then connect and take audio.
+    w.play("gram");
+    w.run_for(15_000);
+    assert!(w.seat_up("gram"), "gram failed to connect: {}", w.status("gram"));
+    assert!(w.seat_up("mbp"), "mbp should remain seated alongside gram");
+    assert!(!w.seat_up("xps"), "xps should have released its slot for gram");
+    assert_eq!(w.holder("gram"), "local");
+}
+
+#[test]
 fn active_accessory_syncs_across_two_laptops_without_ping_pong() {
     let mut w = World::joined_pair();
     let max = fleetpods::types::Address::new([0xA0, 0, 0, 0, 0, 0x05]).unwrap();

@@ -842,8 +842,33 @@ impl Daemon {
         self.hold.clear_displacement();
         self.session.manual_output = false;
         self.routing.claim_audio();
-        self.open_connection(now.mono);
+        if !self.start_full_seat_route(now) {
+            self.open_connection(now.mono);
+        }
         "accepted"
+    }
+    fn start_full_seat_route(&mut self, now: Clock) -> bool {
+        if self.ready() || self.connection.bluez == Some(true) || self.routing.phase.busy() {
+            return false;
+        }
+        let Some(local) = self.local_address else { return false };
+        let Some(roster) = self
+            .config
+            .accessory
+            .and_then(|a| self.peers.fresh(now, a))
+            .filter(|r| !r.flag.is_pending())
+        else {
+            return false;
+        };
+        if roster.peers.len() < 2 || roster.peers.contains(&local) {
+            return false;
+        }
+        let ActivityTarget::One(peer) = self.activity_target(now) else { return false };
+        self.connection.prepare();
+        matches!(
+            self.routing.start(peer),
+            crate::fleet::route::Start::Sent { .. } | crate::fleet::route::Start::Duplicate
+        )
     }
     pub(crate) fn link_failed(&mut self, generation: Generation, busy: bool, now: Clock) {
         if generation != self.connection.generation {
@@ -1055,7 +1080,11 @@ impl Daemon {
         self.hold.clear_displacement();
         self.claim_seat(now, false);
         if !busy_unlinked {
-            self.open_connection(now.mono);
+            if self.start_full_seat_route(now) {
+                self.session.resume_output_on_grant = true;
+            } else {
+                self.open_connection(now.mono);
+            }
         }
         self.seat.ownership_at_claim = self.accessory.ownership.at();
         if self.ready() {

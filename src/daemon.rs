@@ -1232,12 +1232,18 @@ impl Daemon {
                 (Answer::Busy, None, false)
             } else if !self.ready() || self.config.accessory != Some(msg.accessory) {
                 (Answer::Unavailable, None, false)
-            } else if let Holder::Remote { address: Some(peer), playing: true } = holder {
-                if self.pod_peers_known()
-                    && self.pod_peers.contains(&peer)
-                    && Some(peer) != self.local_address
-                    && peer != msg.source
-                {
+            } else if let Holder::Remote { address, playing: true } = holder {
+                let peer = address.or_else(|| self.pod_pair_other()).or_else(|| {
+                    (seated.len() == 2)
+                        .then(|| seated.iter().copied().find(|&p| Some(p) != self.local_address))
+                        .flatten()
+                });
+                if let Some(peer) = peer.filter(|&peer| {
+                    ((self.pod_peers_known() && self.pod_peers.contains(&peer))
+                        || seated.contains(&peer))
+                        && Some(peer) != self.local_address
+                        && peer != msg.source
+                }) {
                     (Answer::Ok, Some(peer), true)
                 } else {
                     (Answer::RosterChanged, None, false)
@@ -1927,6 +1933,39 @@ impl Daemon {
     }
     fn activity_target(&self, now: Clock) -> ActivityTarget {
         let local_available = self.accessory.connection_available(now.mono);
+        let reachable = |addr: Address| {
+            Some(addr) != self.local_address
+                && self.membership.contains(addr)
+                && self
+                    .discovery
+                    .hosts()
+                    .iter()
+                    .any(|h| h.address == addr && h.authenticated && h.session.is_some())
+        };
+        if let Some(roster) = self
+            .config
+            .accessory
+            .and_then(|a| self.peers.fresh(now, a))
+            .filter(|r| !r.flag.is_pending())
+        {
+            let seated: Vec<Address> =
+                roster.peers.iter().copied().filter(|&p| reachable(p)).collect();
+            if !seated.is_empty() {
+                let target = if seated.len() >= 2 {
+                    roster
+                        .audio_source
+                        .and_then(|owner| seated.iter().copied().find(|&p| p != owner))
+                        .or_else(|| seated.iter().copied().find(|&p| p == roster.reporter_address))
+                        .unwrap_or(seated[0])
+                } else {
+                    seated[0]
+                };
+                return ActivityTarget::One(target);
+            }
+            if !roster.peers.is_empty() {
+                return ActivityTarget::None;
+            }
+        }
         let mut found = None;
         for host in self.discovery.hosts() {
             if Some(host.address) == self.local_address
