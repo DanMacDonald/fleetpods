@@ -3092,4 +3092,75 @@ mod tests {
             "omarchy-mbp"
         );
     }
+
+    #[test]
+    fn idle_newly_paired_sink_switch_promotes_without_claiming_audio() {
+        use crate::audio::route::Sink;
+        let max = Address::parse("70:F9:4A:BA:19:81").unwrap();
+        let pro = Address::parse("CC:22:FE:54:DF:C7").unwrap();
+        let mut daemon = make_daemon("omarchy-mbp", 1, Some((5, 6)), Some(max));
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        daemon.tracked.insert(pro, Accessory::default());
+
+        // Start with speakers as default sink (no Pro sink yet).
+        let speakers = Sink { name: "alsa_output.speakers".into(), address: None, profile: None };
+        daemon.step(
+            Input::Audio(Graph {
+                default_sink: speakers.name.clone(),
+                sinks: vec![speakers.clone()],
+                streams: Vec::new(),
+                cards: Vec::new(),
+            }),
+            t0,
+        );
+
+        // WirePlumber auto-switches default sink to a newly paired Pro 3 with nothing playing:
+        // selection promotes, but audio is NOT claimed.
+        let t1 = Clock::new(11_000, 1_700_000_011_000);
+        let pro_sink = Sink {
+            name: "bluez_output.CC_22_FE_54_DF_C7.1".into(),
+            address: Some(pro),
+            profile: Some("a2dp-sink-sbc_xq".into()),
+        };
+        daemon.step(
+            Input::Audio(Graph {
+                default_sink: pro_sink.name.clone(),
+                sinks: vec![speakers.clone(), pro_sink.clone()],
+                streams: Vec::new(),
+                cards: Vec::new(),
+            }),
+            t1,
+        );
+        assert_eq!(daemon.config.accessory, Some(pro));
+        assert!(!daemon.output.wants_output());
+
+        // Switching explicitly to an already-existing tracked sink DOES claim audio.
+        let t2 = Clock::new(12_000, 1_700_000_012_000);
+        let max_sink = Sink {
+            name: "bluez_output.70_F9_4A_BA_19_81.1".into(),
+            address: Some(max),
+            profile: Some("a2dp-sink-sbc_xq".into()),
+        };
+        daemon.step(
+            Input::Audio(Graph {
+                default_sink: pro_sink.name.clone(),
+                sinks: vec![speakers.clone(), pro_sink.clone(), max_sink.clone()],
+                streams: Vec::new(),
+                cards: Vec::new(),
+            }),
+            t2,
+        );
+        let t3 = Clock::new(13_000, 1_700_000_013_000);
+        daemon.step(
+            Input::Audio(Graph {
+                default_sink: max_sink.name.clone(),
+                sinks: vec![speakers, pro_sink, max_sink],
+                streams: Vec::new(),
+                cards: Vec::new(),
+            }),
+            t3,
+        );
+        assert_eq!(daemon.config.accessory, Some(max));
+        assert!(daemon.output.wants_output());
+    }
 }

@@ -1408,7 +1408,7 @@ impl Radio {
         let now = Instant::now();
         let bonded = self.live.bonded.is_some_and(|(_, saved)| saved);
         if !bonded && payload.and_then(crate::pods::air::pairing_model).is_some() {
-            if !self.live.air.hold.active(now) {
+            if !self.live.air.hold.pairing_active(now) {
                 self.live.air.pairing_prepare_at = None;
             }
             self.live.air.hold.pause_pairing(now);
@@ -1420,7 +1420,7 @@ impl Radio {
             self.service_advertisement();
         }
         if bonded
-            || !self.live.air.hold.active(now)
+            || !self.live.air.hold.pairing_active(now)
             || self.live.air.pairing_prepare_at.is_some_and(|at| now < at)
         {
             return;
@@ -1816,6 +1816,9 @@ impl RadioHold {
     }
     fn active(&self, now: Instant) -> bool {
         self.ends_at(now).is_some()
+    }
+    fn pairing_active(&self, now: Instant) -> bool {
+        self.pairing_until.is_some_and(|u| now < u)
     }
     fn pause_pairing(&mut self, now: Instant) {
         self.pairing_until = Some(now + Duration::from_secs(120));
@@ -2279,6 +2282,7 @@ mod fleet_reset_tests {
 
         air.hold.set_external(true, t0);
         assert!(air.pairing_paused(t0));
+        assert!(!air.hold.pairing_active(t0));
         assert!(matches!(
             air.advance_advertisement(t0, false),
             Some(AdvertisementAction::Unregister(_))
@@ -2290,10 +2294,14 @@ mod fleet_reset_tests {
         let dev = Address::parse("02:00:00:00:00:aa").unwrap();
         air.hold.set_external(true, t0);
         air.hold.observe_foreign(dev, true, false, t0 + Duration::from_secs(1));
+        assert!(!air.hold.pairing_active(t0 + Duration::from_secs(1)));
         air.hold.set_external(false, t0 + Duration::from_secs(2));
         assert!(air.pairing_paused(t0 + Duration::from_secs(2)));
         assert!(air.pairing_paused(t0 + Duration::from_secs(30)));
         assert!(!air.pairing_paused(t0 + Duration::from_secs(31)));
+
+        air.hold.pause_pairing(t0 + Duration::from_secs(32));
+        assert!(air.hold.pairing_active(t0 + Duration::from_secs(32)));
     }
 
     #[test]

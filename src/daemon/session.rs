@@ -1183,7 +1183,9 @@ impl Daemon {
                 } else {
                     self.passive_promotion(addr, playing_on_default)
                 };
-                if self.try_promote(addr, reason, now) {
+                if self.try_promote(addr, reason, now)
+                    && (reason == crate::daemon::Promotion::ExplicitSink || playing_on_default)
+                {
                     self.claim_promoted(now);
                 }
             } else if self.session.manual_output && selected_pods {
