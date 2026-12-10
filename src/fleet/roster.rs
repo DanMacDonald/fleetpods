@@ -190,29 +190,16 @@ pub(crate) struct AirMark {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Peers {
-    reports: Vec<RosterReport>,
+    latest: BTreeMap<Address, RosterReport>,
     air_seen: BTreeMap<Address, AirMark>,
 }
 
 impl Peers {
     pub fn fresh(&self, now: Clock, accessory: Address) -> Option<&RosterReport> {
-        let mut latest_by_reporter: Vec<&RosterReport> = Vec::new();
-        for report in self.reports.iter().rev() {
-            if report.accessory != accessory || !fresh(report.sent, now.unix) {
-                continue;
-            }
-            if !latest_by_reporter
-                .iter()
-                .any(|seen| seen.reporter_address == report.reporter_address)
-            {
-                latest_by_reporter.push(report);
-            }
-        }
-        latest_by_reporter
-            .iter()
-            .copied()
-            .find(|r| !r.peers.is_empty())
-            .or_else(|| latest_by_reporter.first().copied())
+        self.latest
+            .values()
+            .filter(|r| r.accessory == accessory && fresh(r.sent, now.unix))
+            .max_by_key(|r| (!r.peers.is_empty(), r.sent, r.at, r.seq))
     }
     pub fn fresh_from(
         &self,
@@ -220,15 +207,15 @@ impl Peers {
         accessory: Address,
         reporter: Address,
     ) -> Option<&RosterReport> {
-        self.reports.iter().rev().find(|r| {
-            r.accessory == accessory && r.reporter_address == reporter && fresh(r.sent, now.unix)
-        })
+        self.latest
+            .get(&reporter)
+            .filter(|r| r.accessory == accessory && fresh(r.sent, now.unix))
     }
     pub fn invalidate(&mut self) {
-        self.reports.clear();
+        self.latest.clear();
     }
     pub(crate) fn forget(&mut self, address: Address) {
-        self.reports.retain(|r| r.reporter_address != address);
+        self.latest.remove(&address);
     }
     pub fn ingest_air(&mut self, report: RosterReport, configured: Option<Address>) -> Ingest {
         if report.seq == 0 || report.sent.0 == 0 {
@@ -250,13 +237,7 @@ impl Peers {
         Ingest::Stored
     }
     pub(crate) fn store_air(&mut self, report: RosterReport) {
-        let reporter = report.reporter_address;
-        if self.reports.iter().filter(|r| r.reporter_address == reporter).count() >= 4 {
-            if let Some(i) = self.reports.iter().position(|r| r.reporter_address == reporter) {
-                self.reports.remove(i);
-            }
-        }
-        self.reports.push(report);
+        self.latest.insert(report.reporter_address, report);
     }
     pub fn export_air(&self) -> Vec<u8> {
         let mut out = String::from("v1\n");
@@ -383,7 +364,10 @@ mod tests {
                 Ingest::Stored
             );
         }
-        assert_eq!((peers.reports.len(), peers.reports[0].seq), (4, 9));
+        assert_eq!(
+            (peers.latest.len(), peers.latest.values().next().map(|r| r.seq)),
+            (1, Some(12))
+        );
         let future = report(20, 60_000, pods);
         let rep = future.reporter_address;
         assert_eq!(peers.ingest_air(future, Some(pods)), Ingest::Stored);

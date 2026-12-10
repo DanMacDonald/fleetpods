@@ -279,6 +279,15 @@ pub struct Daemon {
     pub(crate) route_air: RouteAirState,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Promotion {
+    NewlyPaired,
+    Worn,
+    ExplicitSink,
+    Playback,
+    FleetPeer,
+}
+
 impl Daemon {
     pub fn new(local_name: impl Into<String>) -> Self {
         Self {
@@ -402,6 +411,25 @@ impl Daemon {
             self.sync_authenticated_member(local, &label);
         }
     }
+    fn apply_fleet(&mut self, fleet: Fleet, persist: bool) -> Result<(), Reject> {
+        let addresses: Vec<Address> = fleet.members.iter().map(|m| m.address).collect();
+        let bytes = {
+            let updated = self.membership.apply(fleet)?;
+            persist.then(|| crate::linux::keyring::encode(updated))
+        };
+        for address in addresses {
+            self.removed_members.remove(&address);
+            self.discovery.clear_unjoined(address);
+            self.apple_labels_dirty |= self.apple_labels.remove(&address).is_some();
+        }
+        if let Some(bytes) = bytes {
+            self.effects.queued.push(crate::step::Effect::WriteSecret {
+                name: crate::linux::keyring::FLEET_ITEM.into(),
+                bytes,
+            });
+        }
+        Ok(())
+    }
     pub(crate) fn sync_authenticated_member(&mut self, address: Address, label: &str) {
         if self.keyring_locked
             || self.enrollment.phase().active()
@@ -421,15 +449,7 @@ impl Daemon {
             key: fleet.key.clone(),
             members: vec![crate::fleet::members::Member { address, label: label.to_string() }],
         };
-        if let Ok(updated) = self.membership.apply(proposal) {
-            let bytes = crate::linux::keyring::encode(updated);
-            self.discovery.clear_unjoined(address);
-            self.apple_labels_dirty |= self.apple_labels.remove(&address).is_some();
-            self.effects.queued.push(crate::step::Effect::WriteSecret {
-                name: crate::linux::keyring::FLEET_ITEM.into(),
-                bytes,
-            });
-        }
+        let _ = self.apply_fleet(proposal, true);
     }
     pub fn set_identity(&mut self, name: impl Into<String>, sku: &str) {
         self.accessory.set_identity(name, sku);
@@ -729,12 +749,10 @@ impl Daemon {
             && self.tracked.contains_key(&report.accessory)
             && report.peers.contains(&report.reporter_address)
             && self.should_follow_peer_accessory(&report, now)
+            && self.try_promote(report.accessory, Promotion::FleetPeer, now)
         {
-            self.maybe_promote(report.accessory, now);
-            if self.config.accessory == Some(report.accessory) {
-                self.peers.store_air(report);
-                outcome = Ingest::Stored;
-            }
+            self.peers.store_air(report);
+            outcome = Ingest::Stored;
         }
         if outcome == Ingest::Stored {
             if !remembered.is_empty() {
@@ -1274,13 +1292,7 @@ impl Daemon {
             .as_ref()
             .and_then(|e| e.proposal.clone())
             .ok_or(Reject::Empty)?;
-        let addresses: Vec<Address> = proposal.members.iter().map(|m| m.address).collect();
-        self.membership.apply(proposal)?;
-        for address in addresses {
-            self.removed_members.remove(&address);
-            self.discovery.clear_unjoined(address);
-            self.apple_labels_dirty |= self.apple_labels.remove(&address).is_some();
-        }
+        self.apply_fleet(proposal, false)?;
         self.enrollment.note_persisted(id).then_some(()).ok_or(Reject::Empty)
     }
     pub fn saved_fleet(&self) -> Option<Fleet> {
@@ -1412,11 +1424,7 @@ impl Daemon {
         self.routing_session(None);
     }
     pub fn restore_fleet(&mut self, fleet: Fleet) {
-        let addresses: Vec<Address> = fleet.members.iter().map(|m| m.address).collect();
-        if self.membership.apply(fleet).is_ok() {
-            for address in addresses {
-                self.apple_labels_dirty |= self.apple_labels.remove(&address).is_some();
-            }
+        if self.apply_fleet(fleet, false).is_ok() {
             if let Some(local) = self.local_address {
                 self.sync_local_member_label(local);
             }
@@ -1492,7 +1500,7 @@ impl Daemon {
                 }
             }
             if !was_worn && self.tracked.get(&owner).is_some_and(|r| r.wearing() == Some(true)) {
-                self.maybe_promote(owner, now);
+                self.try_promote(owner, Promotion::Worn, now);
             }
             return;
         }
@@ -1520,16 +1528,43 @@ impl Daemon {
             self.note_lid(state == LidState::Open, now.mono);
         }
     }
-    pub(crate) fn maybe_promote(&mut self, candidate: Address, now: Clock) {
-        let bond_verified = self.tracked.get(&candidate).is_some_and(|r| r.bluez_connected);
-        if self.config.accessory == Some(candidate)
-            || (!self.membership.accessory_keys.contains_key(&candidate) && !bond_verified)
-            || self.accessory.wearing() == Some(true)
-            || (self.audio.local_playing && self.selected.transport_active)
-        {
-            return;
+    pub(crate) fn passive_promotion(&self, candidate: Address, playing: bool) -> Promotion {
+        if playing {
+            Promotion::Playback
+        } else if self.tracked.get(&candidate).is_some_and(|r| r.wearing() == Some(true)) {
+            Promotion::Worn
+        } else {
+            Promotion::NewlyPaired
+        }
+    }
+    pub(crate) fn try_promote(
+        &mut self,
+        candidate: Address,
+        reason: Promotion,
+        now: Clock,
+    ) -> bool {
+        if self.config.accessory == Some(candidate) {
+            return false;
+        }
+        if reason != Promotion::ExplicitSink {
+            let has_keys = self.membership.accessory_keys.contains_key(&candidate);
+            let tracked = self.tracked.get(&candidate);
+            let bond_verified = tracked.is_some_and(|r| r.bluez_connected);
+            let allowed = match reason {
+                Promotion::NewlyPaired => !has_keys && bond_verified,
+                Promotion::Worn => tracked.is_some_and(|r| r.wearing() == Some(true)),
+                Promotion::Playback | Promotion::FleetPeer => has_keys || bond_verified,
+                Promotion::ExplicitSink => true,
+            };
+            if !allowed
+                || self.accessory.wearing() == Some(true)
+                || (self.audio.local_playing && self.selected.transport_active)
+            {
+                return false;
+            }
         }
         self.activate_accessory(candidate, now);
+        self.config.accessory == Some(candidate)
     }
     pub(crate) fn note_ears(&mut self, now: MonoMs) {
         let (left, right) = self.accessory.wear_state();
