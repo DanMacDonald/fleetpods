@@ -19,9 +19,9 @@ Legacy sentinels exist only in this projection. `None` for BlueZ becomes JSON `f
 | `ear_reported` | An ear placement has been reported |
 | `pairing_keys_ready` | Both accessory keys are stored. Missing stays `false`, not omitted |
 | `handoff_ready` | Socket up and connection stage `ready` |
-| `control_connection.stage`, `.reason`, `.failed_stage`, `.recovering`, `.retry`, `.retry_limit` | `pods::link`, projecting its shared task budget. Limit is five for ordinary setup, three for background recovery after failed Apple reconnect; Busy reuses the attempt. Retry and terminal failure are different stages |
+| `control_connection.stage`, `.reason`, `.failed_stage`, `.recovering`, `.retry`, `.retry_limit` | `pods::link`, projecting its shared task budget. Limit is five; Busy reuses the attempt. Retry and terminal failure are different stages |
 | `control_connection.next_retry_ms` | Connection deadline, Unix ms. Omitted when no deadline is armed |
-| `control_connection.peer_reconnect`, `.peer_reconnect_error` | Apple reconnect flag on `pods::link` |
+| `control_connection.peer_reconnect`, `.peer_reconnect_error` | Apple reconnect flag on `pods::link`: true while local audio pauses, fleet peers leave and this computer's link drops. It clears once the AirPods are left to the Apple device; this computer does not rejoin |
 | `noise_mode` | Accessory-confirmed mode, or `-1`. The saved preference is not copied in |
 | `adaptive_noise_level` | Accessory-confirmed level. Omitted when unknown. The panel then reads `0` |
 | `conversational_awareness`, `one_bud_anc_mode` | Confirmed `true`, otherwise `false`. Off and unknown are the same on the wire |
@@ -33,7 +33,7 @@ Legacy sentinels exist only in this projection. `None` for BlueZ becomes JSON `f
 | `last_known_lid_state` | Last lid value actually observed, otherwise `2` |
 | `lid_updated_ms` | Time of the latest lid observation. `0` if none. A missing advertisement does not invent a lid |
 | `last_advertisement_ms` | Time of the latest accepted proximity advertisement, rounded down to 2 s so each frame does not rewrite the status. `0` if none. Independent of whether that frame carried a lid |
-| `ble_connection_state` | Connection byte from that advertisement, or `255` until one is accepted |
+| `ble_connection_state` | Connection byte from that advertisement, or `255` until one is accepted. Observed: `4` idle, `5` audio playing, `9` and `13` around calls, `8` while a link is being set up; the daemon waits for another device while `5`–`7`, `9` or `13` is advertised and this computer has no link |
 | `case_confirmed_docked` | Both buds freshly reported in the case |
 | `nearby_airpods` | Separate unpaired advertiser records: address, optional name/RSSI, model, observed placement/lid, report age and selected setup candidate. Equal names and models never merge records. Private address rotation cannot be resolved without pairing keys |
 | `pairing_candidates` | Number of advertisers with fresh, recognized pairing-mode evidence during unpaired setup. Multiple candidates prompt selection in the Bluetooth panel; RSSI only chooses setup guidance and never pairs a device |

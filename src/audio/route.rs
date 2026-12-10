@@ -154,6 +154,7 @@ pub struct LiveStream {
     pub sink: String,
     pub role: String,
     pub node: String,
+    pub binary: String,
     pub mute: bool,
     pub temporarily_muted: bool,
     pub volume: f64,
@@ -853,8 +854,19 @@ fn find_held<'a>(graph: &'a Graph, saved: &StreamSnap) -> Option<&'a LiveStream>
 fn follows_seat(sink: &str, from: Option<&str>) -> bool {
     from == Some(sink) || {
         let n = sink.to_ascii_lowercase();
-        n.contains("speaker") && !n.contains("hdmi") && !n.contains("displayport")
+        (n.contains("speaker") && !n.contains("hdmi") && !n.contains("displayport"))
+            || asahi_speaker_dsp(&n)
     }
+}
+
+/// Asahi Linux routes the built-in MacBook speakers through a DSP filter
+/// chain named after the board (for example `audio_effect.j613-convolver`,
+/// described as "MacBook Speakers"). Its node name never says "speaker".
+fn asahi_speaker_dsp(lower: &str) -> bool {
+    lower
+        .strip_prefix("audio_effect.j")
+        .and_then(|rest| rest.strip_suffix("-convolver"))
+        .is_some_and(|board| !board.is_empty() && board.chars().all(|c| c.is_ascii_digit()))
 }
 
 pub fn playback_started(
@@ -868,6 +880,7 @@ pub fn playback_started(
     graph.streams.iter().any(|s| {
         managed(s)
             && !fixed(s)
+            && !system_sound(s)
             && (pods.is_some_and(|p| s.sink == p.name) || follows_seat(&s.sink, from))
             && !previous.streams.iter().any(|old| {
                 old.generation == s.generation
@@ -879,6 +892,28 @@ pub fn playback_started(
 
 pub fn playing_on_speakers(graph: &Graph, from: Option<&str>) -> bool {
     graph.streams.iter().any(|s| managed(s) && !fixed(s) && follows_seat(&s.sink, from))
+}
+
+/// A notification chime, volume pop or other desktop sound. It plays wherever audio already is
+/// and never decides where audio should go.
+pub fn system_sound(s: &LiveStream) -> bool {
+    const ROLES: [&str; 5] = ["event", "notification", "alert", "a11y", "test"];
+    const PROGRAMS: [&str; 10] = [
+        "paplay",
+        "pw-play",
+        "pw-cat",
+        "aplay",
+        "canberra-gtk-play",
+        "libcanberra",
+        "quickshell",
+        "swayosd",
+        "mako",
+        "dunst",
+    ];
+    let role = s.role.to_ascii_lowercase();
+    let (node, binary) = (s.node.to_ascii_lowercase(), s.binary.to_ascii_lowercase());
+    ROLES.contains(&role.as_str())
+        || PROGRAMS.iter().any(|p| node == *p || binary == *p || binary.ends_with(&format!("/{p}")))
 }
 
 fn fixed(s: &LiveStream) -> bool {
@@ -911,4 +946,81 @@ fn snap(s: &LiveStream) -> StreamSnap {
 
 fn target(s: &LiveStream) -> StreamTarget {
     StreamTarget { id: s.id, generation: s.generation }
+}
+
+#[cfg(test)]
+mod speaker_tests {
+    use super::*;
+
+    fn stream(sink: &str) -> LiveStream {
+        LiveStream {
+            id: 7,
+            generation: 1,
+            sink: sink.into(),
+            role: "Music".into(),
+            node: "firefox".into(),
+            binary: "firefox".into(),
+            mute: false,
+            temporarily_muted: false,
+            volume: 1.0,
+            corked: false,
+            pinned: false,
+        }
+    }
+
+    fn graph(streams: Vec<LiveStream>) -> Graph {
+        Graph {
+            default_sink: "audio_effect.j613-convolver".into(),
+            sinks: vec![Sink {
+                name: "audio_effect.j613-convolver".into(),
+                address: None,
+                profile: None,
+            }],
+            streams,
+            cards: vec![],
+        }
+    }
+
+    #[test]
+    fn system_sounds_never_start_playback() {
+        let pods = Address::parse("B4:59:76:45:41:1F").unwrap();
+        let before = graph(vec![]);
+        let sink = "audio_effect.j613-convolver";
+        let ding = |f: fn(&mut LiveStream)| {
+            let mut s = stream(sink);
+            f(&mut s);
+            graph(vec![s])
+        };
+        for after in [
+            ding(|s| s.role = "alert".into()),
+            ding(|s| s.role = "Notification".into()),
+            ding(|s| s.node = "pw-play".into()),
+            ding(|s| s.binary = "/usr/bin/canberra-gtk-play".into()),
+            ding(|s| s.binary = "quickshell".into()),
+        ] {
+            assert!(system_sound(&after.streams[0]));
+            assert!(!playback_started(Some(&before), &after, pods, None));
+        }
+        assert!(!system_sound(&stream(sink)));
+        assert!(playback_started(Some(&before), &graph(vec![stream(sink)]), pods, None));
+    }
+
+    #[test]
+    fn asahi_speaker_dsp_counts_as_speakers() {
+        assert!(follows_seat("audio_effect.j613-convolver", None));
+        assert!(follows_seat("audio_effect.j314-convolver", None));
+        assert!(!follows_seat("audio_effect.jx-convolver", None));
+        assert!(!follows_seat("audio_effect.j-convolver", None));
+        assert!(!follows_seat("audio_effect.mic-convolver", None));
+        assert!(!follows_seat("alsa_output.platform-sound.HiFi__Headphones__sink", None));
+    }
+
+    #[test]
+    fn playback_on_asahi_speakers_is_noticed_before_any_claim() {
+        let pods = Address::parse("B4:59:76:45:41:1F").unwrap();
+        let before = graph(vec![]);
+        let after = graph(vec![stream("audio_effect.j613-convolver")]);
+        assert!(playback_started(Some(&before), &after, pods, None));
+        assert!(playing_on_speakers(&after, None));
+    }
 }

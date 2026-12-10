@@ -13,6 +13,8 @@ QtObject {
     property int sizeVertical: 28
   }
   property QtObject font: QtObject {
+    property string family: "monospace"
+    property int subtitle: 14
     property int caption: 12
     property int title: 14
     property int body: 12

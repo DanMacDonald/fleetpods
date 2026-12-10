@@ -92,6 +92,7 @@ fn build_graph(s: &AudioState) -> Graph {
         sink: sink.into(),
         role: "Music".into(),
         node: "firefox".into(),
+        binary: "firefox".into(),
         mute: false,
         temporarily_muted: s.soft_muted,
         volume: 1.0,

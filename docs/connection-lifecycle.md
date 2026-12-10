@@ -95,6 +95,14 @@ The shell also sends each idle-monitor edge, ungated, as `desktop-idle:1|0:UNIX_
 It only tells a play started by a removed accessory's own button (an idle desk)
 from one started at the keyboard or mouse; it never claims or opens anything.
 
+Unattended starts never take the pods from a device that is playing. While the
+desktop has been idle for three seconds and a remote device is playing or in use (see
+[Another device in use](#another-device-in-use)), a new
+MPRIS player start or a new audible stream (`may_claim_from_stream`) is ignored, the
+same rule Apple applies when only deliberate playback moves AirPods. The post-yield
+rebound window (ten seconds) covers the moments just after a handoff; this rule covers
+everything later. Input, an explicit Play or an explicit connection still claims.
+
 Startup player snapshots supply observations, never new takeover intent. For a
 worn headset, the existing owned-playback routing path can restore playback only
 when the pods directly confirm local ownership and playback has not been yielded.
@@ -131,15 +139,73 @@ records from repeatedly evicting one another. Fresh desktop activity after the
 settling delay, an explicit connection/playback request, a real case cycle, or
 selecting another accessory can progress through the existing admission paths.
 
-`ReopenHold` (`src/daemon/reopen.rs`) is the one record of why this laptop is
-not reopening on its own: displacement, the timed slot hold and the owner-first
-order. Passive openings ask `passive_blocked`; activity honors only the two
-timed holds, since fresh input is what displacement waits for. The exception is
-displacement by a device that reported itself playing when the link ended: for
-ten minutes input does not rejoin beside it, because that phone or Mac takes
-the slot straight back and evicts this laptop again. Play, Connect and a case
-cycle still reconnect at once; after the window one rejoin may try again. A ready link or
-an accessory switch clears the record; explicit Connect and Play never read it.
+`ReopenHold` (`src/daemon.rs`) is the one record of why this laptop is not reopening
+on its own: displacement, the timed slot hold, the owner-first order and whether another
+device is using the AirPods. Passive openings ask `passive_blocked`; activity honors the
+timed holds and the other-device record, since fresh input is what displacement waits for.
+
+## Another device in use
+
+A phone or Mac that holds the AirPods for music or a call is never interrupted by this
+computer on its own. `OtherUse` (`src/audio/other_use.rs`) is the single record of that,
+a deadline five seconds past the last sign of use. `refresh_other_use` reads the signs
+once per step, and again as a link ends, before the reports that carry them are dropped:
+
+- over the control link: the resolved holder, the fleet roster or the pods' per-peer
+  playback report says a device outside the fleet is playing;
+- without a link, while the pods' own advertisement is fresh: its connection state says
+  something is playing (5 to 7), or a call is around (9, 13; 0 and 4 are idle);
+- the link ended without this computer asking (`other_kicked`): six seconds are allowed
+  for the advertisement to say who took it, as it arrives about four seconds later.
+
+While the record is active, desktop activity, automatic eviction recovery, resuming the
+link after a suspend or Bluetooth outage, a card appearing, a wake and the claim that
+follows a rejoin all wait. A stream or player that starts unattended (desktop idle for
+three seconds) is withheld (`Audio::withheld`, `Session::claim_waiting`) and plays on the
+speakers; once nothing else is using the AirPods for five seconds, it claims them if it
+is still playing. A start with the desktop attended, an explicit Play, Connect and the
+seat button take the AirPods at once: `claim_seat` and `connect` clear the record.
+After the other device stops, the AirPods are idle and the next computer to play takes
+them. The record is in memory; restarting the daemon forgets it.
+
+System sounds never decide where audio goes. `route::system_sound` names them: roles
+`event`, `notification`, `alert`, `a11y` and `test`, and programs such as `pw-play`,
+`paplay`, `canberra-gtk-play`, `quickshell`, `swayosd`, `mako` and `dunst`, by stream name
+or process binary. The level meter and `playback_started` both skip them; they still follow
+whichever output is in use. Browser and chat dings carry no role, so a new stream that
+starts while `OtherUse` is active is always withheld and claims only if it keeps playing
+for the meter's 1.5 s plus `STEAL_SUSTAIN_MS` (2.5 s) with the desk attended, or once the
+other device has been idle for five seconds. A claim from a stream logs the stream's name,
+binary, role and sink.
+
+## Waiting for the AirPods
+
+A claim that needs a connection (`!ready() || !owns_airpods()`) pauses the players that are
+playing (`pause_until_connected`, `Session::connect_pause`), so nothing plays on the speakers or
+is missed while the link and the pods' audio come up. The claim stays alive while they are
+paused (`wants_playback`). `resolve_connect_pause` resumes them, in one place, when the pods are
+granted and their output exists, after `CONNECT_PAUSE_MS` (12 s) on the speakers, or when the
+claim is given up. A hand-off keeps them paused. The first pause report from a player is the
+echo of ours; a later pause is the user's and cancels the resume, and a play cancels the pause.
+After a timeout the same failing claim does not pause again for a minute. A claim while the
+AirPods are already this computer's pauses nothing. Streams without an MPRIS player cannot be
+paused and keep the sustain rule above.
+
+## Giving the AirPods back
+
+A computer that claimed the AirPods (`Session::played`) while a phone or Mac outside the fleet
+used them gives them back after 5 seconds without playback (`RETURN_IDLE_MS`). The other device
+is remembered (`Session::other_seen`, set wherever `refresh_other_use` reads evidence), because
+the pods list only this computer once it has the link. It also counts if `pod_pair_other` names
+an outside device. Nothing may be playing, withheld, waiting for a connection, resuming, routing
+or capturing, and the pods must not report a local call. `advance_return` then steps back and
+drops the link, and `ReopenHold::mark_handed_back` blocks passive reopens (desktop activity,
+wake, resume after an outage, `attach_available`) so the link is not rebuilt before the other
+device takes the pods. The unasked-drop wait (`other_kicked`) is skipped for this drop. While
+a return is blocked the journal says why every 30 s. Play, Connect, the seat button and any
+`claim_seat` call `take_over`, which clears the record at once; the first sound after a return
+then connects from cold in a few seconds. With no other device seen the link is kept as before.
+The daemon only lets go: whether the phone takes the AirPods back by itself is up to the phone.
 
 Fleet advertisement intent belongs to the Linux radio worker. Pairing temporarily
 blocks registration without clearing that intent, including a first request
@@ -255,7 +321,7 @@ setup requests and deferred player work together. Release behavior is explicit:
 | Operation | Playback after release |
 | --- | --- |
 | Handoff or disconnect | Quiet the pods output and pause players |
-| Apple reconnect | Quiet and pause, then begin the reconnect sequence |
+| Apple reconnect | Quiet and pause, then hand the AirPods to the Apple device |
 | Return to speakers | Keep players running on speakers |
 | Release preference | Release the route without pausing players |
 | Await availability | Return to speakers and retain intent for a deferred claim |
@@ -281,20 +347,22 @@ An established control link and an explicit user disconnect keep their existing
 rules. Playback release remains a separate operation: waiting for availability
 must not pause media on the speakers.
 
-Apple reconnect has one phase owner, `Reconnect`, contained by `Connection`.
-Connection applies rejoin/failure transitions and cancels the sequence when the
-link is interrupted. Session supplies whether players are quiet and peers have
-left, then handles peer requests and playback feedback. It does not maintain a
-second releasing/rejoining flag. Automatic recovery from an unexpected eviction
-is a different operation: its saved players and pending rejoin live in Session.
-After a failed Apple reconnect, Session can request one delayed background open.
-Connection waits three seconds and owns a single three-attempt budget. There is
-no session retry counter or timer around that operation. Admission still uses
-session availability and preferred-host rules; stowage, radio loss, preference
-loss and explicit disconnect retire the pending work. This deliberately replaces
-counting reopen requests (which could do nothing during link backoff) with a
-bound on actual connection attempts. Busy deferrals repeat the same budgeted
-attempt, as they do for ordinary connects.
+Apple reconnect has one phase owner, `Reconnect`, contained by `Connection`:
+pause local players, ask fleet peers to leave, then drop this computer's link so
+the Apple device can take the AirPods. Connection applies the drop/failure
+transitions and cancels the sequence when the link is interrupted. Session
+supplies whether players are quiet and peers have left, then handles peer
+requests and playback feedback. It does not maintain a second releasing flag.
+Once the link is down the sequence ends (`Advance::Done`) and Session marks the
+AirPods handed back (`ReopenHold::mark_handed_back`), the same hold used by
+`advance_return`. This computer never rejoins on its own: no rejoin step, no
+background reopen after a failure, and a pending eviction rejoin is dropped.
+Desktop activity, wake, outage resume and attach stay blocked until Play,
+Connect or the Omarchy seat take the AirPods back. A failed sequence (audio did
+not pause, a peer stayed, the link did not drop) leaves any surviving link as it
+is and reports `peer_reconnect_error`; it does not open a new one. Automatic
+recovery from an unexpected eviction is a different operation: its saved
+players and pending rejoin live in Session.
 
 Control protocol progress and its deadline belong to `Setup`, contained by
 `Connection`. The packet parser advances handshake → features → notifications;
@@ -379,7 +447,6 @@ These are the current policies, not interchangeable forms of reconnect:
 | Work | Failure handling |
 | --- | --- |
 | Control link and handshake | One shared task through control readiness; five attempts with 1/2/4/8-second backoff; Busy defers five seconds without spending another attempt; explicit setup stages keep their deadlines |
-| Background open after failed Apple reconnect | Initial three-second delay, then three budgeted attempts (Busy deferrals exempt) using the same connection task and backoff; no outer retry loop |
 | A2DP profile | Two-second retry delay within a thirty-second failure window; early exhaustion can restart after control readiness |
 | HFP completion | Optional one-shot; failure does not hold playback |
 | Codec selection | Three attempts, one-second retry delay, five-second callback deadline and five-second graph-confirmation deadline |
@@ -474,6 +541,7 @@ players, transient transport activity, and delayed admission when no speaker sin
 covers stale profile callbacks and queued
 resumes after handoff, speaker return, preference release, disconnect and Apple
 reconnect. Additional regressions cover cancelling the entire Apple reconnect,
+the Apple reconnect leaving the AirPods with the Apple device without a rejoin,
 retiring callbacks and queued work in every recovery phase, and retaining the
 speaker mute when a deferred claim starts during a tick. Existing handoff and
 output recovery suites remain in force.

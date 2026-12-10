@@ -119,5 +119,36 @@ hold = Model.seatPairHold(hold, [pair[1]], true)
 const stood = Model.seatedDevices([pair[1]], hold, true)
 check("seatPairHold inserts standIn for departed member during reconnect", [stood.length, stood[0].standIn, stood[1].address], [2, true, peerAddr])
 
+const controls = Model.parseStatus(wire({
+  supports_conversational_awareness: true, supports_one_bud_anc: true, adaptive_noise_level: 42,
+  conversational_awareness: true, one_bud_anc_mode: true, ear_detection_behavior: 2
+}))
+check("AirPods control fields parse", [controls.supportsConversationalAwareness, controls.supportsOneBudANC, controls.adaptiveNoiseLevel,
+  controls.conversationalAwareness, controls.oneBudANC, controls.earDetectionBehavior], [true, true, 42, true, true, Model.EAR_DISABLED])
+const bare = Model.parseStatus(wire({}))
+check("AirPods control fields default when absent", [bare.supportsConversationalAwareness, bare.supportsOneBudANC, bare.adaptiveNoiseLevel,
+  bare.conversationalAwareness, bare.oneBudANC], [false, false, null, false, false])
+check("adaptive level is unknown when out of range or not an integer",
+  ["101", 101, -1, 4.5, "50", true].map(function (v) { return Model.parseStatus(wire({ adaptive_noise_level: v })).adaptiveNoiseLevel }), [null, null, null, null, null, null])
+check("adaptive level accepts bounds", [0, 100].map(function (v) { return Model.parseStatus(wire({ adaptive_noise_level: v })).adaptiveNoiseLevel }), [0, 100])
+const controlView = Model.statusLog(null, { t: 1000, ev: "status", status: controls }).view
+check("view exposes AirPods control fields", [controlView.supportsConversationalAwareness, controlView.supportsOneBudANC, controlView.adaptiveNoiseLevel,
+  controlView.conversationalAwareness, controlView.oneBudANC, controlView.earDetectionBehavior], [true, true, 42, true, true, Model.EAR_DISABLED])
+check("adaptiveLevelVerb validates and rounds", [0, 100, 41.6, -1, 101, NaN, null, "5"].map(Model.adaptiveLevelVerb),
+  ["adaptive:0", "adaptive:100", "adaptive:42", "", "", "", "", ""])
+check("toggle verbs require booleans", [Model.conversationalAwarenessVerb(true), Model.conversationalAwarenessVerb(false), Model.conversationalAwarenessVerb(1),
+  Model.oneBudVerb(true), Model.oneBudVerb(false), Model.oneBudVerb(undefined)], ["ca:on", "ca:off", "", "onebud:on", "onebud:off", ""])
+check("ear detection cycles one -> both -> off -> one", [0, 1, 2, -1].map(function (b) { return Model.earDetectionVerb(Model.nextEarDetection(b)) }),
+  ["ear:both", "ear:off", "ear:one", "ear:one"])
+let queue = Model.enqueueCommand([], { verb: "connect" })
+queue = Model.enqueueCommand(queue, { verb: "noise:anc", noise: 1 })
+queue = Model.enqueueCommand(queue, { verb: "ca:on" })
+queue = Model.enqueueCommand(queue, { verb: "noise:transparency", noise: 2 })
+queue = Model.enqueueCommand(queue, { verb: "adaptive:10" })
+queue = Model.enqueueCommand(queue, { verb: "adaptive:20" })
+queue = Model.enqueueCommand(queue, { verb: "reconnect-peer" })
+check("queue keeps unrelated commands and coalesces same-kind settings", queue.map(function (q) { return q.verb }),
+  ["connect", "noise:transparency", "ca:on", "adaptive:20", "reconnect-peer"])
+
 if (failures > 0) Deno.exit(1)
 console.log("model.test.js: all checks passed")

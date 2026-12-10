@@ -112,6 +112,15 @@ pub struct StepOutcome {
 impl Daemon {
     pub fn step(&mut self, input: Input, now: Clock) -> StepOutcome {
         let tick = matches!(input, Input::Tick);
+        let cause = match &input {
+            Input::Command(command) => {
+                let text = format!("{command:?}");
+                format!("command {}", text.split([' ', '(', '{']).next().unwrap_or_default())
+            }
+            Input::ControlSocket { up, .. } => format!("control socket up={up}"),
+            Input::Tick => "tick".into(),
+            _ => "input".into(),
+        };
         let reply = match input {
             Input::Command(command) => self.handle(command, now),
             other => {
@@ -119,7 +128,23 @@ impl Daemon {
                 None
             }
         };
-        StepOutcome { reply, effects: self.advance_session(now, tick) }
+        let effects = self.advance_session(now, tick);
+        for effect in &effects {
+            // The decisions that start or end a link are the ones worth explaining afterwards.
+            let what = match effect {
+                Effect::OpenLink { .. } => "open link",
+                Effect::Disconnect { .. } => "disconnect",
+                Effect::ConnectTransport { .. } => "connect audio",
+                _ => continue,
+            };
+            eprintln!(
+                "fleetpodsd: {what} after {cause} (other in use: {}, displaced: {}, ready: {})",
+                self.other_in_use(now),
+                self.hold.is_displaced(),
+                self.ready()
+            );
+        }
+        StepOutcome { reply, effects }
     }
     fn apply(&mut self, input: Input, now: Clock) {
         match input {
@@ -355,10 +380,17 @@ impl Daemon {
             Input::Player { service, playing } => self.player_changed(service, playing, now),
             Input::Audio(graph) => self.observe_audio_graph(&graph, now),
             Input::AudibleStreams(streams) => {
-                let allow_claim = self.may_claim_from_stream(now);
+                // A short sound must not take the AirPods from a device that is using them.
+                let allow_claim = !self.other_in_use(now) && self.may_claim_from_stream(now);
+                let withheld = self.audio.withheld_count();
                 if self.audio.update_audible_streams(&streams, allow_claim) {
+                    self.log_stream_claim(&streams);
                     self.remember_activity(now);
                     self.claim_playback(now);
+                }
+                if self.audio.withheld_count() > withheld {
+                    // A newly withheld stream starts its own wait.
+                    self.session.claim_waiting = Some((now.mono, self.desk_attended(now)));
                 }
             }
         }

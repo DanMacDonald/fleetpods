@@ -19,6 +19,7 @@ function defaultStatus() {
     audioTransportActive: false, volume: { percent: -1, adjustedMs: 0 }, ownershipIntent: "none",
     sourceUpdated: 0, peerListUpdated: 0, deviceName: "", modelName: "", modelInt: -1,
     isProSeries: false, isHeadset: false, supportsNoiseOff: true, supportsNoiseControl: true, supportsAdaptive: false,
+    supportsConversationalAwareness: false, supportsOneBudANC: false, adaptiveNoiseLevel: null, conversationalAwareness: false, oneBudANC: false,
     noiseMode: NOISE_UNKNOWN, earDetectionBehavior: EAR_PAUSE_ONE_OUT, lidState: LID_UNKNOWN, bleConnectionState: 255,
     caseConfirmedDocked: false, waitingForPlayback: false, caseLidState: LID_UNKNOWN, lidUpdatedMs: 0,
     devices: {}, accessories: [], fleetOutcome: null, fleetWaitingForKeyring: false,
@@ -163,6 +164,8 @@ function parseStatus(raw) {
     modelName: String(p.model_name || ""), modelInt: intOr(p.model_int, -1), isProSeries: p.is_pro_series === true,
     isHeadset: p.is_headset === true, supportsNoiseOff: p.supports_noise_off !== false,
     supportsNoiseControl: boolOr(p.supports_noise_control, true), supportsAdaptive: boolOr(p.supports_adaptive, p.is_pro_series === true),
+    supportsConversationalAwareness: p.supports_conversational_awareness === true, supportsOneBudANC: p.supports_one_bud_anc === true,
+    adaptiveNoiseLevel: adaptiveLevelOr(p.adaptive_noise_level), conversationalAwareness: p.conversational_awareness === true, oneBudANC: p.one_bud_anc_mode === true,
     noiseMode: intOr(p.noise_mode, NOISE_UNKNOWN), earDetectionBehavior: intOr(p.ear_detection_behavior, EAR_PAUSE_ONE_OUT),
     lidState: intOr(p.lid_state, LID_UNKNOWN), bleConnectionState: intOr(p.ble_connection_state, 255), caseConfirmedDocked: p.case_confirmed_docked === true,
     waitingForPlayback: p.waiting_for_playback === true, lastAdvertisementMs: Number(p.last_advertisement_ms || 0),
@@ -187,6 +190,20 @@ function parseStatus(raw) {
 function availableModes(has, hasOff, hasAdapt) { return has ? (hasOff ? [NOISE_OFF] : []).concat([NOISE_TRANSPARENCY], hasAdapt ? [NOISE_ADAPTIVE] : [], [NOISE_ANC]) : [] }
 function noiseModeName(m) { return ["Off", "Noise Cancellation", "Transparency", "Adaptive"][m] || "Unknown" }
 function noiseModeVerb(m) { return ["noise:off", "noise:anc", "noise:transparency", "noise:adaptive"][m] || "" }
+// Adaptive level is null (unknown) unless the daemon reported an integer in 0-100.
+function adaptiveLevelOr(v) { return typeof v === "number" && Math.floor(v) === v && v >= 0 && v <= 100 ? v : null }
+function adaptiveLevelVerb(level) { var n = typeof level === "number" && isFinite(level) ? Math.round(level) : NaN; return n >= 0 && n <= 100 ? "adaptive:" + n : "" }
+function conversationalAwarenessVerb(on) { return typeof on === "boolean" ? (on ? "ca:on" : "ca:off") : "" }
+function oneBudVerb(on) { return typeof on === "boolean" ? (on ? "onebud:on" : "onebud:off") : "" }
+function earDetectionVerb(b) { return ["ear:one", "ear:both", "ear:off"][b] || "" }
+function nextEarDetection(b) { return b === EAR_PAUSE_ONE_OUT ? EAR_PAUSE_BOTH_OUT : b === EAR_PAUSE_BOTH_OUT ? EAR_DISABLED : EAR_PAUSE_ONE_OUT }
+// Setting verbs of one kind supersede each other; every other verb keeps its own slot.
+function commandKey(verb) { var k = String(verb || "").split(":")[0]; return ["noise", "adaptive", "ca", "onebud", "ear"].indexOf(k) >= 0 ? k : String(verb || "") }
+function enqueueCommand(queue, cmd) {
+  var key = commandKey(cmd.verb), out = (queue || []).slice(), i = out.findIndex(function (q) { return commandKey(q.verb) === key })
+  if (i >= 0) out[i] = cmd; else out.push(cmd)
+  return out
+}
 
 function telemetryUnavailable(connected, lastMs, nowMs) {
   var last = Number(lastMs || 0), now = Number(nowMs || 0)

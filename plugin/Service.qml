@@ -82,7 +82,7 @@ Item {
   readonly property string ctlPath: String(setting("ctlPath", "") || "fleetpods"); readonly property bool busy: commandProcess.running
   readonly property string statePath: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/fleetpods/status.json"
   onConnectedChanged: if (connected) releaseActivityHold()
-  property int _pendingNoise: Model.NOISE_UNKNOWN; property var _queued: null
+  property int _pendingNoise: Model.NOISE_UNKNOWN; property var _queue: []
 
   function setting(name, fallback) { var v = settings ? settings[name] : undefined; return v === undefined || v === null ? fallback : v }
   function refresh() { stateFile.reload() }
@@ -97,7 +97,7 @@ Item {
     noiseMode = _pendingNoise === Model.NOISE_UNKNOWN ? status.noiseMode : status.noiseMode === _pendingNoise ? (_clearPending(), status.noiseMode) : _pendingNoise
   }
   function resetConnectionState() {
-    caseIconState = "closed"; caseIconReady = false; lastAnyInEar = false; rememberedPlacement = { left: null, right: null }; _queued = null; _clearPending()
+    caseIconState = "closed"; caseIconReady = false; lastAnyInEar = false; rememberedPlacement = { left: null, right: null }; _queue = []; _clearPending()
   }
   function stateGone() { resetConnectionState(); schemaUnsupported = false; stepStatusLog({ ev: "gone" }) }
   function _clearPending() { _pendingNoise = Model.NOISE_UNKNOWN; settleTimer.stop() }
@@ -106,8 +106,14 @@ Item {
     stepStatusLog({ ev: "send", verb: verb })
     if (optimisticNoise !== undefined) { _pendingNoise = optimisticNoise; noiseMode = optimisticNoise }
     settleTimer.restart()
-    if (commandProcess.running) { _queued = { verb: verb, noise: optimisticNoise }; return }
+    if (commandProcess.running) { _queue = Model.enqueueCommand(_queue, { verb: verb, noise: optimisticNoise }); return }
     commandProcess.command = [ctlPath, verb]; commandProcess.running = true
+  }
+  function _sendNext() {
+    if (commandProcess.running || !_queue.length) return
+    var next = _queue[0]; _queue = _queue.slice(1)
+    if (next.noise !== undefined) { _pendingNoise = next.noise; noiseMode = next.noise; settleTimer.restart() }
+    commandProcess.command = [ctlPath, next.verb]; commandProcess.running = true
   }
   function cycleNoiseMode() {
     if (!view.hasAirPods) return
@@ -116,6 +122,14 @@ Item {
     var mode = modes[(modes.indexOf(noiseMode) + 1) % modes.length]
     _send(Model.noiseModeVerb(mode), mode)
   }
+  function setNoiseMode(mode) {
+    if (!view.hasAirPods || Model.availableModes(view.supportsNoiseControl, view.supportsNoiseOff, view.supportsAdaptive).indexOf(mode) < 0) return
+    _send(Model.noiseModeVerb(mode), mode)
+  }
+  function setAdaptiveNoiseLevel(level) { if (view.hasAirPods && view.supportsAdaptive) _send(Model.adaptiveLevelVerb(level)) }
+  function setConversationalAwareness(on) { if (view.hasAirPods && view.supportsConversationalAwareness) _send(Model.conversationalAwarenessVerb(on)) }
+  function setOneBudANC(on) { if (view.hasAirPods && view.supportsOneBudANC) _send(Model.oneBudVerb(on)) }
+  function cycleEarDetection() { if (view.hasAirPods) _send(Model.earDetectionVerb(Model.nextEarDetection(view.earDetectionBehavior))) }
   function tickCaseIcon() {
     if (view.pairingMode && (!view.bluetoothPaired || !view.pairingKeysReady)) { caseIconState = "open"; return }
     caseIconState = Model.caseIconState(view.isHeadset, view.iconLidState, view.left, view.right, caseIconState, lastAnyInEar,
@@ -132,8 +146,8 @@ Item {
     id: commandProcess; running: false; command: []
     stderr: StdioCollector { id: commandErr; waitForEnd: true }
     onExited: function (code) {
-      if (code !== 0) { root._clearPending(); root.refresh(); root._queued = null; root.stepStatusLog({ ev: "reply", error: Model.elideError(commandErr.text || "fleetpods rejected the command") }) }
-      if (root._queued) { var next = root._queued; root._queued = null; root._send(next.verb, next.noise) }
+      if (code !== 0) { root._clearPending(); root.refresh(); root.stepStatusLog({ ev: "reply", error: Model.elideError(commandErr.text || "fleetpods rejected the command") }) }
+      root._sendNext()
     }
   }
 }

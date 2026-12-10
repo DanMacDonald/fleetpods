@@ -1,5 +1,5 @@
 use fleetpods::audio::seat::{Holder, Inputs, Seat};
-use fleetpods::daemon::formal_reopen::{ReopenHold, OUTSIDE_PLAYING_HOLD_MS, REOPEN_HOLD_MS};
+use fleetpods::daemon::formal_reopen::{ReopenHold, GRACE_MS, HANDED_BACK_MS, REOPEN_HOLD_MS};
 use fleetpods::fleet::roster::{Ingest, Peers, RosterFlag, RosterReport};
 use fleetpods::pods::reports::{Accessory, SourceKind};
 use fleetpods::types::{Clock, Evidence, MonoMs, UnixMs};
@@ -22,7 +22,9 @@ struct OwnershipState {
     peers: Peers,
     now: MonoMs,
     unix: UnixMs,
-    displaced_until: Option<MonoMs>,
+    other_until: Option<MonoMs>,
+    handed_back_until: Option<MonoMs>,
+    passive_while_handed_back: bool,
     owner_grace_started_at: Option<MonoMs>,
     owner_waiting: bool,
     last_sent: UnixMs,
@@ -38,7 +40,10 @@ struct OwnershipState {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Act {
-    MarkDisplaced(bool),
+    MarkDisplaced,
+    OtherBusy,
+    HandBack,
+    TakeOver,
     ClearDisplacement,
     ClearSlotLoss,
     WaitForOwner,
@@ -68,7 +73,7 @@ impl Model for SessionOwnershipModel {
             return;
         }
         if !s.hold.is_displaced() {
-            actions.extend([Act::MarkDisplaced(true), Act::MarkDisplaced(false)]);
+            actions.push(Act::MarkDisplaced);
         } else {
             actions.extend([Act::ClearDisplacement, Act::ClearSlotLoss]);
         }
@@ -84,27 +89,39 @@ impl Model for SessionOwnershipModel {
                 Act::DeliverAirIntent { session: 2, seq: 1, sent_delta: 0 },
             ]);
         }
-        actions.extend([Act::Tick(REOPEN_HOLD_MS / 2), Act::Tick(OUTSIDE_PLAYING_HOLD_MS)]);
+        actions.extend([Act::OtherBusy, Act::HandBack, Act::TakeOver]);
+        actions.extend([
+            Act::Tick(REOPEN_HOLD_MS / 2),
+            Act::Tick(GRACE_MS / 2),
+            Act::Tick(HANDED_BACK_MS),
+        ]);
     }
 
     fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
         let mut next = state.clone();
         next.steps += 1;
         match action {
-            Act::MarkDisplaced(outside_playing) => {
-                let until =
-                    outside_playing.then(|| next.now.saturating_add(OUTSIDE_PLAYING_HOLD_MS));
-                next.hold.mark_displaced(until);
+            Act::MarkDisplaced => {
+                next.hold.mark_displaced();
                 next.hold.hold_slot(next.now.saturating_add(5_000));
-                next.displaced_until = until;
+            }
+            Act::OtherBusy => {
+                next.hold.other_busy(next.now);
+                next.other_until = Some(next.now.saturating_add(GRACE_MS));
+            }
+            Act::HandBack => {
+                next.hold.mark_handed_back(next.now);
+                next.handed_back_until = Some(next.now.saturating_add(HANDED_BACK_MS));
+            }
+            Act::TakeOver => {
+                next.hold.take_over();
+                (next.other_until, next.handed_back_until) = (None, None);
             }
             Act::ClearDisplacement => {
                 next.hold.clear_displacement();
-                next.displaced_until = None;
             }
             Act::ClearSlotLoss => {
                 next.hold.clear_slot_loss();
-                next.displaced_until = None;
                 next.slot_not_cleared |=
                     next.hold.is_displaced() || next.hold.slot_until().is_some();
             }
@@ -130,7 +147,9 @@ impl Model for SessionOwnershipModel {
                     Bug::OwnerFirstNoGrace => was_displaced,
                     _ => next.hold.passive_blocked(next.now),
                 };
+                let handed_back = next.handed_back_until.is_some_and(|u| next.now.0 < u.0);
                 if !blocked {
+                    next.passive_while_handed_back |= handed_back;
                     next.passive_while_displaced |= was_displaced;
                     next.passive_during_grace |= grace;
                     if next.owner_waiting && !grace {
@@ -139,9 +158,9 @@ impl Model for SessionOwnershipModel {
                 }
             }
             Act::TryInputClaim => {
-                let active = next.displaced_until.is_some_and(|u| next.now.0 < u.0);
+                let active = next.other_until.is_some_and(|u| next.now.0 < u.0);
                 let blocked = self.0 != Bug::InputClaimStealsFromPlayingAppleDevice
-                    && next.hold.outside_playing_blocks_input(next.now);
+                    && next.hold.other_in_use(next.now);
                 next.stole_outside_player |= !blocked && active;
             }
             Act::DeliverAirIntent { session, seq, sent_delta } => {
@@ -190,9 +209,12 @@ impl Model for SessionOwnershipModel {
         vec![
             prop!("displacement always blocks passive reopen", |s| !s.passive_while_displaced),
             prop!(
-                "outside playing Apple device blocks automatic input claims during hold window",
+                "another device in use blocks automatic input claims during the grace window",
                 |s| !s.stole_outside_player,
             ),
+            prop!("handing the AirPods back blocks passive reopens until a take-over", |s| {
+                !s.passive_while_handed_back
+            }),
             prop!("owner-first hold blocks passive reopen for REOPEN_HOLD_MS", |s| {
                 !s.passive_during_grace
             }),
@@ -335,7 +357,7 @@ suite_tests!(
         (Bug::DisplacementAllowsPassiveReopen, "displacement always blocks passive reopen"),
         (
             Bug::InputClaimStealsFromPlayingAppleDevice,
-            "outside playing Apple device blocks automatic input claims during hold window",
+            "another device in use blocks automatic input claims during the grace window",
         ),
         (Bug::OwnerFirstNoGrace, "owner-first hold blocks passive reopen for REOPEN_HOLD_MS"),
         (Bug::ReplayIntentDoubleStepBack, "BLE roster watermark rejects replayed fleet intents",),

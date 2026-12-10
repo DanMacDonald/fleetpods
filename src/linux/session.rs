@@ -31,6 +31,35 @@ const ADVERTISEMENT: &str = "/org/fleetpods/advertisement";
 const ADV_MIN_MS: u32 = 100;
 const ADV_MAX_MS: u32 = 150;
 const SCAN_CHECK: Duration = Duration::from_secs(30);
+// Continuous LE discovery starves other LE devices on some controllers (an
+// Apple BCM4377 here): a bonded mouse or keyboard cannot reconnect while the
+// radio is held in discovery. Scan in windows and rest between them so those
+// devices get a gap. FLEETPODS_SCAN_ON_SECS / FLEETPODS_SCAN_OFF_SECS tune the
+// windows (fractions such as 1.5 are allowed); an off time of 0 restores
+// continuous scanning.
+const SCAN_ON_DEFAULT: Duration = Duration::from_secs(10);
+const SCAN_OFF_DEFAULT: Duration = Duration::from_secs(30);
+// Shortest scan window: below this BlueZ spends the window starting and stopping.
+const SCAN_ON_MIN: Duration = Duration::from_millis(500);
+
+/// Seconds as a whole or fractional number ("3", "1.5"); None if invalid,
+/// negative or absurdly large.
+fn parse_secs(text: &str) -> Option<Duration> {
+    let secs = text.trim().parse::<f64>().ok()?;
+    (secs.is_finite() && (0.0..=86_400.0).contains(&secs)).then(|| Duration::from_secs_f64(secs))
+}
+
+fn scan_duty() -> (Duration, Duration) {
+    static DUTY: std::sync::OnceLock<(Duration, Duration)> = std::sync::OnceLock::new();
+    *DUTY.get_or_init(|| {
+        let secs = |name: &str, default: Duration| {
+            std::env::var(name).ok().and_then(|v| parse_secs(&v)).unwrap_or(default)
+        };
+        let on = secs("FLEETPODS_SCAN_ON_SECS", SCAN_ON_DEFAULT).max(SCAN_ON_MIN);
+        let off = secs("FLEETPODS_SCAN_OFF_SECS", SCAN_OFF_DEFAULT);
+        (on, off)
+    })
+}
 const UPDATE_SETTLE: Duration = Duration::from_secs(1);
 const TX_POWER_SETTLE: Duration = Duration::from_secs(5);
 const ADVERTISEMENT_POLICY: Policy = Policy {
@@ -785,7 +814,9 @@ impl Radio {
             cap(1_000);
         }
         if self.live.air.want_scan {
-            cap(if self.live.air.scanned && self.live.air.scan_retry_at.is_none() {
+            cap(if let Some(wait) = self.live.air.duty_wake(now, scan_duty()) {
+                wait.as_millis().clamp(1, SCAN_CHECK.as_millis()) as i32
+            } else if self.live.air.scanned && self.live.air.scan_retry_at.is_none() {
                 SCAN_CHECK.as_millis() as i32
             } else {
                 1_000
@@ -901,6 +932,7 @@ impl Radio {
             }
             Job::Scan(false) => {
                 self.live.air.want_scan = false;
+                self.live.air.reset_duty();
                 if self.live.air.scanned {
                     self.stop_discovery();
                 }
@@ -1553,7 +1585,18 @@ impl Radio {
             }
             return;
         }
+        if self.live.air.duty_resting(now, scan_duty()) {
+            if self.live.air.scanned {
+                self.stop_discovery();
+            }
+            return;
+        }
         if self.live.has_scan_call() || self.live.adapter_path.is_none() {
+            return;
+        }
+        if self.live.air.duty_window_over(now, scan_duty()) {
+            self.live.air.begin_rest(now, scan_duty());
+            self.stop_discovery();
             return;
         }
         let transport = if self.live.accessory.is_some() { "le" } else { "auto" };
@@ -1722,6 +1765,8 @@ pub struct Air {
     requests: Requests,
     clock_origin: MonoOrigin,
     scan_transport: Option<&'static str>,
+    scan_on_at: Option<Instant>,
+    scan_off_until: Option<Instant>,
 }
 
 #[cfg(feature = "formal")]
@@ -1882,7 +1927,48 @@ impl Air {
         }
         retry_due(&self.advertisement.0)
     }
+    /// True while discovery is resting between scan windows. Clears an
+    /// expired rest so the next window can start.
+    fn duty_resting(&mut self, now: Instant, _duty: (Duration, Duration)) -> bool {
+        match self.scan_off_until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                self.scan_off_until = None;
+                false
+            }
+            None => false,
+        }
+    }
+    fn duty_window_over(&self, now: Instant, (on, off): (Duration, Duration)) -> bool {
+        !off.is_zero()
+            && self.scanned
+            && self.scan_on_at.is_some_and(|at| now.saturating_duration_since(at) >= on)
+    }
+    fn begin_rest(&mut self, now: Instant, (_, off): (Duration, Duration)) {
+        self.scan_on_at = None;
+        self.scan_off_until = Some(now + off);
+    }
+    fn reset_duty(&mut self) {
+        self.scan_on_at = None;
+        self.scan_off_until = None;
+    }
+    /// How long until the scan window or rest next changes, if one is running.
+    fn duty_wake(&self, now: Instant, (on, off): (Duration, Duration)) -> Option<Duration> {
+        if let Some(until) = self.scan_off_until {
+            return Some(until.saturating_duration_since(now));
+        }
+        if off.is_zero() {
+            return None;
+        }
+        let at = self.scan_on_at.filter(|_| self.scanned)?;
+        Some((at + on).saturating_duration_since(now))
+    }
     fn scan_result(&mut self, accepted: bool, now: Instant) {
+        if !accepted {
+            self.scan_on_at = None;
+        } else if !self.scanned || self.scan_on_at.is_none() {
+            self.scan_on_at = Some(now);
+        }
         self.scanned = accepted;
         self.scan_checked_at = accepted.then_some(now);
         self.scan_retry_at = (!accepted).then_some(now + Duration::from_secs(1));
@@ -2006,6 +2092,53 @@ mod fleet_reset_tests {
         assert!(s.daemon.saved_fleet().is_none());
         assert_eq!(s.daemon.membership.accessory_keys.get(&acc), Some(&keys));
         t.join().unwrap();
+    }
+
+    #[test]
+    fn scan_seconds_accept_fractions_and_reject_nonsense() {
+        assert_eq!(parse_secs("3"), Some(Duration::from_secs(3)));
+        assert_eq!(parse_secs(" 1.5 "), Some(Duration::from_millis(1500)));
+        assert_eq!(parse_secs("0"), Some(Duration::ZERO));
+        for bad in ["", "-1", "abc", "nan", "inf", "1e9"] {
+            assert_eq!(parse_secs(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn scan_duty_cycle_rests_between_windows() {
+        let duty = (Duration::from_secs(10), Duration::from_secs(30));
+        let mut air = Air::default();
+        let t0 = air.instant(MonoMs(0));
+
+        // A started scan opens a window that ends after the on time.
+        air.scan_result(true, t0);
+        assert!(!air.duty_resting(t0, duty));
+        assert!(!air.duty_window_over(t0 + Duration::from_secs(9), duty));
+        assert_eq!(air.duty_wake(t0 + Duration::from_secs(4), duty), Some(Duration::from_secs(6)));
+        assert!(air.duty_window_over(t0 + Duration::from_secs(10), duty));
+
+        // Rest blocks restarts for the off time, then clears itself.
+        let t1 = t0 + Duration::from_secs(10);
+        air.begin_rest(t1, duty);
+        air.scan_result(false, t1);
+        assert!(air.duty_resting(t1 + Duration::from_secs(29), duty));
+        assert_eq!(
+            air.duty_wake(t1 + Duration::from_secs(20), duty),
+            Some(Duration::from_secs(10))
+        );
+        assert!(!air.duty_resting(t1 + Duration::from_secs(30), duty));
+        assert_eq!(air.duty_wake(t1 + Duration::from_secs(30), duty), None);
+
+        // An off time of zero keeps the old continuous scan.
+        let continuous = (Duration::from_secs(10), Duration::ZERO);
+        air.scan_result(true, t1);
+        assert!(!air.duty_window_over(t1 + Duration::from_secs(600), continuous));
+        assert_eq!(air.duty_wake(t1, continuous), None);
+
+        // Withdrawing the scan request forgets the window and the rest.
+        air.begin_rest(t1, duty);
+        air.reset_duty();
+        assert!(!air.duty_resting(t1, duty));
     }
 
     #[test]

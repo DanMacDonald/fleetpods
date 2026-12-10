@@ -25,9 +25,9 @@ Pressing Play in a supported media player requests ownership. Browser Play/Pause
 
 Apps that only create an audio stream, without media-player Play events, cannot initiate automatic takeover today. They can play through an already-owned connection. Take the Omarchy seat in FleetPods, or run `fleetpods connect`, before starting that playback.
 
-AirPods have two connections. Apple switching still depends on which Apple device retains a connection; selecting the AirPods manually in Apple's Bluetooth menu can be necessary. **Reconnect** on the Apple seat briefly releases the Omarchy connections, then reconnects the Omarchy computer that initiated it. It keeps the saved Bluetooth pairing.
+AirPods have two connections. Apple switching still depends on which Apple device retains a connection; selecting the AirPods manually in Apple's Bluetooth menu can be necessary. **Reconnect** on the Apple seat pauses audio here, releases the Omarchy connections and leaves the AirPods to your iPhone or Mac. This computer does not connect back by itself; play on it, press **Connect**, or click the Omarchy seat to take them again. It keeps the saved Bluetooth pairing.
 
-Reconnect can take several seconds and may retry. All six repeated hardware checks completed, with one recovered transport failure taking about 15 seconds. This release does not promise instant or retry-free reconnects.
+Reconnect takes a few seconds: up to 3 s for audio here to pause and up to 5 s each for other Omarchy computers to leave and for the link to drop. The iPhone or Mac then reconnects on its own schedule; selecting the AirPods in its Bluetooth menu can speed that up. If a step fails, the error names it and any link that is still up is left as it is.
 
 If playback goes silent while this computer still owns the AirPods, `fleetpods audio reset` briefly reopens its audio output without changing pairing or fleet membership. The daemon also does this automatically when an unmuted playing stream remains on an idle, suspended or failed output for three seconds. Recovery has a 30-second cooldown and a maximum of three attempts per sustained failure. It skips sleep, handoffs, pauses and muted playback. An output that incorrectly reports itself as running can still need the command; the daemon cannot verify what the listener hears. Reset completion confirms the output commands succeeded, not that sound reached the buds.
 
@@ -80,6 +80,20 @@ fleetpods status
 - **Fleet joining or reset reports a keyring error:** Unlock the login keyring and retry. Joining needs access to save membership. Reset reports success only after saved membership is deleted.
 - **Waiting for keyring after reboot:** FleetPods retries locked or failed startup reads every five seconds and restores saved membership automatically when the keyring becomes available. If the message persists, unlock your login keyring. Rejoining the fleet is unnecessary.
 - **Wrong fleet code:** Correct it in the same invitation while it remains valid. If it expires, start a new invitation. Joining another fleet may require confirming that you want to leave the current one.
+- **A Bluetooth mouse or keyboard will not reconnect while FleetPods runs:** On some adapters, such as the Apple BCM4377, ongoing LE discovery blocks other LE devices from connecting (BlueZ logs `le-connection-abort-by-local`). FleetPods scans in windows, 10 s on and 30 s off by default, to leave gaps for them. Tune the windows with `FLEETPODS_SCAN_ON_SECS` and `FLEETPODS_SCAN_OFF_SECS` in a drop-in such as `~/.config/systemd/user/fleetpods.service.d/scan.conf`. Fractional values such as `1.5` are accepted, the shortest scan window is 0.5 s, and an off time of `0` restores continuous scanning. Invalid values, including negative, non-finite or over a day, fall back to the defaults. Run `systemctl --user daemon-reload` and restart `fleetpods.service` afterwards. Shorter rests find AirPods faster; longer rests give other devices more time to connect.
+
+  ```ini
+  [Service]
+  Environment=FLEETPODS_SCAN_ON_SECS=2
+  Environment=FLEETPODS_SCAN_OFF_SECS=1
+  ```
+
 - **No microphone input:** Confirm the daemon is connected, select the AirPods input in the application, and check that WirePlumber is running. If capture stops, close and reopen the application's input.
 
 For a bug report, include the FleetPods and Omarchy versions, AirPods model, what you did, what each laptop showed, and the relevant logs. Remove enrollment codes and personal device identifiers from shared output. Never include keyring secrets. The [coverage report](coverage.md) separates automated checks from hardware validation.
+
+- **A notification sound moved the AirPods:** Chimes and volume sounds with a notification role, and programs such as `pw-play` and `canberra-gtk-play`, never switch the AirPods. A browser or chat sound that carries no role is held back while another device is using the AirPods, and takes them only if it keeps playing for about four seconds. `journalctl --user -u fleetpods` shows `audio stream claims the AirPods:` with the stream's name, binary and role for any claim; report the name if an unwanted sound still switches.
+- **The AirPods stay on the computer after a video:** When this computer borrowed them from a phone or Mac that is still connected, it returns them 5 seconds after playback stops (`returning the AirPods` in the journal). They are not taken back until you play on the computer again.
+- **A video paused when it started:** When a video starts and the AirPods are not yet this computer's, it is paused until they connect, then resumes (`pausing … until the AirPods connect` in the journal). If they do not connect within 12 seconds it resumes on the speakers. Pausing it yourself during the wait keeps it paused.
+- **The AirPods did not go back to the phone:** `not returning the AirPods yet: …` in the journal names what held it back. The computer lets go after 5 seconds; the phone may still need its own play to take them.
+

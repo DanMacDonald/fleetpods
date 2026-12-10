@@ -34,7 +34,7 @@ Source audit: 2026-10-13. This report records implementation findings against th
 | RTE-7 | Wired | Authenticated roster freshness, accessory/session checks and replay watermarks |
 | RTE-8 | Wired | Alongside outcome exists; panel animation synchronization needs separate validation |
 | RTE-9 | Partial | Known MPRIS players are paused on yield; hidden browser media can continue on speakers |
-| RTE-10 | Wired | Apple reconnect has peer-release, pause, drop, rejoin and return phases with deadlines |
+| RTE-10 | Wired | Apple reconnect has pause, peer-release and drop phases with deadlines, then leaves the AirPods with the Apple device without a rejoin |
 | AUD-1 | Wired | Fixed codec ranking and profile application; ranking values are not measured negotiated bitrates |
 | AUD-2 | Partial | Capture does not select headset profiles; session-manager prevention requires WirePlumber hooks |
 | AUD-3 | Wired | Ordered mute/recovery/default/move/restore through the PulseAudio interface |
