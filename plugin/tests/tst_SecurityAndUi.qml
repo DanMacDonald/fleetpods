@@ -162,6 +162,12 @@ TestCase {
     tryCompare(findChild(item, "musicNotes"), "opacity", 1, 800)
     item.playing = false
     tryCompare(findChild(item, "halo"), "opacity", 0, 800)
+
+    var unknown = createTemporaryObject(icon, this, { unknown: true, level: 2, playing: true })
+    tryCompare(findChild(unknown, "halo"), "opacity", 1, 800)
+    tryCompare(findChild(unknown, "musicNotes"), "opacity", 1, 800)
+    unknown.playing = false
+    tryCompare(findChild(unknown, "halo"), "opacity", 0, 800)
   }
 
   Component { id: podsIcon; Pods.AirPodsIcon { iconSize: 128; pixelArt: true } }

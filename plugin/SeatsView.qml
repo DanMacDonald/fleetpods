@@ -527,43 +527,16 @@ Item {
     Item {
       id: unknownOccupant; objectName: "unknownOccupant" + seat.title; z: 8
       readonly property bool shown: seat.unknownStable && !seat.occupant
-      readonly property color strokeColor: seat.unknownPlaying ? root.foreground : seat.paint(0.65)
       opacity: shown ? 1 : 0; visible: !seat.occupant && opacity > 0
       Behavior on opacity { enabled: !seat.occupant; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
       anchors.horizontalCenter: parent.horizontalCenter
       y: seat.ellipseTop - 19; width: parent.width; height: seat.ellipseBottom - y
-      Item {
-        id: unknownBadge; width: 26; height: 32; anchors.horizontalCenter: parent.horizontalCenter; y: 0
-        Rectangle {
-          anchors { fill: parent; margins: -2 }
-          radius: 7; color: root.screenFill
-        }
-        Rectangle {
-          anchors.fill: parent; radius: 5
-          color: Qt.darker(Qt.rgba(root.screenFill.r, root.screenFill.g, root.screenFill.b, 1), 1.2)
-        }
-        Shape {
-          anchors.fill: parent; preferredRendererType: Shape.CurveRenderer
-          ShapePath {
-            strokeColor: unknownOccupant.strokeColor; strokeWidth: 1.25; strokeStyle: ShapePath.DashLine
-            dashPattern: [3, 3]; capStyle: ShapePath.RoundCap; fillColor: "transparent"
-            startX: 5.5; startY: 0.75
-            PathLine { x: 20.5; y: 0.75 }
-            PathQuad { x: 25.25; y: 5.5; controlX: 25.25; controlY: 0.75 }
-            PathLine { x: 25.25; y: 26.5 }
-            PathQuad { x: 20.5; y: 31.25; controlX: 25.25; controlY: 31.25 }
-            PathLine { x: 5.5; y: 31.25 }
-            PathQuad { x: 0.75; y: 26.5; controlX: 0.75; controlY: 31.25 }
-            PathLine { x: 0.75; y: 5.5 }
-            PathQuad { x: 5.5; y: 0.75; controlX: 0.75; controlY: 0.75 }
-          }
-        }
-        Text {
-          id: unknownMark; objectName: "unknownMark" + seat.title; textFormat: Text.PlainText
-          anchors.centerIn: parent; text: "?"
-          color: unknownOccupant.strokeColor
-          font { family: root.fontFamily; pixelSize: 21; weight: Font.Normal }
-        }
+      DeviceIcon {
+        id: unknownBadge; objectName: "unknownBadge" + seat.title
+        anchors.horizontalCenter: parent.horizontalCenter; y: 0
+        unknown: true; level: seat.unknownPlaying ? 2 : 1; playing: unknownOccupant.shown && seat.unknownPlaying
+        lineColor: root.foreground; screenFill: root.screenFill
+        fontFamily: root.fontFamily; markObjectName: "unknownMark" + seat.title
       }
       Text {
         id: unknownLabel; objectName: "unknownLabel" + seat.title; textFormat: Text.PlainText
