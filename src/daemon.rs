@@ -1589,8 +1589,12 @@ impl Daemon {
                     report.lid.observe(state, now.mono);
                 }
             }
-            if !was_worn && self.tracked.get(&owner).is_some_and(|r| r.wearing() == Some(true)) {
-                self.try_promote(owner, Promotion::Worn, now);
+            if !was_worn
+                && self.tracked.get(&owner).is_some_and(|r| r.wearing() == Some(true))
+                && self.try_promote(owner, Promotion::Worn, now)
+            {
+                self.selected.worn = Some((true, now.mono));
+                self.selected.inserted_at = Some(now.mono);
             }
             return;
         }
@@ -2093,10 +2097,30 @@ impl Daemon {
             self.selected.inserted_at = None;
             return;
         }
-        if !self.ready() || self.routing_busy() || self.accessory.playback_blocked() {
+        if self.routing_busy() || self.accessory.playback_blocked() {
             return;
         }
         let Some(graph) = self.last_graph.as_ref() else { return };
+        if !self.ready() {
+            if self.session.manual_output
+                || !self.audio.local_playing
+                || self.radio_quiet()
+                || self.disconnected()
+                || self.pairing_elsewhere(now.mono)
+                || self.connection.apple_reconnect()
+                || self.session.apple_reconnect_wait.is_some()
+                || self.config.accessory.is_none()
+                || !crate::audio::route::playing_on_speakers(graph, self.output.source_sink())
+                || self.outside_device_playing(now)
+                || self.remote_is_playing(now)
+                || self.accessory.ble_connection.is_some_and(|s| matches!(s, 5 | 7 | 9 | 13))
+            {
+                return;
+            }
+            (self.selected.inserted_at, self.session.moved_off_ear) = (None, false);
+            self.claim_playback(now);
+            return;
+        }
         let returning = self.session.manual_output || self.session.moved_off_ear;
         if !returning && !crate::audio::route::playing_on_speakers(graph, self.output.source_sink())
         {
@@ -2115,7 +2139,6 @@ impl Daemon {
         }
         (self.selected.inserted_at, self.session.moved_off_ear, self.session.manual_output) =
             (None, false, false);
-        self.remember_activity(now);
         self.claim_playback(now);
     }
     pub(crate) fn playback(
@@ -2125,7 +2148,6 @@ impl Daemon {
     ) -> &'static str {
         let reply = self.audio.player_event(event, now.unix);
         if let PlayReply::Accepted { claim: true } = reply {
-            self.remember_activity(now);
             self.claim_playback(now);
         }
         match reply {
@@ -3550,5 +3572,242 @@ mod tests {
             reply.map(|m| (m.kind, m.result)),
             Some((RouteKind::Admission, Answer::Unavailable))
         );
+    }
+
+    #[test]
+    fn playback_promoting_worn_secondary_airpods_claims_preference_for_promoted_pair() {
+        let mbp = addr(1);
+        let xps = addr(2);
+        let pro = addr(10);
+        let max = addr(11);
+        let mut daemon = make_daemon("mbp", 1, Some((1, 9)), Some(pro));
+        daemon.restore_fleet(Fleet {
+            id: FleetId::new([1; 16]),
+            key: crate::fleet::members::GroupKey::new([9; 32]),
+            members: vec![
+                Member { address: mbp, label: "mbp".into() },
+                Member { address: xps, label: "xps".into() },
+            ],
+            removed: Default::default(),
+        });
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        daemon.step(Input::Players(Vec::new()), t0);
+        daemon
+            .membership
+            .accessory_keys
+            .insert(max, AccessoryKeys { irk: [0x22; 16], encryption: [0x33; 16] });
+        // Pro is selected and stowed; Max is tracked and worn.
+        daemon.accessory.note_placement(false, Some(false), Some(true), t0.mono);
+        daemon.accessory.note_placement(true, Some(false), Some(true), t0.mono);
+        let mut max_report = Accessory::default();
+        max_report.model = Model::AirPodsMax2;
+        max_report.note_advertisement(t0.mono, 8);
+        max_report.note_head_worn(true, t0.mono);
+        daemon.tracked.insert(max, max_report);
+
+        // Starting playback on mbp must promote Max AND record preference for Max (not Pro)
+        // so select_accessory(Max) does not wipe preference and cancel the claim on the next tick.
+        let t1 = Clock::new(11_000, 1_700_000_011_000);
+        daemon.step(
+            Input::Player { service: "org.mpris.MediaPlayer2.brave".into(), playing: Some(true) },
+            t1,
+        );
+        daemon.step(Input::Tick, Clock::new(11_500, 1_700_000_011_500));
+
+        assert_eq!(daemon.config.accessory, Some(max));
+        assert!(daemon.preferred_connection_allowed());
+        assert!(daemon.output.wants_output());
+        assert!(daemon.connection.stage().is_attempting());
+    }
+
+    #[test]
+    fn putting_on_secondary_airpods_while_playing_on_speakers_promotes_and_connects() {
+        let mbp = addr(1);
+        let xps = addr(2);
+        let pro = addr(10);
+        let max = addr(11);
+        let mut daemon = make_daemon("mbp", 1, Some((1, 9)), Some(pro));
+        daemon.restore_fleet(Fleet {
+            id: FleetId::new([1; 16]),
+            key: crate::fleet::members::GroupKey::new([9; 32]),
+            members: vec![
+                Member { address: mbp, label: "mbp".into() },
+                Member { address: xps, label: "xps".into() },
+            ],
+            removed: Default::default(),
+        });
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        daemon.step(Input::Players(Vec::new()), t0);
+        daemon
+            .membership
+            .accessory_keys
+            .insert(max, AccessoryKeys { irk: [0x22; 16], encryption: [0x33; 16] });
+        daemon.accessory.note_placement(false, Some(false), Some(true), t0.mono);
+        daemon.accessory.note_placement(true, Some(false), Some(true), t0.mono);
+        let mut max_report = Accessory::default();
+        max_report.model = Model::AirPodsMax2;
+        max_report.note_advertisement(t0.mono, 8);
+        max_report.note_head_worn(false, t0.mono);
+        daemon.tracked.insert(max, max_report);
+
+        // Media is already playing on the MacBook speakers before AirPods Max are put on.
+        let speakers = "audio_effect.j316-convolver";
+        daemon.step(
+            Input::Audio(Graph {
+                default_sink: speakers.into(),
+                sinks: vec![crate::audio::route::Sink {
+                    name: speakers.into(),
+                    address: None,
+                    profile: None,
+                }],
+                streams: vec![crate::audio::route::LiveStream {
+                    id: 1,
+                    generation: 1,
+                    sink: speakers.into(),
+                    role: "Music".into(),
+                    node: "brave".into(),
+                    binary: "brave".into(),
+                    mute: false,
+                    temporarily_muted: false,
+                    volume: 1.0,
+                    corked: false,
+                    pinned: false,
+                }],
+                cards: Vec::new(),
+            }),
+            t0,
+        );
+        daemon.step(
+            Input::Player { service: "org.mpris.MediaPlayer2.brave".into(), playing: Some(true) },
+            t0,
+        );
+        // Deferred claim on stowed Pro expires before the user puts on Max.
+        let t1 = Clock::new(45_000, 1_700_000_045_000);
+        daemon.step(Input::Tick, t1);
+        assert_eq!(daemon.config.accessory, Some(pro));
+
+        // Putting on AirPods Max 2 (head_worn status 0x23 in payload[5], idle connection 0x08).
+        let t2 = Clock::new(46_000, 1_700_000_046_000);
+        let max_rpa = air::rpa_for_irk(&[0x22; 16], [0x51, 0x22, 0x33]);
+        let mut payload = vec![0x07, 0x19, 0x01, 0x2D, 0x20, 0x23, 0xFF, 0xFF, 0xFF, 0x00, 0x08];
+        payload.resize(27, 0);
+        daemon.step(Input::Proximity { address: max_rpa, payload }, t2);
+        daemon.step(Input::Tick, Clock::new(46_200, 1_700_000_046_200));
+
+        assert_eq!(daemon.config.accessory, Some(max));
+        assert!(daemon.preferred_connection_allowed());
+        assert!(daemon.output.wants_output());
+        assert!(daemon.connection.stage().is_attempting());
+    }
+
+    #[test]
+    fn putting_on_disconnected_airpods_while_playing_on_speakers_routes_unless_outside_playing() {
+        let mbp = addr(1);
+        let xps = addr(2);
+        let iphone = addr(3);
+        let max = addr(11);
+        let mut daemon = make_daemon("mbp", 1, Some((1, 9)), Some(max));
+        daemon.restore_fleet(Fleet {
+            id: FleetId::new([1; 16]),
+            key: crate::fleet::members::GroupKey::new([9; 32]),
+            members: vec![
+                Member { address: mbp, label: "mbp".into() },
+                Member { address: xps, label: "xps".into() },
+            ],
+            removed: Default::default(),
+        });
+        let keys = daemon.fleet_keys().unwrap();
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        daemon.step(Input::Players(Vec::new()), t0);
+        daemon.accessory.model = Model::AirPodsMax2;
+        daemon.accessory.note_advertisement(t0.mono, 8);
+        daemon.accessory.note_head_worn(false, t0.mono);
+        daemon.note_ears(t0.mono);
+        daemon.activity_preference.note_local(keys.id, max, xps, t0.unix);
+        let seen = presence::advertise_sealed(xps, "xps", t0.unix, &keys, Some([7; 16])).unwrap();
+        daemon.step(Input::Advertisement(seen), t0);
+
+        let speakers = "audio_effect.j316-convolver";
+        daemon.step(
+            Input::Audio(Graph {
+                default_sink: speakers.into(),
+                sinks: vec![crate::audio::route::Sink {
+                    name: speakers.into(),
+                    address: None,
+                    profile: None,
+                }],
+                streams: vec![crate::audio::route::LiveStream {
+                    id: 1,
+                    generation: 1,
+                    sink: speakers.into(),
+                    role: "Music".into(),
+                    node: "brave".into(),
+                    binary: "brave".into(),
+                    mute: false,
+                    temporarily_muted: false,
+                    volume: 1.0,
+                    corked: false,
+                    pinned: false,
+                }],
+                cards: Vec::new(),
+            }),
+            t0,
+        );
+        daemon.step(
+            Input::Player { service: "org.mpris.MediaPlayer2.brave".into(), playing: Some(true) },
+            t0,
+        );
+        // Wait past the 30s deferred_claim window so playback is already ongoing on speakers.
+        let t1 = Clock::new(45_000, 1_700_000_045_000);
+        daemon.step(Input::Tick, t1);
+        let seen_t1 =
+            presence::advertise_sealed(xps, "xps", t1.unix, &keys, Some([7; 16])).unwrap();
+        daemon.step(Input::Advertisement(seen_t1), t1);
+        // Simulate xps + iphone seated with iphone actively playing: putting Max on must NOT steal.
+        let busy_roster = crate::fleet::roster::advertise(
+            &crate::fleet::roster::Snapshot {
+                reporter: xps,
+                session: [7; 16],
+                sequence: 1,
+                sent: t1.unix,
+                accessory: max,
+                peers: vec![iphone, xps],
+                audio_source: Some(iphone),
+                last_use: t1.unix,
+                flag: crate::fleet::roster::RosterFlag::Plain,
+            },
+            &keys,
+        )
+        .unwrap();
+        daemon.step(Input::Advertisement(busy_roster), t1);
+        daemon.accessory.note_head_worn(true, t1.mono);
+        daemon.note_ears(t1.mono);
+        daemon.step(Input::Tick, Clock::new(45_200, 1_700_000_045_200));
+        assert_eq!(daemon.routing.phase, Phase::Idle);
+
+        // Once the iPhone stops playing (AudioIdle), putting Max on routes through xps and claims.
+        let t2 = Clock::new(47_000, 1_700_000_047_000);
+        daemon.accessory.note_advertisement(t2.mono, 8);
+        let idle_roster = crate::fleet::roster::advertise(
+            &crate::fleet::roster::Snapshot {
+                reporter: xps,
+                session: [7; 16],
+                sequence: 2,
+                sent: t2.unix,
+                accessory: max,
+                peers: vec![iphone, xps],
+                audio_source: Some(iphone),
+                last_use: t2.unix,
+                flag: crate::fleet::roster::RosterFlag::AudioIdle,
+            },
+            &keys,
+        )
+        .unwrap();
+        daemon.step(Input::Advertisement(idle_roster), t2);
+        daemon.step(Input::Tick, Clock::new(47_200, 1_700_000_047_200));
+        assert!(daemon.preferred_connection_allowed());
+        assert!(daemon.output.wants_output());
+        assert_eq!(daemon.routing.phase, Phase::WaitingAdmission);
+        assert_eq!(daemon.routing.peer, Some(xps));
     }
 }

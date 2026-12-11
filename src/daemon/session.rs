@@ -142,7 +142,7 @@ pub(super) struct StemPause {
 }
 
 #[derive(Clone, Copy)]
-struct AppleReconnectWait {
+pub(super) struct AppleReconnectWait {
     dropped_at: MonoMs,
     apple_seen_at: Option<MonoMs>,
 }
@@ -171,7 +171,7 @@ pub(crate) struct Session {
     pub(super) stem_pause: Option<StemPause>,
     pub(super) desk: Option<(bool, MonoMs)>,
     unworn_play: Option<(String, MonoMs)>,
-    apple_reconnect_wait: Option<AppleReconnectWait>,
+    pub(super) apple_reconnect_wait: Option<AppleReconnectWait>,
 }
 
 impl Session {
@@ -1055,6 +1055,7 @@ impl Daemon {
         if let Some(candidate) = candidate {
             self.try_promote(candidate, crate::daemon::Promotion::Playback, now);
         }
+        self.remember_activity(now);
         if self.pairing_elsewhere(now.mono) {
             self.cancel_connection_attempt(ConnectionHold::Pairing);
             return;
@@ -1405,7 +1406,6 @@ impl Daemon {
             if self.replay_after_yield(&service, now) {
                 return;
             }
-            self.remember_activity(now);
             self.claim_playback(now);
             if self.ready()
                 && self.accessory.wearing() == Some(false)

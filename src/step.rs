@@ -382,7 +382,6 @@ impl Daemon {
                 let allow_claim = self.may_claim_from_stream(now);
                 if self.audio.update_audible_streams(&streams, allow_claim) {
                     self.log_stream_claim(&streams);
-                    self.remember_activity(now);
                     self.claim_playback(now);
                 }
             }
