@@ -187,7 +187,9 @@ fn insert_accessory_fields(obj: &mut Map<String, Value>, acc: &Accessory, now: C
         "model_int": acc.model.wire(), "model_number": acc.sku,
         "is_headset": acc.model.is_headset(),
         "last_advertisement_ms": advertised_unix(now, acc.advertised_at),
-        "ble_connection_state": acc.ble_connection.unwrap_or(255),
+        "ble_connection_state": acc.ble_connection.map_or(255, crate::pods::air::BleLinkState::raw),
+        "ble_elsewhere_connected": acc.ble_connected_elsewhere(),
+        "ble_elsewhere_playing": acc.ble_streaming(),
         "lid_state": acc.lid.latest.as_fresh().copied().map_or(2, LidState::wire),
         "last_known_lid_state": acc.lid.last_known.map_or(2, LidState::wire),
     })));

@@ -457,10 +457,9 @@ impl Daemon {
             at.0 > wait.dropped_at.saturating_add(APPLE_RECONNECT_DROP_GUARD_MS).0
                 && now.mono.saturating_since(at) < 20_000
         });
-        // Wait for active Apple playback (5/7/9/13) before rejoining so the AirPods firmware
+        // Wait for active Apple playback before rejoining so the AirPods firmware
         // suppresses the second connection chime and never races an idle Apple attach.
-        let apple_playing =
-            self.accessory.ble_connection.is_some_and(|state| matches!(state, 5 | 7 | 9 | 13));
+        let apple_playing = self.accessory.ble_streaming();
         if !fresh_after_drop || !apple_playing {
             wait.apple_seen_at = None;
             self.session.apple_reconnect_wait = Some(wait);

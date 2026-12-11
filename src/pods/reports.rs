@@ -1,3 +1,4 @@
+use crate::pods::air::BleLinkState;
 use crate::types::{
     Address, Battery, EarBehavior, Evidence, Lid, LidState, Model, MonoMs, NoiseMode,
 };
@@ -85,7 +86,7 @@ pub struct Accessory {
     pub advertised_at: Option<MonoMs>,
     pub advertised_self_at: [Option<MonoMs>; 2],
     pub pairing_at: Option<MonoMs>,
-    pub ble_connection: Option<u8>,
+    pub ble_connection: Option<BleLinkState>,
     pub bluez_connected: bool,
 }
 
@@ -143,8 +144,14 @@ impl Accessory {
             self.model = model;
         }
     }
-    pub fn note_advertisement(&mut self, at: MonoMs, connection: u8) {
+    pub fn note_advertisement(&mut self, at: MonoMs, connection: BleLinkState) {
         (self.advertised_at, self.ble_connection) = (Some(at), Some(connection));
+    }
+    pub fn ble_connected_elsewhere(&self) -> bool {
+        self.ble_connection.is_some_and(BleLinkState::indicates_connection)
+    }
+    pub fn ble_streaming(&self) -> bool {
+        self.ble_connection.is_some_and(BleLinkState::streaming)
     }
     pub fn note_head_worn(&mut self, worn: bool, at: MonoMs) {
         if !self.control_head_wear() {

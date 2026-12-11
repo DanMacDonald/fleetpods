@@ -20,6 +20,26 @@ pub fn pairing_model(payload: &[u8]) -> Option<Model> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BleLinkState(u8);
+
+impl BleLinkState {
+    pub const fn from_raw(raw: u8) -> Self {
+        Self(raw)
+    }
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
+    /// Raw UTP byte values observed when the pods are linked to a remote host while disconnected locally.
+    pub const fn indicates_connection(self) -> bool {
+        matches!(self.0, 4 | 5 | 6 | 7 | 9 | 13)
+    }
+    /// Raw UTP byte values observed while a connected host is actively streaming audio.
+    pub const fn streaming(self) -> bool {
+        matches!(self.0, 5 | 7 | 9 | 13)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
     pub model: Model,
     pub head_worn: Option<bool>,
@@ -31,7 +51,7 @@ pub struct Frame {
     pub case_level: Option<u8>,
     pub case_charging: bool,
     pub lid: Option<LidState>,
-    pub connection: u8,
+    pub connection: BleLinkState,
     pub encrypted: [u8; 16],
 }
 
@@ -91,7 +111,7 @@ pub fn parse(payload: &[u8]) -> Option<Frame> {
         case_level: (case_nibble != 15).then_some(case_nibble * 10),
         case_charging: flags & 0x04 != 0,
         lid,
-        connection: payload[10],
+        connection: BleLinkState::from_raw(payload[10]),
         encrypted,
     })
 }
@@ -221,7 +241,10 @@ mod tests {
         assert_eq!(closed.lid, Some(LidState::Closed));
         assert_eq!(closed.case_level, Some(10));
         assert!(!closed.case_charging);
-        assert_eq!(closed.connection, 0x04);
+        assert_eq!(closed.connection, BleLinkState::from_raw(0x04));
+        assert!(closed.connection.indicates_connection());
+        assert!(!closed.connection.streaming());
+        assert!(BleLinkState::from_raw(0x0d).streaming());
         assert!(closed.both_in_case);
         assert_eq!(parse(&header(0x31)).unwrap().lid, Some(LidState::Open));
         assert!(parse(&header(0x39)[..26]).is_none());

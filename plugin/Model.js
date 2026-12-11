@@ -19,7 +19,7 @@ function defaultStatus() {
     audioTransportActive: false, volume: { percent: -1, adjustedMs: 0 }, ownershipIntent: "none",
     sourceUpdated: 0, peerListUpdated: 0, deviceName: "", modelName: "", modelInt: -1,
     isProSeries: false, isHeadset: false, supportsNoiseOff: true, supportsNoiseControl: true, supportsAdaptive: false,
-    noiseMode: NOISE_UNKNOWN, earDetectionBehavior: EAR_PAUSE_ONE_OUT, lidState: LID_UNKNOWN, bleConnectionState: 255,
+    noiseMode: NOISE_UNKNOWN, earDetectionBehavior: EAR_PAUSE_ONE_OUT, lidState: LID_UNKNOWN, bleConnectionState: 255, bleElsewhereConnected: null, bleElsewherePlaying: null,
     caseConfirmedDocked: false, waitingForPlayback: false, caseLidState: LID_UNKNOWN, lidUpdatedMs: 0,
     devices: {}, accessories: [], fleetOutcome: null, fleetWaitingForKeyring: false,
     left: defaultPod(), right: defaultPod(), caseBattery: { level: LEVEL_UNKNOWN, charging: false },
@@ -188,7 +188,10 @@ function parseStatus(raw) {
     isHeadset: p.is_headset === true, supportsNoiseOff: p.supports_noise_off !== false,
     supportsNoiseControl: boolOr(p.supports_noise_control, true), supportsAdaptive: boolOr(p.supports_adaptive, p.is_pro_series === true),
     noiseMode: intOr(p.noise_mode, NOISE_UNKNOWN), earDetectionBehavior: intOr(p.ear_detection_behavior, EAR_PAUSE_ONE_OUT),
-    lidState: intOr(p.lid_state, LID_UNKNOWN), bleConnectionState: intOr(p.ble_connection_state, 255), caseConfirmedDocked: p.case_confirmed_docked === true,
+    lidState: intOr(p.lid_state, LID_UNKNOWN), bleConnectionState: intOr(p.ble_connection_state, 255),
+    bleElsewhereConnected: typeof p.ble_elsewhere_connected === "boolean" ? p.ble_elsewhere_connected : null,
+    bleElsewherePlaying: typeof p.ble_elsewhere_playing === "boolean" ? p.ble_elsewhere_playing : null,
+    caseConfirmedDocked: p.case_confirmed_docked === true,
     waitingForPlayback: p.waiting_for_playback === true, lastAdvertisementMs: Number(p.last_advertisement_ms || 0),
     connectedPeers: addressList(p.connected_peers), localAddress: normalizeAddress(p.local_address),
     localName: cleanText(p.local_name, 128), remoteSourceAddress: normalizeAddress(p.remote_source_address),
@@ -237,9 +240,10 @@ function elsewhereDevice(pods) {
   var addr = normalizeAddress(pods.remoteSourceAddress), peer = addr && pods.devices && pods.devices[addr]
   return peer && peer.kind === "apple" ? peer.label || "" : ""
 }
-function connectionElsewhere(connected, bleState, lastMs, nowMs, discMs, bluez) {
+function connectionElsewhere(connected, bleState, lastMs, nowMs, discMs, bluez, projected) {
   var last = Number(lastMs || 0), age = Number(nowMs || 0) - last
-  return !connected && !bluez && last > 0 && last > Number(discMs || 0) && age >= 0 && age < 20000 && [4, 5, 6, 7, 9, 13].indexOf(bleState) !== -1
+  var linked = typeof projected === "boolean" ? projected : [4, 5, 6, 7, 9, 13].indexOf(bleState) !== -1
+  return !connected && !bluez && last > 0 && last > Number(discMs || 0) && age >= 0 && age < 20000 && linked
 }
 function budsOut(lid, left, right, lastMs, nowMs, connected, nearbyMs, caseBat) {
   left = left || defaultPod(); right = right || defaultPod()
@@ -894,7 +898,7 @@ function statusLogInputs(s, pods, now) {
   if (pods.transportPlaybackConfirmed && c && (c.stage !== "ready" || c.peer_reconnect)) c = null
   if (s.seatHandoff && c && c.stage === "interrupted") c = null
   var cDesc = controlConnectionLabel(c), telem = telemetryUnavailable(pods.connected, pods.lastAdvertisementMs, now)
-  var elsewhere = pods.daemonReachable && connectionElsewhere(pods.connected, pods.bleConnectionState, pods.lastAdvertisementMs, now, pods.disconnectedMs, pods.bluezConnected)
+  var elsewhere = pods.daemonReachable && connectionElsewhere(pods.connected, pods.bleConnectionState, pods.lastAdvertisementMs, now, pods.disconnectedMs, pods.bluezConnected, pods.bleElsewhereConnected)
   var opening = openingControlLink(pods.connected, c, pods.fleet && pods.fleet.routing), nearby = podsNearby(pods.lastAdvertisementMs, pods.lidState, now)
   var connVis = !!prev || !!fleetView || !!(c && c.peer_reconnect) || pods.connecting || pods.holdingOmarchySeat || taking
     || (!telem && (pods.hasAirPods || nearby || pods.seatHold || pods.left.inEar || pods.right.inEar || pods.connectedPeers.length > 0))
@@ -940,7 +944,7 @@ function statusLogInputs(s, pods, now) {
   s.caption = caption; s.description = statusText(caption); s.subtitle = subtitleText(sub)
   s.showSeats = pods.daemonReachable || connVis; s.guidanceVisible = guidVis; s.pairingRequired = pairReq
   var appleElsewhere = !pairReq && !caseClosed && seat.appleSeatUnknown && elsewhere && !seat.seats.apple.length
-  var appleElsewherePlaying = appleElsewhere && [5, 7, 9, 13].indexOf(pods.bleConnectionState) >= 0
+  var appleElsewherePlaying = appleElsewhere && (typeof pods.bleElsewherePlaying === "boolean" ? pods.bleElsewherePlaying : [5, 7, 9, 13].indexOf(pods.bleConnectionState) >= 0)
   s.seat = pairReq ? Object.assign({}, seat, {
     seats: { apple: [], omarchy: [] }, availableApple: [], availableOmarchy: [],
     appleTrayAvailable: false, appleTrayRemembered: false, appleSeatUnknown: false, appleElsewhere: false, appleElsewherePlaying: false, appleOwnsAudio: false, omarchyOwnsAudio: false,

@@ -67,7 +67,7 @@ impl Nearby {
         cand.seen = now;
         cand.report.note_model(model);
         if pairing.is_some() {
-            cand.report.note_advertisement(now, 255);
+            cand.report.note_advertisement(now, super::air::BleLinkState::from_raw(255));
             cand.report.pairing_at = Some(now);
         } else if let Some(frame) = frame {
             cand.report.note_advertisement(now, frame.connection);

@@ -2113,7 +2113,7 @@ impl Daemon {
                 || !crate::audio::route::playing_on_speakers(graph, self.output.source_sink())
                 || self.outside_device_playing(now)
                 || self.remote_is_playing(now)
-                || self.accessory.ble_connection.is_some_and(|s| matches!(s, 5 | 7 | 9 | 13))
+                || self.accessory.ble_streaming()
             {
                 return;
             }
@@ -3601,7 +3601,7 @@ mod tests {
         daemon.accessory.note_placement(true, Some(false), Some(true), t0.mono);
         let mut max_report = Accessory::default();
         max_report.model = Model::AirPodsMax2;
-        max_report.note_advertisement(t0.mono, 8);
+        max_report.note_advertisement(t0.mono, air::BleLinkState::from_raw(8));
         max_report.note_head_worn(true, t0.mono);
         daemon.tracked.insert(max, max_report);
 
@@ -3646,7 +3646,7 @@ mod tests {
         daemon.accessory.note_placement(true, Some(false), Some(true), t0.mono);
         let mut max_report = Accessory::default();
         max_report.model = Model::AirPodsMax2;
-        max_report.note_advertisement(t0.mono, 8);
+        max_report.note_advertisement(t0.mono, air::BleLinkState::from_raw(8));
         max_report.note_head_worn(false, t0.mono);
         daemon.tracked.insert(max, max_report);
 
@@ -3720,7 +3720,7 @@ mod tests {
         let t0 = Clock::new(10_000, 1_700_000_010_000);
         daemon.step(Input::Players(Vec::new()), t0);
         daemon.accessory.model = Model::AirPodsMax2;
-        daemon.accessory.note_advertisement(t0.mono, 8);
+        daemon.accessory.note_advertisement(t0.mono, air::BleLinkState::from_raw(8));
         daemon.accessory.note_head_worn(false, t0.mono);
         daemon.note_ears(t0.mono);
         daemon.activity_preference.note_local(keys.id, max, xps, t0.unix);
@@ -3787,7 +3787,7 @@ mod tests {
 
         // Once the iPhone stops playing (AudioIdle), putting Max on routes through xps and claims.
         let t2 = Clock::new(47_000, 1_700_000_047_000);
-        daemon.accessory.note_advertisement(t2.mono, 8);
+        daemon.accessory.note_advertisement(t2.mono, air::BleLinkState::from_raw(8));
         let idle_roster = crate::fleet::roster::advertise(
             &crate::fleet::roster::Snapshot {
                 reporter: xps,
