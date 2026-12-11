@@ -795,8 +795,14 @@ impl Daemon {
     }
     pub(super) fn claim_handoff(&mut self, now: Clock) -> &'static str {
         self.remember_activity(now);
-        if self.routing.phase.busy() && self.routing.phase != Phase::WaitingCompletion {
-            return "fleet_routing_busy";
+        if self.routing.phase.busy() {
+            if matches!(self.routing.phase, Phase::WaitingAdmission | Phase::Connecting) {
+                self.claim_seat(now, true);
+                return "queued";
+            }
+            if self.routing.phase != Phase::WaitingCompletion {
+                return "fleet_routing_busy";
+            }
         }
         let packet = if self.connection.socket == Some(true) {
             if self.selected.priority_until.is_some() {
@@ -826,8 +832,12 @@ impl Daemon {
             return "error: reconnect already in progress";
         }
         if self.routing.phase.busy() {
-            if self.routing.phase == Phase::WaitingCompletion {
-                (self.routing.want_seat, self.session.manual_output) = (true, false);
+            if matches!(
+                self.routing.phase,
+                Phase::WaitingAdmission | Phase::Connecting | Phase::WaitingCompletion
+            ) {
+                self.session.manual_output = false;
+                self.routing.claim_audio();
                 return "accepted";
             }
             return "error: fleet routing in progress";
