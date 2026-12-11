@@ -342,11 +342,11 @@ suite_tests!(
     ]
 );
 
-#[test]
-fn pod_ownership_production_and_replays() {
-    super::verify("pod_ownership", PodOwnershipModel(Bug::None));
-    super::replay(
+mod pod_ownership {
+    use super::{Bug, PodOwnershipModel};
+    suite_tests!(
         "pod_ownership",
+        PodOwnershipModel,
         [
             (
                 Bug::ConfirmingOwnershipWipesRemotePlayback,
@@ -357,6 +357,5 @@ fn pod_ownership_production_and_replays() {
                 "owner flip retires prior playback so returning without fresh 0x0E stays idle",
             ),
         ]
-        .map(|(b, p)| (b, p, PodOwnershipModel(b))),
     );
 }

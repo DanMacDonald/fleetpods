@@ -152,6 +152,17 @@ impl FleetKeys {
     }
 }
 
+pub fn cap_oldest<K: Ord + Copy, V, T: Ord>(
+    map: &mut std::collections::BTreeMap<K, V>,
+    limit: usize,
+    key: impl Fn(&V) -> T,
+) {
+    while map.len() > limit {
+        let Some(oldest) = map.iter().min_by_key(|(_, v)| key(v)).map(|(&k, _)| k) else { break };
+        map.remove(&oldest);
+    }
+}
+
 pub struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {

@@ -1,6 +1,6 @@
 use std::fmt;
 
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Address([u8; 6]);
@@ -23,20 +23,20 @@ impl Address {
         parts.next().is_none().then(|| Self::new(bytes)).flatten()
     }
     pub fn display(self) -> String {
-        let b = self.0;
-        format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", b[0], b[1], b[2], b[3], b[4], b[5])
+        self.to_string()
     }
 }
 
 impl fmt::Debug for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.display())
+        fmt::Display::fmt(self, f)
     }
 }
 
 impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.display())
+        let b = self.0;
+        write!(f, "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", b[0], b[1], b[2], b[3], b[4], b[5])
     }
 }
 
@@ -44,14 +44,8 @@ pub fn valid_name(name: &str) -> bool {
     (1..=80).contains(&name.chars().count()) && name.chars().all(|ch| !ch.is_control())
 }
 
-#[derive(Clone, PartialEq, Eq, Zeroize)]
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct Code([u8; 6]);
-
-impl Drop for Code {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
 
 impl Code {
     pub fn parse(text: &str) -> Option<Self> {

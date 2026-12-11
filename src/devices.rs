@@ -1,17 +1,16 @@
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::types::Address;
 
 pub fn load() -> HashMap<Address, String> {
     let mut labels = HashMap::new();
-    if let Some(cfg) = crate::linux::os::xdg_dir("XDG_CONFIG_HOME", ".config") {
-        let path = cfg.join("fleetpods/devices.json");
+    if let Some(path) = fleet_path() {
         merge(&mut labels, &path, false);
-        merge(&mut labels, &cfg.join("omnipods/devices.json"), true);
+        if let Some(cfg) = crate::linux::os::xdg_dir("XDG_CONFIG_HOME", ".config") {
+            merge(&mut labels, &cfg.join("omnipods/devices.json"), true);
+        }
         let _ = save(&path, &labels);
     }
     labels
@@ -88,10 +87,6 @@ fn merge(labels: &mut HashMap<Address, String>, path: &Path, fill_gaps: bool) {
 }
 
 fn save(path: &Path, labels: &HashMap<Address, String>) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
     let mut rows: Vec<_> = labels
         .iter()
         .map(|(a, l)| serde_json::json!({"address": a.display(), "kind": "apple", "label": l}))
@@ -99,12 +94,7 @@ fn save(path: &Path, labels: &HashMap<Address, String>) -> std::io::Result<()> {
     rows.sort_by(|a, b| a["address"].as_str().cmp(&b["address"].as_str()));
     let text = serde_json::to_string_pretty(&serde_json::json!({ "devices": rows }))
         .unwrap_or_else(|_| "{}".to_string());
-    let tmp = path.with_extension("json.tmp");
-    let mut file =
-        OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    fs::rename(tmp, path)
+    crate::linux::os::write_private_atomic(path, text.as_bytes(), "json.tmp", false)
 }
 
 fn fleet_path() -> Option<PathBuf> {

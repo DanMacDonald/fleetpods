@@ -66,8 +66,7 @@ fn a24_recording_uses_the_airpods_input_and_keeps_stereo() {
     w.set_case(true);
     w.defer_input("gram", Input::Profiles(default_profiles()));
     w.play("gram");
-    w.mic("gram", 1, false);
-    w.tone("gram", 1_000);
+    w.start_mic("gram", 1_000);
     w.settle();
     assert!(w.mic_samples("gram") > 0);
     assert_eq!(w.selected_profile("gram").as_deref(), Some("a2dp-sink-aac"));
@@ -80,8 +79,7 @@ fn a25_sustained_capture_counts_gaps_without_sleeping() {
     w.set_case(true);
     w.defer_input("gram", Input::Profiles(default_profiles()));
     w.play("gram");
-    w.mic("gram", 1, false);
-    w.tone("gram", 120_000);
+    w.start_mic("gram", 120_000);
     w.step_ms(120_000);
     assert!(w.mic_samples("gram") > 0);
     assert_eq!(w.selected_profile("gram").as_deref(), Some("a2dp-sink-aac"));
@@ -94,8 +92,7 @@ fn a26_mute_stop_and_reconnect_follow_the_control_link() {
     w.set_case(true);
     w.defer_input("gram", Input::Profiles(default_profiles()));
     w.play("gram");
-    w.mic("gram", 1, false);
-    w.tone("gram", 200);
+    w.start_mic("gram", 200);
     w.settle();
     assert!(w.mic_samples("gram") > 0);
     w.mic("gram", 1, true);

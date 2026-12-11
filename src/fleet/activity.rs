@@ -45,13 +45,7 @@ impl Preference {
     fn raise_floor(&mut self, fleet: [u8; 16], accessory: Address, at: UnixMs) {
         let next = self.floor_for(fleet, accessory).map_or(at, |f| f.max(at));
         self.floors.insert((fleet, accessory), next);
-        while self.floors.len() > MAX_RECORDS * 2 {
-            if let Some(oldest) = self.floors.iter().min_by_key(|(_, at)| **at).map(|(&k, _)| k) {
-                self.floors.remove(&oldest);
-            } else {
-                break;
-            }
-        }
+        super::crypto::cap_oldest(&mut self.floors, MAX_RECORDS * 2, |&at| at);
     }
     pub fn note_local(&mut self, fleet: [u8; 16], accessory: Address, owner: Address, now: UnixMs) {
         let previous = self
@@ -79,13 +73,7 @@ impl Preference {
             return false;
         }
         self.records.insert(record.accessory, record);
-        while self.records.len() > MAX_RECORDS {
-            if let Some(oldest) = self.records.iter().min_by_key(|(_, r)| r.at).map(|(&a, _)| a) {
-                self.records.remove(&oldest);
-            } else {
-                break;
-            }
-        }
+        super::crypto::cap_oldest(&mut self.records, MAX_RECORDS, |r| r.at);
         self.raise_floor(record.fleet, record.accessory, record.at);
         self.dirty = true;
         self.offered_at = None;
@@ -244,13 +232,17 @@ mod tests {
         p.offer(r, addr(1), Clock::new(sent, sent), &keys()).unwrap().frame
     }
 
+    fn hear(p: &mut Preference, bytes: &[u8], now: u64) -> bool {
+        p.hear(bytes, &keys(), |a| a == addr(9), Some(addr(2)), UnixMs(now), |_| true)
+    }
+
     #[test]
     fn rejects_unauthenticated_wrong_scope_nonmember_expired_and_future_reports() {
         let valid = frame(2, 1_000, 1_000);
         let mut p = Preference::default();
         let mut bad = valid.clone();
         bad[20] ^= 1;
-        assert!(!p.hear(&bad, &keys(), |a| a == addr(9), Some(addr(2)), UnixMs(1_000), |_| true));
+        assert!(!hear(&mut p, &bad, 1_000));
         assert!(!p.hear(
             &valid,
             &FleetKeys { id: [4; 16], key: [7; 32] },
@@ -270,30 +262,9 @@ mod tests {
                 |a| a != excluded
             ));
         }
-        assert!(!p.hear(
-            &valid,
-            &keys(),
-            |a| a == addr(9),
-            Some(addr(2)),
-            UnixMs(16_000),
-            |_| true
-        ));
-        assert!(!p.hear(
-            &frame(2, 9_000, 9_000),
-            &keys(),
-            |a| a == addr(9),
-            Some(addr(2)),
-            UnixMs(1_000),
-            |_| true
-        ));
-        assert!(!p.hear(
-            &frame(2, 9_000, 1_000),
-            &keys(),
-            |a| a == addr(9),
-            Some(addr(2)),
-            UnixMs(1_000),
-            |_| true
-        ));
+        assert!(!hear(&mut p, &valid, 16_000));
+        assert!(!hear(&mut p, &frame(2, 9_000, 9_000), 1_000));
+        assert!(!hear(&mut p, &frame(2, 9_000, 1_000), 1_000));
         assert!(p.record(keys().id, addr(9)).is_none());
     }
 
@@ -301,15 +272,11 @@ mod tests {
     fn rejects_self_sender_and_replays_below_cleared_floor() {
         let mut p = Preference::default();
         let valid = frame(2, 1_000, 1_000);
-        // Self-sender (addr(1)) is rejected.
         assert!(!p.hear(&valid, &keys(), |a| a == addr(9), Some(addr(1)), UnixMs(1_000), |_| true));
-        // Another peer accepts it, then clears; replaying the old timestamp is rejected.
-        assert!(p.hear(&valid, &keys(), |a| a == addr(9), Some(addr(2)), UnixMs(1_000), |_| true));
+        assert!(hear(&mut p, &valid, 1_000));
         p.clear();
-        assert!(!p.hear(&valid, &keys(), |a| a == addr(9), Some(addr(2)), UnixMs(1_500), |_| true));
-        // Strictly newer timestamp is accepted.
-        let newer = frame(2, 2_000, 2_000);
-        assert!(p.hear(&newer, &keys(), |a| a == addr(9), Some(addr(2)), UnixMs(2_000), |_| true));
+        assert!(!hear(&mut p, &valid, 1_500));
+        assert!(hear(&mut p, &frame(2, 2_000, 2_000), 2_000));
     }
 
     #[test]

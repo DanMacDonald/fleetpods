@@ -197,7 +197,9 @@ fn read(bytes: &[u8], keys: &FleetKeys, now: UnixMs) -> Option<Packet> {
         255 => Some(None),
         _ => None,
     };
-    let place = |v: [u8; 2]| Some(Placement { in_ear: bit(v[0])?, in_case: bit(v[1])?, from_control: false });
+    let place = |v: [u8; 2]| {
+        Some(Placement { in_ear: bit(v[0])?, in_case: bit(v[1])?, from_control: false })
+    };
     let lid = |v: [u8; 2]| match v {
         [0, 255] => Some(LidState::Open),
         [1, 255] => Some(LidState::Closed),
@@ -379,33 +381,20 @@ mod tests {
         let p = packet(now);
         let frame = seal(&p, &keys()).unwrap();
         let mut sharing = Sharing::default();
+        let hear = |s: &mut Sharing, f: &[u8], at: Clock| {
+            s.hear(f, &keys(), addr(9), at, |_| true, |_, _| true)
+        };
         assert!(sharing.hear(&frame, &keys(), addr(8), now, |_| true, |_, _| true).is_none());
         assert!(sharing.hear(&frame, &keys(), addr(9), now, |_| false, |_, _| true).is_none());
         assert!(sharing.hear(&frame, &keys(), addr(9), now, |_| true, |_, _| false).is_none());
-        assert_eq!(
-            sharing.hear(&frame, &keys(), addr(9), now, |_| true, |_, _| true),
-            Some(addr(1))
-        );
-        assert!(sharing
-            .hear(&frame, &keys(), addr(9), clock(1100), |_| true, |_, _| true)
-            .is_none());
+        assert_eq!(hear(&mut sharing, &frame, now), Some(addr(1)));
+        assert!(hear(&mut sharing, &frame, clock(1100)).is_none());
         assert!(sharing.current(keys().id, identity(), now).is_some());
         let id = Identity { session: [4; 16], ..identity() };
         assert!(sharing.current(keys().id, id, now).is_none());
         let newer = Packet { identity: id, sent: clock(1500).unix, ..p };
-        assert!(sharing
-            .hear(
-                &seal(&newer, &keys()).unwrap(),
-                &keys(),
-                addr(9),
-                clock(1500),
-                |_| true,
-                |_, _| true
-            )
-            .is_some());
-        assert!(sharing
-            .hear(&frame, &keys(), addr(9), clock(1600), |_| true, |_, _| true)
-            .is_none());
+        assert!(hear(&mut sharing, &seal(&newer, &keys()).unwrap(), clock(1500)).is_some());
+        assert!(hear(&mut sharing, &frame, clock(1600)).is_none());
         assert!(sharing.current(keys().id, id, clock(1500 + TTL_MS)).is_none());
         sharing.scope(None);
         assert!(sharing.current(keys().id, id, clock(1600)).is_none());

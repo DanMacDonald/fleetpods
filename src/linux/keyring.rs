@@ -98,20 +98,6 @@ pub fn load() -> Result<Load, String> {
 pub(crate) struct KeyringCleared(());
 pub(crate) struct KeyringStoredFleet(());
 
-#[cfg(test)]
-impl KeyringCleared {
-    pub(crate) fn for_test() -> Self {
-        Self(())
-    }
-}
-
-#[cfg(test)]
-impl KeyringStoredFleet {
-    pub(crate) fn for_test() -> Self {
-        Self(())
-    }
-}
-
 pub(super) fn store(fleet: &Fleet) -> Result<KeyringStoredFleet, String> {
     store_secret(FLEET_ITEM, &encode(fleet)).map(|()| KeyringStoredFleet(()))
 }
@@ -196,6 +182,20 @@ fn attributes(name: &str) -> HashMap<String, String> {
         ("name".into(), name.to_string()),
         ("xdg:schema".into(), KEYRING_SCHEMA.into()),
     ])
+}
+
+#[cfg(test)]
+impl KeyringCleared {
+    pub(crate) fn for_test() -> Self {
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl KeyringStoredFleet {
+    pub(crate) fn for_test() -> Self {
+        Self(())
+    }
 }
 
 #[cfg(test)]

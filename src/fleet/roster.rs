@@ -377,54 +377,38 @@ mod tests {
     #[test]
     fn disconnected_third_peer_empty_roster_does_not_shadow_connected_peer() {
         let mut peers = Peers::default();
-        let pods = addr(10);
-        let mbp = addr(1);
-        let gram = addr(2);
-        let iphone = addr(9);
-
-        let connected = RosterReport {
-            reporter_address: mbp,
+        let (pods, mbp, gram, iphone) = (addr(10), addr(1), addr(2), addr(9));
+        let make = |reporter, seq, sent, list: Vec<Address>, src, flag, sess| RosterReport {
+            reporter_address: reporter,
             accessory: pods,
-            seq: 1,
+            seq,
             at: MonoMs(0),
-            sent: UnixMs(10_000),
-            peers: vec![iphone, mbp],
-            audio_source: Some(mbp),
-            flag: RosterFlag::AudioIdle,
-            air_session: [1; 16],
+            sent: UnixMs(sent),
+            peers: list,
+            audio_source: src,
+            flag,
+            air_session: [sess; 16],
         };
-        let empty_gram = RosterReport {
-            reporter_address: gram,
-            accessory: pods,
-            seq: 1,
-            at: MonoMs(0),
-            sent: UnixMs(12_000),
-            peers: vec![],
-            audio_source: None,
-            flag: RosterFlag::Plain,
-            air_session: [2; 16],
-        };
-        assert_eq!(peers.ingest_air(connected, Some(pods)), Ingest::Stored);
-        assert_eq!(peers.ingest_air(empty_gram, Some(pods)), Ingest::Stored);
+        assert_eq!(
+            peers.ingest_air(
+                make(mbp, 1, 10_000, vec![iphone, mbp], Some(mbp), RosterFlag::AudioIdle, 1),
+                Some(pods),
+            ),
+            Ingest::Stored
+        );
+        assert_eq!(
+            peers
+                .ingest_air(make(gram, 1, 12_000, vec![], None, RosterFlag::Plain, 2), Some(pods),),
+            Ingest::Stored
+        );
 
-        // Disconnected third peer's empty roster must not overwrite mbp's connected roster.
         let chosen = peers.fresh(Clock::new(0, 13_000), pods).unwrap();
-        assert_eq!(chosen.reporter_address, mbp);
-        assert_eq!(chosen.peers, vec![iphone, mbp]);
+        assert_eq!((chosen.reporter_address, chosen.peers.as_slice()), (mbp, &[iphone, mbp][..]));
 
-        // Once mbp itself reports disconnected, fresh() immediately clears to empty.
-        let mbp_disconnected = RosterReport {
-            reporter_address: mbp,
-            accessory: pods,
-            seq: 2,
-            at: MonoMs(0),
-            sent: UnixMs(14_000),
-            peers: vec![],
-            audio_source: None,
-            flag: RosterFlag::Plain,
-            air_session: [1; 16],
-        };
-        assert_eq!(peers.ingest_air(mbp_disconnected, Some(pods)), Ingest::Stored);
+        assert_eq!(
+            peers.ingest_air(make(mbp, 2, 14_000, vec![], None, RosterFlag::Plain, 1), Some(pods),),
+            Ingest::Stored
+        );
         let chosen = peers.fresh(Clock::new(0, 15_000), pods).unwrap();
         assert_eq!(chosen.reporter_address, mbp);
         assert!(chosen.peers.is_empty());

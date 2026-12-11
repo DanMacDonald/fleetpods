@@ -318,11 +318,7 @@ extern "C" fn on_peak_read(stream: *mut pa::pa_stream, _: usize, userdata: *mut 
 }
 
 fn monitorable_stream(s: &LiveStream) -> bool {
-    !s.corked
-        && !s.mute
-        && !s.pinned
-        && !s.node.contains("omarchy_speaker_tuning")
-        && !crate::audio::route::system_sound(s)
+    crate::audio::route::monitorable(s)
 }
 
 #[derive(Default)]

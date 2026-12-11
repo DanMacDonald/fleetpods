@@ -2,7 +2,8 @@ use std::fmt::Debug;
 use std::hash::Hash;
 
 use fleetpods::audio::route::{Card, Graph, LiveStream, Sink};
-use fleetpods::types::Address;
+use fleetpods::pods::link::Connection;
+use fleetpods::types::{Address, MonoMs};
 use stateright::{Checker, Model};
 
 macro_rules! prop {
@@ -38,8 +39,22 @@ pub fn addr(bytes: [u8; 6]) -> Address {
     Address::new(bytes).unwrap()
 }
 
+pub fn host(n: u8) -> Address {
+    addr([n * 0x10, 0, 0, 0, 0, n])
+}
+
 pub fn accessory() -> Address {
     addr([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01])
+}
+
+pub fn ready_conn(now: MonoMs) -> Connection {
+    let mut c = Connection::default();
+    let _ = c.claim(now);
+    let gen = c.generation;
+    c.bluez = Some(true);
+    c.note_socket(true, gen);
+    assert!(c.mark_ready(gen));
+    c
 }
 
 pub fn pods_graph(

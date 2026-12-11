@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -175,12 +173,8 @@ impl Session {
     }
     pub fn command(&mut self, command: Command, now: Clock) -> Option<String> {
         match command {
-            Command::ScanPause => {
-                self.radio(Job::ScanPause(true));
-                Some("ok\n".into())
-            }
-            Command::ScanResume => {
-                self.radio(Job::ScanPause(false));
+            Command::ScanPause | Command::ScanResume => {
+                self.radio(Job::ScanPause(matches!(command, Command::ScanPause)));
                 Some("ok\n".into())
             }
             Command::FleetReset => Some(self.reset_fleet(now).unwrap_or_else(|e| e)),
@@ -499,24 +493,7 @@ impl Drop for Session {
 }
 
 fn store_state(path: &Path, bytes: &[u8]) {
-    use std::os::unix::fs::OpenOptionsExt;
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    }
-    let tmp = path.with_extension("tmp");
-    let Ok(mut file) =
-        fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)
-    else {
-        return;
-    };
-    if file.write_all(bytes).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return;
-    }
-    let _ = file.sync_all();
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    let _ = fs::rename(&tmp, path);
+    let _ = os::write_private_atomic(path, bytes, "tmp", true);
 }
 
 fn load_accessory_keys() -> Option<BTreeMap<Address, AccessoryKeys>> {
@@ -592,22 +569,21 @@ fn spawn_secrets(reports: Sender<Input>) -> (Option<Sender<SecretJob>>, Option<J
                     SecretJob::ReplaceFleet { fleet, reply } => {
                         let _ = reply.send(keyring::store(&fleet));
                     }
-                    SecretJob::Fleet(fleet) => {
-                        let input = match keyring::store(&fleet) {
+                    SecretJob::Fleet(ref fleet) | SecretJob::SyncFleet(ref fleet) => {
+                        let sync = matches!(job, SecretJob::SyncFleet(_));
+                        let input = match keyring::store(fleet) {
+                            Ok(_) if sync => Input::FleetSynced,
                             Ok(_) => Input::KeyringStored,
                             Err(err) => {
-                                eprintln!("fleetpodsd: could not store the fleet: {err}");
-                                Input::KeyringFailed
-                            }
-                        };
-                        let _ = reports.send(input);
-                    }
-                    SecretJob::SyncFleet(fleet) => {
-                        let input = match keyring::store(&fleet) {
-                            Ok(_) => Input::FleetSynced,
-                            Err(err) => {
-                                eprintln!("fleetpodsd: could not sync fleet members: {err}");
-                                Input::FleetSyncFailed
+                                eprintln!(
+                                    "fleetpodsd: could not {}: {err}",
+                                    if sync { "sync fleet members" } else { "store the fleet" }
+                                );
+                                if sync {
+                                    Input::FleetSyncFailed
+                                } else {
+                                    Input::KeyringFailed
+                                }
                             }
                         };
                         let _ = reports.send(input);
@@ -1052,12 +1028,11 @@ impl Radio {
             matches!(r, CallResult::Done)
                 || matches!(r, CallResult::Failed { name, .. } if name.ends_with(suffix))
         };
-        let should_stop_scan = |air: &Air| air.should_stop_scan(now);
         match (kind, outcome) {
             (CallKind::ScanFilter { transport }, CallOutcome::Reply(r)) => {
                 self.live.air.scan_filter_result(transport, matches!(r, CallResult::Done), now);
-                if self.live.air.scanning() && should_stop_scan(&self.live.air) {
-                    self.stop_discovery();
+                if self.live.air.should_stop_scan(now) {
+                    self.stop_scan_if_active();
                 }
             }
             (CallKind::ScanFilter { transport }, CallOutcome::TimedOut) => {
@@ -1066,7 +1041,7 @@ impl Radio {
             (CallKind::StartDiscovery, CallOutcome::Reply(r)) => {
                 let accepted = ok_or(&r, "InProgress");
                 self.live.air.scan_result(accepted, now);
-                if accepted && should_stop_scan(&self.live.air) {
+                if accepted && self.live.air.should_stop_scan(now) {
                     self.stop_discovery();
                 }
             }
@@ -1082,18 +1057,20 @@ impl Radio {
                     self.set_scan_filter(None);
                 }
             }
-            (CallKind::Advertise { id }, CallOutcome::Reply(r)) => {
-                self.live.air.advertisement_reply(id, ok_or(&r, "AlreadyExists"), now);
+            (CallKind::Advertise { id }, out @ (CallOutcome::Reply(_) | CallOutcome::TimedOut)) => {
+                let timed_out = matches!(out, CallOutcome::TimedOut);
+                let ok = matches!(&out, CallOutcome::Reply(r) if ok_or(r, "AlreadyExists"));
+                self.live.air.advertisement_reply(id, ok, now);
+                if timed_out {
+                    self.live.air.retire_advertisement();
+                }
             }
-            (CallKind::Advertise { id }, CallOutcome::TimedOut) => {
-                self.live.air.advertisement_reply(id, false, now);
-                self.live.air.retire_advertisement();
-            }
-            (CallKind::Unadvertise { id }, CallOutcome::Reply(r)) => {
-                self.live.air.advertisement_removal_reply(id, ok_or(&r, "DoesNotExist"), now);
-            }
-            (CallKind::Unadvertise { id }, CallOutcome::TimedOut) => {
-                self.live.air.advertisement_removal_reply(id, false, now);
+            (
+                CallKind::Unadvertise { id },
+                out @ (CallOutcome::Reply(_) | CallOutcome::TimedOut),
+            ) => {
+                let ok = matches!(&out, CallOutcome::Reply(r) if ok_or(r, "DoesNotExist"));
+                self.live.air.advertisement_removal_reply(id, ok, now);
             }
             (CallKind::RestartDisconnect { id, address }, CallOutcome::Reply(_)) => {
                 let kind = CallKind::RestartConnect { id };
@@ -1596,6 +1573,11 @@ impl Radio {
             self.stop_discovery();
         }
     }
+    fn stop_scan_if_active(&mut self) {
+        if self.live.air.scanning() {
+            self.stop_discovery();
+        }
+    }
     fn stop_discovery(&mut self) {
         if !self
             .live
@@ -1825,15 +1807,10 @@ fn parse_scan_duty(on: Option<&str>, off: Option<&str>) -> Option<ScanDuty> {
     if on.is_none() && off.is_none() {
         return None;
     }
-    let on = match on {
-        Some(raw) => Some(parse_secs(raw)?),
-        None => None,
-    };
-    let off = match off {
-        Some(raw) => Some(parse_secs(raw)?),
-        None => None,
-    };
-    Some(ScanDuty { on: on.unwrap_or(DEFAULT_SCAN_ON), off: off.unwrap_or(DEFAULT_SCAN_OFF) })
+    Some(ScanDuty {
+        on: on.map_or(Some(DEFAULT_SCAN_ON), parse_secs)?,
+        off: off.map_or(Some(DEFAULT_SCAN_OFF), parse_secs)?,
+    })
 }
 
 fn scan_duty_from_env() -> Option<ScanDuty> {
@@ -1886,7 +1863,13 @@ impl RadioHold {
         self.foreign_devices.clear();
         self.foreign_until = None;
     }
-    pub fn observe_foreign(&mut self, address: Address, connected: bool, bonded: bool, now: Instant) {
+    pub fn observe_foreign(
+        &mut self,
+        address: Address,
+        connected: bool,
+        bonded: bool,
+        now: Instant,
+    ) {
         if bonded {
             if self.foreign_devices.remove(&address) {
                 self.foreign_until = Some(now + Duration::from_secs(5));
@@ -2262,76 +2245,75 @@ mod fleet_reset_tests {
         t.join().unwrap();
     }
 
-    #[test]
-    fn advertisement_paces_updates_cancels_unstarted_removal_and_settles_on_tx_power() {
-        let mut air = Air::default();
-        let t0 = air.instant(MonoMs(0));
+    fn sec(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+    fn register_adv(air: &mut Air, t0: Instant, settle: bool) {
         air.request_advertisement(vec![1]);
         let Some(AdvertisementAction::Register(id)) = air.advance_advertisement(t0, false) else {
             panic!("expected Register");
         };
-        air.note_refresh_settled();
+        if settle {
+            air.note_refresh_settled();
+        }
         air.advertisement_reply(id, true, t0);
+    }
+
+    #[test]
+    fn advertisement_paces_updates_cancels_unstarted_removal_and_settles_on_tx_power() {
+        let mut air = Air::default();
+        let t0 = air.instant(MonoMs(0));
+        register_adv(&mut air, t0, true);
         assert_eq!(air.advance_advertisement(t0, false), None);
 
-        // First payload change emits Update immediately; rapid second change waits for TxPower/5s.
         air.request_advertisement(vec![2]);
         assert_eq!(air.advance_advertisement(t0, false), Some(AdvertisementAction::Update));
         air.request_advertisement(vec![3]);
-        assert_eq!(air.advance_advertisement(t0 + Duration::from_millis(500), false), None);
+        assert_eq!(air.advance_advertisement(t0 + ms(500), false), None);
 
-        // Release arms removal during settle, then a new request cancels the unstarted removal.
         air.release_advertisement();
-        assert_eq!(air.advance_advertisement(t0 + Duration::from_millis(600), false), None);
+        assert_eq!(air.advance_advertisement(t0 + ms(600), false), None);
         air.request_advertisement(vec![4]);
-        assert_eq!(air.advance_advertisement(t0 + Duration::from_secs(2), false), None);
+        assert_eq!(air.advance_advertisement(t0 + sec(2), false), None);
 
-        // TxPower Set immediately settles the refresh so Update fires without waiting 5s.
         air.note_refresh_settled();
         assert_eq!(
-            air.advance_advertisement(t0 + Duration::from_secs(2), false),
+            air.advance_advertisement(t0 + sec(2), false),
             Some(AdvertisementAction::Update)
         );
-        // Unregister still waits up to 5s while TxPower hasn't answered, then retires cleanly.
         air.release_advertisement();
-        assert_eq!(air.advance_advertisement(t0 + Duration::from_secs(5), false), None);
+        assert_eq!(air.advance_advertisement(t0 + sec(5), false), None);
         assert!(matches!(
-            air.advance_advertisement(t0 + Duration::from_secs(7), false),
+            air.advance_advertisement(t0 + sec(7), false),
             Some(AdvertisementAction::Unregister(_))
         ));
     }
 
     #[test]
     fn scan_timing_parses_fractions_and_rejects_invalid_values() {
-        assert_eq!(parse_secs("3"), Some(Duration::from_secs(3)));
-        assert_eq!(parse_secs("1.5"), Some(Duration::from_millis(1_500)));
-        assert_eq!(parse_secs(" 0.25 "), Some(Duration::from_millis(250)));
-        assert_eq!(parse_secs("3600"), Some(Duration::from_secs(3_600)));
-
+        for (raw, want) in
+            [("3", sec(3)), ("1.5", ms(1_500)), (" 0.25 ", ms(250)), ("3600", sec(3_600))]
+        {
+            assert_eq!(parse_secs(raw), Some(want));
+        }
         for bad in ["", "0", "-1", "-0.5", "NaN", "inf", "-inf", "3600.1", "1e300", "abc"] {
             assert_eq!(parse_secs(bad), None, "expected {bad:?} to be rejected");
         }
-
-        assert_eq!(parse_scan_duty(None, None), None);
-        assert_eq!(
-            parse_scan_duty(Some("2"), Some("1")),
-            Some(ScanDuty { on: Duration::from_secs(2), off: Duration::from_secs(1) })
-        );
-        assert_eq!(
-            parse_scan_duty(Some("1.5"), Some("0.5")),
-            Some(ScanDuty { on: Duration::from_millis(1_500), off: Duration::from_millis(500) })
-        );
-        assert_eq!(
-            parse_scan_duty(Some("2.5"), None),
-            Some(ScanDuty { on: Duration::from_millis(2_500), off: DEFAULT_SCAN_OFF })
-        );
-        assert_eq!(
-            parse_scan_duty(None, Some("1.5")),
-            Some(ScanDuty { on: DEFAULT_SCAN_ON, off: Duration::from_millis(1_500) })
-        );
-        assert_eq!(parse_scan_duty(Some("2"), Some("0")), None);
-        assert_eq!(parse_scan_duty(Some("-1"), Some("1")), None);
-        assert_eq!(parse_scan_duty(Some("NaN"), None), None);
+        for (on, off, want) in [
+            (None, None, None),
+            (Some("2"), Some("1"), Some(ScanDuty { on: sec(2), off: sec(1) })),
+            (Some("1.5"), Some("0.5"), Some(ScanDuty { on: ms(1_500), off: ms(500) })),
+            (Some("2.5"), None, Some(ScanDuty { on: ms(2_500), off: DEFAULT_SCAN_OFF })),
+            (None, Some("1.5"), Some(ScanDuty { on: DEFAULT_SCAN_ON, off: ms(1_500) })),
+            (Some("2"), Some("0"), None),
+            (Some("-1"), Some("1"), None),
+            (Some("NaN"), None, None),
+        ] {
+            assert_eq!(parse_scan_duty(on, off), want);
+        }
     }
 
     #[test]
@@ -2339,62 +2321,51 @@ mod fleet_reset_tests {
         let mut air = Air::default();
         let t0 = air.instant(MonoMs(0));
         air.want_scan = true;
-        air.scan_duty =
-            Some(ScanDuty { on: Duration::from_millis(1_500), off: Duration::from_millis(500) });
+        air.scan_duty = Some(ScanDuty { on: ms(1_500), off: ms(500) });
 
-        // StartDiscovery succeeds -> scans for 1.5s, waking at t0 + 1.5s.
         air.scan_result(true, t0);
-        assert!(!air.duty_stop_due(t0 + Duration::from_millis(1_499)));
-        assert_eq!(air.scan_wake(t0), Some(t0 + Duration::from_millis(1_500)));
-        assert!(air.duty_stop_due(t0 + Duration::from_millis(1_500)));
+        assert!(!air.duty_stop_due(t0 + ms(1_499)));
+        assert_eq!(air.scan_wake(t0), Some(t0 + ms(1_500)));
+        assert!(air.duty_stop_due(t0 + ms(1_500)));
 
-        // StopDiscovery succeeds -> rests for 0.5s without 1s retry backoff blocking it.
-        let t_stop = t0 + Duration::from_millis(1_500);
+        let t_stop = t0 + ms(1_500);
         air.scan_stopped(t_stop);
-        assert!(air.duty_resting(t_stop));
-        assert!(air.duty_resting(t_stop + Duration::from_millis(499)));
-        assert_eq!(air.scan_wake(t_stop), Some(t_stop + Duration::from_millis(500)));
-        assert!(!air.duty_resting(t_stop + Duration::from_millis(500)));
+        assert!(air.duty_resting(t_stop) && air.duty_resting(t_stop + ms(499)));
+        assert_eq!(air.scan_wake(t_stop), Some(t_stop + ms(500)));
+        assert!(!air.duty_resting(t_stop + ms(500)));
 
-        // Stopping listen clears rest so re-enabling scans immediately.
         air.set_want_scan(false);
         air.scan_stopped(t_stop);
-        assert!(!air.duty_resting(t_stop));
-        assert!(!matches!(air.scan_phase(), ScanPhase::Resting { .. }));
+        assert!(
+            !air.duty_resting(t_stop) && !matches!(air.scan_phase(), ScanPhase::Resting { .. })
+        );
     }
 
     #[test]
     fn external_scan_pause_yields_radio_with_ttl_and_preserves_active_pairing() {
         let mut air = Air::default();
         let t0 = air.instant(MonoMs(0));
-        air.request_advertisement(vec![1]);
-        let Some(AdvertisementAction::Register(id)) = air.advance_advertisement(t0, false) else {
-            panic!("expected Register");
-        };
-        air.advertisement_reply(id, true, t0);
+        register_adv(&mut air, t0, false);
 
         air.hold.set_external(true, t0);
-        assert!(air.pairing_paused(t0));
-        assert!(!air.hold.pairing_active(t0));
+        assert!(air.pairing_paused(t0) && !air.hold.pairing_active(t0));
         assert!(matches!(
             air.advance_advertisement(t0, false),
             Some(AdvertisementAction::Unregister(_))
         ));
-        assert!(air.pairing_paused(t0 + EXTERNAL_PAUSE - Duration::from_secs(1)));
+        assert!(air.pairing_paused(t0 + EXTERNAL_PAUSE - sec(1)));
         assert!(!air.pairing_paused(t0 + EXTERNAL_PAUSE));
 
-        // Explicit resume clears external pause without clearing an active foreign pairing hold.
         let dev = Address::parse("02:00:00:00:00:aa").unwrap();
         air.hold.set_external(true, t0);
-        air.hold.observe_foreign(dev, true, false, t0 + Duration::from_secs(1));
-        assert!(!air.hold.pairing_active(t0 + Duration::from_secs(1)));
-        air.hold.set_external(false, t0 + Duration::from_secs(2));
-        assert!(air.pairing_paused(t0 + Duration::from_secs(2)));
-        assert!(air.pairing_paused(t0 + Duration::from_secs(30)));
-        assert!(!air.pairing_paused(t0 + Duration::from_secs(31)));
+        air.hold.observe_foreign(dev, true, false, t0 + sec(1));
+        assert!(!air.hold.pairing_active(t0 + sec(1)));
+        air.hold.set_external(false, t0 + sec(2));
+        assert!(air.pairing_paused(t0 + sec(2)) && air.pairing_paused(t0 + sec(30)));
+        assert!(!air.pairing_paused(t0 + sec(31)));
 
-        air.hold.pause_pairing(t0 + Duration::from_secs(32));
-        assert!(air.hold.pairing_active(t0 + Duration::from_secs(32)));
+        air.hold.pause_pairing(t0 + sec(32));
+        assert!(air.hold.pairing_active(t0 + sec(32)));
     }
 
     #[test]
@@ -2403,23 +2374,18 @@ mod fleet_reset_tests {
         let t0 = air.instant(MonoMs(0));
         let dev = Address::parse("02:00:00:00:00:bb").unwrap();
 
-        // Repeated ticks while an unbonded device stays connected do not extend indefinitely.
         air.hold.observe_foreign(dev, true, false, t0);
-        assert!(air.pairing_paused(t0 + Duration::from_secs(29)));
-        air.hold.observe_foreign(dev, true, false, t0 + Duration::from_secs(20));
-        assert!(!air.pairing_paused(t0 + Duration::from_secs(30)));
+        assert!(air.pairing_paused(t0 + sec(29)));
+        air.hold.observe_foreign(dev, true, false, t0 + sec(20));
+        assert!(!air.pairing_paused(t0 + sec(30)));
 
-        // Disconnecting clears tracking with a 10s grace; reconnecting arms a fresh 30s window.
-        air.hold.observe_foreign(dev, false, false, t0 + Duration::from_secs(31));
-        assert!(air.pairing_paused(t0 + Duration::from_secs(40)));
-        assert!(!air.pairing_paused(t0 + Duration::from_secs(41)));
+        air.hold.observe_foreign(dev, false, false, t0 + sec(31));
+        assert!(air.pairing_paused(t0 + sec(40)) && !air.pairing_paused(t0 + sec(41)));
 
-        air.hold.pause_pairing(t0 + Duration::from_secs(40));
-        air.hold.observe_foreign(dev, true, false, t0 + Duration::from_secs(42));
-        // Bonding shortens both foreign_until and pairing_until to the 5s grace.
-        air.hold.observe_foreign(dev, true, true, t0 + Duration::from_secs(45));
-        assert!(air.pairing_paused(t0 + Duration::from_secs(49)));
-        assert!(!air.pairing_paused(t0 + Duration::from_secs(50)));
+        air.hold.pause_pairing(t0 + sec(40));
+        air.hold.observe_foreign(dev, true, false, t0 + sec(42));
+        air.hold.observe_foreign(dev, true, true, t0 + sec(45));
+        assert!(air.pairing_paused(t0 + sec(49)) && !air.pairing_paused(t0 + sec(50)));
     }
 
     #[test]
@@ -2431,12 +2397,8 @@ mod fleet_reset_tests {
         assert!(air.advance_advertisement(t0, false).is_none());
         assert!(air.advertisement_wake(t0).is_none());
 
-        // Clearing adv_blocked allows registration; re-enabling retires it cleanly.
         air.adv_blocked = false;
-        let Some(AdvertisementAction::Register(id)) = air.advance_advertisement(t0, false) else {
-            panic!("expected Register once privacy block clears");
-        };
-        air.advertisement_reply(id, true, t0);
+        register_adv(&mut air, t0, false);
         air.adv_blocked = true;
         assert!(matches!(
             air.advance_advertisement(t0, false),

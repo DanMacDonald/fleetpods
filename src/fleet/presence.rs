@@ -184,14 +184,8 @@ impl Discovery {
             enrolled: authenticated.then_some(true),
         });
         if authenticated {
-            if !self.seen_authenticated.contains_key(&address)
-                && self.seen_authenticated.len() >= MAX_HOSTS * 2
-            {
-                if let Some((&oldest, _)) = self.seen_authenticated.iter().min_by_key(|(_, &t)| t) {
-                    self.seen_authenticated.remove(&oldest);
-                }
-            }
             self.seen_authenticated.insert(address, sent);
+            super::crypto::cap_oldest(&mut self.seen_authenticated, MAX_HOSTS * 2, |&t| t);
         }
         true
     }

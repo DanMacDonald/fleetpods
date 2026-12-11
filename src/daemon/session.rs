@@ -164,6 +164,11 @@ impl PendingJoin {
             *self = Self::None;
         }
     }
+    pub(super) fn clear_apple_reconnect(&mut self) {
+        if self.is_apple_reconnect() {
+            *self = Self::None;
+        }
+    }
     pub(super) fn clear_deferred(&mut self) {
         if matches!(self, Self::DeferredClaim(_)) {
             *self = Self::None;
@@ -531,9 +536,7 @@ impl Daemon {
         self.session.pending_join.apple_rejoining()
     }
     fn advance_apple_reconnect_rejoin(&mut self, now: Clock) {
-        let PendingJoin::AppleReconnect { dropped_at, mut apple_seen_at } =
-            self.session.pending_join
-        else {
+        let PendingJoin::AppleReconnect { dropped_at, .. } = self.session.pending_join else {
             return;
         };
         if self.ready()
@@ -557,17 +560,16 @@ impl Daemon {
             at.0 > dropped_at.saturating_add(APPLE_RECONNECT_DROP_GUARD_MS).0
                 && now.mono.saturating_since(at) < crate::pods::reports::BLE_LINK_TTL_MS
         });
-        // Wait for active Apple playback before rejoining so the AirPods firmware
-        // suppresses the second connection chime and never races an idle Apple attach.
         let apple_playing = self.accessory.ble_streaming();
+        let PendingJoin::AppleReconnect { apple_seen_at, .. } = &mut self.session.pending_join
+        else {
+            return;
+        };
         if !fresh_after_drop || !apple_playing {
-            self.session.pending_join =
-                PendingJoin::AppleReconnect { dropped_at, apple_seen_at: None };
+            *apple_seen_at = None;
             return;
         }
         let seen_at = *apple_seen_at.get_or_insert(now.mono);
-        self.session.pending_join =
-            PendingJoin::AppleReconnect { dropped_at, apple_seen_at: Some(seen_at) };
         if now.mono.saturating_since(seen_at) >= APPLE_RECONNECT_SETTLE_MS {
             self.session.pending_join = PendingJoin::Background;
             self.begin_direct_open(now);
@@ -874,9 +876,7 @@ impl Daemon {
         if new_stream {
             self.remember_activity(now);
         }
-        if self.session.pending_join.is_apple_reconnect() {
-            self.session.pending_join = PendingJoin::None;
-        }
+        self.session.pending_join.clear_apple_reconnect();
         self.connection.cancel_apple_reconnect();
         self.hold.clear_displacement();
         self.claim_seat(now, false);
@@ -971,9 +971,7 @@ impl Daemon {
         if self.config.accessory.is_none() {
             return "error: no paired AirPods address";
         }
-        if self.session.pending_join.is_apple_reconnect() {
-            self.session.pending_join = PendingJoin::None;
-        }
+        self.session.pending_join.clear_apple_reconnect();
         self.hold.clear_displacement();
         self.session.speaker_return = SpeakerReturn::None;
         self.routing.claim_audio();
@@ -1233,9 +1231,7 @@ impl Daemon {
                 && (self.seat.yielded()
                     || self.accessory.ownership.as_fresh() == Some(&false)
                     || self.accessory.source.as_fresh().is_some_and(|s| !s.local)));
-        if self.session.pending_join.is_apple_reconnect() {
-            self.session.pending_join = PendingJoin::None;
-        }
+        self.session.pending_join.clear_apple_reconnect();
         self.connection.cancel_apple_reconnect();
         self.hold.clear_displacement();
         self.claim_seat(now, false);
@@ -1810,16 +1806,8 @@ impl Daemon {
                 self.audio.routed = outcome.routed;
             }
         }
-        let mut before_link = std::mem::take(effects);
-        let mut after_setup = Vec::new();
-        before_link.retain(|e| {
-            if matches!(e, Effect::FollowLink) {
-                after_setup.push(Effect::FollowLink);
-                false
-            } else {
-                true
-            }
-        });
+        let (mut after_setup, before_link): (Vec<_>, Vec<_>) =
+            std::mem::take(effects).into_iter().partition(|e| matches!(e, Effect::FollowLink));
         let setup = self.advance_connection_tasks(now.mono);
         if let Some(accessory) = accessory {
             after_setup.extend(
@@ -1852,21 +1840,17 @@ impl Daemon {
                     }
                 }
                 Work::Start(s) => after_setup.push(Effect::StartOutput { id: s.id, name: s.name }),
-                Work::SetDefault(name) => {
+                Work::SetDefault(_) | Work::Move(_) => {
                     if !self.output.wants_output() && self.selected.transport_active {
                         self.session
                             .release_output_until
                             .get_or_insert(now.mono.saturating_add(RELEASE_OUTPUT_MS));
                     }
-                    after_setup.push(Effect::SetDefaultSink { name });
-                }
-                Work::Move(moves) => {
-                    if !self.output.wants_output() && self.selected.transport_active {
-                        self.session
-                            .release_output_until
-                            .get_or_insert(now.mono.saturating_add(RELEASE_OUTPUT_MS));
-                    }
-                    after_setup.push(Effect::MoveStreams(moves));
+                    after_setup.push(match work {
+                        Work::SetDefault(name) => Effect::SetDefaultSink { name },
+                        Work::Move(moves) => Effect::MoveStreams(moves),
+                        _ => unreachable!(),
+                    });
                 }
             }
         }

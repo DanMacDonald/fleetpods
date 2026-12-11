@@ -2,7 +2,6 @@ mod dbus;
 mod ipc;
 mod persistence;
 mod seqpacket;
-mod status_contract;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -79,6 +78,24 @@ impl Sandbox {
         let mut c = Command::new(env!("CARGO_BIN_EXE_fleetpods"));
         self.env(&mut c);
         c.args(args).output().expect("run fleetpods CLI")
+    }
+
+    pub fn wait_status(
+        &self,
+        mut pred: impl FnMut(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        let mut matched = None;
+        wait_until(Duration::from_secs(2), || {
+            let parsed = fs::read_to_string(self.status_path())
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+            if let Some(v) = parsed.filter(|v| pred(v)) {
+                matched = Some(v);
+                return true;
+            }
+            false
+        });
+        matched.unwrap()
     }
 }
 

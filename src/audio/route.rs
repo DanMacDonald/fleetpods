@@ -473,6 +473,13 @@ impl Router {
         });
         push_unique_snap(&mut h.streams, saved);
     }
+    fn quiet_for_handoff(&mut self, s: &LiveStream, now: MonoMs) {
+        self.push_handoff(snap(s), now);
+        let t = target(s);
+        if !self.handoff_quiet.contains(&t) {
+            self.handoff_quiet.push(t);
+        }
+    }
     pub fn quiet_streams(&mut self, graph: Option<&Graph>, now: MonoMs) {
         let Some(graph) = graph else { return };
         for s in &graph.streams {
@@ -486,11 +493,7 @@ impl Router {
             {
                 continue;
             }
-            self.push_handoff(snap(s), now);
-            let t = target(s);
-            if !self.handoff_quiet.contains(&t) {
-                self.handoff_quiet.push(t);
-            }
+            self.quiet_for_handoff(s, now);
         }
         if let Some(h) = &mut self.handoff {
             h.quiet_since = None;
@@ -502,11 +505,7 @@ impl Router {
         if let (Some(accessory), Some(graph)) = (accessory, graph) {
             if let Some(sink) = sink_for(graph, accessory) {
                 for s in graph.streams.iter().filter(|s| s.sink == sink.name && managed(s)) {
-                    self.push_handoff(snap(s), now);
-                    let t = target(s);
-                    if !self.handoff_quiet.contains(&t) {
-                        self.handoff_quiet.push(t);
-                    }
+                    self.quiet_for_handoff(s, now);
                 }
             }
         }
@@ -903,7 +902,6 @@ pub fn playback_started(
     graph.streams.iter().any(|s| {
         managed(s)
             && !fixed(s)
-            && !system_sound(s)
             && (pods.is_some_and(|p| s.sink == p.name) || follows_seat(&s.sink, from))
             && !previous.streams.iter().any(|old| {
                 old.generation == s.generation
@@ -914,10 +912,11 @@ pub fn playback_started(
 }
 
 pub fn playing_on_speakers(graph: &Graph, from: Option<&str>) -> bool {
-    graph
-        .streams
-        .iter()
-        .any(|s| managed(s) && !fixed(s) && !system_sound(s) && follows_seat(&s.sink, from))
+    graph.streams.iter().any(|s| managed(s) && !fixed(s) && follows_seat(&s.sink, from))
+}
+
+pub fn monitorable(s: &LiveStream) -> bool {
+    managed_ignoring_soft_mute(s) && !fixed(s)
 }
 
 /// A notification chime, volume pop or other desktop sound. It plays wherever audio already is
@@ -943,7 +942,9 @@ pub fn system_sound(s: &LiveStream) -> bool {
     let role = s.role.to_ascii_lowercase();
     let (node, binary) = (s.node.to_ascii_lowercase(), s.binary.to_ascii_lowercase());
     ROLES.contains(&role.as_str())
-        || PROGRAMS.iter().any(|p| node == *p || binary == *p || binary.ends_with(&format!("/{p}")))
+        || PROGRAMS
+            .iter()
+            .any(|p| node == *p || binary == *p || binary.rsplit('/').next() == Some(*p))
 }
 
 fn fixed(s: &LiveStream) -> bool {
@@ -1034,7 +1035,9 @@ mod speaker_tests {
             assert!(!playing_on_speakers(&after, None));
         }
         assert!(!system_sound(&stream(sink)));
-        assert!(playback_started(Some(&before), &graph(vec![stream(sink)]), pods, None));
+        let playing = graph(vec![stream(sink)]);
+        assert!(playback_started(Some(&before), &playing, pods, None));
+        assert!(playing_on_speakers(&playing, None));
     }
 
     #[test]
@@ -1045,14 +1048,5 @@ mod speaker_tests {
         assert!(!follows_seat("audio_effect.j-convolver", None));
         assert!(!follows_seat("audio_effect.mic-convolver", None));
         assert!(!follows_seat("alsa_output.platform-sound.HiFi__Headphones__sink", None));
-    }
-
-    #[test]
-    fn playback_on_asahi_speakers_is_noticed_before_any_claim() {
-        let pods = Address::parse("B4:59:76:45:41:1F").unwrap();
-        let before = graph(vec![]);
-        let after = graph(vec![stream("audio_effect.j613-convolver")]);
-        assert!(playback_started(Some(&before), &after, pods, None));
-        assert!(playing_on_speakers(&after, None));
     }
 }

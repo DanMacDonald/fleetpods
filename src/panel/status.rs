@@ -262,16 +262,13 @@ fn insert_batteries(status: &mut Map<String, Value>, accessory: &Accessory) {
         ("right", &accessory.right, &accessory.right_placement),
     ] {
         let battery = pod.known();
-        let p = place
-            .as_fresh()
-            .copied()
-            .or_else(|| {
-                pod.as_fresh().map(|p| Placement {
-                    in_ear: p.in_ear,
-                    in_case: p.in_case,
-                    from_control: false,
-                })
-            });
+        let p = place.as_fresh().copied().or_else(|| {
+            pod.as_fresh().map(|p| Placement {
+                in_ear: p.in_ear,
+                in_case: p.in_case,
+                from_control: false,
+            })
+        });
         if battery.is_none() && p.is_none() {
             continue;
         }
@@ -352,8 +349,7 @@ fn fleet_value(
 }
 
 fn devices(d: &Daemon) -> Vec<Value> {
-    let mut rows: Vec<(Address, Value)> = Vec::new();
-    let seen = |rows: &[(Address, Value)], a: Address| rows.iter().any(|(x, _)| *x == a);
+    let mut rows = std::collections::BTreeMap::new();
     if let Store::Open(fleet) = &d.membership.store {
         for member in &fleet.members {
             let presence = d.discovery.hosts().iter().find(|h| h.address == member.address);
@@ -366,36 +362,28 @@ fn devices(d: &Daemon) -> Vec<Value> {
             if unjoined {
                 row["fleet_enrolled"] = json!(false);
             }
-            rows.push((member.address, row));
+            rows.insert(member.address, row);
         }
     }
     for nearby in d.discovery.hosts() {
-        if !seen(&rows, nearby.address) {
-            rows.push((
-                nearby.address,
-                json!({
-                    "address": nearby.address.display(), "label": nearby.name,
-                    "fleet_enrolled": nearby.enrolled, "kind": "omarchy", "discovered": true,
-                }),
-            ));
-        }
+        rows.entry(nearby.address).or_insert_with(|| {
+            json!({
+                "address": nearby.address.display(), "label": nearby.name,
+                "fleet_enrolled": nearby.enrolled, "kind": "omarchy", "discovered": true,
+            })
+        });
     }
     for (&address, label) in &d.apple_labels {
-        if Some(address) != d.local_address
-            && Some(address) != d.config.accessory
-            && !seen(&rows, address)
-        {
-            rows.push((
-                address,
+        if Some(address) != d.local_address && Some(address) != d.config.accessory {
+            rows.entry(address).or_insert_with(|| {
                 json!({
                     "address": address.display(), "label": label, "kind": "apple",
                     "discovered": false, "nearby": false,
-                }),
-            ));
+                })
+            });
         }
     }
-    rows.sort_by_key(|(a, _)| *a);
-    rows.into_iter().map(|(_, v)| v).collect()
+    rows.into_values().collect()
 }
 
 fn opt_addr(a: Option<Address>) -> String {

@@ -15,7 +15,7 @@ enum Bug {
     ZombieStemPauseNeverExpires,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct StemState {
     a_playing: bool,
     a_owns: bool,
@@ -48,6 +48,22 @@ enum Act {
 
 struct StemPauseHandoffModel(Bug);
 
+impl StemPauseHandoffModel {
+    fn arm_resume(&self, s: &mut StemState) {
+        if let Some(phase) = &mut s.a_stem {
+            let active = match *phase {
+                StemPhase::Reassert { until, .. } | StemPhase::Armed { until } => {
+                    self.0 == Bug::ZombieStemPauseNeverExpires || s.now.0 < until.0
+                }
+                StemPhase::Resume { .. } => false,
+            };
+            if active {
+                *phase = StemPhase::Resume { at: s.now.saturating_add(STEM_RESUME_DELAY_MS) };
+            }
+        }
+    }
+}
+
 impl Model for StemPauseHandoffModel {
     type State = StemState;
     type Action = Act;
@@ -57,19 +73,10 @@ impl Model for StemPauseHandoffModel {
             a_playing: true,
             a_owns: true,
             a_wants_output: true,
-            a_stem: None,
             a_last_played_at: Some(MonoMs(1_000)),
-            a_reasserted: false,
             b_desk_idle: true,
-            b_playing: false,
-            b_idle_remote_at: None,
-            b_quieted: false,
             now: MonoMs(1_000),
-            steps: 0,
-            idle_peer_claimed_or_leaked: false,
-            activity_stole_during_pause_hold: false,
-            late_zombie_resume: false,
-            missed_restart_stem_reassert: false,
+            ..Default::default()
         }]
     }
 
@@ -132,20 +139,7 @@ impl Model for StemPauseHandoffModel {
                     next.b_quieted = true;
                     next.b_idle_remote_at = Some(next.now);
                 }
-                // A receives PeerPlaying(B, true) relay while still owning.
-                if let Some(phase) = &mut next.a_stem {
-                    let active = match *phase {
-                        StemPhase::Reassert { until, .. } | StemPhase::Armed { until } => {
-                            self.0 == Bug::ZombieStemPauseNeverExpires || next.now.0 < until.0
-                        }
-                        StemPhase::Resume { .. } => false,
-                    };
-                    if active {
-                        *phase = StemPhase::Resume {
-                            at: next.now.saturating_add(STEM_RESUME_DELAY_MS),
-                        };
-                    }
-                }
+                self.arm_resume(&mut next);
             }
             Act::DeskWakeB => {
                 next.b_desk_idle = false;
@@ -170,25 +164,11 @@ impl Model for StemPauseHandoffModel {
                 }
             }
             Act::RemotePeerPlaysLater => {
-                // Legitimate peer playback starting past PAUSE_OWNERSHIP_HOLD_MS while ownership
-                // notification is still in flight.
                 if next
                     .a_last_played_at
                     .is_some_and(|at| next.now.saturating_since(at) >= PAUSE_OWNERSHIP_HOLD_MS)
                 {
-                    if let Some(phase) = &mut next.a_stem {
-                        let active = match *phase {
-                            StemPhase::Reassert { until, .. } | StemPhase::Armed { until } => {
-                                self.0 == Bug::ZombieStemPauseNeverExpires || next.now.0 < until.0
-                            }
-                            StemPhase::Resume { .. } => false,
-                        };
-                        if active {
-                            *phase = StemPhase::Resume {
-                                at: next.now.saturating_add(STEM_RESUME_DELAY_MS),
-                            };
-                        }
-                    }
+                    self.arm_resume(&mut next);
                 }
             }
             Act::Tick(ms) => {

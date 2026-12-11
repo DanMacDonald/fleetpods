@@ -17,7 +17,7 @@ pub struct Profile {
     pub sources: u32,
 }
 
-pub fn best_playback(candidates: &[Profile]) -> Option<&Profile> {
+pub fn codec_rank(name: &str, description: &str) -> u8 {
     // AirPods decode AAC natively and PipeWire ranks AAC highest; SBC-XQ uses
     // dual-channel SBC which drops the right earcup on AirPods Max 2 firmware.
     let rank = |c: &str| match c {
@@ -26,27 +26,30 @@ pub fn best_playback(candidates: &[Profile]) -> Option<&Profile> {
         "SBC-XQ" => 1,
         _ => 0,
     };
-    candidates.iter().filter(|c| c.available && c.sinks > 0 && c.sources == 0).max_by_key(|c| {
-        let from_name = c
-            .name
-            .rsplit_once('-')
-            .map(|(_, s)| s)
-            .filter(|s| !matches!(*s, "sink" | "source" | "unit" | "headset"))
-            .map(|s| rank(&s.to_ascii_uppercase().replace('_', "-")))
-            .unwrap_or(0);
-        let codec_rank = if from_name != 0 {
-            from_name
-        } else if let Some((_, r)) = c.description.split_once("codec ") {
-            rank(r.split(')').next().unwrap_or(r).trim())
-        } else if c.name == "a2dp-sink" {
-            // PipeWire names the default highest-priority A2DP profile (AAC on AirPods)
-            // simply "a2dp-sink" with no codec suffix.
-            rank("AAC")
-        } else {
-            0
-        };
-        (codec_rank, c.priority)
-    })
+    let from_name = name
+        .rsplit_once('-')
+        .map(|(_, s)| s)
+        .filter(|s| !matches!(*s, "sink" | "source" | "unit" | "headset"))
+        .map(|s| rank(&s.to_ascii_uppercase().replace('_', "-")))
+        .unwrap_or(0);
+    if from_name != 0 {
+        from_name
+    } else if let Some((_, r)) = description.split_once("codec ") {
+        rank(r.split(')').next().unwrap_or(r).trim())
+    } else if name == "a2dp-sink" {
+        // PipeWire names the default highest-priority A2DP profile (AAC on AirPods)
+        // simply "a2dp-sink" with no codec suffix.
+        rank("AAC")
+    } else {
+        0
+    }
+}
+
+pub fn best_playback(candidates: &[Profile]) -> Option<&Profile> {
+    candidates
+        .iter()
+        .filter(|c| c.available && c.sinks > 0 && c.sources == 0)
+        .max_by_key(|c| (codec_rank(&c.name, &c.description), c.priority))
 }
 
 #[derive(Clone, Copy, Debug)]

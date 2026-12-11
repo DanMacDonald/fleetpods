@@ -1,10 +1,14 @@
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use rand::RngCore;
 
 use crate::types::MonoMs;
 
@@ -46,20 +50,31 @@ pub fn random_array<const N: usize>() -> Option<[u8; N]> {
 }
 
 pub fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        let rc =
-            unsafe { libc::getrandom(buf[filled..].as_mut_ptr().cast(), buf.len() - filled, 0) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        filled += rc as usize;
+    rand::rngs::OsRng.try_fill_bytes(buf).map_err(io::Error::other)
+}
+
+pub fn write_private_atomic(
+    path: &Path,
+    bytes: &[u8],
+    tmp_ext: &str,
+    sync: bool,
+) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
-    Ok(())
+    let tmp = path.with_extension(tmp_ext);
+    let mut file =
+        OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    if let Err(err) = file.write_all(bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if sync {
+        let _ = file.sync_all();
+    }
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&tmp, path)
 }
 
 pub fn poll_in_or_wake(fd: i32, wake: Option<i32>, timeout_ms: i32) -> io::Result<bool> {

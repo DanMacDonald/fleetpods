@@ -128,28 +128,18 @@ pub fn decide(
     Some(Decision { adopt_model: model_recognized, case_battery: !headset, encrypted: irk_match })
 }
 
-pub fn resolves(irk: &[u8; 16], address: Address) -> bool {
-    let bytes = address.bytes();
-    if bytes[0] & 0xc0 != 0x40 {
-        return false;
-    }
+fn rpa_hash(irk: &[u8; 16], prand: [u8; 3]) -> [u8; 3] {
     let (mut secret, mut block) = (*irk, [0u8; 16]);
-    (block[15], block[14], block[13]) = (bytes[2], bytes[1], bytes[0]);
+    (block[15], block[14], block[13]) = (prand[2], prand[1], prand[0]);
     secret.reverse();
     let mut hashed = aes_block(&secret, &block, true);
     hashed.reverse();
-    hashed[0] == bytes[5] && hashed[1] == bytes[4] && hashed[2] == bytes[3]
+    [hashed[2], hashed[1], hashed[0]]
 }
 
-#[cfg(test)]
-pub(crate) fn rpa_for_irk(irk: &[u8; 16], prand: [u8; 3]) -> Address {
-    let (mut secret, mut block) = (*irk, [0u8; 16]);
-    let b0 = (prand[0] & 0x3f) | 0x40;
-    (block[15], block[14], block[13]) = (prand[2], prand[1], b0);
-    secret.reverse();
-    let mut hashed = aes_block(&secret, &block, true);
-    hashed.reverse();
-    Address::new([b0, prand[1], prand[2], hashed[2], hashed[1], hashed[0]]).unwrap()
+pub fn resolves(irk: &[u8; 16], address: Address) -> bool {
+    let bytes = address.bytes();
+    bytes[0] & 0xc0 == 0x40 && rpa_hash(irk, [bytes[0], bytes[1], bytes[2]]) == bytes[3..6]
 }
 
 pub fn open_block(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
@@ -179,6 +169,13 @@ fn aes_block(key: &[u8; 16], block: &[u8; 16], encrypt: bool) -> [u8; 16] {
         cipher.decrypt_block(&mut out);
     }
     out.into()
+}
+
+#[cfg(test)]
+pub(crate) fn rpa_for_irk(irk: &[u8; 16], prand: [u8; 3]) -> Address {
+    let p = [(prand[0] & 0x3f) | 0x40, prand[1], prand[2]];
+    let h = rpa_hash(irk, p);
+    Address::new([p[0], p[1], p[2], h[0], h[1], h[2]]).unwrap()
 }
 
 #[cfg(test)]

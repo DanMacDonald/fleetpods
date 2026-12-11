@@ -1,8 +1,8 @@
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -139,16 +139,7 @@ fn publish(path: &Path, body: &str, previous: &mut String) -> io::Result<()> {
     if body == previous {
         return Ok(());
     }
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    }
-    let tmp = path.with_extension("json.tmp");
-    let mut file =
-        OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-    file.write_all(body.as_bytes())?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&tmp, path)?;
+    os::write_private_atomic(path, body.as_bytes(), "json.tmp", false)?;
     *previous = body.to_string();
     Ok(())
 }
@@ -190,8 +181,5 @@ fn read_command(stream: &mut UnixStream) -> Option<fleetpods::panel::ipc::Comman
             Incoming::Ready(command) => return Some(command),
         }
     }
-    match ipc::push(&buf) {
-        Incoming::Ready(command) => Some(command),
-        _ => None,
-    }
+    None
 }

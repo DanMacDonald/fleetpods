@@ -44,7 +44,6 @@ pub enum Input {
     Bluez(bool),
     AttachAvailable { generation: Generation },
     ControlSocket { up: bool, generation: Generation },
-    ProfilePending(bool),
     Observation(Observation),
     Profiles(Vec<Profile>),
     ActivateAudio,
@@ -297,7 +296,6 @@ impl Daemon {
             }
             Input::FleetSynced => self.finish_fleet_sync(true),
             Input::FleetSyncFailed => self.finish_fleet_sync(false),
-            Input::ProfilePending(pending) => self.connection.profile_pending = pending,
             Input::Observation(obs) => self.apply_observation(obs, self.connection.generation, now),
             Input::Profiles(profiles) => self.audio.offers = profiles,
             Input::ActivateAudio => {
@@ -307,11 +305,7 @@ impl Daemon {
             Input::Proximity { address, payload } => self.hear_proximity(address, &payload, now),
             Input::NearbyMetadata { address, name, rssi } => {
                 self.nearby_pods.metadata(address, &name, rssi, now.mono);
-                if self.config.accessory.is_none() {
-                    if let Some(report) = self.nearby_pods.selected_report(now.mono) {
-                        self.accessory = report;
-                    }
-                }
+                self.refresh_nearby_accessory(now.mono);
             }
             Input::Advertisement(bytes) => self.apply_advertisement(&bytes, now),
             Input::KeyringLocked(locked) => self.keyring_locked = locked,

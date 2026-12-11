@@ -251,21 +251,32 @@ mod tests {
             removed: std::collections::BTreeSet::new(),
         }
     }
+    fn host(name: &str, n: u8, f: Option<Fleet>, locked: bool) -> Daemon {
+        let mut d = Daemon::new(name);
+        d.set_local_address(Some(address(n)));
+        if let Some(f) = f {
+            d.restore_fleet(f);
+        }
+        d.keyring_locked = locked;
+        d
+    }
     fn transfer(from: &mut Daemon, to: &mut Daemon, now: Clock) {
         for (_, body) in std::mem::take(&mut from.outbox) {
             to.deliver(from.local_address.unwrap(), body, now);
         }
     }
+    fn wire_parts(from: u8, to: u8, name: &str, letter: &Letter, nonce: u8) -> Vec<Vec<u8>> {
+        let wire =
+            crate::fleet::cppmsg::encode(address(from), address(to), name, letter, None).unwrap();
+        crate::fleet::radio::fragments(&wire, address(from), address(to), [nonce; 8])
+    }
+    fn feed_parts(d: &mut Daemon, parts: &[Vec<u8>], now: Clock) -> Vec<Effect> {
+        parts.iter().flat_map(|p| d.step(Input::Advertisement(p.clone()), now).effects).collect()
+    }
     fn authenticated_pair(joiner_fleet: Option<Fleet>) -> (Daemon, Daemon, Clock) {
         let now = Clock::new(1000, 1000);
-        let mut inviter = Daemon::new("xps");
-        let mut joiner = Daemon::new("gram");
-        inviter.set_local_address(Some(address(1)));
-        joiner.set_local_address(Some(address(2)));
-        inviter.restore_fleet(fleet(1, 1));
-        if let Some(fleet) = joiner_fleet {
-            joiner.restore_fleet(fleet);
-        }
+        let mut inviter = host("xps", 1, Some(fleet(1, 1)), false);
+        let mut joiner = host("gram", 2, joiner_fleet, false);
         let id = InvitationId::new([5; 16]);
         let code = Code::parse("123456").unwrap();
         assert!(inviter.invite(address(2), "gram", code.clone(), id, now));
@@ -290,11 +301,9 @@ mod tests {
     #[test]
     fn a_response_for_another_attempt_leaves_the_live_pake_alone() {
         let now = Clock::new(1000, 1000);
-        let mut inviter = Daemon::new("xps");
-        inviter.set_local_address(Some(address(1)));
+        let mut inviter = host("xps", 1, None, false);
         let id = InvitationId::new([5; 16]);
-        let code = Code::parse("123456").unwrap();
-        assert!(inviter.invite(address(2), "gram", code, id, now));
+        assert!(inviter.invite(address(2), "gram", Code::parse("123456").unwrap(), id, now));
         assert!(inviter.enrollment.mark_delivered(id));
         inviter.send_offer();
         inviter.outbox.clear();
@@ -331,8 +340,7 @@ mod tests {
     #[test]
     fn a_phase_letter_from_a_third_party_cannot_move_the_enrollment() {
         let now = Clock::new(1000, 1000);
-        let mut joiner = Daemon::new("gram");
-        joiner.set_local_address(Some(address(2)));
+        let mut joiner = host("gram", 2, None, false);
         let id = InvitationId::new([5; 16]);
         assert!(joiner.enrollment.receive_invite(address(2), address(1), "xps", id, now.mono));
         joiner.deliver(address(3), Letter::Offer { id, attempt: 0, public: vec![0x42; 32] }, now);
@@ -344,10 +352,8 @@ mod tests {
 
     #[test]
     fn joining_without_leaving_never_changes_an_existing_fleet() {
-        let mut xps = Daemon::new("xps");
-        xps.set_local_address(Some(address(1)));
         let original = fleet(9, 8);
-        xps.restore_fleet(original.clone());
+        let mut xps = host("xps", 1, Some(original.clone()), false);
         assert!(!xps.join_os(address(2), "gram", Clock::new(1, 1)));
         assert_eq!(xps.saved_fleet(), Some(original));
         assert!(xps.outbox.is_empty());
@@ -375,110 +381,63 @@ mod tests {
     #[test]
     fn unsolicited_join_request_is_silently_ignored_regardless_of_enrollment() {
         let now = Clock::new(1000, 1000);
-        let id = InvitationId::new([9; 16]);
-        let wire = crate::fleet::cppmsg::encode(
-            address(3),
-            address(1),
-            "probe",
-            &Letter::JoinRequest { id, name: "probe".into() },
-            None,
-        )
-        .unwrap();
-        let parts = crate::fleet::radio::fragments(&wire, address(3), address(1), [1; 8]);
+        let letter = Letter::JoinRequest { id: InvitationId::new([9; 16]), name: "probe".into() };
+        let parts = wire_parts(3, 1, "probe", &letter, 1);
 
         for (enrolled, locked) in [(true, false), (false, false), (false, true)] {
-            let mut host = Daemon::new("xps");
-            host.set_local_address(Some(address(1)));
-            if enrolled {
-                host.restore_fleet(fleet(1, 1));
-            }
-            if locked {
-                host.keyring_locked = true;
-            }
-            for part in &parts {
-                let out = host.step(Input::Advertisement(part.clone()), now);
-                assert!(out.effects.iter().all(|e| !matches!(e, Effect::Send { .. })));
-            }
-            assert_eq!(host.enrollment.phase(), Phase::Idle);
-            assert!(host.outbox.is_empty());
-            assert!(host.discovery.hosts().is_empty());
+            let mut d = host("xps", 1, enrolled.then(|| fleet(1, 1)), locked);
+            let effects = feed_parts(&mut d, &parts, now);
+            assert!(effects.iter().all(|e| !matches!(e, Effect::Send { .. })));
+            assert_eq!(d.enrollment.phase(), Phase::Idle);
+            assert!(d.outbox.is_empty() && d.discovery.hosts().is_empty());
         }
     }
 
     #[test]
     fn enrolled_host_only_accepts_invites_and_public_setup_when_panel_open() {
         let t0 = Clock::new(1000, 1_700_000_001_000);
-        let id = InvitationId::new([8; 16]);
-        let hello = crate::fleet::cppmsg::encode(
-            address(3),
-            address(1),
-            "stranger",
-            &Letter::Hello { id, name: "stranger".into() },
-            None,
-        )
-        .unwrap();
-        let parts = crate::fleet::radio::fragments(&hello, address(3), address(1), [2; 8]);
+        let letter = Letter::Hello { id: InvitationId::new([8; 16]), name: "stranger".into() };
+        let mut d = host("xps", 1, Some(fleet(1, 1)), false);
 
         // Enrolled with panel closed: drops unsolicited Hello and only emits sealed presence.
-        let mut host = Daemon::new("xps");
-        host.set_local_address(Some(address(1)));
-        host.restore_fleet(fleet(1, 1));
-        let mut closed_advs = Vec::new();
-        for part in &parts {
-            let out = host.step(Input::Advertisement(part.clone()), t0);
-            assert!(out.effects.iter().all(|e| !matches!(e, Effect::Send { .. })));
-            for e in out.effects {
-                if let Effect::Advertise(b) = e {
-                    closed_advs.push(b);
-                }
-            }
-        }
-        assert_eq!(host.enrollment.phase(), Phase::Idle);
-        assert!(host.discovery.hosts().is_empty());
-
-        let out = host.step(Input::Tick, t0);
-        for e in out.effects {
-            if let Effect::Advertise(b) = e {
-                closed_advs.push(b);
-            }
-        }
+        let mut effects = feed_parts(&mut d, &wire_parts(3, 1, "stranger", &letter, 2), t0);
+        assert!(effects.iter().all(|e| !matches!(e, Effect::Send { .. })));
+        assert_eq!(d.enrollment.phase(), Phase::Idle);
+        assert!(d.discovery.hosts().is_empty());
+        effects.extend(d.step(Input::Tick, t0).effects);
+        let closed_advs: Vec<_> = effects
+            .into_iter()
+            .filter_map(|e| match e {
+                Effect::Advertise(b) => Some(b),
+                _ => None,
+            })
+            .collect();
         assert!(!closed_advs.is_empty());
         assert!(closed_advs.iter().all(|b| !crate::fleet::presence::is_public(b)));
 
         // Opening the panel makes enrolled host advertise public setup (Some(true)) and accept invites.
         let t1 = Clock::new(5000, 1_700_000_005_000);
-        let open_out = host.step(Input::Command(crate::panel::ipc::Command::PanelOpen), t1);
-        let setup_adv = open_out.effects.iter().find_map(|e| match e {
-            Effect::Advertise(b) if crate::fleet::presence::is_public(b) => Some(b.clone()),
-            _ => None,
-        });
-        let sight = crate::fleet::presence::observe(
-            &setup_adv.expect("public setup advertised when panel open"),
-            Some(address(3)),
-            t1.unix,
-            None,
-        )
-        .unwrap();
+        let open_out = d.step(Input::Command(crate::panel::ipc::Command::PanelOpen), t1);
+        let setup_adv = open_out
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Advertise(b) if crate::fleet::presence::is_public(b) => Some(b),
+                _ => None,
+            })
+            .expect("public setup advertised when panel open");
+        let sight =
+            crate::fleet::presence::observe(setup_adv, Some(address(3)), t1.unix, None).unwrap();
         assert_eq!(sight.enrolled, Some(true));
 
-        let parts2 = crate::fleet::radio::fragments(&hello, address(3), address(1), [3; 8]);
-        let mut sent_ack = false;
-        for part in &parts2 {
-            let out = host.step(Input::Advertisement(part.clone()), t1);
-            sent_ack |= out.effects.iter().any(|e| matches!(e, Effect::Send { .. }));
-        }
-        assert!(sent_ack);
-        assert_eq!(host.enrollment.phase(), Phase::WaitingOffer);
+        let open_effects = feed_parts(&mut d, &wire_parts(3, 1, "stranger", &letter, 3), t1);
+        assert!(open_effects.iter().any(|e| matches!(e, Effect::Send { .. })));
+        assert_eq!(d.enrollment.phase(), Phase::WaitingOffer);
 
         // Keyring locked unenrolled host also ignores unsolicited Hello.
-        let mut locked = Daemon::new("gram");
-        locked.set_local_address(Some(address(1)));
-        locked.keyring_locked = true;
-        let parts3 = crate::fleet::radio::fragments(&hello, address(3), address(1), [4; 8]);
-        for part in &parts3 {
-            let out = locked.step(Input::Advertisement(part.clone()), t1);
-            assert!(out.effects.iter().all(|e| !matches!(e, Effect::Send { .. })));
-        }
+        let mut locked = host("gram", 1, None, true);
+        let locked_effects = feed_parts(&mut locked, &wire_parts(3, 1, "stranger", &letter, 4), t1);
+        assert!(locked_effects.iter().all(|e| !matches!(e, Effect::Send { .. })));
         assert_eq!(locked.enrollment.phase(), Phase::Idle);
     }
 }

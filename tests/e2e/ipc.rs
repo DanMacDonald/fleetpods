@@ -29,12 +29,37 @@ fn daemon_socket_permissions_cli_round_trip_and_sigterm_teardown() {
     );
 
     assert!(sb.run_cli(&["ear:both"]).status.success());
-    wait_until(Duration::from_secs(2), || {
-        fs::read_to_string(sb.status_path())
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .is_some_and(|d| d["ear_detection_behavior"] == 1)
-    });
+    let disk = sb.wait_status(|d| d["ear_detection_behavior"] == 1);
+    assert!(disk.get("control_connection").is_some() && disk.get("fleet").is_some());
+
+    if let Some((rt, arg)) = [("deno", "eval"), ("node", "-e")].into_iter().find(|(bin, _)| {
+        Command::new(bin).arg("--version").output().is_ok_and(|o| o.status.success())
+    }) {
+        let script = r#"
+          const read = typeof Deno !== "undefined" ? (p) => Deno.readTextFileSync(p) : (p) => require("fs").readFileSync(p, "utf8");
+          const [m, s] = typeof Deno !== "undefined" ? Deno.args : process.argv.slice(1);
+          const Model = new Function(read(m) + "; return { parseStatus, bluetoothConfigWarning, EAR_PAUSE_BOTH_OUT }")();
+          const st = Model.parseStatus(read(s));
+          if (!st || st.unsupportedSchema || st.earDetectionBehavior !== Model.EAR_PAUSE_BOTH_OUT) throw new Error("contract mismatch");
+          if (!st.bluetoothConfig || st.bluetoothConfig.bleAdvertisingBlocked !== false) throw new Error("missing bluetoothConfig");
+          if (Model.bluetoothConfigWarning(Object.assign({}, st, { daemonReachable: true })) !== "") throw new Error("unexpected warning");
+          if (!Model.bluetoothConfigWarning({ daemonReachable: true, bluetoothConfig: { bleAdvertisingBlocked: true, privacyMode: "device", appleVendorId: true } }).includes("Privacy = device")) throw new Error("missing privacy warning");
+          if (!Model.bluetoothConfigWarning({ daemonReachable: true, bluetoothConfig: { bleAdvertisingBlocked: false, privacyMode: "", appleVendorId: false } }).includes("004C")) throw new Error("missing vendor warning");
+        "#;
+        let model_path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugin/Model.js");
+        let check = Command::new(rt)
+            .args([arg, script])
+            .arg(&model_path)
+            .arg(sb.status_path())
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "Model.js rejected status.json: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
 
     let mut stream = UnixStream::connect(sb.socket_path()).expect("connect");
     stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();

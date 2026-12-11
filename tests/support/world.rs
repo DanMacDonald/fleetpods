@@ -146,6 +146,31 @@ impl World {
         self.pods.expect("pods address")
     }
 
+    pub fn connect(&mut self, host: &str, ms: u64) {
+        self.command(host, "connect");
+        if ms == 0 {
+            self.settle();
+        } else {
+            self.run_for(ms);
+        }
+    }
+    pub fn pod_peers(&mut self, host: &str, peers: Vec<Address>, owner: Option<Address>) {
+        self.defer_input(host, Input::Observation(Observation::PodPeers { peers, owner }));
+    }
+    pub fn selected_accessory(&self, host: &str) -> Option<String> {
+        self.status(host)["accessories"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|a| a["selected"] == true)
+            .and_then(|a| a["address"].as_str())
+            .map(str::to_string)
+    }
+    pub fn start_mic(&mut self, host: &str, millis: u64) {
+        self.mic(host, 1, false);
+        self.tone(host, millis);
+    }
+
     pub fn enroll(&mut self, from: &str, to: &str) {
         self.invite(from, to);
         self.run_for(12_000);
@@ -549,21 +574,21 @@ impl World {
                 }
             }
             Effect::Restore(s) => self.hosts.get_mut(name).unwrap().restorations.extend(s),
-            Effect::WriteKeyring(fleet) => {
+            Effect::WriteKeyring(ref fleet) | Effect::SyncFleet(ref fleet) => {
+                let sync = matches!(effect, Effect::SyncFleet(_));
                 let input = if self.locked.contains(name) {
-                    Input::KeyringFailed
+                    if sync {
+                        Input::FleetSyncFailed
+                    } else {
+                        Input::KeyringFailed
+                    }
                 } else {
-                    self.saved.insert(name.into(), fleet);
-                    Input::KeyringStored
-                };
-                self.step_host(name, input);
-            }
-            Effect::SyncFleet(fleet) => {
-                let input = if self.locked.contains(name) {
-                    Input::FleetSyncFailed
-                } else {
-                    self.saved.insert(name.into(), fleet);
-                    Input::FleetSynced
+                    self.saved.insert(name.into(), fleet.clone());
+                    if sync {
+                        Input::FleetSynced
+                    } else {
+                        Input::KeyringStored
+                    }
                 };
                 self.step_host(name, input);
             }

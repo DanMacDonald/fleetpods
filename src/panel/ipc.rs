@@ -32,7 +32,6 @@ pub enum Command {
     ReconnectPeer,
     Forget,
     Select(Address),
-    Reopen,
     Noise(NoiseMode),
     NoiseCycle,
     Ear(EarBehavior),
@@ -45,9 +44,6 @@ pub enum Command {
     ScanResume,
     PanelOpen,
     PanelClosed,
-    Solo,
-    Priority(String),
-    Incoming(Result<Value, ()>),
     Fleet(Result<FleetCommand, ()>),
     Playback(Result<PlaybackEvent, ()>),
     Unknown,
@@ -79,7 +75,6 @@ const SIMPLE: &[Verb] = &[
     ("disconnect", false, || Command::Disconnect),
     ("reconnect-peer", true, || Command::ReconnectPeer),
     ("forget", false, || Command::Forget),
-    ("reopen", true, || Command::Reopen),
     ("noise:off", false, || Command::Noise(NoiseMode::Off)),
     ("noise:anc", false, || Command::Noise(NoiseMode::Anc)),
     ("noise:transparency", false, || Command::Noise(NoiseMode::Transparency)),
@@ -98,7 +93,6 @@ const SIMPLE: &[Verb] = &[
     ("scan:resume", true, || Command::ScanResume),
     ("panel:open", false, || Command::PanelOpen),
     ("panel:closed", false, || Command::PanelClosed),
-    ("solo", false, || Command::Solo),
 ];
 
 pub fn cli_waits(command: &str) -> bool {
@@ -113,16 +107,9 @@ pub fn push(bytes: &[u8]) -> Incoming {
     if bytes.len() > MAX_BYTES {
         return Incoming::TooLarge;
     }
-    let framed = [
-        b"playback:".as_slice(),
-        b"priority:",
-        b"incoming:",
-        b"fleet:",
-        b"desktop-activity:",
-        b"desktop-idle:",
-    ]
-    .into_iter()
-    .any(|p| bytes.starts_with(p) || p.starts_with(bytes));
+    let framed = [b"playback:".as_slice(), b"fleet:", b"desktop-activity:", b"desktop-idle:"]
+        .into_iter()
+        .any(|p| bytes.starts_with(p) || p.starts_with(bytes));
     if framed && !bytes.ends_with(b"\n") {
         return Incoming::NeedMore;
     }
@@ -153,7 +140,6 @@ fn parse_text(text: &str) -> Command {
                     .unwrap_or(Command::Unknown);
             }
             "fleet" => return Command::Fleet(parse_fleet(rest)),
-            "incoming" => return Command::Incoming(serde_json::from_str(rest).map_err(|_| ())),
             "playback" => return Command::Playback(parse_playback(rest)),
             "adaptive" => {
                 return (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
@@ -161,7 +147,6 @@ fn parse_text(text: &str) -> Command {
                     .flatten()
                     .map_or(Command::Unknown, Command::Adaptive);
             }
-            "priority" => return Command::Priority(rest.trim().to_string()),
             "select" => {
                 return Address::parse(rest.trim()).map_or(Command::Unknown, Command::Select)
             }

@@ -143,6 +143,23 @@ impl Accessory {
     pub fn note_ble_pod(&mut self, right: bool, pod: Pod, at: MonoMs) {
         self.store_pod(right, pod, at, false);
     }
+    fn store_placement(
+        &mut self,
+        right: bool,
+        in_ear: Option<bool>,
+        in_case: Option<bool>,
+        at: MonoMs,
+        from_control: bool,
+    ) {
+        if !from_control && self.control_ear_reported() {
+            return;
+        }
+        let slot = if right { &mut self.right_placement } else { &mut self.left_placement };
+        *slot = Evidence::fresh(Placement { in_ear, in_case, from_control }, at);
+        if in_ear.is_some() {
+            self.ear_reported = true;
+        }
+    }
     pub fn note_placement(
         &mut self,
         right: bool,
@@ -150,11 +167,7 @@ impl Accessory {
         in_case: Option<bool>,
         at: MonoMs,
     ) {
-        let slot = if right { &mut self.right_placement } else { &mut self.left_placement };
-        *slot = Evidence::fresh(Placement { in_ear, in_case, from_control: true }, at);
-        if in_ear.is_some() {
-            self.ear_reported = true;
-        }
+        self.store_placement(right, in_ear, in_case, at, true);
     }
     pub fn note_ble_placement(
         &mut self,
@@ -163,14 +176,7 @@ impl Accessory {
         in_case: Option<bool>,
         at: MonoMs,
     ) {
-        if self.control_ear_reported() {
-            return;
-        }
-        let slot = if right { &mut self.right_placement } else { &mut self.left_placement };
-        *slot = Evidence::fresh(Placement { in_ear, in_case, from_control: false }, at);
-        if in_ear.is_some() {
-            self.ear_reported = true;
-        }
+        self.store_placement(right, in_ear, in_case, at, false);
     }
     pub fn control_ear_reported(&self) -> bool {
         [&self.left_placement, &self.right_placement]

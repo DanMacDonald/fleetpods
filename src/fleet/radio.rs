@@ -132,10 +132,8 @@ impl Inbox {
         let mut pending_key = [0u8; 22];
         pending_key[..14].copy_from_slice(&id);
         pending_key[14..].copy_from_slice(&digest);
-        if !self.pending.contains_key(&pending_key) && self.pending.len() >= MAX_PENDING {
-            if let Some(oldest) = self.pending.iter().min_by_key(|(_, a)| a.seen).map(|(k, _)| *k) {
-                self.pending.remove(&oldest);
-            }
+        if !self.pending.contains_key(&pending_key) {
+            super::crypto::cap_oldest(&mut self.pending, MAX_PENDING - 1, |a| a.seen);
         }
         if self.pending.get(&pending_key).is_some_and(|e| e.count != count) {
             self.pending.remove(&pending_key);

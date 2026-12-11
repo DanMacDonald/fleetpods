@@ -246,7 +246,6 @@ pub struct Daemon {
     pub(crate) outbox: Vec<(Address, Letter)>,
     pub(crate) keyring_locked: bool,
     pub(crate) effects: PendingEffects,
-    priority_generation: u64,
     pub(crate) seat: Seat,
     pub(crate) hold: ReopenHold,
     pub(crate) lifecycle: Lifecycle,
@@ -389,6 +388,9 @@ impl Daemon {
     }
     pub(crate) fn fresh_roster(&self, now: Clock) -> Option<&RosterReport> {
         self.config.accessory.and_then(|a| self.peers.fresh(now, a))
+    }
+    pub(crate) fn fresh_active_roster(&self, now: Clock) -> Option<&RosterReport> {
+        self.fresh_roster(now).filter(|r| !r.flag.is_pending())
     }
     pub(crate) fn refresh_nearby_accessory(&mut self, now: MonoMs) {
         if self.config.accessory.is_none() {
@@ -546,7 +548,6 @@ impl Daemon {
             Command::Fleet(Err(())) => reply_line("error: invalid fleet JSON"),
             Command::Playback(Ok(event)) => reply_line(self.playback(&event, now)),
             Command::Playback(Err(())) => reply_line("invalid_json"),
-            Command::Reopen => reply_line("error: this daemon runs headless and has no window"),
             Command::ScanPause | Command::ScanResume => {
                 reply_line("error: discovery control is not available")
             }
@@ -584,13 +585,6 @@ impl Daemon {
                 self.cycle_noise();
                 None
             }
-            Command::Solo => reply_line(self.send_priority(None, now)),
-            Command::Priority(peer) => reply_line(match Address::parse(peer.trim()) {
-                Some(addr) => self.send_priority(Some(addr), now),
-                None => "invalid_address",
-            }),
-            Command::Incoming(Ok(request)) => reply_line(self.incoming_route(&request, now)),
-            Command::Incoming(Err(())) => reply_line(incoming_reply(false, "invalid_json", 0)),
             Command::Unknown => None,
         }
     }
@@ -663,23 +657,12 @@ impl Daemon {
         }
         let frame = match self.fleet_keys().filter(|_| mark.fleet.is_some()) {
             Some(keys) => {
-                if mark.public_setup {
-                    if self.presence_air.mark.as_ref().is_none_or(|m| !m.public_setup) {
-                        self.presence_public_next = true;
-                    }
-                    if self.presence_public_next {
-                        presence::advertise_setup(address, &self.local_name, now.unix, Some(true))
-                    } else {
-                        presence::advertise_sealed(
-                            address,
-                            &self.local_name,
-                            now.unix,
-                            &keys,
-                            mark.session,
-                        )
-                    }
+                self.presence_public_next = mark.public_setup
+                    && (self.presence_public_next
+                        || self.presence_air.mark.as_ref().is_none_or(|m| !m.public_setup));
+                if self.presence_public_next {
+                    presence::advertise_setup(address, &self.local_name, now.unix, Some(true))
                 } else {
-                    self.presence_public_next = false;
                     presence::advertise_sealed(
                         address,
                         &self.local_name,
@@ -1584,9 +1567,7 @@ impl Daemon {
     pub(crate) fn hear_proximity(&mut self, address: Address, payload: &[u8], now: Clock) {
         if self.config.accessory.is_none() {
             if self.nearby_pods.hear(address, payload, now.mono) {
-                if let Some(report) = self.nearby_pods.selected_report(now.mono) {
-                    self.accessory = report;
-                }
+                self.refresh_nearby_accessory(now.mono);
             }
             return;
         }
@@ -1753,10 +1734,9 @@ impl Daemon {
         self.mic_decoder = None;
         self.mic_path.discard.store(true, Ordering::Relaxed);
         if started && self.link_up() {
-            self.effects.control_out.push((
-                self.connection.generation,
-                vec![0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x01],
-            ));
+            self.queue_control(vec![
+                0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x01,
+            ]);
         }
         if self.audio.conversation_suspended.take() == Some(true) {
             self.queue_setting(setup::conversation(true));
@@ -1952,11 +1932,10 @@ impl Daemon {
         let Holder::Remote { address, playing: false } = holder else { return false };
         let peer = address.or_else(|| {
             let local = self.local_address?;
-            let r = self.peers.fresh(now, self.config.accessory?)?;
+            let r = self.fresh_active_roster(now)?;
             let p = r.reporter_address;
             (p != local
                 && self.membership.contains(p)
-                && !r.flag.is_pending()
                 && r.audio_source == Some(p)
                 && r.flag.is_audio_idle()
                 && self.pod_peers.len() == 2
@@ -1997,11 +1976,7 @@ impl Daemon {
     }
     pub(super) fn evictable_seated_peer(&self, now: Clock) -> Option<Address> {
         let local = self.local_address?;
-        let roster = self
-            .config
-            .accessory
-            .and_then(|a| self.peers.fresh(now, a))
-            .filter(|r| !r.flag.is_pending())?;
+        let roster = self.fresh_active_roster(now)?;
         if roster.peers.len() < 2 || roster.peers.contains(&local) {
             return None;
         }
@@ -2021,12 +1996,7 @@ impl Daemon {
                     .iter()
                     .any(|h| h.address == addr && h.authenticated && h.session.is_some())
         };
-        if let Some(roster) = self
-            .config
-            .accessory
-            .and_then(|a| self.peers.fresh(now, a))
-            .filter(|r| !r.flag.is_pending())
-        {
+        if let Some(roster) = self.fresh_active_roster(now) {
             let seated: Vec<Address> =
                 roster.peers.iter().copied().filter(|&p| reachable(p)).collect();
             if !seated.is_empty() {
@@ -2047,11 +2017,7 @@ impl Daemon {
         }
         let mut found = None;
         for host in self.discovery.hosts() {
-            if Some(host.address) == self.local_address
-                || !host.authenticated
-                || host.session.is_none()
-                || !self.membership.contains(host.address)
-            {
+            if !reachable(host.address) {
                 continue;
             }
             let roster = self.config.accessory.and_then(|a| {
@@ -2059,10 +2025,7 @@ impl Daemon {
                     .fresh_from(now, a, host.address)
                     .filter(|r| Some(r.air_session) == host.session && !r.flag.is_pending())
             });
-            if roster.is_some_and(|r| !r.peers.contains(&host.address)) {
-                continue;
-            }
-            if !local_available && !roster.is_some_and(|r| r.peers.contains(&host.address)) {
+            if !roster.map_or(local_available, |r| r.peers.contains(&host.address)) {
                 continue;
             }
             if found.is_some() {
@@ -2168,43 +2131,30 @@ impl Daemon {
             return;
         }
         let Some(graph) = self.last_graph.as_ref() else { return };
-        if !self.ready() {
-            if self.session.speaker_return.is_manual()
-                || !self.audio.local_playing
-                || self.radio_quiet()
-                || self.disconnected()
-                || self.pairing_elsewhere(now.mono)
-                || self.connection.apple_reconnect()
-                || self.session.pending_join.is_apple_reconnect()
-                || self.config.accessory.is_none()
-                || !crate::audio::route::playing_on_speakers(graph, self.output.source_sink())
-                || self.outside_device_playing(now)
-                || self.remote_is_playing(now)
-                || self.accessory.ble_streaming()
-            {
-                return;
-            }
-            self.selected.inserted_at = None;
-            if self.session.speaker_return == session::SpeakerReturn::OffEar {
-                self.session.speaker_return = session::SpeakerReturn::None;
-            }
-            self.claim_playback(now);
-            return;
-        }
-        let returning = self.session.speaker_return.is_returning();
-        if !returning && !crate::audio::route::playing_on_speakers(graph, self.output.source_sink())
-        {
-            return;
-        }
-        let free = match self.resolved(now).holder {
-            Holder::Local { .. } => true,
-            Holder::Remote { address: Some(peer), playing: false } => {
-                self.audio.local_playing
-                    && matches!(self.remote_playback(peer, now), Some((false, _)))
-            }
-            _ => false,
+        let ready = if !self.ready() {
+            !self.session.speaker_return.is_manual()
+                && self.audio.local_playing
+                && !self.radio_quiet()
+                && !self.disconnected()
+                && !self.pairing_elsewhere(now.mono)
+                && !self.session.pending_join.is_apple_reconnect()
+                && self.config.accessory.is_some()
+                && crate::audio::route::playing_on_speakers(graph, self.output.source_sink())
+                && !self.remote_is_playing(now)
+                && !self.accessory.ble_streaming()
+        } else {
+            (self.session.speaker_return.is_returning()
+                || crate::audio::route::playing_on_speakers(graph, self.output.source_sink()))
+                && match self.resolved(now).holder {
+                    Holder::Local { .. } => true,
+                    Holder::Remote { address: Some(peer), playing: false } => {
+                        self.audio.local_playing
+                            && matches!(self.remote_playback(peer, now), Some((false, _)))
+                    }
+                    _ => false,
+                }
         };
-        if !free || self.outside_device_playing(now) {
+        if !ready || self.outside_device_playing(now) {
             return;
         }
         self.selected.inserted_at = None;
@@ -2262,68 +2212,19 @@ impl Daemon {
         self.effects.queued.retain(|e| !matches!(e, crate::step::Effect::FollowLink));
         self.accessory = self.nearby_pods.selected_report(now.mono).unwrap_or_default();
     }
-    fn send_priority(&mut self, peer: Option<Address>, now: Clock) -> &'static str {
-        let Some(local) = self.local_address else { return "control_unavailable" };
-        let (first, second) = peer.map_or((local, None), |p| (p, Some(local)));
-        self.write_priority(first, second, now).map_or_else(|e| e, |_| "written_waiting_for_ack")
-    }
-    fn incoming_route(&mut self, req: &Value, now: Clock) -> String {
-        let Some(peer) = req
-            .get("peer")
-            .and_then(Value::as_str)
-            .and_then(Address::parse)
-            .filter(|p| self.local_address != Some(*p))
-        else {
-            return incoming_reply(false, "invalid_peer", 0);
-        };
-        let Some(local) = self.local_address else {
-            return incoming_reply(false, "control_unavailable", 0);
-        };
-        let yield_seat = req.get("yield").and_then(Value::as_bool).unwrap_or(true);
-        let (first, second) = if yield_seat { (peer, local) } else { (local, peer) };
-        match self.write_priority(first, Some(second), now) {
-            Ok(id) => {
-                if yield_seat {
-                    self.step_back(now);
-                }
-                incoming_reply(true, "written_waiting_for_ack", id)
-            }
-            Err(reason) => incoming_reply(false, reason, 0),
-        }
-    }
-    fn write_priority(
-        &mut self,
-        first: Address,
-        second: Option<Address>,
-        now: Clock,
-    ) -> Result<u64, &'static str> {
-        if self.routing.phase.busy() {
-            return Err("fleet_routing_busy");
-        }
-        if !self.link_up() {
-            return Err("control_unavailable");
-        }
-        if self.selected.priority_until.is_some() {
-            return Err("request_pending");
-        }
-        let pkt = setup::priority(first, second).ok_or("invalid_priority_pair")?;
-        Ok(self.queue_priority(pkt, now))
-    }
-    fn queue_priority(&mut self, packet: Vec<u8>, now: Clock) -> u64 {
-        self.priority_generation = self.priority_generation.saturating_add(1);
+    fn queue_priority(&mut self, packet: Vec<u8>, now: Clock) {
         self.selected.priority_until = Some(now.mono.saturating_add(5_000));
-        self.effects.control_out.push((self.connection.generation, packet));
-        self.priority_generation
+        self.queue_control(packet);
     }
     fn queue_setting(&mut self, bytes: Vec<u8>) {
         if self.link_up() {
-            self.effects.control_out.push((self.connection.generation, bytes));
+            self.queue_control(bytes);
         } else {
             self.selected.staged_controls.push(bytes);
         }
     }
     pub(crate) fn resolved(&self, now: Clock) -> Resolved {
-        let fleet = self.config.accessory.and_then(|a| self.peers.fresh(now, a));
+        let fleet = self.fresh_roster(now);
         let media_ended = !self.selected.transport_active
             && self.accessory.source.known().is_some_and(|s| s.kind == SourceKind::Media);
         self.seat.resolve(
@@ -2345,10 +2246,6 @@ impl Daemon {
 
 fn same_set(a: &[Address], b: &[Address]) -> bool {
     a.len() == b.len() && a.iter().all(|p| b.contains(p))
-}
-
-fn incoming_reply(ok: bool, reason: &str, id: u64) -> String {
-    format!("{{\"ok\":{ok},\"reason\":\"{reason}\",\"request_id\":{id}}}")
 }
 
 fn apply_proximity_frame(
@@ -2441,25 +2338,40 @@ fn apply_proximity_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::play::{AudibleStream, PlayerSeen};
+    use crate::audio::route::{Graph, LiveStream, Output, Sink, SinkState, StreamTarget};
     use crate::fleet::members::{GroupKey, Member};
+    use crate::fleet::route::Intent;
+    use crate::pods::reports::SourceKind;
+    use crate::pods::setup::Observation;
     use crate::step::{Effect, Input};
+
+    const BRAVE: &str = "org.mpris.MediaPlayer2.brave";
+    const T0_MONO: u64 = 10_000;
+    const T0_UNIX: u64 = 1_700_000_010_000;
 
     fn clock() -> Clock {
         Clock::new(1_000, 1_700_000_000_000)
     }
+    fn at(ms: u64) -> Clock {
+        Clock::new(T0_MONO + ms, T0_UNIX + ms)
+    }
     fn addr(n: u8) -> Address {
         Address::new([n, 2, 3, 4, 5, 6]).unwrap()
     }
-    fn fleet(id: u8, key: u8) -> Fleet {
+    fn fleet_with(id: u8, key: u8, members: &[(Address, &str)]) -> Fleet {
         Fleet {
             id: FleetId::new([id; 16]),
             key: GroupKey::new([key; 32]),
-            members: vec![
-                Member { address: addr(1), label: "xps".into() },
-                Member { address: addr(2), label: "gram".into() },
-            ],
+            members: members
+                .iter()
+                .map(|&(address, label)| Member { address, label: label.into() })
+                .collect(),
             removed: Default::default(),
         }
+    }
+    fn fleet(id: u8, key: u8) -> Fleet {
+        fleet_with(id, key, &[(addr(1), "xps"), (addr(2), "gram")])
     }
     fn advertised(effects: &[Effect]) -> &[u8] {
         effects
@@ -2467,7 +2379,63 @@ mod tests {
             .find_map(|e| if let Effect::Advertise(b) = e { Some(b.as_slice()) } else { None })
             .expect("an advertisement")
     }
-
+    fn claims_ownership(effects: &[Effect]) -> bool {
+        effects.iter().any(
+            |e| matches!(e, Effect::WriteControl { bytes, .. } if *bytes == setup::ownership(true)),
+        )
+    }
+    fn brave(playing: bool) -> Input {
+        Input::Player { service: BRAVE.into(), playing: Some(playing) }
+    }
+    fn sink(name: &str, address: Option<Address>, profile: Option<&str>) -> Sink {
+        Sink { name: name.into(), address, profile: profile.map(str::to_string) }
+    }
+    fn stream(id: u32, sink: &str, node: &str, binary: &str) -> LiveStream {
+        LiveStream {
+            id,
+            generation: u64::from(id),
+            sink: sink.into(),
+            role: if binary.is_empty() { String::new() } else { "Music".into() },
+            node: node.into(),
+            binary: binary.into(),
+            mute: false,
+            temporarily_muted: false,
+            volume: 1.0,
+            corked: false,
+            pinned: false,
+        }
+    }
+    fn graph(default_sink: &str, sinks: Vec<Sink>, streams: Vec<LiveStream>) -> Graph {
+        Graph { default_sink: default_sink.into(), sinks, streams, cards: Vec::new() }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn roster_ad(
+        reporter: Address,
+        session: [u8; 16],
+        sequence: u64,
+        sent: UnixMs,
+        accessory: Address,
+        peers: Vec<Address>,
+        audio_source: Option<Address>,
+        flag: RosterFlag,
+        keys: &FleetKeys,
+    ) -> Vec<u8> {
+        roster_air::advertise(
+            &RosterSnapshot {
+                reporter,
+                session,
+                sequence,
+                sent,
+                accessory,
+                peers,
+                audio_source,
+                last_use: sent,
+                flag,
+            },
+            keys,
+        )
+        .unwrap()
+    }
     fn make_daemon(name: &str, address: u8, f: Option<(u8, u8)>, pods: Option<Address>) -> Daemon {
         let mut d = Daemon::new(name);
         d.set_local_address(Some(addr(address)));
@@ -2478,6 +2446,70 @@ mod tests {
             d.restore_fleet(fleet(id, key));
         }
         d
+    }
+    fn connect_ready(d: &mut Daemon, model: Model, t: Clock) -> Vec<Effect> {
+        d.accessory.model = model;
+        d.step(Input::Command(Command::Connect), t);
+        let generation = d.connection.generation;
+        d.step(Input::ControlSocket { up: true, generation }, t);
+        let battery = if model.is_headset() {
+            vec![0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x01, 0x01, 80, 0x02, 0x01]
+        } else {
+            vec![
+                0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03, 0x04, 0x01, 80, 0x02, 0x01, 0x02, 0x01,
+                60, 0x01, 0x01, 0x08, 0x01, 40, 0x02, 0x01,
+            ]
+        };
+        let mut all = Vec::new();
+        for packet in [
+            vec![0x01, 0x00, 0x04, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
+            battery,
+            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
+        ] {
+            all.extend(d.step(Input::Accessory { generation, packet }, t).effects);
+        }
+        assert!(d.ready());
+        all
+    }
+    fn seat_peers(d: &mut Daemon, peers: Vec<Address>, owner: Option<Address>, t: Clock) {
+        d.step(Input::Observation(Observation::PodPeers { peers, owner }), t);
+    }
+    fn ready_restarted_max2(with_airpods_sink: bool) -> (Daemon, Address, Address) {
+        let (pods, xps, local) = (addr(9), addr(1), addr(2));
+        let mut mbp = make_daemon("mbp", 2, Some((3, 0x11)), Some(pods));
+        mbp.step(Input::Players(vec![PlayerSeen { service: BRAVE.into(), playing: true }]), at(0));
+        if with_airpods_sink {
+            mbp.step(
+                Input::Audio(graph(
+                    "bluez_output.airpods",
+                    vec![sink("bluez_output.airpods", Some(pods), Some("a2dp-sink"))],
+                    Vec::new(),
+                )),
+                at(0),
+            );
+        }
+        connect_ready(&mut mbp, Model::AirPodsMax2, at(0));
+        assert!(!mbp.output.wants_output());
+        seat_peers(&mut mbp, vec![xps, local], Some(local), at(100));
+        mbp.step(Input::Observation(Observation::Ownership(true)), at(100));
+        (mbp, xps, local)
+    }
+    fn secondary_max_daemon(worn: bool) -> (Daemon, Address, Address) {
+        let (pro, max) = (addr(10), addr(11));
+        let mut d = make_daemon("mbp", 1, Some((1, 9)), Some(pro));
+        d.step(Input::Players(Vec::new()), at(0));
+        d.membership
+            .accessory_keys
+            .insert(max, AccessoryKeys { irk: [0x22; 16], encryption: [0x33; 16] });
+        d.accessory.note_placement(false, Some(false), Some(true), at(0).mono);
+        d.accessory.note_placement(true, Some(false), Some(true), at(0).mono);
+        let mut max_report = Accessory::default();
+        max_report.model = Model::AirPodsMax2;
+        max_report.note_advertisement(at(0).mono, air::BleLinkState::from_raw(8));
+        max_report.note_head_worn(worn, at(0).mono);
+        d.tracked.insert(max, max_report);
+        (d, pro, max)
     }
 
     #[test]
@@ -2515,21 +2547,17 @@ mod tests {
         let seen =
             presence::advertise_sealed(addr(2), "xps", now.unix, &keys, Some(session)).unwrap();
         daemon.step(Input::Advertisement(seen.clone()), now);
-        let packet = roster_air::advertise(
-            &RosterSnapshot {
-                reporter: addr(2),
-                session,
-                sequence: 3,
-                sent: now.unix,
-                accessory: pods,
-                peers: vec![addr(2)],
-                audio_source: Some(addr(2)),
-                last_use: now.unix,
-                flag: RosterFlag::AudioIdle,
-            },
+        let packet = roster_ad(
+            addr(2),
+            session,
+            3,
+            now.unix,
+            pods,
+            vec![addr(2)],
+            Some(addr(2)),
+            RosterFlag::AudioIdle,
             &keys,
-        )
-        .unwrap();
+        );
         let stored = daemon.step(Input::Advertisement(packet.clone()), now);
         let saved = stored
             .effects
@@ -2544,7 +2572,7 @@ mod tests {
 
         let mut restarted = make_daemon("other", 1, Some((3, 0x11)), Some(pods));
         restarted.import_roster_watermark(&saved);
-        restarted.step(Input::Advertisement(seen.clone()), now);
+        restarted.step(Input::Advertisement(seen), now);
         let rejected = restarted.step(Input::Advertisement(packet.clone()), now);
         assert!(rejected.effects.iter().all(|e| !matches!(e, Effect::StoreWatermark(_))));
         assert!(restarted.status_value(now)["fleet"]["roster"].as_object().unwrap().is_empty());
@@ -2565,8 +2593,11 @@ mod tests {
         let mut locked = make_daemon("xps", 1, None, None);
         locked.keyring_locked = true;
         locked.membership.store = crate::fleet::members::Store::Unavailable;
-        let out = locked.step(Input::Tick, now);
-        assert!(out.effects.iter().all(|e| !matches!(e, Effect::Advertise(_))));
+        assert!(locked
+            .step(Input::Tick, now)
+            .effects
+            .iter()
+            .all(|e| !matches!(e, Effect::Advertise(_))));
 
         locked.keyring_unlocked(Some(fleet(3, 0x11)), None);
         let unlocked = locked.step(Input::Tick, Clock::new(now.mono.0 + 100, now.unix.0 + 100));
@@ -2585,8 +2616,7 @@ mod tests {
     #[test]
     fn plaintext_letter_cannot_confirm_or_grant_and_expiry_clears_pake() {
         let now = clock();
-        let mut daemon = Daemon::new("gram");
-        daemon.set_local_address(Some(addr(1)));
+        let mut daemon = make_daemon("gram", 1, None, None);
         let id = InvitationId::new([7; 16]);
         assert!(daemon.enrollment.receive_invite(addr(1), addr(2), "xps", id, now.mono));
         daemon.outbox.clear();
@@ -2617,11 +2647,10 @@ mod tests {
         daemon.tracked.insert(pro, Accessory::default());
         let frame = |status: u8| {
             let mut p = vec![0x07, 0x19, 0x01, 0x27, 0x20, status, 0x00, 0x0a, 0x00, 0x00, 0x00];
-            p.extend_from_slice(&[0u8; 16]);
+            p.resize(27, 0);
             p
         };
-        let left_out = frame(0x20); // primary_left=true, this_in_case=false, both_in_case=false
-        let right_in = frame(0x40); // primary_left=false, this_in_case=true, both_in_case=false
+        let (left_out, right_in) = (frame(0x20), frame(0x40));
         for (dt, pkt) in [
             (0, &left_out),
             (200, &right_in),
@@ -2629,8 +2658,10 @@ mod tests {
             (600, &right_in),
             (2_600, &right_in),
         ] {
-            let at = Clock::new(1_000 + dt, 1_700_000_000_000 + dt);
-            daemon.step(Input::Proximity { address: pro, payload: pkt.clone() }, at);
+            daemon.step(
+                Input::Proximity { address: pro, payload: pkt.clone() },
+                Clock::new(1_000 + dt, 1_700_000_000_000 + dt),
+            );
             let acc = &daemon.tracked[&pro];
             assert_eq!(acc.left_placement.as_fresh().and_then(|p| p.in_case), Some(false));
             if dt >= 200 {
@@ -2656,7 +2687,6 @@ mod tests {
         let code = crate::types::Code::parse("123456").unwrap();
         assert!(d.enrollment.begin_invite(addr(1), peer, "gram", code, id, now.mono));
         assert!(d.enrollment.mark_delivered(id));
-        // Dismiss must not clear an active invitation.
         let active = Command::Fleet(Ok(FleetCommand::Dismiss { id }));
         d.step(Input::Command(active.clone()), now);
         assert_eq!(d.enrollment.phase(), EnrollPhase::Inviting);
@@ -2675,125 +2705,71 @@ mod tests {
         assert!(d.discovery.hosts().iter().all(|h| h.address != peer));
         assert!(d.enrollment.note_confirmed(id));
         assert_eq!(d.enrollment.phase(), EnrollPhase::Success);
-
-        // Dismiss clears finished enrollment so every monitor sees idle.
         d.step(Input::Command(active), now);
         assert_eq!(d.enrollment.phase(), EnrollPhase::Idle);
     }
 
     #[test]
     fn idle_non_mpris_stream_does_not_steal_from_playing_remote_device() {
-        use crate::audio::play::AudibleStream;
-        use crate::audio::route::StreamTarget;
-        use crate::fleet::route::Intent;
-        use crate::pods::reports::SourceKind;
-        use crate::pods::setup::Observation;
-
         let mut d = make_daemon("xps", 1, None, Some(addr(9)));
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
-        d.accessory.model = crate::types::Model::AirPodsPro;
-        d.step(Input::Command(Command::Connect), t0);
-        let generation = d.connection.generation;
-        d.step(Input::ControlSocket { up: true, generation }, t0);
-        for packet in [
-            vec![0x01, 0x00, 0x04, 0x00, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
-            vec![
-                0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03, 0x04, 0x01, 80, 0x02, 0x01, 0x02, 0x01,
-                60, 0x01, 0x01, 0x08, 0x01, 40, 0x02, 0x01,
-            ],
-            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
-        ] {
-            d.step(Input::Accessory { generation, packet }, t0);
-        }
-        assert!(d.ready());
-        // After the connect window, iPhone takes audio and desktop goes idle for 5s.
-        let t_idle = Clock::new(50_000, 1_700_000_050_000);
-        d.step(Input::Command(Command::HandoffRelease), t_idle);
-        d.step(Input::Observation(Observation::Ownership(false)), t_idle);
+        connect_ready(&mut d, Model::AirPodsPro, at(0));
+        d.step(Input::Command(Command::HandoffRelease), at(40_000));
+        d.step(Input::Observation(Observation::Ownership(false)), at(40_000));
         d.step(
             Input::Observation(Observation::Source {
                 local: false,
                 kind: SourceKind::Media.wire(),
                 remote: Some(addr(7)),
             }),
-            t_idle,
+            at(40_000),
         );
-        d.step(Input::Command(Command::DeskIdle { idle: true, at: t_idle.unix }), t_idle);
+        d.step(Input::Command(Command::DeskIdle { idle: true, at: at(40_000).unix }), at(40_000));
         assert_ne!(d.routing.intent, Intent::Claim);
-        let t1 = Clock::new(55_000, 1_700_000_055_000);
-        let chime =
-            AudibleStream { target: StreamTarget { id: 42, generation: 42 }, initial: false };
-        d.step(Input::AudibleStreams(vec![chime]), t1);
-        assert!(!d.audio.local_playing);
-        assert_ne!(d.routing.intent, Intent::Claim);
+        d.step(
+            Input::AudibleStreams(vec![AudibleStream {
+                target: StreamTarget { id: 42, generation: 42 },
+                initial: false,
+            }]),
+            at(45_000),
+        );
+        assert!(!d.audio.local_playing && d.routing.intent != Intent::Claim);
 
-        // Once the desktop is active, a new non-MPRIS playback stream can claim.
-        let t2 = Clock::new(56_000, 1_700_000_056_000);
-        d.step(Input::Command(Command::DeskIdle { idle: false, at: t2.unix }), t2);
-        let video =
-            AudibleStream { target: StreamTarget { id: 43, generation: 43 }, initial: false };
-        d.step(Input::AudibleStreams(vec![video]), t2);
-        assert!(!d.audio.yielded);
-        assert!(d.audio.local_playing);
-        assert_eq!(d.routing.intent, Intent::Claim);
+        d.step(Input::Command(Command::DeskIdle { idle: false, at: at(46_000).unix }), at(46_000));
+        d.step(
+            Input::AudibleStreams(vec![AudibleStream {
+                target: StreamTarget { id: 43, generation: 43 },
+                initial: false,
+            }]),
+            at(46_000),
+        );
+        assert!(!d.audio.yielded && d.audio.local_playing && d.routing.intent == Intent::Claim);
     }
 
     #[test]
     fn unowned_airpods_default_sink_is_evicted_to_speakers_on_xps_and_gram() {
-        use crate::audio::play::PlayerSeen;
-        use crate::audio::route::{Graph, LiveStream, Output, Sink, SinkState};
-
         let pods = addr(9);
         let pods_sink = "bluez_output.09_02_03_04_05_06.1";
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        let pods_s = || sink(pods_sink, Some(pods), Some("a2dp-sink-sbc_xq"));
 
-        // 1. XPS: control link disconnected (Holder::None), WirePlumber promoted AirPods to
-        //    default sink and a stream sits on it. Must immediately return to omarchy_speaker_tuning.
+        // 1. XPS: unowned default AirPods sink returns to omarchy_speaker_tuning and suspends once idle.
         let mut xps = make_daemon("xps", 1, None, Some(pods));
-        let xps_graph = Graph {
-            default_sink: pods_sink.into(),
-            sinks: vec![
-                Sink { name: "omarchy_speaker_tuning".into(), address: None, profile: None },
-                Sink {
-                    name: "alsa_output.pci-0000_00_1f.3.HiFi__Speaker__sink".into(),
-                    address: None,
-                    profile: None,
-                },
-                Sink {
-                    name: pods_sink.into(),
-                    address: Some(pods),
-                    profile: Some("a2dp-sink-sbc_xq".into()),
-                },
-            ],
-            streams: vec![LiveStream {
-                id: 55,
-                generation: 55,
-                sink: pods_sink.into(),
-                role: String::new(),
-                node: "Telegram".into(),
-                binary: String::new(),
-                mute: false,
-                temporarily_muted: false,
-                volume: 1.0,
-                corked: false,
-                pinned: false,
-            }],
-            cards: Vec::new(),
-        };
-        xps.step(Input::Transport { accessory: pods, active: true }, t0);
-        let out = xps.step(Input::Audio(xps_graph), t0);
-        assert!(out.effects.iter().any(|e| matches!(
-            e,
-            Effect::SetDefaultSink { name } if name == "omarchy_speaker_tuning"
-        )));
-        assert!(out.effects.iter().any(|e| matches!(
-            e,
-            Effect::MoveStreams(m)
-                if m.sink == "omarchy_speaker_tuning" && m.streams.iter().any(|s| s.id == 55)
-        )));
-        // Once the sink becomes idle while transport is still up, suspend it so A2DP closes.
-        let t1 = Clock::new(10_200, 1_700_000_010_200);
+        xps.step(Input::Transport { accessory: pods, active: true }, at(0));
+        let out = xps.step(
+            Input::Audio(graph(
+                pods_sink,
+                vec![
+                    sink("omarchy_speaker_tuning", None, None),
+                    sink("alsa_output.pci-0000_00_1f.3.HiFi__Speaker__sink", None, None),
+                    pods_s(),
+                ],
+                vec![stream(55, pods_sink, "Telegram", "")],
+            )),
+            at(0),
+        );
+        assert!(out.effects.iter().any(
+            |e| matches!(e, Effect::SetDefaultSink { name } if name == "omarchy_speaker_tuning")
+        ));
+        assert!(out.effects.iter().any(|e| matches!(e, Effect::MoveStreams(m) if m.sink == "omarchy_speaker_tuning" && m.streams.iter().any(|s| s.id == 55))));
         let out = xps.step(
             Input::Outputs(vec![Output {
                 name: pods_sink.into(),
@@ -2804,67 +2780,40 @@ mod tests {
                 muted: false,
                 volume_percent: 80.0,
             }]),
-            t1,
+            at(200),
         );
-        assert!(out.effects.iter().any(|e| matches!(
-            e,
-            Effect::SuspendOutput { name } if name == pods_sink
-        )));
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::SuspendOutput { name } if name == pods_sink)));
 
-        // 2. LG Gram: speaker sink is analog-stereo (no "speaker" substring) alongside HDMI.
+        // 2. LG Gram: analog-stereo preferred over HDMI.
         let mut gram = make_daemon("gram", 2, None, Some(pods));
-        let gram_graph = Graph {
-            default_sink: pods_sink.into(),
-            sinks: vec![
-                Sink {
-                    name: "alsa_output.pci-0000_00_1f.3.hdmi-stereo".into(),
-                    address: None,
-                    profile: None,
-                },
-                Sink {
-                    name: "alsa_output.pci-0000_00_1f.3.analog-stereo".into(),
-                    address: None,
-                    profile: None,
-                },
-                Sink {
-                    name: pods_sink.into(),
-                    address: Some(pods),
-                    profile: Some("a2dp-sink-sbc_xq".into()),
-                },
-            ],
-            streams: Vec::new(),
-            cards: Vec::new(),
-        };
-        let out = gram.step(Input::Audio(gram_graph), t0);
-        assert!(out.effects.iter().any(|e| matches!(
-            e,
-            Effect::SetDefaultSink { name } if name == "alsa_output.pci-0000_00_1f.3.analog-stereo"
-        )));
-
-        // 3. Restart while already playing locally on AirPods must not blast speakers before AAP links.
-        let mut restarted = make_daemon("xps", 1, None, Some(pods));
-        restarted.step(
-            Input::Players(vec![PlayerSeen {
-                service: "org.mpris.MediaPlayer2.brave".into(),
-                playing: true,
-            }]),
-            t0,
-        );
-        let out = restarted.step(
-            Input::Audio(Graph {
-                default_sink: pods_sink.into(),
-                sinks: vec![
-                    Sink { name: "omarchy_speaker_tuning".into(), address: None, profile: None },
-                    Sink {
-                        name: pods_sink.into(),
-                        address: Some(pods),
-                        profile: Some("a2dp-sink-sbc_xq".into()),
-                    },
+        let out = gram.step(
+            Input::Audio(graph(
+                pods_sink,
+                vec![
+                    sink("alsa_output.pci-0000_00_1f.3.hdmi-stereo", None, None),
+                    sink("alsa_output.pci-0000_00_1f.3.analog-stereo", None, None),
+                    pods_s(),
                 ],
-                streams: Vec::new(),
-                cards: Vec::new(),
-            }),
-            t0,
+                Vec::new(),
+            )),
+            at(0),
+        );
+        assert!(out.effects.iter().any(|e| matches!(e, Effect::SetDefaultSink { name } if name == "alsa_output.pci-0000_00_1f.3.analog-stereo")));
+
+        // 3. Restart while playing locally on AirPods must not blast speakers before AAP links.
+        let mut restarted = make_daemon("xps", 1, None, Some(pods));
+        restarted
+            .step(Input::Players(vec![PlayerSeen { service: BRAVE.into(), playing: true }]), at(0));
+        let out = restarted.step(
+            Input::Audio(graph(
+                pods_sink,
+                vec![sink("omarchy_speaker_tuning", None, None), pods_s()],
+                Vec::new(),
+            )),
+            at(0),
         );
         assert!(!out.effects.iter().any(|e| matches!(e, Effect::SetDefaultSink { .. })));
     }
@@ -2872,209 +2821,95 @@ mod tests {
     #[test]
     fn unworn_airpods_max2_activity_does_not_route_or_connect() {
         let now = clock();
-        let pods = addr(9);
         let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
-        let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(pods));
+        let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(addr(9)));
         xps.accessory.model = Model::AirPodsMax2;
-        let seen =
-            presence::advertise_sealed(addr(2), "gram", now.unix, &keys, Some([7; 16])).unwrap();
-        xps.step(Input::Advertisement(seen), now);
-
-        // No wear report yet: activity must not start a fleet switch or open a connection.
-        let r = xps.step(Input::Command(Command::Activity), now);
-        assert_eq!(r.reply.as_deref(), Some("ignored\n"));
-        assert_eq!(xps.routing.phase, Phase::Idle);
-        assert!(!xps.connection.stage().is_attempting());
-
-        // Explicitly unworn (e.g., sitting on charger): still ignored on activity.
-        let t1 = Clock::new(now.mono.0 + 1_000, now.unix.0 + 1_000);
-        xps.accessory.note_head_worn(false, t1.mono);
-        let r = xps.step(Input::Command(Command::Activity), t1);
-        assert_eq!(r.reply.as_deref(), Some("ignored\n"));
-        assert_eq!(xps.routing.phase, Phase::Idle);
-        assert!(!xps.connection.stage().is_attempting());
-
-        // Once put on head (fresh worn = true), activity starts fleet routing normally.
-        let t2 = Clock::new(t1.mono.0 + 1_000, t1.unix.0 + 1_000);
-        xps.accessory.note_head_worn(true, t2.mono);
-        let r = xps.step(Input::Command(Command::Activity), t2);
-        assert_eq!(r.reply.as_deref(), Some("accepted\n"));
-        assert_eq!(xps.routing.phase, Phase::WaitingAdmission);
+        xps.step(
+            Input::Advertisement(
+                presence::advertise_sealed(addr(2), "gram", now.unix, &keys, Some([7; 16]))
+                    .unwrap(),
+            ),
+            now,
+        );
+        for (dt, worn, reply, phase) in [
+            (0, None, "ignored\n", Phase::Idle),
+            (1_000, Some(false), "ignored\n", Phase::Idle),
+            (2_000, Some(true), "accepted\n", Phase::WaitingAdmission),
+        ] {
+            let t = Clock::new(now.mono.0 + dt, now.unix.0 + dt);
+            if let Some(w) = worn {
+                xps.accessory.note_head_worn(w, t.mono);
+            }
+            let r = xps.step(Input::Command(Command::Activity), t);
+            assert_eq!(r.reply.as_deref(), Some(reply));
+            assert_eq!(xps.routing.phase, phase);
+            if phase == Phase::Idle {
+                assert!(!xps.connection.stage().is_attempting());
+            }
+        }
     }
 
     #[test]
     fn desktop_activity_never_claims_outside_device_but_claims_idle_fleet_peer() {
-        use crate::pods::setup::Observation;
+        let (local, gram, iphone) = (addr(1), addr(2), addr(7));
+        let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(addr(9)));
+        connect_ready(&mut xps, Model::AirPodsPro, at(0));
+        xps.step(Input::Command(Command::HandoffRelease), at(0));
 
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
-        let pods = addr(9);
-        let local = addr(1);
-        let gram = addr(2);
-        let iphone = addr(7);
-        let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(pods));
-        xps.accessory.model = Model::AirPodsPro;
-        xps.step(Input::Command(Command::Connect), t0);
-        let generation = xps.connection.generation;
-        xps.step(Input::ControlSocket { up: true, generation }, t0);
-        for packet in [
-            vec![0x01, 0x00, 0x04, 0x00, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
-            vec![
-                0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03, 0x04, 0x01, 80, 0x02, 0x01, 0x02, 0x01,
-                60, 0x01, 0x01, 0x08, 0x01, 40, 0x02, 0x01,
-            ],
-            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
-        ] {
-            xps.step(Input::Accessory { generation, packet }, t0);
-        }
-        assert!(xps.ready());
-        xps.step(Input::Command(Command::HandoffRelease), t0);
-
-        let has_ownership_claim = |effects: &[Effect]| {
-            effects.iter().any(|e| {
-                matches!(e, Effect::WriteControl { bytes, .. } if *bytes == setup::ownership(true))
-            })
-        };
-
-        // Connected alongside a non-fleet iPhone that reported not playing >10s ago:
-        // desktop activity must NEVER claim ownership from the iPhone.
-        xps.step(
-            Input::Observation(Observation::PodPeers {
-                peers: vec![iphone, local],
-                owner: Some(iphone),
-            }),
-            t0,
-        );
+        seat_peers(&mut xps, vec![iphone, local], Some(iphone), at(0));
         xps.step(
             Input::Observation(Observation::PeerPlaying { address: iphone, playing: false }),
-            t0,
+            at(0),
         );
-        let t1 = Clock::new(t0.mono.0 + 15_000, t0.unix.0 + 15_000);
-        let r = xps.step(Input::Command(Command::Activity), t1);
+        let r = xps.step(Input::Command(Command::Activity), at(15_000));
         assert_eq!(r.reply.as_deref(), Some("ignored\n"));
-        assert!(!has_ownership_claim(&r.effects));
+        assert!(!claims_ownership(&r.effects));
 
-        // Connected alongside an idle fleet peer (`lg-gram`):
-        // desktop activity still claims the idle fleet seat.
-        xps.step(
-            Input::Observation(Observation::PodPeers {
-                peers: vec![gram, local],
-                owner: Some(gram),
-            }),
-            t1,
-        );
+        seat_peers(&mut xps, vec![gram, local], Some(gram), at(15_000));
         xps.step(
             Input::Observation(Observation::PeerPlaying { address: gram, playing: false }),
-            t1,
+            at(15_000),
         );
-        let t2 = Clock::new(t1.mono.0 + 1_000, t1.unix.0 + 1_000);
-        let r = xps.step(Input::Command(Command::Activity), t2);
+        let r = xps.step(Input::Command(Command::Activity), at(16_000));
         assert_eq!(r.reply.as_deref(), Some("accepted\n"));
-        assert!(has_ownership_claim(&r.effects));
+        assert!(claims_ownership(&r.effects));
     }
 
     #[test]
     fn peer_takeover_while_local_playing_does_not_reclaim_on_pause_or_stale_activity() {
-        use crate::pods::setup::Observation;
-
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
-        let at = |ms: u64| Clock::new(t0.mono.0 + ms, t0.unix.0 + ms);
-        let pods = addr(9);
-        let local = addr(1);
-        let mbp = addr(2);
-        let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(pods));
-        xps.accessory.model = Model::AirPodsPro3;
-        xps.step(Input::Command(Command::Connect), t0);
-        let generation = xps.connection.generation;
-        xps.step(Input::ControlSocket { up: true, generation }, t0);
-        for packet in [
-            vec![0x01, 0x00, 0x04, 0x00, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
-            vec![
-                0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03, 0x04, 0x01, 80, 0x02, 0x01, 0x02, 0x01,
-                60, 0x01, 0x01, 0x08, 0x01, 40, 0x02, 0x01,
-            ],
-            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
-        ] {
-            xps.step(Input::Accessory { generation, packet }, t0);
-        }
-        assert!(xps.ready());
-
-        let has_ownership_claim = |effects: &[Effect]| {
-            effects.iter().any(|e| {
-                matches!(e, Effect::WriteControl { bytes, .. } if *bytes == setup::ownership(true))
-            })
-        };
-
-        // Both xps and mbp are seated; xps owns AirPods and is playing while mbp was previously idle.
-        xps.step(
-            Input::Observation(Observation::PodPeers {
-                peers: vec![local, mbp],
-                owner: Some(local),
-            }),
-            at(100),
-        );
+        let (local, mbp) = (addr(1), addr(2));
+        let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(addr(9)));
+        connect_ready(&mut xps, Model::AirPodsPro3, at(0));
+        seat_peers(&mut xps, vec![local, mbp], Some(local), at(100));
         xps.step(Input::Observation(Observation::Ownership(true)), at(100));
         xps.step(
             Input::Observation(Observation::PeerPlaying { address: mbp, playing: false }),
             at(100),
         );
-        xps.step(
-            Input::Player { service: "org.mpris.MediaPlayer2.brave".into(), playing: Some(true) },
-            at(200),
-        );
-        // Desktop activity while xps is playing must not linger and trigger an idle reclaim later.
+        xps.step(brave(true), at(200));
         xps.step(Input::Command(Command::Activity), at(500));
 
-        // Scenario 1: mbp presses Play; AVRCP pauses xps's player 100ms BEFORE Ownership(false) arrives.
-        let paused = xps.step(
-            Input::Player { service: "org.mpris.MediaPlayer2.brave".into(), playing: Some(false) },
-            at(1_000),
-        );
-        assert!(
-            !has_ownership_claim(&paused.effects),
-            "pausing must not immediately send setup::ownership(true) and race a peer takeover"
-        );
-        let lost = xps.step(Input::Observation(Observation::Ownership(false)), at(1_100));
-        assert!(!has_ownership_claim(&lost.effects));
-        let ticked = xps.step(Input::Tick, at(2_000));
-        assert!(
-            !has_ownership_claim(&ticked.effects),
-            "stale pre-takeover activity or deferred stem reassert must not reclaim after Ownership(false)"
-        );
+        assert!(!claims_ownership(&xps.step(brave(false), at(1_000)).effects));
+        assert!(!claims_ownership(
+            &xps.step(Input::Observation(Observation::Ownership(false)), at(1_100)).effects
+        ));
+        assert!(!claims_ownership(&xps.step(Input::Tick, at(2_000)).effects));
 
-        // Scenario 2: xps genuinely pauses locally while owning the seat (no peer takeover).
-        // After the 800ms settle window, stem-pause ownership refresh still fires once.
-        xps.step(
-            Input::Player { service: "org.mpris.MediaPlayer2.brave".into(), playing: Some(true) },
-            at(3_000),
-        );
+        xps.step(brave(true), at(3_000));
         xps.step(Input::Observation(Observation::Ownership(true)), at(3_050));
-        let manual_pause = xps.step(
-            Input::Player { service: "org.mpris.MediaPlayer2.brave".into(), playing: Some(false) },
-            at(4_000),
-        );
-        assert!(!has_ownership_claim(&manual_pause.effects));
-        let before = xps.step(Input::Tick, at(4_500));
-        assert!(!has_ownership_claim(&before.effects));
-        let after = xps.step(Input::Tick, at(4_900));
-        assert!(
-            has_ownership_claim(&after.effects),
-            "stem-pause ownership refresh should fire once after the settle window when still owner"
-        );
+        assert!(!claims_ownership(&xps.step(brave(false), at(4_000)).effects));
+        assert!(!claims_ownership(&xps.step(Input::Tick, at(4_500)).effects));
+        assert!(claims_ownership(&xps.step(Input::Tick, at(4_900)).effects));
     }
 
     #[test]
     fn ready_link_without_aap_ear_report_seeds_placement_from_ble_without_overwriting_battery() {
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
-        let at = |ms: u64| Clock::new(t0.mono.0 + ms, t0.unix.0 + ms);
         let pods = addr(9);
         let mut xps = make_daemon("xps", 1, None, Some(pods));
         xps.accessory.model = Model::AirPodsPro3;
-        xps.step(Input::Command(Command::Connect), t0);
+        xps.step(Input::Command(Command::Connect), at(0));
         let generation = xps.connection.generation;
-        xps.step(Input::ControlSocket { up: true, generation }, t0);
-        // Setup reaches Ready via battery (25% / 24%) + roster (0x2e), WITHOUT an AAP ear report (0x06).
+        xps.step(Input::ControlSocket { up: true, generation }, at(0));
         let mut roster = vec![0x04, 0x00, 0x04, 0x00, 0x2e, 0x00, 0x00, 0x00, 0x01];
         roster.extend_from_slice(&addr(2).bytes());
         roster.extend_from_slice(&[0x02, 0x00]);
@@ -3087,19 +2922,15 @@ mod tests {
             ],
             roster,
         ] {
-            xps.step(Input::Accessory { generation, packet }, t0);
+            xps.step(Input::Accessory { generation, packet }, at(0));
         }
-        assert!(xps.ready());
-        assert!(!xps.accessory.ear_reported);
+        assert!(xps.ready() && !xps.accessory.ear_reported);
         assert_eq!(xps.accessory.left.as_fresh().map(|p| p.battery.level()), Some(25));
         assert_eq!(xps.accessory.right.as_fresh().map(|p| p.battery.level()), Some(24));
 
-        // Fresh BLE proximity frame (status 0x2a = primary_left, both buds in ear) seeds placement
-        // while keeping 1%-accurate AAP battery levels untouched.
         let mut payload = vec![0x07, 0x19, 0x01, 0x27, 0x20, 0x2a, 0x80, 0x08, 0x00, 0x00, 0x09];
-        payload.extend_from_slice(&[0u8; 16]);
+        payload.resize(27, 0);
         xps.step(Input::Proximity { address: pods, payload }, at(500));
-
         assert!(xps.accessory.ear_reported);
         assert_eq!(xps.accessory.left_placement.as_fresh().and_then(|p| p.in_ear), Some(true));
         assert_eq!(xps.accessory.left_placement.as_fresh().and_then(|p| p.in_case), Some(false));
@@ -3111,57 +2942,30 @@ mod tests {
 
     #[test]
     fn hires_microphone_stays_hidden_and_stopped_unless_local_owns_airpods() {
-        use crate::pods::setup::Observation;
-
         const MIC_STOP: [u8; 12] =
             [0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x01];
-
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
-        let pods = addr(9);
-        let mut xps = make_daemon("xps", 1, None, Some(pods));
-        xps.accessory.model = Model::AirPodsPro3;
+        let mut xps = make_daemon("xps", 1, None, Some(addr(9)));
         xps.accessory.sku = "A3063".into();
-        xps.step(Input::Command(Command::Connect), t0);
-        let generation = xps.connection.generation;
-        xps.step(Input::ControlSocket { up: true, generation }, t0);
-        let mut shown = false;
-        for packet in [
-            vec![0x01, 0x00, 0x04, 0x00, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
-            vec![
-                0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x03, 0x04, 0x01, 80, 0x02, 0x01, 0x02, 0x01,
-                60, 0x01, 0x01, 0x08, 0x01, 40, 0x02, 0x01,
-            ],
-            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
-        ] {
-            let out = xps.step(Input::Accessory { generation, packet }, t0);
-            shown |= out.effects.iter().any(|e| matches!(e, Effect::ShowMicrophone { .. }));
-        }
-        assert!(xps.ready());
-        assert!(!shown, "background/unconfirmed control link must not expose hires mic");
+        let ready_fx = connect_ready(&mut xps, Model::AirPodsPro3, at(0));
+        assert!(!ready_fx.iter().any(|e| matches!(e, Effect::ShowMicrophone { .. })));
 
-        // Remote owner (e.g. iPhone): still hidden and must not start 0x58 capture.
-        let out = xps.step(Input::Observation(Observation::Ownership(false)), t0);
+        let out = xps.step(Input::Observation(Observation::Ownership(false)), at(0));
         assert!(!out.effects.iter().any(|e| matches!(e, Effect::ShowMicrophone { .. })));
-        let out = xps.step(Input::Microphone { streaming: true, muted: false }, t0);
+        let out = xps.step(Input::Microphone { streaming: true, muted: false }, at(0));
         assert!(!xps.microphone.capturing());
         assert!(!out.effects.iter().any(
             |e| matches!(e, Effect::WriteControl { bytes, .. } if *bytes == mic::start_command())
         ));
 
-        // Local ownership confirmed: mic is shown and starts 0x58 capture on demand.
-        let t1 = Clock::new(t0.mono.0 + 1_000, t0.unix.0 + 1_000);
-        let out = xps.step(Input::Observation(Observation::Ownership(true)), t1);
+        let out = xps.step(Input::Observation(Observation::Ownership(true)), at(1_000));
         assert!(out.effects.iter().any(|e| matches!(e, Effect::ShowMicrophone { .. })));
-        let out = xps.step(Input::Microphone { streaming: true, muted: false }, t1);
+        let out = xps.step(Input::Microphone { streaming: true, muted: false }, at(1_000));
         assert!(xps.microphone.capturing());
         assert!(out.effects.iter().any(
             |e| matches!(e, Effect::WriteControl { bytes, .. } if *bytes == mic::start_command())
         ));
 
-        // Remote reclaims ownership: 0x58 capture stops and mic source is hidden immediately.
-        let t2 = Clock::new(t1.mono.0 + 1_000, t1.unix.0 + 1_000);
-        let out = xps.step(Input::Observation(Observation::Ownership(false)), t2);
+        let out = xps.step(Input::Observation(Observation::Ownership(false)), at(2_000));
         assert!(!xps.microphone.capturing());
         assert!(out.effects.iter().any(|e| matches!(e, Effect::HideMicrophone)));
         assert!(out.effects.iter().any(
@@ -3171,43 +2975,39 @@ mod tests {
 
     #[test]
     fn closed_case_airpods_pro_activity_ignores_unseated_peer_but_routes_to_seated_peer() {
-        let t0 = clock();
-        let pods = addr(9);
-        let gram = addr(2);
+        let (t0, pods, gram) = (clock(), addr(9), addr(2));
         let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
         let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(pods));
         xps.accessory.model = Model::AirPodsPro3;
 
-        // AirPods Pro 3 lid closed, without both buds confirmed docked (e.g., last BLE ad before sleep).
         xps.step(Input::Lid { open: false }, t0);
         let t1 = Clock::new(t0.mono.0 + 300_000, t0.unix.0 + 300_000);
         xps.step(Input::Tick, t1);
         assert_eq!(xps.accessory.lid.last_known, Some(crate::types::LidState::Closed));
         assert!(!xps.accessory.connection_available(t1.mono));
 
-        // Nearby authenticated fleet peer with presence only (not connected to these pods):
-        // desktop activity must NOT start fleet routing or open a Bluetooth connection.
-        let seen = presence::advertise_sealed(gram, "gram", t1.unix, &keys, Some([7; 16])).unwrap();
-        xps.step(Input::Advertisement(seen), t1);
+        xps.step(
+            Input::Advertisement(
+                presence::advertise_sealed(gram, "gram", t1.unix, &keys, Some([7; 16])).unwrap(),
+            ),
+            t1,
+        );
         let r = xps.step(Input::Command(Command::Activity), t1);
         assert_eq!(r.reply.as_deref(), Some("ignored\n"));
         assert_eq!(xps.routing.phase, Phase::Idle);
         assert!(!xps.connection.stage().is_attempting());
 
-        // If that peer actually connects to the pods and advertises a fresh roster confirming it
-        // holds a seat, activity routes to it normally even without a direct local BLE ad.
-        let snap = crate::fleet::roster::Snapshot {
-            reporter: gram,
-            session: [7; 16],
-            sequence: 1,
-            sent: t1.unix,
-            accessory: pods,
-            peers: vec![gram],
-            audio_source: Some(gram),
-            last_use: t1.unix,
-            flag: crate::fleet::roster::RosterFlag::AudioIdle,
-        };
-        let frame = crate::fleet::roster::advertise(&snap, &keys).unwrap();
+        let frame = roster_ad(
+            gram,
+            [7; 16],
+            1,
+            t1.unix,
+            pods,
+            vec![gram],
+            Some(gram),
+            RosterFlag::AudioIdle,
+            &keys,
+        );
         let t2 = Clock::new(t1.mono.0 + 1_000, t1.unix.0 + 1_000);
         xps.step(Input::Advertisement(frame), t2);
         let r = xps.step(Input::Command(Command::Activity), t2);
@@ -3225,106 +3025,83 @@ mod tests {
             .membership
             .accessory_keys
             .insert(max, AccessoryKeys { irk: [1; 16], encryption: [2; 16] });
-
         let mut pro_pairing =
             vec![0x07, 0x19, 0x07, 0x27, 0x20, 0x55, 0x87, 0xb1, 0x31, 0x00, 0x04];
-        pro_pairing.extend_from_slice(&[0; 16]);
+        pro_pairing.resize(27, 0);
 
-        // An unpaired second pair entering pairing mode yields discovery/advertising.
         let other_rpa = Address::parse("40:11:22:33:44:55").unwrap();
         let out =
             daemon.step(Input::Proximity { address: other_rpa, payload: pro_pairing.clone() }, t0);
         assert!(out.effects.iter().any(|e| matches!(e, Effect::PauseForPairing)));
 
-        // Spoofed pairing beacon claiming the public BR/EDR MAC cannot authenticate via IRK and is ignored.
         let out = daemon.step(Input::Proximity { address: max, payload: pro_pairing.clone() }, t0);
         assert!(!out.effects.iter().any(|e| matches!(e, Effect::PauseForPairing)));
         assert_eq!(daemon.accessory.pairing_at, None);
 
-        // The already-bonded selected pair entering pairing mode via its IRK-resolved RPA suppresses reconnects without pausing.
-        let max_rpa = crate::pods::air::rpa_for_irk(&[1; 16], [0x41, 0x22, 0x33]);
-        assert!(crate::pods::air::resolves(&[1; 16], max_rpa));
+        let max_rpa = air::rpa_for_irk(&[1; 16], [0x41, 0x22, 0x33]);
+        assert!(air::resolves(&[1; 16], max_rpa));
         let out = daemon.step(Input::Proximity { address: max_rpa, payload: pro_pairing }, t0);
         assert!(!out.effects.iter().any(|e| matches!(e, Effect::PauseForPairing)));
         assert_eq!(daemon.accessory.pairing_at, Some(t0.mono));
     }
 
     #[test]
-    fn switching_default_sink_to_tracked_airpods_promotes_instead_of_manual_output() {
-        use crate::audio::route::{Graph, LiveStream, Sink};
+    fn tracked_sink_switch_promotes_and_only_claims_when_playing_or_explicit() {
         let max = Address::parse("70:F9:4A:BA:19:81").unwrap();
         let pro = Address::parse("CC:22:FE:54:DF:C7").unwrap();
-        let max_sink = "bluez_output.70_F9_4A_BA_19_81.1";
-        let pro_sink = "bluez_output.CC_22_FE_54_DF_C7.1";
-        let mut daemon = make_daemon("mbp", 1, None, Some(max));
-        let t0 = Clock::new(1000, 1000);
-        daemon.tracked.insert(pro, Accessory::default());
-        daemon.output.claim();
-        daemon.audio.routed = true;
+        let max_s = sink("bluez_output.70_F9_4A_BA_19_81.1", Some(max), Some("a2dp-sink"));
+        let pro_s = sink("bluez_output.CC_22_FE_54_DF_C7.1", Some(pro), Some("a2dp-sink"));
+        let spk = sink("alsa_output.speakers", None, None);
 
-        let sinks = vec![
-            Sink { name: max_sink.into(), address: Some(max), profile: Some("a2dp-sink".into()) },
-            Sink { name: pro_sink.into(), address: Some(pro), profile: Some("a2dp-sink".into()) },
-        ];
-        daemon.step(
-            Input::Audio(Graph {
-                default_sink: max_sink.into(),
-                sinks: sinks.clone(),
-                streams: Vec::new(),
-                cards: Vec::new(),
-            }),
-            t0,
+        // 1. Active stream on switched tracked sink promotes and keeps audio claimed.
+        let mut d = make_daemon("mbp", 1, None, Some(max));
+        d.tracked.insert(pro, Accessory::default());
+        d.output.claim();
+        d.audio.routed = true;
+        d.step(
+            Input::Audio(graph(&max_s.name, vec![max_s.clone(), pro_s.clone()], Vec::new())),
+            at(0),
         );
-
-        let t1 = Clock::new(2000, 2000);
-        let out = daemon.step(
-            Input::Audio(Graph {
-                default_sink: pro_sink.into(),
-                sinks,
-                streams: vec![LiveStream {
-                    id: 1,
-                    generation: 1,
-                    sink: pro_sink.into(),
-                    role: String::new(),
-                    node: "Brave".into(),
-                    binary: String::new(),
-                    mute: false,
-                    temporarily_muted: false,
-                    volume: 1.0,
-                    corked: false,
-                    pinned: false,
-                }],
-                cards: Vec::new(),
-            }),
-            t1,
+        let out = d.step(
+            Input::Audio(graph(
+                &pro_s.name,
+                vec![max_s.clone(), pro_s.clone()],
+                vec![stream(1, &pro_s.name, "Brave", "")],
+            )),
+            at(1_000),
         );
-        assert_eq!(daemon.config.accessory, Some(pro));
-        assert!(out.effects.iter().any(|e| matches!(
-            e,
-            Effect::SelectAccessory { accessory: Some(a) } if *a == pro
-        )));
-        assert!(daemon.output.wants_output());
-    }
+        assert_eq!(d.config.accessory, Some(pro));
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::SelectAccessory { accessory: Some(a) } if *a == pro)));
+        assert!(d.output.wants_output());
 
-    #[test]
-    fn restoring_fleet_prunes_stale_apple_labels_for_dual_boot_members() {
-        let mbp = Address::parse("70:13:84:E6:89:84").unwrap();
-        let iphone = Address::parse("28:02:2E:BF:7F:7D").unwrap();
-        let mut daemon = make_daemon("xps", 1, None, None);
-        daemon.apple_labels.insert(mbp, "MacBook Pro".into());
-        daemon.apple_labels.insert(iphone, "iPhone".into());
-        daemon.restore_fleet(Fleet {
-            id: FleetId::new([7; 16]),
-            key: GroupKey::new([9; 32]),
-            members: vec![
-                Member { address: addr(1), label: "omarchy-xps".into() },
-                Member { address: mbp, label: "omarchy-mbp".into() },
-            ],
-            removed: Default::default(),
-        });
-        assert!(!daemon.apple_labels.contains_key(&mbp));
-        assert_eq!(daemon.apple_labels.get(&iphone).map(String::as_str), Some("iPhone"));
-        assert!(daemon.apple_labels_dirty);
+        // 2. Idle auto-switch to newly appearing tracked sink promotes without claiming;
+        //    explicit switch to already-present tracked sink claims audio.
+        let mut d = make_daemon("omarchy-mbp", 1, Some((5, 6)), Some(max));
+        d.tracked.insert(pro, Accessory::default());
+        d.step(Input::Audio(graph(&spk.name, vec![spk.clone()], Vec::new())), at(0));
+        d.step(
+            Input::Audio(graph(&pro_s.name, vec![spk.clone(), pro_s.clone()], Vec::new())),
+            at(1_000),
+        );
+        assert_eq!(d.config.accessory, Some(pro));
+        assert!(!d.output.wants_output());
+        d.step(
+            Input::Audio(graph(
+                &pro_s.name,
+                vec![spk.clone(), pro_s.clone(), max_s.clone()],
+                Vec::new(),
+            )),
+            at(2_000),
+        );
+        d.step(
+            Input::Audio(graph(&max_s.name, vec![spk, pro_s, max_s.clone()], Vec::new())),
+            at(3_000),
+        );
+        assert_eq!(d.config.accessory, Some(max));
+        assert!(d.output.wants_output());
     }
 
     #[test]
@@ -3336,16 +3113,14 @@ mod tests {
             .membership
             .accessory_keys
             .insert(max, AccessoryKeys { irk: [3; 16], encryption: [4; 16] });
-        let t0 = Clock::new(1000, 1000);
         daemon.effects.queued.clear();
-        // Passive BlueZ connect of an already-known unworn headset stays tracked in background.
         let out = daemon.step(
             Input::KnownAccessory {
                 address: max,
                 name: "Dan’s AirPods Max".into(),
                 connected: true,
             },
-            t0,
+            Clock::new(1000, 1000),
         );
         assert_eq!(daemon.config.accessory, Some(pro));
         assert!(!out.effects.iter().any(|e| matches!(e, Effect::SelectAccessory { .. })));
@@ -3356,9 +3131,7 @@ mod tests {
     fn fleet_roster_for_tracked_pair_syncs_selection_without_ping_pong() {
         let pro = Address::parse("CC:22:FE:54:DF:C7").unwrap();
         let max = Address::parse("70:F9:4A:BA:19:81").unwrap();
-        let xps = addr(1);
-        let mbp = addr(2);
-        let iphone = addr(9);
+        let (xps, iphone) = (addr(1), addr(9));
         let mut daemon = make_daemon("mbp", 2, Some((5, 6)), Some(max));
         daemon
             .membership
@@ -3366,252 +3139,150 @@ mod tests {
             .insert(pro, AccessoryKeys { irk: [1; 16], encryption: [2; 16] });
         daemon.tracked.insert(pro, Accessory::default());
         let keys = daemon.fleet_keys().unwrap();
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
-        let seen = presence::advertise_sealed(xps, "xps", t0.unix, &keys, Some([7; 16])).unwrap();
-        daemon.step(Input::Advertisement(seen), t0);
+        daemon.step(
+            Input::Advertisement(
+                presence::advertise_sealed(xps, "xps", at(0).unix, &keys, Some([7; 16])).unwrap(),
+            ),
+            at(0),
+        );
         daemon.effects.queued.clear();
 
-        // xps owns audio on AirPods Pro 3 alongside iPhone while mbp is idle on unworn Max 2.
-        let snap = crate::fleet::roster::Snapshot {
-            reporter: xps,
-            session: [7; 16],
-            sequence: 1,
-            sent: t0.unix,
-            accessory: pro,
-            peers: vec![iphone, xps],
-            audio_source: Some(xps),
-            last_use: t0.unix,
-            flag: crate::fleet::roster::RosterFlag::AudioIdle,
-        };
-        let frame = crate::fleet::roster::advertise(&snap, &keys).unwrap();
-        let out = daemon.step(Input::Advertisement(frame), t0);
+        let frame = roster_ad(
+            xps,
+            [7; 16],
+            1,
+            at(0).unix,
+            pro,
+            vec![iphone, xps],
+            Some(xps),
+            RosterFlag::AudioIdle,
+            &keys,
+        );
+        let out = daemon.step(Input::Advertisement(frame), at(0));
         assert_eq!(daemon.config.accessory, Some(pro));
-        assert!(out.effects.iter().any(|e| matches!(
-            e,
-            Effect::SelectAccessory { accessory: Some(a) } if *a == pro
-        )));
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::SelectAccessory { accessory: Some(a) } if *a == pro)));
         assert_eq!(daemon.selected.held_peers, vec![iphone, xps]);
 
-        // If mbp is wearing Pro 3, a peer's idle roster for Max 2 must not steal selection back.
-        let t1 = Clock::new(20_000, 1_700_000_020_000);
         daemon.accessory.left = Evidence::fresh(
             crate::pods::reports::Pod {
-                battery: crate::types::Battery::new(80, false).unwrap(),
+                battery: Battery::new(80, false).unwrap(),
                 in_ear: Some(true),
                 in_case: Some(false),
             },
-            t1.mono,
+            at(10_000).mono,
         );
-        let max_snap = crate::fleet::roster::Snapshot {
-            reporter: xps,
-            session: [7; 16],
-            sequence: 2,
-            sent: t1.unix,
-            accessory: max,
-            peers: vec![iphone, xps],
-            audio_source: Some(xps),
-            last_use: t1.unix,
-            flag: crate::fleet::roster::RosterFlag::AudioIdle,
-        };
-        let max_frame = crate::fleet::roster::advertise(&max_snap, &keys).unwrap();
-        daemon.step(Input::Advertisement(max_frame), t1);
+        let max_frame = roster_ad(
+            xps,
+            [7; 16],
+            2,
+            at(10_000).unix,
+            max,
+            vec![iphone, xps],
+            Some(xps),
+            RosterFlag::AudioIdle,
+            &keys,
+        );
+        daemon.step(Input::Advertisement(max_frame), at(10_000));
         assert_eq!(daemon.config.accessory, Some(pro));
-        let _ = mbp;
     }
 
     #[test]
     fn authenticated_presence_adopts_third_member_syncs_rename_and_respects_removal() {
         let mbp = Address::parse("70:13:84:E6:89:84").unwrap();
+        let iphone = Address::parse("28:02:2E:BF:7F:7D").unwrap();
         let mut gram = make_daemon("gram", 2, Some((5, 6)), None);
         gram.apple_labels.insert(mbp, "MacBook Pro".into());
+        gram.apple_labels.insert(iphone, "iPhone".into());
         let keys = gram.fleet_keys().unwrap();
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
         gram.effects.queued.clear();
 
-        // Unauthenticated setup presence from a third host must not adopt it into membership.
-        let unauth = presence::advertise_setup(mbp, "omarchy-mbp", t0.unix, Some(true)).unwrap();
-        let out = gram.step(Input::Advertisement(unauth), t0);
+        let unauth = presence::advertise_setup(mbp, "omarchy-mbp", at(0).unix, Some(true)).unwrap();
+        let out = gram.step(Input::Advertisement(unauth), at(0));
         assert!(!gram.membership.contains(mbp));
         assert!(!out.effects.iter().any(|e| matches!(e, Effect::SyncFleet(_))));
 
-        // Authenticated sealed presence queues SyncFleet; a failed keyring write must not mutate membership.
-        let t1 = Clock::new(11_000, 1_700_000_011_000);
-        let sealed =
-            presence::advertise_sealed(mbp, "omarchy-mbp", t1.unix, &keys, Some([8; 16])).unwrap();
-        let out = gram.step(Input::Advertisement(sealed.clone()), t1);
+        let sealed = |t: Clock| {
+            presence::advertise_sealed(mbp, "omarchy-mbp", t.unix, &keys, Some([8; 16])).unwrap()
+        };
+        let out = gram.step(Input::Advertisement(sealed(at(1_000))), at(1_000));
         assert!(out.effects.iter().any(
             |e| matches!(e, Effect::SyncFleet(f) if f.members.iter().any(|m| m.address == mbp))
         ));
         assert!(!gram.membership.contains(mbp));
-        gram.step(Input::FleetSyncFailed, t1);
+        gram.step(Input::FleetSyncFailed, at(1_000));
         assert!(!gram.membership.contains(mbp));
 
-        // Confirmed keyring sync on a fresh presence frame adopts mbp, prunes stale Apple label, and updates status.
-        let t1_retry = Clock::new(11_500, 1_700_000_011_500);
-        let sealed_retry =
-            presence::advertise_sealed(mbp, "omarchy-mbp", t1_retry.unix, &keys, Some([8; 16]))
-                .unwrap();
-        let out = gram.step(Input::Advertisement(sealed_retry), t1_retry);
+        let out = gram.step(Input::Advertisement(sealed(at(1_500))), at(1_500));
         assert!(out.effects.iter().any(|e| matches!(e, Effect::SyncFleet(_))));
-        gram.step(Input::FleetSynced, t1_retry);
+        let out = gram.step(Input::FleetSynced, at(1_500));
         assert!(gram.membership.contains(mbp));
         assert!(!gram.apple_labels.contains_key(&mbp));
-        let parsed: serde_json::Value = serde_json::from_str(&gram.status_line(t1)).unwrap();
-        let devices = parsed["devices"].as_array().unwrap().clone();
-        let mbp_row = devices.iter().find(|d| d["address"] == mbp.display()).unwrap();
+        assert_eq!(gram.apple_labels.get(&iphone).map(String::as_str), Some("iPhone"));
+        assert!(out.effects.iter().any(|e| matches!(e, Effect::StoreDevices(_))));
+        let parsed: serde_json::Value = serde_json::from_str(&gram.status_line(at(1_000))).unwrap();
+        let mbp_row = parsed["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["address"] == mbp.display())
+            .unwrap();
         assert_eq!(mbp_row["discovered"], false);
         assert_eq!(mbp_row["nearby"], true);
         assert_eq!(mbp_row["label"], "omarchy-mbp");
 
-        // Explicitly removing mbp persists the tombstone in fleet-v1 across daemon restarts.
         let without = gram.fleet_without(mbp).unwrap().unwrap();
         assert!(without.removed.contains(&mbp));
-        let stored = crate::linux::keyring::KeyringStoredFleet::for_test();
-        gram.remove_fleet_member(mbp, stored);
+        gram.remove_fleet_member(mbp, crate::linux::keyring::KeyringStoredFleet::for_test());
         assert!(!gram.membership.contains(mbp));
         let persisted =
             crate::linux::keyring::decode(&crate::linux::keyring::encode(&without)).unwrap();
         let mut restarted = make_daemon("gram", 2, None, None);
         restarted.restore_fleet(persisted);
-        let t2 = Clock::new(12_000, 1_700_000_012_000);
-        let sealed2 =
-            presence::advertise_sealed(mbp, "omarchy-mbp", t2.unix, &keys, Some([8; 16])).unwrap();
-        let out = restarted.step(Input::Advertisement(sealed2), t2);
+        let out = restarted.step(Input::Advertisement(sealed(at(2_000))), at(2_000));
         assert!(!out.effects.iter().any(|e| matches!(e, Effect::SyncFleet(_))));
         assert!(!restarted.membership.contains(mbp));
 
-        // Explicitly re-enrolling mbp clears its persisted removal tombstone.
-        restarted
-            .apply_fleet(Fleet {
-                id: FleetId::new([5; 16]),
-                key: GroupKey::new([6; 32]),
-                members: vec![Member { address: mbp, label: "omarchy-mbp".into() }],
-                removed: Default::default(),
-            })
-            .unwrap();
+        restarted.apply_fleet(fleet_with(5, 6, &[(mbp, "omarchy-mbp")])).unwrap();
         assert!(restarted.membership.contains(mbp));
         assert!(!restarted.saved_fleet().unwrap().removed.contains(&mbp));
 
-        // Renaming a local host queues SyncFleet and updates its own saved member label once confirmed.
         let mut renamed = make_daemon("omarchy-mbp", 1, None, None);
+        renamed.apple_labels.insert(mbp, "MacBook Pro".into());
         renamed.effects.queued.clear();
-        renamed.restore_fleet(Fleet {
-            id: FleetId::new([5; 16]),
-            key: GroupKey::new([6; 32]),
-            members: vec![Member { address: addr(1), label: "dmac-apple-macbookpro".into() }],
-            removed: Default::default(),
-        });
+        renamed.restore_fleet(fleet_with(
+            5,
+            6,
+            &[(addr(1), "dmac-apple-macbookpro"), (mbp, "omarchy-mbp")],
+        ));
+        assert!(!renamed.apple_labels.contains_key(&mbp) && renamed.apple_labels_dirty);
         assert!(renamed.effects.queued.iter().any(|e| matches!(
             e,
             Effect::SyncFleet(f) if f.members[0].label == "omarchy-mbp"
         )));
-        renamed.step(Input::FleetSynced, t2);
+        renamed.step(Input::FleetSynced, at(2_000));
         assert_eq!(renamed.saved_fleet().unwrap().members[0].label, "omarchy-mbp");
-    }
-
-    #[test]
-    fn idle_newly_paired_sink_switch_promotes_without_claiming_audio() {
-        use crate::audio::route::Sink;
-        let max = Address::parse("70:F9:4A:BA:19:81").unwrap();
-        let pro = Address::parse("CC:22:FE:54:DF:C7").unwrap();
-        let mut daemon = make_daemon("omarchy-mbp", 1, Some((5, 6)), Some(max));
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
-        daemon.tracked.insert(pro, Accessory::default());
-
-        // Start with speakers as default sink (no Pro sink yet).
-        let speakers = Sink { name: "alsa_output.speakers".into(), address: None, profile: None };
-        daemon.step(
-            Input::Audio(Graph {
-                default_sink: speakers.name.clone(),
-                sinks: vec![speakers.clone()],
-                streams: Vec::new(),
-                cards: Vec::new(),
-            }),
-            t0,
-        );
-
-        // WirePlumber auto-switches default sink to a newly paired Pro 3 with nothing playing:
-        // selection promotes, but audio is NOT claimed.
-        let t1 = Clock::new(11_000, 1_700_000_011_000);
-        let pro_sink = Sink {
-            name: "bluez_output.CC_22_FE_54_DF_C7.1".into(),
-            address: Some(pro),
-            profile: Some("a2dp-sink-sbc_xq".into()),
-        };
-        daemon.step(
-            Input::Audio(Graph {
-                default_sink: pro_sink.name.clone(),
-                sinks: vec![speakers.clone(), pro_sink.clone()],
-                streams: Vec::new(),
-                cards: Vec::new(),
-            }),
-            t1,
-        );
-        assert_eq!(daemon.config.accessory, Some(pro));
-        assert!(!daemon.output.wants_output());
-
-        // Switching explicitly to an already-existing tracked sink DOES claim audio.
-        let t2 = Clock::new(12_000, 1_700_000_012_000);
-        let max_sink = Sink {
-            name: "bluez_output.70_F9_4A_BA_19_81.1".into(),
-            address: Some(max),
-            profile: Some("a2dp-sink-sbc_xq".into()),
-        };
-        daemon.step(
-            Input::Audio(Graph {
-                default_sink: pro_sink.name.clone(),
-                sinks: vec![speakers.clone(), pro_sink.clone(), max_sink.clone()],
-                streams: Vec::new(),
-                cards: Vec::new(),
-            }),
-            t2,
-        );
-        let t3 = Clock::new(13_000, 1_700_000_013_000);
-        daemon.step(
-            Input::Audio(Graph {
-                default_sink: max_sink.name.clone(),
-                sinks: vec![speakers, pro_sink, max_sink],
-                streams: Vec::new(),
-                cards: Vec::new(),
-            }),
-            t3,
-        );
-        assert_eq!(daemon.config.accessory, Some(max));
-        assert!(daemon.output.wants_output());
     }
 
     #[test]
     fn replayed_sealed_presence_cannot_roll_back_member_label_and_mismatched_route_is_unavailable()
     {
-        let local = addr(1);
-        let peer = addr(2);
-        let pods_a = addr(10);
-        let pods_b = addr(11);
-        let mut daemon = make_daemon("xps", 1, Some((1, 9)), Some(pods_a));
-        daemon.restore_fleet(Fleet {
-            id: FleetId::new([1; 16]),
-            key: crate::fleet::members::GroupKey::new([9; 32]),
-            members: vec![
-                Member { address: local, label: "xps".into() },
-                Member { address: peer, label: "gram-new".into() },
-            ],
-            removed: Default::default(),
-        });
+        let (local, peer, pods_a, pods_b) = (addr(1), addr(2), addr(10), addr(11));
+        let mut daemon = make_daemon("xps", 1, None, Some(pods_a));
+        daemon.restore_fleet(fleet_with(1, 9, &[(local, "xps"), (peer, "gram-new")]));
         let keys = daemon.fleet_keys().unwrap();
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
-        let t1 = Clock::new(11_000, 1_700_000_011_000);
         let old_frame =
-            presence::advertise_sealed(peer, "gram-old", t0.unix, &keys, Some([5; 16])).unwrap();
+            presence::advertise_sealed(peer, "gram-old", at(0).unix, &keys, Some([5; 16])).unwrap();
         let new_frame =
-            presence::advertise_sealed(peer, "gram-new", t1.unix, &keys, Some([5; 16])).unwrap();
+            presence::advertise_sealed(peer, "gram-new", at(1_000).unix, &keys, Some([5; 16]))
+                .unwrap();
 
-        let _ = daemon.step(Input::Advertisement(new_frame), t1);
-        // Replay older sealed presence: must NOT trigger SyncFleet to roll back label.
-        let out = daemon.step(Input::Advertisement(old_frame), t1);
+        daemon.step(Input::Advertisement(new_frame), at(1_000));
+        let out = daemon.step(Input::Advertisement(old_frame), at(1_000));
         assert!(out.effects.iter().all(|e| !matches!(e, Effect::SyncFleet(_))));
 
-        // Cross-accessory route request must reply Unavailable without dropping link.
-        let t2 = Clock::new(12_000, 1_700_000_012_000);
         let target_session = daemon.routing_session(Some(FleetId::new([1; 16])));
         let gen = daemon.connection.generation;
         daemon.connection.mark_ready(gen);
@@ -3625,14 +3296,14 @@ mod tests {
                 target_session,
                 sequence: 1,
                 transaction: 42u64.to_be_bytes(),
-                sent: t2.unix,
+                sent: at(2_000).unix,
                 accessory: pods_b,
                 retain: None,
             },
             &keys,
         )
         .unwrap();
-        let out = daemon.step(Input::Advertisement(req), t2);
+        let out = daemon.step(Input::Advertisement(req), at(2_000));
         assert!(!daemon.effects.drop_link);
         let reply = out.effects.iter().find_map(|e| match e {
             Effect::Advertise(b) => route_air::read(b, &keys),
@@ -3646,44 +3317,9 @@ mod tests {
 
     #[test]
     fn playback_promoting_worn_secondary_airpods_claims_preference_for_promoted_pair() {
-        let mbp = addr(1);
-        let xps = addr(2);
-        let pro = addr(10);
-        let max = addr(11);
-        let mut daemon = make_daemon("mbp", 1, Some((1, 9)), Some(pro));
-        daemon.restore_fleet(Fleet {
-            id: FleetId::new([1; 16]),
-            key: crate::fleet::members::GroupKey::new([9; 32]),
-            members: vec![
-                Member { address: mbp, label: "mbp".into() },
-                Member { address: xps, label: "xps".into() },
-            ],
-            removed: Default::default(),
-        });
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
-        daemon.step(Input::Players(Vec::new()), t0);
-        daemon
-            .membership
-            .accessory_keys
-            .insert(max, AccessoryKeys { irk: [0x22; 16], encryption: [0x33; 16] });
-        // Pro is selected and stowed; Max is tracked and worn.
-        daemon.accessory.note_placement(false, Some(false), Some(true), t0.mono);
-        daemon.accessory.note_placement(true, Some(false), Some(true), t0.mono);
-        let mut max_report = Accessory::default();
-        max_report.model = Model::AirPodsMax2;
-        max_report.note_advertisement(t0.mono, air::BleLinkState::from_raw(8));
-        max_report.note_head_worn(true, t0.mono);
-        daemon.tracked.insert(max, max_report);
-
-        // Starting playback on mbp must promote Max AND record preference for Max (not Pro)
-        // so select_accessory(Max) does not wipe preference and cancel the claim on the next tick.
-        let t1 = Clock::new(11_000, 1_700_000_011_000);
-        daemon.step(
-            Input::Player { service: "org.mpris.MediaPlayer2.brave".into(), playing: Some(true) },
-            t1,
-        );
-        daemon.step(Input::Tick, Clock::new(11_500, 1_700_000_011_500));
-
+        let (mut daemon, _pro, max) = secondary_max_daemon(true);
+        daemon.step(brave(true), at(1_000));
+        daemon.step(Input::Tick, at(1_500));
         assert_eq!(daemon.config.accessory, Some(max));
         assert!(daemon.preferred_connection_allowed());
         assert!(daemon.output.wants_output());
@@ -3692,78 +3328,25 @@ mod tests {
 
     #[test]
     fn putting_on_secondary_airpods_while_playing_on_speakers_promotes_and_connects() {
-        let mbp = addr(1);
-        let xps = addr(2);
-        let pro = addr(10);
-        let max = addr(11);
-        let mut daemon = make_daemon("mbp", 1, Some((1, 9)), Some(pro));
-        daemon.restore_fleet(Fleet {
-            id: FleetId::new([1; 16]),
-            key: crate::fleet::members::GroupKey::new([9; 32]),
-            members: vec![
-                Member { address: mbp, label: "mbp".into() },
-                Member { address: xps, label: "xps".into() },
-            ],
-            removed: Default::default(),
-        });
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
-        daemon.step(Input::Players(Vec::new()), t0);
-        daemon
-            .membership
-            .accessory_keys
-            .insert(max, AccessoryKeys { irk: [0x22; 16], encryption: [0x33; 16] });
-        daemon.accessory.note_placement(false, Some(false), Some(true), t0.mono);
-        daemon.accessory.note_placement(true, Some(false), Some(true), t0.mono);
-        let mut max_report = Accessory::default();
-        max_report.model = Model::AirPodsMax2;
-        max_report.note_advertisement(t0.mono, air::BleLinkState::from_raw(8));
-        max_report.note_head_worn(false, t0.mono);
-        daemon.tracked.insert(max, max_report);
-
-        // Media is already playing on the MacBook speakers before AirPods Max are put on.
+        let (mut daemon, pro, max) = secondary_max_daemon(false);
         let speakers = "audio_effect.j316-convolver";
         daemon.step(
-            Input::Audio(Graph {
-                default_sink: speakers.into(),
-                sinks: vec![crate::audio::route::Sink {
-                    name: speakers.into(),
-                    address: None,
-                    profile: None,
-                }],
-                streams: vec![crate::audio::route::LiveStream {
-                    id: 1,
-                    generation: 1,
-                    sink: speakers.into(),
-                    role: "Music".into(),
-                    node: "brave".into(),
-                    binary: "brave".into(),
-                    mute: false,
-                    temporarily_muted: false,
-                    volume: 1.0,
-                    corked: false,
-                    pinned: false,
-                }],
-                cards: Vec::new(),
-            }),
-            t0,
+            Input::Audio(graph(
+                speakers,
+                vec![sink(speakers, None, None)],
+                vec![stream(1, speakers, "brave", "brave")],
+            )),
+            at(0),
         );
-        daemon.step(
-            Input::Player { service: "org.mpris.MediaPlayer2.brave".into(), playing: Some(true) },
-            t0,
-        );
-        // Deferred claim on stowed Pro expires before the user puts on Max.
-        let t1 = Clock::new(45_000, 1_700_000_045_000);
-        daemon.step(Input::Tick, t1);
+        daemon.step(brave(true), at(0));
+        daemon.step(Input::Tick, at(35_000));
         assert_eq!(daemon.config.accessory, Some(pro));
 
-        // Putting on AirPods Max 2 (head_worn status 0x23 in payload[5], idle connection 0x08).
-        let t2 = Clock::new(46_000, 1_700_000_046_000);
         let max_rpa = air::rpa_for_irk(&[0x22; 16], [0x51, 0x22, 0x33]);
         let mut payload = vec![0x07, 0x19, 0x01, 0x2D, 0x20, 0x23, 0xFF, 0xFF, 0xFF, 0x00, 0x08];
         payload.resize(27, 0);
-        daemon.step(Input::Proximity { address: max_rpa, payload }, t2);
-        daemon.step(Input::Tick, Clock::new(46_200, 1_700_000_046_200));
-
+        daemon.step(Input::Proximity { address: max_rpa, payload }, at(36_000));
+        daemon.step(Input::Tick, at(36_200));
         assert_eq!(daemon.config.accessory, Some(max));
         assert!(daemon.preferred_connection_allowed());
         assert!(daemon.output.wants_output());
@@ -3772,109 +3355,67 @@ mod tests {
 
     #[test]
     fn putting_on_disconnected_airpods_while_playing_on_speakers_routes_unless_outside_playing() {
-        let mbp = addr(1);
-        let xps = addr(2);
-        let iphone = addr(3);
-        let max = addr(11);
+        let (xps, iphone, max) = (addr(2), addr(3), addr(11));
         let mut daemon = make_daemon("mbp", 1, Some((1, 9)), Some(max));
-        daemon.restore_fleet(Fleet {
-            id: FleetId::new([1; 16]),
-            key: crate::fleet::members::GroupKey::new([9; 32]),
-            members: vec![
-                Member { address: mbp, label: "mbp".into() },
-                Member { address: xps, label: "xps".into() },
-            ],
-            removed: Default::default(),
-        });
         let keys = daemon.fleet_keys().unwrap();
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
-        daemon.step(Input::Players(Vec::new()), t0);
+        daemon.step(Input::Players(Vec::new()), at(0));
         daemon.accessory.model = Model::AirPodsMax2;
-        daemon.accessory.note_advertisement(t0.mono, air::BleLinkState::from_raw(8));
-        daemon.accessory.note_head_worn(false, t0.mono);
-        daemon.note_ears(t0.mono);
-        daemon.activity_preference.note_local(keys.id, max, xps, t0.unix);
-        let seen = presence::advertise_sealed(xps, "xps", t0.unix, &keys, Some([7; 16])).unwrap();
-        daemon.step(Input::Advertisement(seen), t0);
-
+        daemon.accessory.note_advertisement(at(0).mono, air::BleLinkState::from_raw(8));
+        daemon.accessory.note_head_worn(false, at(0).mono);
+        daemon.note_ears(at(0).mono);
+        daemon.activity_preference.note_local(keys.id, max, xps, at(0).unix);
+        let see_xps = |d: &mut Daemon, t: Clock| {
+            d.step(
+                Input::Advertisement(
+                    presence::advertise_sealed(xps, "xps", t.unix, &keys, Some([7; 16])).unwrap(),
+                ),
+                t,
+            );
+        };
+        see_xps(&mut daemon, at(0));
         let speakers = "audio_effect.j316-convolver";
         daemon.step(
-            Input::Audio(Graph {
-                default_sink: speakers.into(),
-                sinks: vec![crate::audio::route::Sink {
-                    name: speakers.into(),
-                    address: None,
-                    profile: None,
-                }],
-                streams: vec![crate::audio::route::LiveStream {
-                    id: 1,
-                    generation: 1,
-                    sink: speakers.into(),
-                    role: "Music".into(),
-                    node: "brave".into(),
-                    binary: "brave".into(),
-                    mute: false,
-                    temporarily_muted: false,
-                    volume: 1.0,
-                    corked: false,
-                    pinned: false,
-                }],
-                cards: Vec::new(),
-            }),
-            t0,
+            Input::Audio(graph(
+                speakers,
+                vec![sink(speakers, None, None)],
+                vec![stream(1, speakers, "brave", "brave")],
+            )),
+            at(0),
         );
-        daemon.step(
-            Input::Player { service: "org.mpris.MediaPlayer2.brave".into(), playing: Some(true) },
-            t0,
-        );
-        // Wait past the 30s deferred_claim window so playback is already ongoing on speakers.
-        let t1 = Clock::new(45_000, 1_700_000_045_000);
-        daemon.step(Input::Tick, t1);
-        let seen_t1 =
-            presence::advertise_sealed(xps, "xps", t1.unix, &keys, Some([7; 16])).unwrap();
-        daemon.step(Input::Advertisement(seen_t1), t1);
-        // Simulate xps + iphone seated with iphone actively playing: putting Max on must NOT steal.
-        let busy_roster = crate::fleet::roster::advertise(
-            &crate::fleet::roster::Snapshot {
-                reporter: xps,
-                session: [7; 16],
-                sequence: 1,
-                sent: t1.unix,
-                accessory: max,
-                peers: vec![iphone, xps],
-                audio_source: Some(iphone),
-                last_use: t1.unix,
-                flag: crate::fleet::roster::RosterFlag::Plain,
-            },
+        daemon.step(brave(true), at(0));
+        daemon.step(Input::Tick, at(35_000));
+        see_xps(&mut daemon, at(35_000));
+        let busy = roster_ad(
+            xps,
+            [7; 16],
+            1,
+            at(35_000).unix,
+            max,
+            vec![iphone, xps],
+            Some(iphone),
+            RosterFlag::Plain,
             &keys,
-        )
-        .unwrap();
-        daemon.step(Input::Advertisement(busy_roster), t1);
-        daemon.accessory.note_head_worn(true, t1.mono);
-        daemon.note_ears(t1.mono);
-        daemon.step(Input::Tick, Clock::new(45_200, 1_700_000_045_200));
+        );
+        daemon.step(Input::Advertisement(busy), at(35_000));
+        daemon.accessory.note_head_worn(true, at(35_000).mono);
+        daemon.note_ears(at(35_000).mono);
+        daemon.step(Input::Tick, at(35_200));
         assert_eq!(daemon.routing.phase, Phase::Idle);
 
-        // Once the iPhone stops playing (AudioIdle), putting Max on routes through xps and claims.
-        let t2 = Clock::new(47_000, 1_700_000_047_000);
-        daemon.accessory.note_advertisement(t2.mono, air::BleLinkState::from_raw(8));
-        let idle_roster = crate::fleet::roster::advertise(
-            &crate::fleet::roster::Snapshot {
-                reporter: xps,
-                session: [7; 16],
-                sequence: 2,
-                sent: t2.unix,
-                accessory: max,
-                peers: vec![iphone, xps],
-                audio_source: Some(iphone),
-                last_use: t2.unix,
-                flag: crate::fleet::roster::RosterFlag::AudioIdle,
-            },
+        daemon.accessory.note_advertisement(at(37_000).mono, air::BleLinkState::from_raw(8));
+        let idle = roster_ad(
+            xps,
+            [7; 16],
+            2,
+            at(37_000).unix,
+            max,
+            vec![iphone, xps],
+            Some(iphone),
+            RosterFlag::AudioIdle,
             &keys,
-        )
-        .unwrap();
-        daemon.step(Input::Advertisement(idle_roster), t2);
-        daemon.step(Input::Tick, Clock::new(47_200, 1_700_000_047_200));
+        );
+        daemon.step(Input::Advertisement(idle), at(37_000));
+        daemon.step(Input::Tick, at(37_200));
         assert!(daemon.preferred_connection_allowed());
         assert!(daemon.output.wants_output());
         assert_eq!(daemon.routing.phase, Phase::WaitingAdmission);
@@ -3883,109 +3424,51 @@ mod tests {
 
     #[test]
     fn activity_while_peer_plays_or_briefly_paused_does_not_steal_ownership_or_preference() {
-        use crate::pods::setup::Observation;
-
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
-        let at = |ms: u64| Clock::new(t0.mono.0 + ms, t0.unix.0 + ms);
-        let pods = addr(9);
-        let local = addr(1);
-        let mbp = addr(2);
+        let (pods, local, mbp) = (addr(9), addr(1), addr(2));
         let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(pods));
-        xps.accessory.model = Model::AirPodsMax2;
-        xps.step(Input::Command(Command::Connect), t0);
-        let generation = xps.connection.generation;
-        xps.step(Input::ControlSocket { up: true, generation }, t0);
-        for packet in [
-            vec![0x01, 0x00, 0x04, 0x00, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x01, 0x01, 80, 0x02, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
-        ] {
-            xps.step(Input::Accessory { generation, packet }, t0);
-        }
-        assert!(xps.ready());
-        xps.step(Input::Command(Command::HandoffRelease), t0);
+        connect_ready(&mut xps, Model::AirPodsMax2, at(0));
+        xps.step(Input::Command(Command::HandoffRelease), at(0));
 
-        let has_ownership_claim = |effects: &[Effect]| {
-            effects.iter().any(|e| {
-                matches!(e, Effect::WriteControl { bytes, .. } if *bytes == setup::ownership(true))
-            })
-        };
-
-        // Both xps and mbp are seated; mbp owns AirPods Max and is actively playing.
         xps.activity_preference.note_local([3; 16], pods, mbp, at(100).unix);
-        xps.step(
-            Input::Observation(Observation::PodPeers { peers: vec![local, mbp], owner: Some(mbp) }),
-            at(100),
-        );
+        seat_peers(&mut xps, vec![local, mbp], Some(mbp), at(100));
         xps.step(Input::Observation(Observation::Ownership(false)), at(100));
         xps.step(
             Input::Observation(Observation::PeerPlaying { address: mbp, playing: true }),
             at(100),
         );
 
-        // Desktop activity on xps while mbp plays must not overwrite preference or arm a delayed steal.
         let while_playing = xps.step(Input::Command(Command::Activity), at(1_000));
         assert_eq!(while_playing.reply.as_deref(), Some("ignored\n"));
-        assert!(!has_ownership_claim(&while_playing.effects));
+        assert!(!claims_ownership(&while_playing.effects));
         assert_eq!(xps.preferred_connector().map(|r| r.owner), Some(mbp));
 
-        // mbp pauses with the crown 2s later: stale activity must not steal ownership on tick.
-        let paused = xps.step(
-            Input::Observation(Observation::PeerPlaying { address: mbp, playing: false }),
-            at(3_000),
-        );
-        assert!(!has_ownership_claim(&paused.effects));
-        let ticked = xps.step(Input::Tick, at(3_500));
-        assert!(!has_ownership_claim(&ticked.effects));
+        assert!(!claims_ownership(
+            &xps.step(
+                Input::Observation(Observation::PeerPlaying { address: mbp, playing: false }),
+                at(3_000),
+            )
+            .effects
+        ));
+        assert!(!claims_ownership(&xps.step(Input::Tick, at(3_500)).effects));
 
-        // Fresh passive activity on xps during the brief pause hold must also leave ownership on mbp.
         let during_hold = xps.step(Input::Command(Command::Activity), at(6_000));
         assert_eq!(during_hold.reply.as_deref(), Some("ignored\n"));
-        assert!(!has_ownership_claim(&during_hold.effects));
+        assert!(!claims_ownership(&during_hold.effects));
         assert_eq!(xps.preferred_connector().map(|r| r.owner), Some(mbp));
 
-        // Once the pause hold expires, fresh activity on xps claims the idle seat normally.
         let after_hold = xps.step(Input::Command(Command::Activity), at(19_000));
         assert_eq!(after_hold.reply.as_deref(), Some("accepted\n"));
-        assert!(has_ownership_claim(&after_hold.effects));
+        assert!(claims_ownership(&after_hold.effects));
         assert_eq!(xps.preferred_connector().map(|r| r.owner), Some(local));
     }
 
     #[test]
     fn idle_non_owner_crown_play_repauses_without_stealing_while_local_play_claims() {
-        use crate::pods::setup::Observation;
-
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
-        let at = |ms: u64| Clock::new(t0.mono.0 + ms, t0.unix.0 + ms);
-        let pods = addr(9);
-        let local = addr(1);
-        let mbp = addr(2);
-        let service = "org.mpris.MediaPlayer2.brave";
-        let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(pods));
-        xps.accessory.model = Model::AirPodsMax2;
-        xps.step(Input::Command(Command::Connect), t0);
-        let generation = xps.connection.generation;
-        xps.step(Input::ControlSocket { up: true, generation }, t0);
-        for packet in [
-            vec![0x01, 0x00, 0x04, 0x00, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x01, 0x01, 80, 0x02, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
-        ] {
-            xps.step(Input::Accessory { generation, packet }, t0);
-        }
-        xps.step(
-            Input::Players(vec![crate::audio::play::PlayerSeen {
-                service: service.into(),
-                playing: false,
-            }]),
-            t0,
-        );
-        xps.step(
-            Input::Observation(Observation::PodPeers { peers: vec![local, mbp], owner: Some(mbp) }),
-            at(100),
-        );
+        let (local, mbp) = (addr(1), addr(2));
+        let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(addr(9)));
+        connect_ready(&mut xps, Model::AirPodsMax2, at(0));
+        xps.step(Input::Players(vec![PlayerSeen { service: BRAVE.into(), playing: false }]), at(0));
+        seat_peers(&mut xps, vec![local, mbp], Some(mbp), at(100));
         xps.step(Input::Observation(Observation::Ownership(false)), at(100));
         xps.step(
             Input::Observation(Observation::PeerPlaying { address: mbp, playing: false }),
@@ -3993,155 +3476,67 @@ mod tests {
         );
         xps.step(Input::Command(Command::DeskIdle { idle: true, at: at(200).unix }), at(200));
 
-        let has_ownership_claim = |effects: &[Effect]| {
-            effects.iter().any(|e| {
-                matches!(e, Effect::WriteControl { bytes, .. } if *bytes == setup::ownership(true))
-            })
-        };
         let paused_brave = |effects: &[Effect]| {
-            effects.iter().any(
-                |e| matches!(e, Effect::PausePlayers(names) if names == &[service.to_string()]),
-            )
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::PausePlayers(names) if names == &[BRAVE.to_string()]))
         };
 
-        // Case 1: Crown press toggles Brave on idle non-owning xps (never previously yielded).
-        let crown =
-            xps.step(Input::Player { service: service.into(), playing: Some(true) }, at(1_000));
-        assert!(!has_ownership_claim(&crown.effects));
-        assert!(!xps.output.wants_output());
-        assert!(!paused_brave(&crown.effects));
+        let crown = xps.step(brave(true), at(1_000));
+        assert!(
+            !claims_ownership(&crown.effects)
+                && !xps.output.wants_output()
+                && !paused_brave(&crown.effects)
+        );
 
-        // Newly appearing Brave speaker stream during the grace window is muted immediately
-        // so nothing leaks out of the PC speakers before the crown pause lands.
-        let graph = xps.step(
-            Input::Audio(crate::audio::route::Graph {
-                default_sink: "omarchy_speaker_tuning".into(),
-                cards: Vec::new(),
-                sinks: vec![crate::audio::route::Sink {
-                    name: "omarchy_speaker_tuning".into(),
-                    address: None,
-                    profile: None,
-                }],
-                streams: vec![crate::audio::route::LiveStream {
-                    id: 7,
-                    generation: 7,
-                    sink: "omarchy_speaker_tuning".into(),
-                    role: "Music".into(),
-                    node: "Chromium".into(),
-                    binary: "brave".into(),
-                    corked: false,
-                    mute: false,
-                    temporarily_muted: false,
-                    volume: 1.0,
-                    pinned: false,
-                }],
-            }),
+        let spk = "omarchy_speaker_tuning";
+        let g = xps.step(
+            Input::Audio(graph(
+                spk,
+                vec![sink(spk, None, None)],
+                vec![stream(7, spk, "Chromium", "brave")],
+            )),
             at(1_020),
         );
-        assert!(graph.effects.iter().any(|e| matches!(
-            e,
-            Effect::MuteStreams(targets)
-                if targets == &[crate::audio::route::StreamTarget { id: 7, generation: 7 }]
-        )));
+        assert!(g.effects.iter().any(
+            |e| matches!(e, Effect::MuteStreams(t) if t == &[StreamTarget { id: 7, generation: 7 }])
+        ));
 
-        // Audible PipeWire stream from Brave during the grace window must not sneak a claim.
-        let stream = xps.step(
-            Input::AudibleStreams(vec![crate::audio::play::AudibleStream {
-                target: crate::audio::route::StreamTarget { id: 7, generation: 7 },
+        let audible = xps.step(
+            Input::AudibleStreams(vec![AudibleStream {
+                target: StreamTarget { id: 7, generation: 7 },
                 initial: false,
             }]),
             at(1_050),
         );
-        assert!(!has_ownership_claim(&stream.effects));
-        assert!(!xps.output.wants_output());
+        assert!(!claims_ownership(&audible.effects) && !xps.output.wants_output());
 
-        // After 120ms with desk still idle, xps re-pauses Brave without ever stealing ownership.
         let settled = xps.step(Input::Tick, at(1_150));
-        assert!(paused_brave(&settled.effects));
-        assert!(!has_ownership_claim(&settled.effects));
-        assert!(!xps.output.wants_output());
-        assert!(!xps.audio.local_playing);
+        assert!(paused_brave(&settled.effects) && !claims_ownership(&settled.effects));
+        assert!(!xps.output.wants_output() && !xps.audio.local_playing);
 
-        // Once paused and drained, the temporary mute is restored cleanly.
         let restored = xps.step(Input::Tick, at(1_700));
-        assert!(restored.effects.iter().any(|e| matches!(
-            e,
-            Effect::Restore(snaps) if snaps.iter().any(|s| s.id == 7 && !s.mute)
-        )));
+        assert!(restored.effects.iter().any(
+            |e| matches!(e, Effect::Restore(snaps) if snaps.iter().any(|s| s.id == 7 && !s.mute))
+        ));
 
-        // Case 2: User presses Spacebar on idle xps; DeskIdle(false) arrives 20ms after Player(true).
-        xps.step(Input::Player { service: service.into(), playing: Some(false) }, at(1_750));
-        let start =
-            xps.step(Input::Player { service: service.into(), playing: Some(true) }, at(2_000));
-        assert!(!has_ownership_claim(&start.effects));
+        xps.step(brave(false), at(1_750));
+        assert!(!claims_ownership(&xps.step(brave(true), at(2_000)).effects));
         let woke = xps
             .step(Input::Command(Command::DeskIdle { idle: false, at: at(2_020).unix }), at(2_020));
-        assert!(xps.output.wants_output());
-        assert!(has_ownership_claim(&woke.effects));
-        assert!(!paused_brave(&woke.effects));
+        assert!(
+            xps.output.wants_output()
+                && claims_ownership(&woke.effects)
+                && !paused_brave(&woke.effects)
+        );
     }
 
     #[test]
-    fn stem_pause_reasserts_and_resumes_after_daemon_restart_mid_playback() {
-        use crate::pods::setup::Observation;
-
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
-        let at = |ms: u64| Clock::new(t0.mono.0 + ms, t0.unix.0 + ms);
-        let pods = addr(9);
-        let local = addr(2);
-        let xps = addr(1);
-        let service = "org.mpris.MediaPlayer2.brave";
-        let mut mbp = make_daemon("mbp", 2, Some((3, 0x11)), Some(pods));
-        mbp.accessory.model = Model::AirPodsMax2;
-
-        // Daemon restarts while Brave is already playing on AirPods Max 2: startup_players
-        // observes local_playing=true without calling claim_playback (wants_output is false).
-        mbp.step(
-            Input::Players(vec![crate::audio::play::PlayerSeen {
-                service: service.into(),
-                playing: true,
-            }]),
-            t0,
-        );
-        mbp.step(Input::Command(Command::Connect), t0);
-        let generation = mbp.connection.generation;
-        mbp.step(Input::ControlSocket { up: true, generation }, t0);
-        for packet in [
-            vec![0x01, 0x00, 0x04, 0x00, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x01, 0x01, 80, 0x02, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
-        ] {
-            mbp.step(Input::Accessory { generation, packet }, t0);
-        }
-        assert!(mbp.ready());
-        assert!(!mbp.output.wants_output());
-        mbp.step(
-            Input::Observation(Observation::PodPeers {
-                peers: vec![xps, local],
-                owner: Some(local),
-            }),
-            at(100),
-        );
-        mbp.step(Input::Observation(Observation::Ownership(true)), at(100));
-
-        let has_ownership_claim = |effects: &[Effect]| {
-            effects.iter().any(|e| {
-                matches!(e, Effect::WriteControl { bytes, .. } if *bytes == setup::ownership(true))
-            })
-        };
-
-        // First crown click pauses Brave: must enter StemPause and reassert ownership after 800ms.
-        let paused =
-            mbp.step(Input::Player { service: service.into(), playing: Some(false) }, at(1_000));
-        assert!(!has_ownership_claim(&paused.effects));
-        let reasserted = mbp.step(Input::Tick, at(1_850));
-        assert!(
-            has_ownership_claim(&reasserted.effects),
-            "first crown pause after restart must reassert ownership so the next tap stays on mbp"
-        );
-
-        // If the second crown tap still blips xps briefly, mbp resumes its paused player.
+    fn stem_pause_reasserts_resumes_and_expires_after_pause_hold() {
+        // 1. Mid-playback restart without AirPods default sink: reasserts after 800ms and resumes on blip.
+        let (mut mbp, xps, _) = ready_restarted_max2(false);
+        assert!(!claims_ownership(&mbp.step(brave(false), at(1_000)).effects));
+        assert!(claims_ownership(&mbp.step(Input::Tick, at(1_850)).effects));
         mbp.step(
             Input::Observation(Observation::PeerPlaying { address: xps, playing: true }),
             at(2_000),
@@ -4154,143 +3549,13 @@ mod tests {
         assert!(resumed
             .effects
             .iter()
-            .any(|e| matches!(e, Effect::ResumePlayers(names) if names == &[service.to_string()])));
-    }
+            .any(|e| matches!(e, Effect::ResumePlayers(n) if n == &[BRAVE.to_string()])));
 
-    #[test]
-    fn restart_mid_playback_with_airpods_default_sink_reconciles_wants_output() {
-        use crate::pods::setup::Observation;
-
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
-        let at = |ms: u64| Clock::new(t0.mono.0 + ms, t0.unix.0 + ms);
-        let pods = addr(9);
-        let local = addr(2);
-        let service = "org.mpris.MediaPlayer2.brave";
-        let mut mbp = make_daemon("mbp", 2, Some((3, 0x11)), Some(pods));
-        mbp.accessory.model = Model::AirPodsMax2;
-        mbp.step(
-            Input::Players(vec![crate::audio::play::PlayerSeen {
-                service: service.into(),
-                playing: true,
-            }]),
-            t0,
-        );
-        mbp.step(
-            Input::Audio(crate::audio::route::Graph {
-                default_sink: "bluez_output.airpods".into(),
-                cards: Vec::new(),
-                sinks: vec![crate::audio::route::Sink {
-                    name: "bluez_output.airpods".into(),
-                    address: Some(pods),
-                    profile: Some("a2dp-sink".into()),
-                }],
-                streams: Vec::new(),
-            }),
-            t0,
-        );
-        mbp.step(Input::Command(Command::Connect), t0);
-        let generation = mbp.connection.generation;
-        mbp.step(Input::ControlSocket { up: true, generation }, t0);
-        for packet in [
-            vec![0x01, 0x00, 0x04, 0x00, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x01, 0x01, 80, 0x02, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
-        ] {
-            mbp.step(Input::Accessory { generation, packet }, t0);
-        }
-        mbp.step(
-            Input::Observation(Observation::PodPeers { peers: vec![local], owner: Some(local) }),
-            at(100),
-        );
-        mbp.step(Input::Observation(Observation::Ownership(true)), at(100));
-        mbp.step(Input::Tick, at(150));
-        assert!(
-            mbp.output.wants_output(),
-            "restarting while already playing on the owned AirPods sink must reconcile wants_output"
-        );
-    }
-
-    #[test]
-    fn ble_streaming_expires_after_ttl() {
-        let mut acc = Accessory::default();
-        acc.note_advertisement(MonoMs(1_000), crate::pods::air::BleLinkState::from_raw(0x05));
-        assert!(acc.ble_streaming());
-        acc.expire(MonoMs(1_000 + crate::pods::reports::BLE_LINK_TTL_MS), false);
-        assert!(acc.ble_streaming());
-        acc.expire(MonoMs(1_000 + crate::pods::reports::BLE_LINK_TTL_MS + 1), false);
-        assert!(!acc.ble_streaming());
-        assert!(acc.ble.as_fresh().is_none());
-    }
-
-    #[test]
-    fn nearby_hear_keeps_ble_placement_mutable() {
-        let mut nearby = crate::pods::nearby::Nearby::default();
-        let pods = addr(9);
-        // Synthetic Apple proximity payload (type 0x07, len 0x19, AirPods Pro 2 model 0x1420,
-        // left in ear + right in case, both_in_case = false).
-        let payload: [u8; 27] = [
-            0x07, 0x19, 0x01, 0x14, 0x20, 0x75, 0xaa, 0xb8, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ];
-        assert!(nearby.hear(pods, &payload, MonoMs(1_000)));
-        let mut report = nearby.selected_report(MonoMs(1_000)).expect("nearby report");
-        assert!(
-            !report.left_placement.as_fresh().is_some_and(|p| p.from_control),
-            "Nearby::hear must record BLE placement provenance, not control provenance"
-        );
-        // Subsequent BLE placement update must overwrite the earlier BLE placement.
-        report.note_ble_placement(false, Some(true), Some(false), MonoMs(2_000));
-        assert_eq!(report.left_placement.as_fresh().and_then(|p| p.in_ear), Some(true));
-        report.note_ble_placement(false, Some(false), Some(true), MonoMs(3_000));
-        assert_eq!(report.left_placement.as_fresh().and_then(|p| p.in_ear), Some(false));
-    }
-
-    #[test]
-    fn stem_pause_expires_after_pause_ownership_hold() {
-        use crate::pods::setup::Observation;
-
-        let t0 = Clock::new(10_000, 1_700_000_010_000);
-        let at = |ms: u64| Clock::new(t0.mono.0 + ms, t0.unix.0 + ms);
-        let pods = addr(9);
-        let xps = addr(1);
-        let local = addr(2);
-        let service = "org.mpris.MediaPlayer2.brave";
-        let mut mbp = make_daemon("mbp", 2, Some((3, 0x11)), Some(pods));
-        mbp.accessory.model = Model::AirPodsMax2;
-        mbp.step(
-            Input::Players(vec![crate::audio::play::PlayerSeen {
-                service: service.into(),
-                playing: true,
-            }]),
-            t0,
-        );
-        mbp.step(Input::Command(Command::Connect), t0);
-        let generation = mbp.connection.generation;
-        mbp.step(Input::ControlSocket { up: true, generation }, t0);
-        for packet in [
-            vec![0x01, 0x00, 0x04, 0x00, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x01, 0x01, 80, 0x02, 0x01],
-            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
-        ] {
-            mbp.step(Input::Accessory { generation, packet }, t0);
-        }
-        mbp.step(
-            Input::Observation(Observation::PodPeers {
-                peers: vec![local, xps],
-                owner: Some(local),
-            }),
-            at(100),
-        );
-        mbp.step(Input::Observation(Observation::Ownership(true)), at(100));
-
-        // Crown pauses Brave at +1_000; reassert fires at +1_850; StemPause expires at +16_000.
-        mbp.step(Input::Player { service: service.into(), playing: Some(false) }, at(1_000));
+        // 2. Expired StemPause after PAUSE_OWNERSHIP_HOLD_MS must not resume on a later peer blip.
+        let (mut mbp, xps, _) = ready_restarted_max2(false);
+        mbp.step(brave(false), at(1_000));
         mbp.step(Input::Tick, at(1_850));
         mbp.step(Input::Tick, at(1_000 + PAUSE_OWNERSHIP_HOLD_MS + 100));
-
-        // A later peer playback blip well after PAUSE_OWNERSHIP_HOLD_MS must NOT resume Brave.
         mbp.step(
             Input::Observation(Observation::PeerPlaying { address: xps, playing: true }),
             at(1_000 + PAUSE_OWNERSHIP_HOLD_MS + 500),
@@ -4300,9 +3565,35 @@ mod tests {
             at(1_000 + PAUSE_OWNERSHIP_HOLD_MS + 650),
         );
         let later = mbp.step(Input::Tick, at(1_000 + PAUSE_OWNERSHIP_HOLD_MS + 1_500));
-        assert!(
-            !later.effects.iter().any(|e| matches!(e, Effect::ResumePlayers(_))),
-            "expired StemPause must not spuriously resume a long-paused player"
-        );
+        assert!(!later.effects.iter().any(|e| matches!(e, Effect::ResumePlayers(_))));
+
+        // 3. Restart mid-playback with AirPods already default sink reconciles wants_output.
+        let (mut mbp, _, _) = ready_restarted_max2(true);
+        mbp.step(Input::Tick, at(150));
+        assert!(mbp.output.wants_output());
+    }
+
+    #[test]
+    fn ble_streaming_expires_and_nearby_hear_keeps_ble_placement_mutable() {
+        let mut acc = Accessory::default();
+        acc.note_advertisement(MonoMs(1_000), air::BleLinkState::from_raw(0x05));
+        assert!(acc.ble_streaming());
+        acc.expire(MonoMs(1_000 + crate::pods::reports::BLE_LINK_TTL_MS), false);
+        assert!(acc.ble_streaming());
+        acc.expire(MonoMs(1_000 + crate::pods::reports::BLE_LINK_TTL_MS + 1), false);
+        assert!(!acc.ble_streaming() && acc.ble.as_fresh().is_none());
+
+        let mut nearby = crate::pods::nearby::Nearby::default();
+        let payload: [u8; 27] = [
+            0x07, 0x19, 0x01, 0x14, 0x20, 0x75, 0xaa, 0xb8, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert!(nearby.hear(addr(9), &payload, MonoMs(1_000)));
+        let mut report = nearby.selected_report(MonoMs(1_000)).expect("nearby report");
+        assert!(!report.left_placement.as_fresh().is_some_and(|p| p.from_control));
+        report.note_ble_placement(false, Some(true), Some(false), MonoMs(2_000));
+        assert_eq!(report.left_placement.as_fresh().and_then(|p| p.in_ear), Some(true));
+        report.note_ble_placement(false, Some(false), Some(true), MonoMs(3_000));
+        assert_eq!(report.left_placement.as_fresh().and_then(|p| p.in_ear), Some(false));
     }
 }

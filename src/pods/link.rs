@@ -65,7 +65,6 @@ impl Stage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FailReason {
-    InProgress,
     Busy,
     Transport,
     Setup,
@@ -74,7 +73,6 @@ pub enum FailReason {
 impl FailReason {
     pub fn label(self) -> &'static str {
         match self {
-            Self::InProgress => "in_progress",
             Self::Busy => "busy",
             Self::Transport => "transport",
             Self::Setup => "setup",
@@ -166,7 +164,6 @@ pub struct Connection {
     setup: Setup,
     task: LinkTask,
     requests: Requests,
-    pub profile_pending: bool,
     reconnect: Reconnect,
     pub peer_reconnect_error: &'static str,
     resumable: bool,
@@ -388,9 +385,7 @@ impl Connection {
         now: MonoMs,
         intent_valid: bool,
     ) {
-        if generation != self.generation
-            || (reason == FailReason::InProgress && self.profile_pending)
-        {
+        if generation != self.generation {
             return;
         }
         let TaskState::Running { id, .. } = self.task.0.state() else { return };

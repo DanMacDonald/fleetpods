@@ -50,6 +50,12 @@ enum Act {
 
 struct BluezAdvModel(Bug);
 
+impl AdvState {
+    fn in_settle(&self, settle_ms: u64) -> bool {
+        self.last_prop_change.is_some_and(|prev| self.now.saturating_since(prev) < settle_ms)
+    }
+}
+
 impl Model for BluezAdvModel {
     type State = AdvState;
     type Action = Act;
@@ -115,9 +121,7 @@ impl Model for BluezAdvModel {
                     && next.adv.registered
                     && next.in_flight.is_none()
                 {
-                    next.overlapped_update |= next
-                        .last_prop_change
-                        .is_some_and(|prev| next.now.saturating_since(prev) < settle_ms);
+                    next.overlapped_update |= next.in_settle(settle_ms);
                     next.adv.pending_update = false;
                     next.adv.updated_at = Some(at);
                     next.last_prop_change = Some(next.now);
@@ -129,9 +133,7 @@ impl Model for BluezAdvModel {
                 next.withdrew_before_settle |= self.0 == Bug::SkipUpdateSettle
                     && next.in_flight.is_none()
                     && next.adv.registered
-                    && next
-                        .last_prop_change
-                        .is_some_and(|prev| next.now.saturating_since(prev) < settle_ms);
+                    && next.in_settle(settle_ms);
             }
             Act::Advance => {
                 if let Some(op) = next.adv.advance_advertisement(at, next.in_flight.is_some()) {
@@ -142,15 +144,11 @@ impl Model for BluezAdvModel {
                             next.in_flight = Some(InFlight::Register(id));
                         }
                         Action::Update => {
-                            next.overlapped_update |= next
-                                .last_prop_change
-                                .is_some_and(|prev| next.now.saturating_since(prev) < settle_ms);
+                            next.overlapped_update |= next.in_settle(settle_ms);
                             next.last_prop_change = Some(next.now);
                         }
                         Action::Unregister(id) => {
-                            next.withdrew_before_settle |= next
-                                .last_prop_change
-                                .is_some_and(|prev| next.now.saturating_since(prev) < settle_ms);
+                            next.withdrew_before_settle |= next.in_settle(settle_ms);
                             next.in_flight = Some(InFlight::Unregister(id));
                         }
                     }
@@ -227,11 +225,11 @@ mod radio {
     use std::time::Duration;
 
     use fleetpods::linux::session::formal_air::{Action, Air, ScanDuty, ScanPhase};
-    use fleetpods::pods::lifecycle::RequestId;
     use fleetpods::types::MonoMs;
     use stateright::{Model, Property};
 
     use super::super::addr;
+    use super::InFlight;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Bug {
@@ -247,18 +245,12 @@ mod radio {
         Stop,
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    enum AdvCall {
-        Register(RequestId),
-        Unregister(RequestId),
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
     struct RadioState {
         air: Air,
         now: MonoMs,
         scan_call: Option<ScanCall>,
-        adv_call: Option<AdvCall>,
+        adv_call: Option<InFlight>,
         pairable_armed: bool,
         steps: u8,
         launched_during_hold: bool,
@@ -310,19 +302,7 @@ mod radio {
             }));
             [Air::default(), duty_air]
                 .into_iter()
-                .map(|air| RadioState {
-                    air,
-                    now: MonoMs(0),
-                    scan_call: None,
-                    adv_call: None,
-                    pairable_armed: false,
-                    steps: 0,
-                    launched_during_hold: false,
-                    adv_launched_while_blocked: false,
-                    pairable_without_pairing_hold: false,
-                    scan_kept_running_when_unwanted: false,
-                    missed_wake: false,
-                })
+                .map(|air| RadioState { air, ..Default::default() })
                 .collect()
         }
 
@@ -330,38 +310,34 @@ mod radio {
             if s.steps >= 6 {
                 return;
             }
-            actions.push(Act::ServiceRadio);
-            if !s.air.want_scan() {
-                actions.push(Act::SetWantScan(true));
-            } else {
-                actions.push(Act::SetWantScan(false));
-            }
-            if !s.air.wanted {
-                actions.push(Act::RequestAdv);
-            } else {
-                actions.push(Act::ReleaseAdv);
-            }
-            actions.push(Act::SetAdvBlocked(!s.air.adv_blocked));
+            actions.extend([
+                Act::ServiceRadio,
+                Act::SetWantScan(!s.air.want_scan()),
+                if !s.air.wanted { Act::RequestAdv } else { Act::ReleaseAdv },
+                Act::SetAdvBlocked(!s.air.adv_blocked),
+            ]);
             let at = s.air.instant(s.now);
             if !s.air.hold().pairing_active(at) {
                 actions.push(Act::StartPairingHold);
             }
-            actions.push(Act::SetExternalPause(!s.air.hold().active(at)));
-            actions.push(Act::ForeignConnect);
-            actions.push(Act::ForeignBond);
+            actions.extend([
+                Act::SetExternalPause(!s.air.hold().active(at)),
+                Act::ForeignConnect,
+                Act::ForeignBond,
+            ]);
             match s.scan_call {
                 Some(ScanCall::Start) => {
-                    actions.extend([Act::ScanReply(true), Act::ScanReply(false)]);
+                    actions.extend([Act::ScanReply(true), Act::ScanReply(false)])
                 }
                 Some(ScanCall::Stop) => actions.push(Act::StopScanReply),
                 None => {}
             }
             match s.adv_call {
-                Some(AdvCall::Register(_)) => {
-                    actions.extend([Act::AdvReply(true), Act::AdvReply(false)]);
+                Some(InFlight::Register(_)) => {
+                    actions.extend([Act::AdvReply(true), Act::AdvReply(false)])
                 }
-                Some(AdvCall::Unregister(_)) => {
-                    actions.extend([Act::UnadvReply(true), Act::UnadvReply(false)]);
+                Some(InFlight::Unregister(_)) => {
+                    actions.extend([Act::UnadvReply(true), Act::UnadvReply(false)])
                 }
                 None => {}
             }
@@ -380,7 +356,9 @@ mod radio {
                 Act::SetAdvBlocked(blocked) => next.air.adv_blocked = blocked,
                 Act::StartPairingHold => next.air.hold_mut().pause_pairing(at),
                 Act::SetExternalPause(paused) => next.air.hold_mut().set_external(paused, at),
-                Act::ForeignConnect => next.air.hold_mut().observe_foreign(foreign, true, false, at),
+                Act::ForeignConnect => {
+                    next.air.hold_mut().observe_foreign(foreign, true, false, at)
+                }
                 Act::ForeignBond => next.air.hold_mut().observe_foreign(foreign, true, true, at),
                 Act::ServiceRadio => {
                     let hold_active = next.air.hold().active(at);
@@ -413,25 +391,15 @@ mod radio {
                     // Advertisement service.
                     if let Some(op) = next.air.advance_advertisement(at, next.adv_call.is_some()) {
                         match op {
-                            Action::Register(id) => {
-                                if hold_active {
-                                    next.launched_during_hold = true;
-                                }
-                                if next.air.adv_blocked {
-                                    next.adv_launched_while_blocked = true;
-                                }
-                                next.adv_call = Some(AdvCall::Register(id));
-                            }
-                            Action::Update => {
-                                if hold_active {
-                                    next.launched_during_hold = true;
-                                }
-                                if next.air.adv_blocked {
-                                    next.adv_launched_while_blocked = true;
+                            Action::Register(_) | Action::Update => {
+                                next.launched_during_hold |= hold_active;
+                                next.adv_launched_while_blocked |= next.air.adv_blocked;
+                                if let Action::Register(id) = op {
+                                    next.adv_call = Some(InFlight::Register(id));
                                 }
                             }
                             Action::Unregister(id) => {
-                                next.adv_call = Some(AdvCall::Unregister(id));
+                                next.adv_call = Some(InFlight::Unregister(id))
                             }
                         }
                     }
@@ -486,11 +454,11 @@ mod radio {
                     next.air.scan_stopped(at);
                 }
                 Act::AdvReply(accepted) => {
-                    let Some(AdvCall::Register(id)) = next.adv_call.take() else { return None };
+                    let Some(InFlight::Register(id)) = next.adv_call.take() else { return None };
                     next.air.advertisement_reply(id, accepted, at);
                 }
                 Act::UnadvReply(removed) => {
-                    let Some(AdvCall::Unregister(id)) = next.adv_call.take() else { return None };
+                    let Some(InFlight::Unregister(id)) = next.adv_call.take() else { return None };
                     next.air.advertisement_removal_reply(id, removed, at);
                 }
                 Act::Tick(ms) => {

@@ -178,10 +178,10 @@ suite_tests!(
 
 mod three_host {
     use fleetpods::fleet::route::{Intent, Phase, Routing, Start};
-    use fleetpods::types::{Address, MonoMs, UnixMs};
+    use fleetpods::types::{MonoMs, UnixMs};
     use stateright::{Model, Property};
 
-    use super::super::addr;
+    use super::super::host;
 
     const LINK_RELEASE_TIMEOUT_MS: u64 = 8_000;
     const PRIORITY_ACK_TIMEOUT_MS: u64 = 5_000;
@@ -206,7 +206,7 @@ mod three_host {
         PriorityAck { until: MonoMs },
     }
 
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
     struct ThreeHostState {
         // Seated hosts: A and B. Requester: C.
         // Helper handling C's request is A.
@@ -234,20 +234,11 @@ mod three_host {
 
     struct ThreeHostAdmissionModel(Bug);
 
-    fn host_addr(h: Host) -> Address {
-        match h {
-            Host::A => addr([0x10, 0, 0, 0, 0, 1]),
-            Host::B => addr([0x20, 0, 0, 0, 0, 2]),
-        }
-    }
-
     impl Model for ThreeHostAdmissionModel {
         type State = ThreeHostState;
         type Action = Act;
 
         fn init_states(&self) -> Vec<Self::State> {
-            // Cover all ownership combinations on the two seated hosts A and B:
-            // B owns (playing or idle), A owns (playing or idle), or neither owns.
             [
                 (Some(Host::B), true),
                 (Some(Host::B), false),
@@ -259,14 +250,8 @@ mod three_host {
             .map(|(audio_owner, audio_playing)| ThreeHostState {
                 audio_owner,
                 audio_playing,
-                helper: Routing::default(),
-                requester: Routing::default(),
-                pending: None,
                 now: MonoMs(1_000),
-                steps: 0,
-                evicted_remote_owner: false,
-                pending_stuck_after_timeout: false,
-                upgrade_broke_or_restarted_tx: false,
+                ..Default::default()
             })
             .collect()
         }
@@ -297,8 +282,7 @@ mod three_host {
         }
 
         fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
-            let (a, b, c) =
-                (host_addr(Host::A), host_addr(Host::B), addr([0x30, 0, 0, 0, 0, 3]));
+            let (a, b, c) = (host(1), host(2), host(3));
             let mut next = state.clone();
             next.steps += 1;
             match action {
@@ -398,9 +382,10 @@ mod three_host {
 
         fn properties(&self) -> Vec<Property<Self>> {
             vec![
-                prop!("full-seat admission retains seated remote audio owner (idle or playing)", |s| {
-                    !s.evicted_remote_owner
-                }),
+                prop!(
+                    "full-seat admission retains seated remote audio owner (idle or playing)",
+                    |s| { !s.evicted_remote_owner }
+                ),
                 prop!("PendingAdmission always retires on timeout or link loss", |s| {
                     !s.pending_stuck_after_timeout
                 }),
@@ -419,10 +404,7 @@ mod three_host {
                 Bug::EvictIdleRemoteAudioOwner,
                 "full-seat admission retains seated remote audio owner (idle or playing)",
             ),
-            (
-                Bug::StuckPendingAdmission,
-                "PendingAdmission always retires on timeout or link loss",
-            ),
+            (Bug::StuckPendingAdmission, "PendingAdmission always retires on timeout or link loss",),
             (
                 Bug::UpgradeRestartsTx,
                 "upgrading an in-flight route claims audio without restarting tx",
