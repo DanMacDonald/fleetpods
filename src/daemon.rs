@@ -1221,18 +1221,24 @@ impl Daemon {
         let mut seated = self.seated_members();
         seated.retain(|p| *p != msg.source);
         let holder = self.resolved(now).holder;
+        let keep_remote = matches!(holder, Holder::Remote { playing: true, .. })
+            || (seated.len() == 2 && matches!(holder, Holder::Remote { .. }));
         let full_retain = self.local_address.filter(|local| {
             seated.len() == 2
                 && seated.contains(local)
                 && !seated.contains(&msg.source)
-                && !matches!(holder, Holder::Remote { playing: true, .. })
+                && !keep_remote
         });
         let (answer, retain, take) =
             if self.routing_busy() || self.selected.priority_until.is_some() {
                 (Answer::Busy, None, false)
             } else if !self.ready() || self.config.accessory != Some(msg.accessory) {
                 (Answer::Unavailable, None, false)
-            } else if let Holder::Remote { address, playing: true } = holder {
+            } else if keep_remote {
+                let address = match holder {
+                    Holder::Remote { address, .. } => address,
+                    _ => None,
+                };
                 let peer = address.or_else(|| self.pod_pair_other()).or_else(|| {
                     (seated.len() == 2)
                         .then(|| seated.iter().copied().find(|&p| Some(p) != self.local_address))

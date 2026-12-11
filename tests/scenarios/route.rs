@@ -396,6 +396,24 @@ fn three_node_play_routes_through_idle_seated_peer_when_both_slots_are_full() {
     assert!(w.seat_up("mbp"), "mbp should remain seated alongside gram");
     assert!(!w.seat_up("xps"), "xps should have released its slot for gram");
     assert_eq!(w.holder("gram"), "local");
+
+    // Now gram (owner) and mbp (idle) share the seat. Even if mbp sees gram as briefly idle
+    // (Source kind = 0, playing = false), desktop activity on xps asking mbp must retain gram
+    // (the audio owner) and drop mbp instead of evicting gram.
+    w.defer_input(
+        "mbp",
+        Input::Observation(fleetpods::pods::setup::Observation::Source {
+            local: false,
+            kind: 0,
+            remote: None,
+        }),
+    );
+    w.run_for(4_000);
+    w.command("xps", "activity");
+    w.run_for(15_000);
+    assert!(w.seat_up("xps"), "xps failed to join via activity: {}", w.status("xps"));
+    assert!(w.seat_up("gram"), "gram (audio owner) must not be evicted by idle mbp");
+    assert!(!w.seat_up("mbp"), "idle non-owner mbp should release its own slot for xps");
 }
 
 #[test]
