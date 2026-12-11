@@ -162,7 +162,7 @@ Panel {
   }
   Timer { id: panelOpenKeepalive; interval: 180000; repeat: true; running: root.opened; onTriggered: pods.setPanelOpen(true) }
   Timer { id: foreignScanKeepalive; interval: 60000; repeat: true; running: root.foreignPopoutOpen; onTriggered: pods.setScanPaused(true) }
-  Timer { id: foreignScanResume; interval: 1500; repeat: false; onTriggered: if (!root.anyForeignPopout(false)) pods.setScanPaused(false) }
+  Timer { id: foreignScanResume; interval: 1500; repeat: false; onTriggered: if (!root.anySibling("foreignPopoutOpen", false)) pods.setScanPaused(false) }
   Timer { interval: 2000; running: true; repeat: true; onTriggered: { pods.refresh(); pods.tickCaseIcon(); root.nearbyTick++ } }
 
   ShellIpc {
@@ -282,7 +282,7 @@ Panel {
           Text { readonly property string warning: Model.bluetoothConfigWarning(pods.view); visible: warning !== ""; width: parent.width; text: warning; textFormat: Text.PlainText; color: root.urgent; font { family: root.fontFamily; pixelSize: Style.font.body } wrapMode: Text.WordWrap }
           Text { visible: pods.view.fleetWaitingForKeyring; width: parent.width; text: "Waiting for keyring…\nFleet membership will load automatically once it is available."; textFormat: Text.PlainText; color: root.dim; font { family: root.fontFamily; pixelSize: Style.font.body } wrapMode: Text.WordWrap }
           SeatsView {
-            id: seats; enabled: !root.pairingRequired; visible: root.showSeats; width: parent.width; height: implicitHeight
+            id: seats; pairingRequired: root.pairingRequired; visible: root.showSeats; width: parent.width; height: implicitHeight
             captionGap: Style.space(12); presentation: root.seatPresentation; fleetWaitingForKeyring: pods.view.fleetWaitingForKeyring
             audioPlaying: root.opened && root.seatPresentation.audioPlaying
             localAddress: pods.view && pods.view.localAddress ? String(pods.view.localAddress) : ""

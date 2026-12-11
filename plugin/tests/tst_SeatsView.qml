@@ -72,7 +72,10 @@ TestCase {
     item.reconnectBusy = true; item.activateApple(); mouseClick(findChild(item, "seatClickOmarchy"))
     compare([reconnected, omarchyClicks], [1, 0])
     item.reconnectBusy = false; mouseClick(findChild(item, "seatClickOmarchy")); compare(omarchyClicks, 1)
+    item.pairingRequired = true; item.activateApple(); mouseClick(findChild(item, "seatClickOmarchy"))
+    compare([reconnected, omarchyClicks], [1, 1])
     findChild(item, "fleetEnrollButton").clicked(); compare(enrolled, [peer.address, "lg-gram", false])
+    item.pairingRequired = false
     verify(findChild(item, "nearbyAccessoryArtwork").visible)
     item.primaryAccessoryAddress = other.address; item.podsVariant = "max"; item.nearbyAccessory = null
     tryCompare(item, "presentedPrimaryAddress", other.address, 500)

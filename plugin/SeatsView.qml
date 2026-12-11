@@ -71,10 +71,10 @@ Item {
   property int connectorPhase: 0; property real connectorOpacity: 0; property real connectionProgress: 0
   readonly property bool connectionAnimating: connectorPhase !== 0
   readonly property bool attemptActive: connectionAnimating || attemptKind === "connecting" || attemptKind === "reconnecting"
-  property bool attemptQuiet: false; property bool reconnectBusy: false; property bool reconnectEnabled: true; property bool fleetWaitingForKeyring: false
+  property bool attemptQuiet: false; property bool reconnectBusy: false; property bool reconnectEnabled: true; property bool fleetWaitingForKeyring: false; property bool pairingRequired: false
   signal enrollClicked(string address, string name, bool peerEnrolled); signal reconnectClicked; signal appleClicked; signal omarchyClicked
   function activateApple() {
-    if (root.reconnectBusy || root.rememberedAppleTray) return
+    if (root.reconnectBusy || root.rememberedAppleTray || root.pairingRequired) return
     if (appleSeat.actionLabel) { if (appleSeat.actionEnabled) { appleSeat.holdTray(); root.reconnectClicked() } }
     else if (root.connectedToOmarchy) root.appleClicked()
   }
@@ -115,7 +115,7 @@ Item {
     unknownPlaying: !!(root.presentation && root.presentation.appleElsewherePlaying)
     layout: Model.appleSeat(root.appleDevices, root.presentation ? root.presentation.availableApple : [], root.activeDeviceAddress,
       { busy: root.reconnectBusy, connected: root.connectedToOmarchy, enabled: root.reconnectEnabled }, root.presentation ? root.presentation.appleTrayAvailable : true, root.rememberedAppleTray)
-    ownsAudio: root.appleOwnsAudio; clickSuspended: root.reconnectBusy
+    ownsAudio: root.appleOwnsAudio; clickSuspended: root.reconnectBusy || root.pairingRequired
     width: parent.width * 0.46; height: root.seatsHeight; x: 0; onClicked: root.activateApple()
   }
   SeatChannel {
@@ -123,7 +123,7 @@ Item {
     statusText: root.presentation ? root.presentation.omarchyTransitionLabel : ""; switching: root.attemptKind === "switching"; connecting: root.attemptActive
     layout: Model.omarchySeat(root.omarchyDevices, root.availableOmarchy, root.activeDeviceAddress, root.connectedToOmarchy,
       !!(root.presentation && root.presentation.linuxHeld), !!(root.presentation && root.presentation.viewOwnershipUnknown))
-    ownsAudio: root.omarchyOwnsAudio; reconnectSeatGuard: true; clickSuspended: root.reconnectBusy
+    ownsAudio: root.omarchyOwnsAudio; reconnectSeatGuard: true; clickSuspended: root.reconnectBusy || root.pairingRequired
     width: parent.width * 0.46; height: root.seatsHeight; x: parent.width - width; onClicked: root.omarchyClicked()
   }
   SeatLink { seat: appleSeat; towardCenter: 1 }
