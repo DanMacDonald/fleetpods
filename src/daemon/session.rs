@@ -795,14 +795,11 @@ impl Daemon {
     }
     pub(super) fn claim_handoff(&mut self, now: Clock) -> &'static str {
         self.remember_activity(now);
-        if self.routing.phase.busy() {
-            if matches!(self.routing.phase, Phase::WaitingAdmission | Phase::Connecting) {
-                self.claim_seat(now, true);
-                return "queued";
-            }
-            if self.routing.phase != Phase::WaitingCompletion {
-                return "fleet_routing_busy";
-            }
+        if self.upgrade_outgoing_route(now, true) {
+            return "queued";
+        }
+        if self.routing.phase.busy() && self.routing.phase != Phase::WaitingCompletion {
+            return "fleet_routing_busy";
         }
         let packet = if self.connection.socket == Some(true) {
             if self.selected.priority_until.is_some() {
@@ -819,7 +816,7 @@ impl Daemon {
             self.queue_priority(pkt, now);
             return "written_waiting_for_ack";
         }
-        self.open_connection(now.mono);
+        let _ = self.acquire_audio_link(now);
         "queued"
     }
     pub(super) fn connect(&mut self, now: Clock) -> &'static str {
@@ -831,15 +828,10 @@ impl Daemon {
         if self.connection.apple_reconnect() {
             return "error: reconnect already in progress";
         }
+        if self.upgrade_outgoing_route(now, false) {
+            return "accepted";
+        }
         if self.routing.phase.busy() {
-            if matches!(
-                self.routing.phase,
-                Phase::WaitingAdmission | Phase::Connecting | Phase::WaitingCompletion
-            ) {
-                self.session.manual_output = false;
-                self.routing.claim_audio();
-                return "accepted";
-            }
             return "error: fleet routing in progress";
         }
         if self.config.accessory.is_none() {
@@ -849,33 +841,46 @@ impl Daemon {
         self.hold.clear_displacement();
         self.session.manual_output = false;
         self.routing.claim_audio();
-        if !self.start_full_seat_route(now) {
-            self.open_connection(now.mono);
-        }
+        let _ = self.acquire_audio_link(now);
         "accepted"
     }
-    fn start_full_seat_route(&mut self, now: Clock) -> bool {
-        if self.ready() || self.connection.bluez == Some(true) || self.routing.phase.busy() {
-            return false;
-        }
-        let Some(local) = self.local_address else { return false };
-        let Some(roster) = self
-            .config
-            .accessory
-            .and_then(|a| self.peers.fresh(now, a))
-            .filter(|r| !r.flag.is_pending())
-        else {
-            return false;
+    fn upgrade_outgoing_route(&mut self, now: Clock, claim_seat: bool) -> bool {
+        let upgradable = if claim_seat {
+            matches!(self.routing.phase, Phase::WaitingAdmission | Phase::Connecting)
+        } else {
+            matches!(
+                self.routing.phase,
+                Phase::WaitingAdmission | Phase::Connecting | Phase::WaitingCompletion
+            )
         };
-        if roster.peers.len() < 2 || roster.peers.contains(&local) {
+        if !upgradable {
             return false;
         }
-        let ActivityTarget::One(peer) = self.activity_target(now) else { return false };
-        self.connection.prepare();
-        matches!(
-            self.routing.start(peer),
-            crate::fleet::route::Start::Sent { .. } | crate::fleet::route::Start::Duplicate
-        )
+        self.session.manual_output = false;
+        if claim_seat {
+            self.claim_seat(now, true);
+        } else {
+            self.routing.claim_audio();
+        }
+        true
+    }
+    /// Acquire a physical/control link for an audio claim or explicit connect:
+    /// routes through the evictable seated peer when both seats are full, otherwise opens directly.
+    /// Returns `true` if a fleet route was started.
+    fn acquire_audio_link(&mut self, now: Clock) -> bool {
+        if !self.ready() && self.connection.bluez != Some(true) && !self.routing.phase.busy() {
+            if let Some(peer) = self.evictable_seated_peer(now) {
+                self.connection.prepare();
+                if matches!(
+                    self.routing.start(peer),
+                    crate::fleet::route::Start::Sent { .. } | crate::fleet::route::Start::Duplicate
+                ) {
+                    return true;
+                }
+            }
+        }
+        self.open_connection(now.mono);
+        false
     }
     pub(crate) fn link_failed(&mut self, generation: Generation, busy: bool, now: Clock) {
         if generation != self.connection.generation {
@@ -1087,12 +1092,8 @@ impl Daemon {
         self.connection.cancel_apple_reconnect();
         self.hold.clear_displacement();
         self.claim_seat(now, false);
-        if !busy_unlinked {
-            if self.start_full_seat_route(now) {
-                self.session.resume_output_on_grant = true;
-            } else {
-                self.open_connection(now.mono);
-            }
+        if !busy_unlinked && self.acquire_audio_link(now) {
+            self.session.resume_output_on_grant = true;
         }
         self.seat.ownership_at_claim = self.accessory.ownership.at();
         if self.ready() {

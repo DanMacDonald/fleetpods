@@ -1207,6 +1207,36 @@ impl Daemon {
             self.offer_route_frame(sent, pkt, now);
         }
     }
+    fn admission_retain(&self, requester: Address, now: Clock) -> Option<Address> {
+        let mut seated = self.seated_members();
+        seated.retain(|p| *p != requester);
+        let holder = self.resolved(now).holder;
+        let keep_remote = matches!(holder, Holder::Remote { playing: true, .. })
+            || (seated.len() == 2 && matches!(holder, Holder::Remote { .. }));
+        if keep_remote {
+            let address = match holder {
+                Holder::Remote { address, .. } => address,
+                _ => None,
+            };
+            let peer = address.or_else(|| self.pod_pair_other()).or_else(|| {
+                (seated.len() == 2)
+                    .then(|| seated.iter().copied().find(|&p| Some(p) != self.local_address))
+                    .flatten()
+            });
+            return peer.filter(|&peer| {
+                ((self.pod_peers_known() && self.pod_peers.contains(&peer))
+                    || seated.contains(&peer))
+                    && Some(peer) != self.local_address
+                    && peer != requester
+            });
+        }
+        if seated.len() == 1 {
+            return Some(seated[0]);
+        }
+        self.local_address.filter(|local| {
+            seated.len() == 2 && seated.contains(local) && !seated.contains(&requester)
+        })
+    }
     fn hear_request(&mut self, msg: RouteMessage, now: Clock) {
         if self
             .route_air
@@ -1217,43 +1247,12 @@ impl Daemon {
             self.replay_saved_route(&msg, now);
             return;
         }
-        let mut seated = self.seated_members();
-        seated.retain(|p| *p != msg.source);
-        let holder = self.resolved(now).holder;
-        let keep_remote = matches!(holder, Holder::Remote { playing: true, .. })
-            || (seated.len() == 2 && matches!(holder, Holder::Remote { .. }));
-        let full_retain = self.local_address.filter(|local| {
-            seated.len() == 2
-                && seated.contains(local)
-                && !seated.contains(&msg.source)
-                && !keep_remote
-        });
         let (answer, retain, take) =
             if self.routing_busy() || self.selected.priority_until.is_some() {
                 (Answer::Busy, None, false)
             } else if !self.ready() || self.config.accessory != Some(msg.accessory) {
                 (Answer::Unavailable, None, false)
-            } else if keep_remote {
-                let address = match holder {
-                    Holder::Remote { address, .. } => address,
-                    _ => None,
-                };
-                let peer = address.or_else(|| self.pod_pair_other()).or_else(|| {
-                    (seated.len() == 2)
-                        .then(|| seated.iter().copied().find(|&p| Some(p) != self.local_address))
-                        .flatten()
-                });
-                if let Some(peer) = peer.filter(|&peer| {
-                    ((self.pod_peers_known() && self.pod_peers.contains(&peer))
-                        || seated.contains(&peer))
-                        && Some(peer) != self.local_address
-                        && peer != msg.source
-                }) {
-                    (Answer::Ok, Some(peer), true)
-                } else {
-                    (Answer::RosterChanged, None, false)
-                }
-            } else if let Some(keep) = (seated.len() == 1).then(|| seated[0]).or(full_retain) {
+            } else if let Some(keep) = self.admission_retain(msg.source, now) {
                 (Answer::Ok, Some(keep), true)
             } else {
                 (Answer::RosterChanged, None, false)
@@ -1933,6 +1932,21 @@ impl Daemon {
         (self.activity_at, self.idle_claimed) = (None, Some((peer, now.mono)));
         self.emit_ownership_claim();
         true
+    }
+    pub(super) fn evictable_seated_peer(&self, now: Clock) -> Option<Address> {
+        let local = self.local_address?;
+        let roster = self
+            .config
+            .accessory
+            .and_then(|a| self.peers.fresh(now, a))
+            .filter(|r| !r.flag.is_pending())?;
+        if roster.peers.len() < 2 || roster.peers.contains(&local) {
+            return None;
+        }
+        match self.activity_target(now) {
+            ActivityTarget::One(peer) => Some(peer),
+            ActivityTarget::None | ActivityTarget::Several => None,
+        }
     }
     fn activity_target(&self, now: Clock) -> ActivityTarget {
         let local_available = self.accessory.connection_available(now.mono);
