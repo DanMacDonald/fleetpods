@@ -78,4 +78,33 @@ TestCase {
     tryCompare(item, "presentedPrimaryAddress", other.address, 500)
     compare(findChild(item, "seatPodsArtwork").variant, "max")
   }
+
+  function test_playingUnknownAppleMorphsInPlaceToIphone() {
+    var iphone = { address: "28:02:2E:BF:7F:7D", label: "iPhone", onAcl: true }
+    var xps = { address: "A8:72:4D:0C:7C:EE", label: "omarchy-xps", onAcl: true }
+    var item = createTemporaryObject(view, this, {
+      presentation: {
+        seats: { apple: [], omarchy: [] }, availableApple: [iphone], availableOmarchy: [xps],
+        appleElsewhere: true, appleElsewherePlaying: true, appleSeatUnknown: true, appleTrayAvailable: true, appleTrayRemembered: true,
+        appleOwnsAudio: false, omarchyOwnsAudio: false, audioPlaying: false, connectedToOmarchy: false,
+        audioDeviceAddress: "", omarchyTransitionLabel: "Connecting…", attempt: { kind: "connecting" }
+      },
+      localAddress: xps.address, animatePlacement: false
+    })
+    var appleSeat = findChild(item, "appleSeat")
+    appleSeat.unknownStable = true
+    verify(appleSeat.unknownWasPlaying)
+    tryVerify(function() { return findChild(findChild(item, "unknownBadgeApple"), "musicNotes").emitting }, 500)
+    item.presentation = {
+      seats: { apple: [iphone], omarchy: [xps] }, availableApple: [], availableOmarchy: [],
+      appleElsewhere: false, appleElsewherePlaying: false, appleSeatUnknown: false, appleTrayAvailable: true, appleTrayRemembered: false,
+      appleOwnsAudio: true, omarchyOwnsAudio: false, audioPlaying: true, connectedToOmarchy: true,
+      audioDeviceAddress: iphone.address, omarchyTransitionLabel: "", attempt: { kind: "none" }
+    }
+    verify(appleSeat.unknownMorphing)
+    wait(30)
+    verify(!appleSeat.arriving)
+    tryCompare(appleSeat, "unknownMorphing", false, 800)
+    compare(appleSeat.occupantLabel, "iPhone")
+  }
 }
