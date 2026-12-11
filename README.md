@@ -5,7 +5,7 @@
 [![plugins.omarchy.org: listed](https://img.shields.io/badge/plugins.omarchy.org-listed-8957e5)](https://plugins.omarchy.org/plugin.html?id=io.github.danmacdonald.fleetpods)
 [![version](https://img.shields.io/github/v/release/DanMacDonald/fleetpods?include_prereleases&label=version&color=0a7bbb)](https://github.com/DanMacDonald/fleetpods/releases)
 
-![FleetPods showing Omarchy XPS playing audio on AirPods Pro 3 alongside an iPhone, lg-gram, omarchy-mbp, and AirPods Max 2](preview.png)
+![FleetPods showing AirPods Pro 3 connected to iPhone and omarchy-xps alongside Mac, MacBook Pro, omarchy-mbp, lg-gram, and AirPods Max 2](preview.png)
 
 **FleetPods is in beta.** It runs on both `x86_64` and `aarch64` (ARM64) Linux—including Apple Silicon Macs running Omarchy—is tested with AirPods Pro 3 and AirPods Max 2, and also works with AirPods Pro 2. Fleet roster management, the rest of the AirPods catalog, and a cleaner animation core are the goals for version 1.0.
 
