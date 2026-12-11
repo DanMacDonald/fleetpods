@@ -12,7 +12,7 @@ const SETTLE_MS: u64 = 2_000;
 const MAGIC: &[u8] = b"FPAC1";
 const MAX_RECORDS: usize = 16;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Record {
     pub fleet: [u8; 16],
     pub accessory: Address,
@@ -25,7 +25,7 @@ pub struct Offer {
     pub changed: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Preference {
     records: BTreeMap<Address, Record>,
     floors: BTreeMap<([u8; 16], Address), UnixMs>,
@@ -61,6 +61,10 @@ impl Preference {
             .unwrap_or(0);
         let at = UnixMs(now.0.max(previous.saturating_add(1)));
         self.merge(Record { fleet, accessory, owner, at });
+    }
+    #[cfg(feature = "formal")]
+    pub fn merge_record(&mut self, record: Record) -> bool {
+        self.merge(record)
     }
     fn merge(&mut self, record: Record) -> bool {
         if self.floor_for(record.fleet, record.accessory).is_some_and(|floor| {

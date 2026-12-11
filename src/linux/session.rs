@@ -838,7 +838,7 @@ impl Radio {
             if let Some(at) = self.live.air.scan_wake(now) {
                 cap(at.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32);
             }
-            if self.live.air.scanned && self.live.air.scan_retry_at.is_none() {
+            if self.live.air.scanning() {
                 cap(SCAN_CHECK.as_millis() as i32);
             } else if !self.live.air.duty_resting(now) {
                 cap(1_000);
@@ -949,13 +949,12 @@ impl Radio {
                 self.service_advertisement();
             }
             Job::Scan(true) => {
-                self.live.air.want_scan = true;
+                self.live.air.set_want_scan(true);
                 self.ensure_scan();
             }
             Job::Scan(false) => {
-                self.live.air.want_scan = false;
-                self.live.air.scan_until = None;
-                if self.live.air.scanned {
+                self.live.air.set_want_scan(false);
+                if self.live.air.scanning() {
                     self.stop_discovery();
                 }
             }
@@ -963,7 +962,7 @@ impl Radio {
                 let now = Instant::now();
                 self.live.air.hold.set_external(paused, now);
                 if paused {
-                    if self.live.air.scanned {
+                    if self.live.air.scanning() {
                         self.stop_discovery();
                     }
                 } else if self.live.air.want_scan {
@@ -974,7 +973,7 @@ impl Radio {
             Job::PairingPause => {
                 let now = Instant::now();
                 self.live.air.hold.pause_pairing(now);
-                if self.live.air.scanned {
+                if self.live.air.scanning() {
                     self.stop_discovery();
                 }
                 self.service_advertisement();
@@ -1053,12 +1052,11 @@ impl Radio {
             matches!(r, CallResult::Done)
                 || matches!(r, CallResult::Failed { name, .. } if name.ends_with(suffix))
         };
-        let should_stop_scan =
-            |air: &Air| (!air.want_scan && !air.wanted) || air.pairing_paused(now);
+        let should_stop_scan = |air: &Air| air.should_stop_scan(now);
         match (kind, outcome) {
             (CallKind::ScanFilter { transport }, CallOutcome::Reply(r)) => {
                 self.live.air.scan_filter_result(transport, matches!(r, CallResult::Done), now);
-                if self.live.air.scanned && should_stop_scan(&self.live.air) {
+                if self.live.air.scanning() && should_stop_scan(&self.live.air) {
                     self.stop_discovery();
                 }
             }
@@ -1449,7 +1447,7 @@ impl Radio {
             self.live.air.hold.pause_pairing(now);
         }
         if self.live.air.hold.active(now) {
-            if self.live.air.scanned {
+            if self.live.air.scanning() {
                 self.stop_discovery();
             }
             self.service_advertisement();
@@ -1592,9 +1590,9 @@ impl Radio {
         self.restore_pairable();
         self.live.air.release_advertisement();
         self.service_advertisement();
-        self.live.air.want_scan = false;
-        self.live.air.scan_until = None;
-        if std::mem::take(&mut self.live.air.scanned) {
+        self.live.air.set_want_scan(false);
+        if self.live.air.scanning() {
+            self.live.air.scan = ScanPhase::Idle;
             self.stop_discovery();
         }
     }
@@ -1635,21 +1633,25 @@ impl Radio {
     fn verify_scan(&mut self) {
         let now = Instant::now();
         let due = self.live.air.want_scan
-            && self.live.air.scanned
-            && self.live.air.scan_checked_at.is_none_or(|at| now.duration_since(at) >= SCAN_CHECK);
+            && matches!(
+                self.live.air.scan,
+                ScanPhase::Active { checked_at, .. } if now.duration_since(checked_at) >= SCAN_CHECK
+            );
         if !due || self.live.air.pairing_paused(now) || self.live.has_scan_call() {
             return;
         }
         let Some(path) = self.live.adapter_path.as_deref() else { return };
-        self.live.air.scan_checked_at = Some(now);
+        if let ScanPhase::Active { checked_at, .. } = &mut self.live.air.scan {
+            *checked_at = now;
+        }
         if matches!(self.bus.get_bool(path, "org.bluez.Adapter1", "Discovering"), Ok(false)) {
             self.stop_discovery();
         }
     }
     fn ensure_scan(&mut self) {
         let now = Instant::now();
-        if self.live.air.pairing_paused(now) || self.live.air.duty_stop_due(now) {
-            if self.live.air.scanned {
+        if self.live.air.should_stop_scan(now) || self.live.air.duty_stop_due(now) {
+            if self.live.air.scanning() {
                 self.stop_discovery();
             }
             return;
@@ -1661,8 +1663,8 @@ impl Radio {
             return;
         }
         let transport = if self.live.accessory.is_some() { "le" } else { "auto" };
-        if (self.live.air.scanned && self.live.air.scan_transport == Some(transport))
-            || self.live.air.scan_retry_at.is_some_and(|at| now < at)
+        if (self.live.air.scanning() && self.live.air.scan_transport == Some(transport))
+            || self.live.air.scan_backoff_active(now)
         {
             return;
         }
@@ -1806,9 +1808,9 @@ impl Default for AdvTask {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct ScanDuty {
-    on: Duration,
-    off: Duration,
+pub struct ScanDuty {
+    pub on: Duration,
+    pub off: Duration,
 }
 
 fn parse_secs(raw: &str) -> Option<Duration> {
@@ -1847,7 +1849,7 @@ fn scan_duty_from_env() -> Option<ScanDuty> {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-struct RadioHold {
+pub struct RadioHold {
     pairing_until: Option<Instant>,
     foreign_devices: BTreeSet<Address>,
     foreign_until: Option<Instant>,
@@ -1855,36 +1857,36 @@ struct RadioHold {
 }
 
 impl RadioHold {
-    fn ends_at(&self, now: Instant) -> Option<Instant> {
+    pub fn ends_at(&self, now: Instant) -> Option<Instant> {
         [self.pairing_until, self.foreign_until, self.external_until]
             .into_iter()
             .flatten()
             .filter(|u| now < *u)
             .max()
     }
-    fn active(&self, now: Instant) -> bool {
+    pub fn active(&self, now: Instant) -> bool {
         self.ends_at(now).is_some()
     }
-    fn pairing_active(&self, now: Instant) -> bool {
+    pub fn pairing_active(&self, now: Instant) -> bool {
         self.pairing_until.is_some_and(|u| now < u)
     }
-    fn pause_pairing(&mut self, now: Instant) {
+    pub fn pause_pairing(&mut self, now: Instant) {
         self.pairing_until = Some(now + Duration::from_secs(120));
     }
-    fn shorten_pairing(&mut self, now: Instant) {
+    pub fn shorten_pairing(&mut self, now: Instant) {
         let grace = now + Duration::from_secs(5);
         if self.pairing_until.is_some_and(|u| u > grace) {
             self.pairing_until = Some(grace);
         }
     }
-    fn set_external(&mut self, paused: bool, now: Instant) {
+    pub fn set_external(&mut self, paused: bool, now: Instant) {
         self.external_until = paused.then_some(now + EXTERNAL_PAUSE);
     }
-    fn clear_foreign(&mut self) {
+    pub fn clear_foreign(&mut self) {
         self.foreign_devices.clear();
         self.foreign_until = None;
     }
-    fn observe_foreign(&mut self, address: Address, connected: bool, bonded: bool, now: Instant) {
+    pub fn observe_foreign(&mut self, address: Address, connected: bool, bonded: bool, now: Instant) {
         if bonded {
             if self.foreign_devices.remove(&address) {
                 self.foreign_until = Some(now + Duration::from_secs(5));
@@ -1901,6 +1903,22 @@ impl RadioHold {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScanPhase {
+    #[default]
+    Idle,
+    Active {
+        checked_at: Instant,
+        duty_until: Option<Instant>,
+    },
+    Resting {
+        until: Instant,
+    },
+    Backoff {
+        until: Instant,
+    },
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Air {
     pub current: Vec<u8>,
@@ -1911,11 +1929,8 @@ pub struct Air {
     pub wanted: bool,
     pub adv_blocked: bool,
     want_scan: bool,
-    scanned: bool,
-    scan_checked_at: Option<Instant>,
-    scan_retry_at: Option<Instant>,
+    scan: ScanPhase,
     scan_duty: Option<ScanDuty>,
-    scan_until: Option<Instant>,
     pairing_prepare_at: Option<Instant>,
     pairable_enabled: bool,
     hold: RadioHold,
@@ -1928,12 +1943,42 @@ pub struct Air {
 
 #[cfg(feature = "formal")]
 pub mod formal_air {
-    pub use super::{AdvertisementAction as Action, Air};
+    pub use super::{AdvertisementAction as Action, Air, RadioHold, ScanDuty, ScanPhase};
 }
 
 impl Air {
-    fn pairing_paused(&self, now: Instant) -> bool {
+    pub fn pairing_paused(&self, now: Instant) -> bool {
         self.hold.active(now)
+    }
+    pub fn should_stop_scan(&self, now: Instant) -> bool {
+        !self.want_scan || self.pairing_paused(now)
+    }
+    pub fn want_scan(&self) -> bool {
+        self.want_scan
+    }
+    pub fn set_want_scan(&mut self, want: bool) {
+        self.want_scan = want;
+        if !want && matches!(self.scan, ScanPhase::Resting { .. }) {
+            self.scan = ScanPhase::Idle;
+        }
+    }
+    pub fn scanning(&self) -> bool {
+        matches!(self.scan, ScanPhase::Active { .. })
+    }
+    pub fn scan_phase(&self) -> ScanPhase {
+        self.scan
+    }
+    #[cfg(feature = "formal")]
+    pub fn set_scan_duty(&mut self, duty: Option<ScanDuty>) {
+        self.scan_duty = duty;
+    }
+    #[cfg(feature = "formal")]
+    pub fn hold_mut(&mut self) -> &mut RadioHold {
+        &mut self.hold
+    }
+    #[cfg(feature = "formal")]
+    pub fn hold(&self) -> &RadioHold {
+        &self.hold
     }
     pub fn instant(&self, now: MonoMs) -> Instant {
         self.clock_origin.instant(now)
@@ -2040,7 +2085,7 @@ impl Air {
             self.advertisement.0.reset();
         }
     }
-    fn advertisement_wake(&self, now: Instant) -> Option<Instant> {
+    pub fn advertisement_wake(&self, now: Instant) -> Option<Instant> {
         let retry_due = |t: &Task| match t.state() {
             TaskState::Backoff { until } | TaskState::Deferred { until } => {
                 Some(self.instant(until))
@@ -2065,46 +2110,51 @@ impl Air {
         }
         retry_due(&self.advertisement.0)
     }
-    fn duty_stop_due(&self, now: Instant) -> bool {
-        self.scanned && self.scan_until.is_some_and(|u| now >= u)
+    pub fn duty_stop_due(&self, now: Instant) -> bool {
+        matches!(self.scan, ScanPhase::Active { duty_until: Some(u), .. } if now >= u)
     }
-    fn duty_resting(&self, now: Instant) -> bool {
-        !self.scanned && self.scan_until.is_some_and(|u| now < u)
+    pub fn duty_resting(&self, now: Instant) -> bool {
+        matches!(self.scan, ScanPhase::Resting { until } if now < until)
     }
-    fn scan_wake(&self, now: Instant) -> Option<Instant> {
-        [self.scan_until, self.scan_retry_at, self.hold.ends_at(now)]
-            .into_iter()
-            .flatten()
-            .filter(|at| *at > now)
-            .min()
+    pub fn scan_backoff_active(&self, now: Instant) -> bool {
+        matches!(self.scan, ScanPhase::Backoff { until } if now < until)
     }
-    fn scan_result(&mut self, accepted: bool, now: Instant) {
-        self.scanned = accepted;
-        self.scan_checked_at = accepted.then_some(now);
-        self.scan_retry_at = (!accepted).then_some(now + Duration::from_secs(1));
-        self.scan_until = if accepted { self.scan_duty.map(|d| now + d.on) } else { None };
+    pub fn scan_wake(&self, now: Instant) -> Option<Instant> {
+        let scan_deadline = match self.scan {
+            ScanPhase::Idle => None,
+            ScanPhase::Active { duty_until, .. } => duty_until,
+            ScanPhase::Resting { until } | ScanPhase::Backoff { until } => Some(until),
+        };
+        [scan_deadline, self.hold.ends_at(now)].into_iter().flatten().filter(|at| *at > now).min()
     }
-    fn scan_stopped(&mut self, now: Instant) {
-        let rest = self.want_scan && !self.pairing_paused(now);
-        self.scanned = false;
-        self.scan_checked_at = None;
-        self.scan_transport = None;
-        if let Some(duty) = self.scan_duty.filter(|_| rest) {
-            self.scan_until = Some(now + duty.off);
-            self.scan_retry_at = None;
+    pub fn scan_result(&mut self, accepted: bool, now: Instant) {
+        self.scan = if accepted {
+            ScanPhase::Active { checked_at: now, duty_until: self.scan_duty.map(|d| now + d.on) }
         } else {
-            self.scan_until = None;
-            self.scan_retry_at = Some(now + Duration::from_secs(1));
-        }
+            ScanPhase::Backoff { until: now + Duration::from_secs(1) }
+        };
     }
-    fn scan_filter_result(
+    pub fn scan_stopped(&mut self, now: Instant) {
+        let rest = self.want_scan && !self.pairing_paused(now);
+        self.scan_transport = None;
+        self.scan = if let Some(duty) = self.scan_duty.filter(|_| rest) {
+            ScanPhase::Resting { until: now + duty.off }
+        } else {
+            ScanPhase::Backoff { until: now + Duration::from_secs(1) }
+        };
+    }
+    pub fn scan_filter_result(
         &mut self,
         transport: Option<&'static str>,
         accepted: bool,
         now: Instant,
     ) {
         self.scan_transport = accepted.then_some(transport).flatten();
-        self.scan_retry_at = (!accepted).then_some(now + Duration::from_secs(1));
+        if !accepted {
+            self.scan = ScanPhase::Backoff { until: now + Duration::from_secs(1) };
+        } else if matches!(self.scan, ScanPhase::Backoff { .. }) {
+            self.scan = ScanPhase::Idle;
+        }
     }
 }
 
@@ -2307,10 +2357,10 @@ mod fleet_reset_tests {
         assert!(!air.duty_resting(t_stop + Duration::from_millis(500)));
 
         // Stopping listen clears rest so re-enabling scans immediately.
-        air.want_scan = false;
+        air.set_want_scan(false);
         air.scan_stopped(t_stop);
         assert!(!air.duty_resting(t_stop));
-        assert_eq!(air.scan_until, None);
+        assert!(!matches!(air.scan_phase(), ScanPhase::Resting { .. }));
     }
 
     #[test]

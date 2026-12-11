@@ -712,9 +712,12 @@ function seatDeviceLit(device, seat, ownsAudio) {
 function statusLogDaemonState() {
   return {
     status: defaultStatus(), fleet: { phase: "idle" }, presentation: { refreshing: false, snapshot: null }, presentationUntil: 0,
+    seat: seatPresentation(Object.assign(defaultStatus(), { connectionPresentation: { refreshing: false, snapshot: null } }), false, false),
     audioRoute: {}, joined: null, joinSuccess: null, joinedUntil: 0, pendingIntent: null, pendingUntil: 0, ownershipIntent: "none",
     wantOmarchySeat: false, nativeHandoff: false, connecting: false, connectionUpdatedMs: 0, connected: false,
+    disconnectedMs: 0, connectedAtMs: 0, rosterHoldUntil: 0,
     seatHold: false, seatHoldUntil: 0, lastInEarMs: -1, iconLidState: LID_UNKNOWN,
+    claimHold: false, claimSeen: false, linuxHeld: false, leaveAt: 0, seen: {}, switchFailed: null,
     connectionFailed: false, caseRecoveryQuiet: false, audioRecoveryPending: false, busyPeer: "", waitingForPeer: null,
     routeEnded: null, seatHandoff: false, handedOver: null, handedOverAddress: "", handedOverUntil: 0
   }
@@ -723,11 +726,13 @@ function statusLogState() {
   var s = Object.assign({
     rows: [], nextId: 1, previous: {}, errors: [], started: false, caption: null, description: "", subtitle: "",
     showSeats: false, guidanceVisible: true, taking: false,
-    seat: seatPresentation(Object.assign(defaultStatus(), { connectionPresentation: { refreshing: false, snapshot: null } }), false, false),
-    daemonReachable: false, statusLoaded: false, lastError: "", action: "", actionUntil: 0, switchFailed: null,
-    disconnectedMs: 0, connectedAtMs: 0, rosterHoldUntil: 0, claimHold: false, claimSeen: false, linuxHeld: false, leaveAt: 0, seen: {}
+    daemonReachable: false, statusLoaded: false, lastError: "", action: "", actionUntil: 0
   }, statusLogDaemonState())
   s.view = statusLogPods(s); return s
+}
+function clearPendingIntent(s) {
+  s.pendingIntent = null; s.pendingUntil = 0
+  s.ownershipIntent = s.status.ownershipIntent; s.wantOmarchySeat = s.status.wantOmarchySeat === true
 }
 function clearHandedOver(s) { s.handedOver = null; s.handedOverAddress = ""; s.handedOverUntil = 0 }
 
@@ -737,9 +742,9 @@ function statusLog(previous, event) {
   if (s.handedOverUntil && now >= s.handedOverUntil) clearHandedOver(s)
   if (s.joinedUntil && now >= s.joinedUntil) { s.joined = null; s.joinedUntil = 0 }
   if (s.actionUntil && now >= s.actionUntil) { s.action = ""; s.actionUntil = 0 }
-  if (s.pendingUntil && now >= s.pendingUntil) { s.pendingIntent = null; s.pendingUntil = 0 }
+  if (s.pendingUntil && now >= s.pendingUntil) clearPendingIntent(s)
   if (s.seatHoldUntil && now >= s.seatHoldUntil) { if (!s.connected) s.seatHold = false; s.seatHoldUntil = 0 }
-  if (s.presentationUntil && now >= s.presentationUntil) { s.presentation = Object.assign({}, s.presentation, { refreshing: false, snapshot: null, remainingMs: 0 }); s.presentationUntil = 0 }
+  if (s.presentationUntil && now >= s.presentationUntil) { s.presentation = Object.assign({}, s.presentation, { waiting: false, refreshing: false, snapshot: null, remainingMs: 0 }); s.presentationUntil = 0 }
   if (s.presentation.audio && now >= s.presentation.audio.seenMs + AUDIO_CARRY_MS) s.presentation = Object.assign({}, s.presentation, { audio: null })
   if (s.connecting && now - s.connectionUpdatedMs >= 60000) s.connecting = false
 
@@ -751,11 +756,12 @@ function statusLog(previous, event) {
     if (opt) { s.pendingIntent = opt; s.ownershipIntent = opt }
     if (event.verb === "connect") s.wantOmarchySeat = true
     s.pendingUntil = now + 4000
-  } else if (event.ev === "reply") { s.pendingIntent = null; s.pendingUntil = 0; s.action = event.error; s.actionUntil = now + 2200 }
+  } else if (event.ev === "reply") { clearPendingIntent(s); s.action = event.error; s.actionUntil = now + 2200 }
   var pods = statusLogPods(s)
   if (s.started) { statusLogPanel(s, pods, now); statusLogRecord(s, statusLogInputs(s, pods, now)) }
   s.view = pods
   var wake = [s.joinedUntil, s.actionUntil, s.pendingUntil, s.seatHoldUntil, s.presentationUntil, s.leaveAt, s.handedOverUntil, s.rosterHoldUntil,
+    s.connecting && s.connectionUpdatedMs ? s.connectionUpdatedMs + 60000 : 0,
     s.presentation.audio ? s.presentation.audio.seenMs + AUDIO_CARRY_MS : 0].filter(function (at) { return at > 0 })
   s.wakeAt = wake.length ? Math.min.apply(null, wake) : 0
   return s
@@ -796,7 +802,7 @@ function statusLogApply(s, status, now) {
   if (s.nativeHandoff && !status.nativeHandoff) { s.connecting = false; s.connectionUpdatedMs = 0 }
   s.nativeHandoff = !!status.nativeHandoff
   if (s.nativeHandoff) { s.connectionUpdatedMs = Number(status.nativeHandoff.updated_ms || 0); s.connecting = status.nativeHandoff.connecting === true }
-  if (status.connected !== s.connected) { if (status.connected) { s.seatHold = true; s.connectedAtMs = now } else { s.disconnectedMs = now; s.connectedAtMs = 0; s.seatHoldUntil = now + 3000 } }
+  if (status.connected !== s.connected) { if (status.connected) { s.seatHold = true; s.seatHoldUntil = 0; s.connectedAtMs = now } else { s.disconnectedMs = now; s.connectedAtMs = 0; s.seatHoldUntil = now + 3000 } }
   if (s.status && s.status.bluezConnected && !status.bluezConnected) s.disconnectedMs = now
   s.connected = status.connected; s.wantOmarchySeat = status.wantOmarchySeat === true
   if (s.pendingIntent === null) s.ownershipIntent = status.ownershipIntent

@@ -92,7 +92,7 @@ TestCase {
       localAddress: xps.address, animatePlacement: false
     })
     var appleSeat = findChild(item, "appleSeat")
-    appleSeat.unknownStable = true
+    appleSeat.unknownPhase = "shown"
     verify(appleSeat.unknownShownAt > 0 && appleSeat.unknownMorphPlaying)
     tryVerify(function() { return findChild(findChild(item, "unknownBadgeApple"), "musicNotes").emitting }, 500)
     // Simulate a brief intermediate tick where appleElsewhere clears before iPhone lands in connected_peers.

@@ -266,27 +266,37 @@ Item {
     readonly property string actionLabel: layout.actionLabel; readonly property bool actionEnabled: layout.actionEnabled
     readonly property bool showWaiting: layout.showWaiting; readonly property bool linkConnected: layout.linkConnected
     property bool unknownConnected: false; property bool unknownPlaying: false
-    property bool unknownStable: false
+    property string unknownPhase: "idle" // "idle" | "holding" | "shown" | "morphing"
     property double unknownShownAt: 0
     property bool unknownMorphPlaying: false
-    property bool unknownMorphing: false
     property real morphProgress: 1
     readonly property bool unknownActive: unknownConnected && !occupant
-    readonly property bool unknownShown: unknownStable && !occupant
-    onUnknownShownChanged: {
-      if (unknownShown) { unknownShownAt = Date.now(); unknownMorphPlaying = unknownPlaying }
-      else if (unknownShownAt > 0) unknownShownAt = Date.now()
+    readonly property bool unknownStable: unknownPhase === "shown"
+    readonly property bool unknownMorphing: unknownPhase === "morphing"
+    readonly property bool unknownShown: unknownPhase === "shown" && !occupant
+    function resetUnknown() {
+      unknownHold.stop(); unknownMorphAnim.stop()
+      unknownPhase = "idle"; unknownShownAt = 0; unknownMorphPlaying = false; morphProgress = 1
+    }
+    onUnknownPhaseChanged: {
+      if (unknownPhase === "shown") { unknownShownAt = Date.now(); unknownMorphPlaying = unknownPlaying }
+      else if (unknownPhase === "idle" && unknownShownAt > 0) unknownShownAt = Date.now()
     }
     onUnknownPlayingChanged: if (unknownShown) unknownMorphPlaying = unknownPlaying
-    Timer { id: unknownHold; interval: 1500; onTriggered: if (seat.unknownActive) seat.unknownStable = true }
+    Timer { id: unknownHold; interval: 1500; onTriggered: if (seat.unknownPhase === "holding" && seat.unknownActive) seat.unknownPhase = "shown" }
     NumberAnimation {
       id: unknownMorphAnim; target: seat; property: "morphProgress"; from: 0; to: 1; duration: 320; easing.type: Easing.OutCubic
-      onFinished: { seat.unknownMorphing = false; seat.unknownMorphPlaying = false }
+      onFinished: { seat.unknownPhase = "idle"; seat.unknownMorphPlaying = false }
     }
     onUnknownActiveChanged: {
-      if (unknownActive) { if (!unknownStable) unknownHold.restart() }
-      else { unknownHold.stop(); unknownStable = false }
+      if (unknownActive) {
+        if (unknownPhase === "idle") { unknownPhase = "holding"; unknownHold.restart() }
+      } else {
+        unknownHold.stop()
+        if (unknownPhase === "holding" || unknownPhase === "shown") unknownPhase = "idle"
+      }
     }
+    Connections { target: root; function onPrimaryAccessoryAddressChanged() { seat.resetUnknown() } }
     readonly property bool effectiveConnected: linkConnected || (unknownStable && !occupant)
     readonly property bool arriving: firstPerson.arriving || secondPerson.arriving
     property bool drawnConnected: false; property bool switching: false; property bool connecting: false
@@ -349,21 +359,19 @@ Item {
       if (occupant) {
         const key = root.norm(occupant)
         lastOccupantAddress = key
-        const recentlyUnknown = unknownStable || (unknownShownAt > 0 && Date.now() - unknownShownAt < 4000)
+        const recentlyUnknown = unknownPhase === "shown" || (unknownShownAt > 0 && Date.now() - unknownShownAt < 4000)
         if (!occupant.standIn && recentlyUnknown) {
+          unknownHold.stop()
           unknownShownAt = 0
           delete motionHistory.placements[key]
-          unknownMorphing = true
+          unknownPhase = "morphing"
           morphProgress = 0
           unknownMorphAnim.restart()
         } else {
           unknownShownAt = 0
         }
       } else if (unknownMorphing) {
-        unknownMorphAnim.stop()
-        unknownMorphing = false
-        unknownMorphPlaying = false
-        morphProgress = 1
+        resetUnknown()
       }
     }
     readonly property var incomingDevice: (waiting || []).find(function (d) { return root.norm(d) === root.norm(root.localAddress) }) || null

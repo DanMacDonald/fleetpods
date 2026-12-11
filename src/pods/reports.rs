@@ -4,6 +4,7 @@ use crate::types::{
 };
 
 pub const REPORT_TTL_MS: u64 = 120_000;
+pub const BLE_LINK_TTL_MS: u64 = 20_000;
 const PAIRING_TTL_MS: u64 = 3_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +54,7 @@ pub struct Pod {
 pub struct Placement {
     pub in_ear: Option<bool>,
     pub in_case: Option<bool>,
+    pub from_control: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,12 +85,10 @@ pub struct Accessory {
     pub one_bud: Evidence<bool>,
     pub ear: Evidence<EarBehavior>,
     pub ear_reported: bool,
-    control_ear_reported: bool,
     pub last_worn: Option<(bool, MonoMs)>,
-    pub advertised_at: Option<MonoMs>,
+    pub ble: Evidence<BleLinkState>,
     pub advertised_self_at: [Option<MonoMs>; 2],
     pub pairing_at: Option<MonoMs>,
-    pub ble_connection: Option<BleLinkState>,
     pub bluez_connected: bool,
 }
 
@@ -104,7 +104,11 @@ impl Accessory {
         if self.control_head_wear() {
             self.head_worn = Evidence::Unknown;
         }
-        self.control_ear_reported = false;
+        for slot in [&mut self.left_placement, &mut self.right_placement] {
+            if let Evidence::Fresh { value, .. } | Evidence::Stale { value, .. } = slot {
+                value.from_control = false;
+            }
+        }
         if self.wear_state() == (None, None) {
             self.ear_reported = false;
         }
@@ -147,10 +151,9 @@ impl Accessory {
         at: MonoMs,
     ) {
         let slot = if right { &mut self.right_placement } else { &mut self.left_placement };
-        *slot = Evidence::fresh(Placement { in_ear, in_case }, at);
+        *slot = Evidence::fresh(Placement { in_ear, in_case, from_control: true }, at);
         if in_ear.is_some() {
             self.ear_reported = true;
-            self.control_ear_reported = true;
         }
     }
     pub fn note_ble_placement(
@@ -160,17 +163,19 @@ impl Accessory {
         in_case: Option<bool>,
         at: MonoMs,
     ) {
-        if self.control_ear_reported {
+        if self.control_ear_reported() {
             return;
         }
         let slot = if right { &mut self.right_placement } else { &mut self.left_placement };
-        *slot = Evidence::fresh(Placement { in_ear, in_case }, at);
+        *slot = Evidence::fresh(Placement { in_ear, in_case, from_control: false }, at);
         if in_ear.is_some() {
             self.ear_reported = true;
         }
     }
     pub fn control_ear_reported(&self) -> bool {
-        self.control_ear_reported
+        [&self.left_placement, &self.right_placement]
+            .into_iter()
+            .any(|p| p.as_fresh().is_some_and(|p| p.from_control && p.in_ear.is_some()))
     }
     /// Update `last_worn` from current `wearing()` state; returns true on a genuine
     /// off -> worn insertion edge after being unworn for at least 1 second.
@@ -194,13 +199,16 @@ impl Accessory {
         }
     }
     pub fn note_advertisement(&mut self, at: MonoMs, connection: BleLinkState) {
-        (self.advertised_at, self.ble_connection) = (Some(at), Some(connection));
+        self.ble = Evidence::fresh(connection, at);
     }
     pub fn ble_connected_elsewhere(&self) -> bool {
-        self.ble_connection.is_some_and(BleLinkState::indicates_connection)
+        self.ble.as_fresh().copied().is_some_and(BleLinkState::indicates_connection)
     }
     pub fn ble_streaming(&self) -> bool {
-        self.ble_connection.is_some_and(BleLinkState::streaming)
+        self.ble.as_fresh().copied().is_some_and(BleLinkState::streaming)
+    }
+    pub fn pairing(&self, now: MonoMs) -> bool {
+        self.pairing_at.is_some_and(|at| now.saturating_since(at) < PAIRING_TTL_MS)
     }
     pub fn note_head_worn(&mut self, worn: bool, at: MonoMs) {
         if !self.control_head_wear() {
@@ -260,7 +268,7 @@ impl Accessory {
             return self.head_worn.at().is_some_and(recent) && self.head_worn() == Some(true);
         }
         if self.model.is_headset() {
-            return self.advertised_at.is_some_and(recent);
+            return self.ble.at().is_some_and(recent);
         }
         [&self.left_placement, &self.right_placement].into_iter().any(|p| {
             p.at().is_some_and(recent)
@@ -294,6 +302,7 @@ impl Accessory {
             ($($f:expr),+) => { $($f = std::mem::take(&mut $f).expire(now, REPORT_TTL_MS);)+ };
         }
         exp!(self.lid.latest);
+        self.ble = std::mem::take(&mut self.ble).expire(now, BLE_LINK_TTL_MS);
         self.pairing_at.take_if(|at| now.saturating_since(*at) >= PAIRING_TTL_MS);
         if !linked || !self.control_head_wear() {
             exp!(self.head_worn);
@@ -319,7 +328,6 @@ impl Accessory {
         );
         if self.wear_state() == (None, None) {
             self.ear_reported = false;
-            self.control_ear_reported = false;
         }
     }
 }

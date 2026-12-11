@@ -171,14 +171,20 @@ impl PendingJoin {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StemPhase {
+    Reassert { at: MonoMs, until: MonoMs },
+    Armed { until: MonoMs },
+    Resume { at: MonoMs },
+}
+
 #[derive(Default)]
 pub(super) enum HandoffGuard {
     #[default]
     None,
     StemPause {
         player: String,
-        reassert_at: Option<MonoMs>,
-        resume_at: Option<MonoMs>,
+        phase: StemPhase,
     },
     Yielded {
         at: MonoMs,
@@ -367,9 +373,14 @@ impl Daemon {
                     }
                 }
             }
-            HandoffGuard::StemPause { player, reassert_at, .. } => {
-                if reassert_at.is_some_and(|at| now.mono.0 >= at.0) {
-                    *reassert_at = None;
+            HandoffGuard::StemPause { player, phase } => match *phase {
+                StemPhase::Reassert { until, .. } | StemPhase::Armed { until }
+                    if now.mono.0 >= until.0 =>
+                {
+                    self.session.handoff = HandoffGuard::None;
+                }
+                StemPhase::Reassert { at, until } if now.mono.0 >= at.0 => {
+                    *phase = StemPhase::Armed { until };
                     let player = player.clone();
                     if self.ready()
                         && !self.audio.yielded
@@ -383,25 +394,22 @@ impl Daemon {
                         self.emit_ownership_claim();
                     }
                 }
-                if let HandoffGuard::StemPause { resume_at: Some(at), .. } = self.session.handoff {
-                    if now.mono.0 >= at.0 {
-                        if let HandoffGuard::StemPause { player, .. } =
-                            std::mem::take(&mut self.session.handoff)
+                StemPhase::Resume { at } if now.mono.0 >= at.0 => {
+                    if let HandoffGuard::StemPause { player, .. } =
+                        std::mem::take(&mut self.session.handoff)
+                    {
+                        if self.owns_airpods()
+                            && !self.audio.local_playing
+                            && !self.audio.player_playing(&player)
+                            && !peer_playing
                         {
-                            if self.owns_airpods()
-                                && !self.audio.local_playing
-                                && !self.audio.player_playing(&player)
-                                && !peer_playing
-                            {
-                                eprintln!(
-                                    "fleetpodsd: stem pause resuming paused player ({player})"
-                                );
-                                self.resume_now(vec![player], now.mono, &mut effects);
-                            }
+                            eprintln!("fleetpodsd: stem pause resuming paused player ({player})");
+                            self.resume_now(vec![player], now.mono, &mut effects);
                         }
                     }
                 }
-            }
+                _ => {}
+            },
         }
         self.finish_session(now, off_ear_resume, &mut effects);
         effects
@@ -545,9 +553,9 @@ impl Daemon {
         {
             return;
         }
-        let fresh_after_drop = self.accessory.advertised_at.is_some_and(|at| {
+        let fresh_after_drop = self.accessory.ble.at().is_some_and(|at| {
             at.0 > dropped_at.saturating_add(APPLE_RECONNECT_DROP_GUARD_MS).0
-                && now.mono.saturating_since(at) < 20_000
+                && now.mono.saturating_since(at) < crate::pods::reports::BLE_LINK_TTL_MS
         });
         // Wait for active Apple playback before rejoining so the AirPods firmware
         // suppresses the second connection chime and never races an idle Apple attach.
@@ -1599,8 +1607,10 @@ impl Daemon {
             {
                 self.session.handoff = HandoffGuard::StemPause {
                     player: service.clone(),
-                    reassert_at: Some(now.mono.saturating_add(STEM_REASSERT_DELAY_MS)),
-                    resume_at: None,
+                    phase: StemPhase::Reassert {
+                        at: now.mono.saturating_add(STEM_REASSERT_DELAY_MS),
+                        until: now.mono.saturating_add(crate::daemon::PAUSE_OWNERSHIP_HOLD_MS),
+                    },
                 };
             }
         }

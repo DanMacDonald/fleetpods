@@ -53,8 +53,11 @@ const JOIN_WITNESS_MS: u64 = 30_000;
 
 #[cfg(feature = "formal")]
 pub mod formal_reopen {
+    pub use super::session::StemPhase;
     pub use super::{ReopenHold, OUTSIDE_PLAYING_HOLD_MS};
     pub const REOPEN_HOLD_MS: u64 = super::REOPEN_HOLD_MS;
+    pub const SLOT_HOLD_MS: u64 = super::SLOT_HOLD_MS;
+    pub const PAUSE_OWNERSHIP_HOLD_MS: u64 = super::PAUSE_OWNERSHIP_HOLD_MS;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -288,7 +291,7 @@ struct PeerPlayback {
     last_played_at: Option<MonoMs>,
 }
 
-const PAUSE_OWNERSHIP_HOLD_MS: u64 = 15_000;
+pub(crate) const PAUSE_OWNERSHIP_HOLD_MS: u64 = 15_000;
 pub const PANEL_OPEN_TTL_MS: u64 = 300_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -608,7 +611,7 @@ impl Daemon {
     }
     pub(crate) fn pairing_elsewhere(&self, now: MonoMs) -> bool {
         self.config.accessory.is_some_and(|a| self.membership.accessory_keys.contains_key(&a))
-            && self.accessory.pairing_at.is_some_and(|at| now.saturating_since(at) < 3_000)
+            && self.accessory.pairing(now)
     }
     pub(crate) fn note_letter_peer(
         &mut self,
@@ -1064,11 +1067,15 @@ impl Daemon {
             && self.owns_airpods()
             && !self.audio.local_playing
         {
-            if let session::HandoffGuard::StemPause { reassert_at, resume_at, .. } =
-                &mut self.session.handoff
-            {
-                *reassert_at = None;
-                *resume_at = Some(now.mono.saturating_add(600));
+            if let session::HandoffGuard::StemPause { phase, .. } = &mut self.session.handoff {
+                if matches!(
+                    *phase,
+                    session::StemPhase::Reassert { until, .. }
+                        | session::StemPhase::Armed { until }
+                        if now.mono.0 < until.0
+                ) {
+                    *phase = session::StemPhase::Resume { at: now.mono.saturating_add(600) };
+                }
             }
         }
     }
@@ -4201,6 +4208,101 @@ mod tests {
         assert!(
             mbp.output.wants_output(),
             "restarting while already playing on the owned AirPods sink must reconcile wants_output"
+        );
+    }
+
+    #[test]
+    fn ble_streaming_expires_after_ttl() {
+        let mut acc = Accessory::default();
+        acc.note_advertisement(MonoMs(1_000), crate::pods::air::BleLinkState::from_raw(0x05));
+        assert!(acc.ble_streaming());
+        acc.expire(MonoMs(1_000 + crate::pods::reports::BLE_LINK_TTL_MS), false);
+        assert!(acc.ble_streaming());
+        acc.expire(MonoMs(1_000 + crate::pods::reports::BLE_LINK_TTL_MS + 1), false);
+        assert!(!acc.ble_streaming());
+        assert!(acc.ble.as_fresh().is_none());
+    }
+
+    #[test]
+    fn nearby_hear_keeps_ble_placement_mutable() {
+        let mut nearby = crate::pods::nearby::Nearby::default();
+        let pods = addr(9);
+        // Synthetic Apple proximity payload (type 0x07, len 0x19, AirPods Pro 2 model 0x1420,
+        // left in ear + right in case, both_in_case = false).
+        let payload: [u8; 27] = [
+            0x07, 0x19, 0x01, 0x14, 0x20, 0x75, 0xaa, 0xb8, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert!(nearby.hear(pods, &payload, MonoMs(1_000)));
+        let mut report = nearby.selected_report(MonoMs(1_000)).expect("nearby report");
+        assert!(
+            !report.left_placement.as_fresh().is_some_and(|p| p.from_control),
+            "Nearby::hear must record BLE placement provenance, not control provenance"
+        );
+        // Subsequent BLE placement update must overwrite the earlier BLE placement.
+        report.note_ble_placement(false, Some(true), Some(false), MonoMs(2_000));
+        assert_eq!(report.left_placement.as_fresh().and_then(|p| p.in_ear), Some(true));
+        report.note_ble_placement(false, Some(false), Some(true), MonoMs(3_000));
+        assert_eq!(report.left_placement.as_fresh().and_then(|p| p.in_ear), Some(false));
+    }
+
+    #[test]
+    fn stem_pause_expires_after_pause_ownership_hold() {
+        use crate::pods::setup::Observation;
+
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        let at = |ms: u64| Clock::new(t0.mono.0 + ms, t0.unix.0 + ms);
+        let pods = addr(9);
+        let xps = addr(1);
+        let local = addr(2);
+        let service = "org.mpris.MediaPlayer2.brave";
+        let mut mbp = make_daemon("mbp", 2, Some((3, 0x11)), Some(pods));
+        mbp.accessory.model = Model::AirPodsMax2;
+        mbp.step(
+            Input::Players(vec![crate::audio::play::PlayerSeen {
+                service: service.into(),
+                playing: true,
+            }]),
+            t0,
+        );
+        mbp.step(Input::Command(Command::Connect), t0);
+        let generation = mbp.connection.generation;
+        mbp.step(Input::ControlSocket { up: true, generation }, t0);
+        for packet in [
+            vec![0x01, 0x00, 0x04, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x01, 0x01, 80, 0x02, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
+        ] {
+            mbp.step(Input::Accessory { generation, packet }, t0);
+        }
+        mbp.step(
+            Input::Observation(Observation::PodPeers {
+                peers: vec![local, xps],
+                owner: Some(local),
+            }),
+            at(100),
+        );
+        mbp.step(Input::Observation(Observation::Ownership(true)), at(100));
+
+        // Crown pauses Brave at +1_000; reassert fires at +1_850; StemPause expires at +16_000.
+        mbp.step(Input::Player { service: service.into(), playing: Some(false) }, at(1_000));
+        mbp.step(Input::Tick, at(1_850));
+        mbp.step(Input::Tick, at(1_000 + PAUSE_OWNERSHIP_HOLD_MS + 100));
+
+        // A later peer playback blip well after PAUSE_OWNERSHIP_HOLD_MS must NOT resume Brave.
+        mbp.step(
+            Input::Observation(Observation::PeerPlaying { address: xps, playing: true }),
+            at(1_000 + PAUSE_OWNERSHIP_HOLD_MS + 500),
+        );
+        mbp.step(
+            Input::Observation(Observation::PeerPlaying { address: xps, playing: false }),
+            at(1_000 + PAUSE_OWNERSHIP_HOLD_MS + 650),
+        );
+        let later = mbp.step(Input::Tick, at(1_000 + PAUSE_OWNERSHIP_HOLD_MS + 1_500));
+        assert!(
+            !later.effects.iter().any(|e| matches!(e, Effect::ResumePlayers(_))),
+            "expired StemPause must not spuriously resume a long-paused player"
         );
     }
 }

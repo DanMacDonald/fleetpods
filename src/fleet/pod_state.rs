@@ -197,7 +197,7 @@ fn read(bytes: &[u8], keys: &FleetKeys, now: UnixMs) -> Option<Packet> {
         255 => Some(None),
         _ => None,
     };
-    let place = |v: [u8; 2]| Some(Placement { in_ear: bit(v[0])?, in_case: bit(v[1])? });
+    let place = |v: [u8; 2]| Some(Placement { in_ear: bit(v[0])?, in_case: bit(v[1])?, from_control: false });
     let lid = |v: [u8; 2]| match v {
         [0, 255] => Some(LidState::Open),
         [1, 255] => Some(LidState::Closed),

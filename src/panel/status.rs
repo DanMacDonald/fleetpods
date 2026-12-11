@@ -81,7 +81,7 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
     status.extend(as_map(json!({
         "pairing_mode": d.config.accessory.is_none()
             && d.connection.bluez != Some(true)
-            && acc.pairing_at.is_some_and(|at| now.mono.saturating_since(at) < 3000),
+            && acc.pairing(now.mono),
         "lid_updated_ms": unix_at(now, acc.lid.latest.at()),
         "case_confirmed_docked": acc.both_docked(),
         "waiting_for_playback": d.hold.is_displaced(),
@@ -186,8 +186,8 @@ fn insert_accessory_fields(obj: &mut Map<String, Value>, acc: &Accessory, now: C
         "device_name": acc.name, "model_name": acc.model.display_name(),
         "model_int": acc.model.wire(), "model_number": acc.sku,
         "is_headset": acc.model.is_headset(),
-        "last_advertisement_ms": advertised_unix(now, acc.advertised_at),
-        "ble_connection_state": acc.ble_connection.map_or(255, crate::pods::air::BleLinkState::raw),
+        "last_advertisement_ms": advertised_unix(now, acc.ble.at()),
+        "ble_connection_state": acc.ble.known().copied().map_or(255, crate::pods::air::BleLinkState::raw),
         "ble_elsewhere_connected": acc.ble_connected_elsewhere(),
         "ble_elsewhere_playing": acc.ble_streaming(),
         "lid_state": acc.lid.latest.as_fresh().copied().map_or(2, LidState::wire),
@@ -265,7 +265,13 @@ fn insert_batteries(status: &mut Map<String, Value>, accessory: &Accessory) {
         let p = place
             .as_fresh()
             .copied()
-            .or_else(|| pod.as_fresh().map(|p| Placement { in_ear: p.in_ear, in_case: p.in_case }));
+            .or_else(|| {
+                pod.as_fresh().map(|p| Placement {
+                    in_ear: p.in_ear,
+                    in_case: p.in_case,
+                    from_control: false,
+                })
+            });
         if battery.is_none() && p.is_none() {
             continue;
         }

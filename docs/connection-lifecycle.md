@@ -295,11 +295,13 @@ rules. Playback release remains a separate operation: waiting for availability
 must not pause media on the speakers.
 
 `pods::air::BleLinkState` decodes the AirPods BLE UTP connection byte once
-(connected-elsewhere and active-streaming predicates), and `status.rs` projects
-those booleans for the plugin alongside the raw byte. `Accessory` tracks
-BLE-vs-control ear provenance (`control_ear_reported`) and per-accessory wear
-edges (`last_worn`) so BLE fills placement until AAP reports on the active link
-and secondary-pair wear transitions feed `follow_insertion` uniformly.
+(connected-elsewhere and active-streaming predicates) and `Accessory.ble` stores
+it as `Evidence<BleLinkState>` with a 20 s TTL, projected by `status.rs` for the
+plugin alongside the raw byte. `Placement.from_control` tracks BLE-vs-control
+ear provenance directly on each bud's evidence and `Accessory` tracks
+per-accessory wear edges (`last_worn`) so BLE fills placement until AAP reports
+on the active link and secondary-pair wear transitions feed `follow_insertion`
+uniformly.
 
 Apple reconnect has one phase owner, `Reconnect`, contained by `Connection`,
 followed by `PendingJoin::AppleReconnect` once the link drops (waiting for

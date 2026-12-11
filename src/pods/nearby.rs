@@ -21,7 +21,7 @@ impl Candidate {
         r.lid.latest.as_fresh() == Some(&LidState::Open) && r.both_docked()
     }
     pub(crate) fn pairing(&self, now: MonoMs) -> bool {
-        self.report.pairing_at.is_some_and(|at| now.saturating_since(at) < PAIRING_MS)
+        self.report.pairing(now)
     }
 }
 
@@ -79,7 +79,7 @@ impl Nearby {
                     let ear = !frame.both_in_case
                         && if right { frame.right_in_ear } else { frame.left_in_ear };
                     let docked = if frame.both_in_case { Some(true) } else { ear.then_some(false) };
-                    cand.report.note_placement(right, Some(ear), docked, now);
+                    cand.report.note_ble_placement(right, Some(ear), docked, now);
                 }
                 if let Some(b) = frame.case_level.and_then(|l| Battery::new(l, frame.case_charging))
                 {

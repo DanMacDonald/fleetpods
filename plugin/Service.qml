@@ -121,15 +121,14 @@ Item {
     noiseMode = _pendingNoise === Model.NOISE_UNKNOWN ? status.noiseMode : status.noiseMode === _pendingNoise ? (_clearPending(), status.noiseMode) : _pendingNoise
   }
   function resetConnectionState() {
-    caseIconState = "closed"; caseIconReady = false; lastAnyInEar = false; rememberedPlacement = { left: null, right: null }; _queued = null; _clearPending()
+    caseIconState = "closed"; caseIconReady = false; lastAnyInEar = false; rememberedPlacement = { left: null, right: null }; _queued = null; _clearPending(); releaseActivityHold()
   }
   function stateGone() { resetConnectionState(); schemaUnsupported = false; stepStatusLog({ ev: "gone" }) }
   function _clearPending() { _pendingNoise = Model.NOISE_UNKNOWN; settleTimer.stop() }
   function _send(verb, optimisticNoise) {
     if (!verb) return
     stepStatusLog({ ev: "send", verb: verb })
-    if (optimisticNoise !== undefined) { _pendingNoise = optimisticNoise; noiseMode = optimisticNoise }
-    settleTimer.restart()
+    if (optimisticNoise !== undefined) { _pendingNoise = optimisticNoise; noiseMode = optimisticNoise; settleTimer.restart() }
     if (commandProcess.running) { _queued = { verb: verb, noise: optimisticNoise }; return }
     commandProcess.command = [ctlPath, verb]; commandProcess.running = true
   }

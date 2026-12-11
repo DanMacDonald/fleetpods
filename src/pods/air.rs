@@ -19,7 +19,7 @@ pub fn pairing_model(payload: &[u8]) -> Option<Model> {
     (model != Model::Unknown).then_some(model)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BleLinkState(u8);
 
 impl BleLinkState {
