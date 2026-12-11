@@ -275,10 +275,34 @@ if $microphone_changed; then
   systemctl --user restart wireplumber
 fi
 
+configure_mpris_proxy() {
+  local state
+  state=$(systemctl --user is-enabled mpris-proxy.service 2>/dev/null || true)
+  # Only offer to enable BlueZ's built-in user MPRIS proxy when installed and
+  # disabled. Leave enabled, active, static, masked, or absent units untouched
+  # so active Bluetooth sessions and explicit user choices are never disturbed.
+  [[ $state == disabled ]] || return 0
+  if systemctl --user is-active --quiet mpris-proxy.service; then
+    return 0
+  fi
+
+  if [[ -t 0 ]]; then
+    echo "BlueZ's mpris-proxy.service is currently disabled. Enabling it lets AirPods stem/crown taps control media playback without restarting Bluetooth."
+    local reply=""
+    read -r -p "Enable and start mpris-proxy.service for your user? [Y/n] " reply
+    if [[ -z $reply || $reply =~ ^[Yy]$ ]]; then
+      systemctl --user enable --now mpris-proxy.service
+    fi
+  else
+    echo "Note: mpris-proxy.service is disabled. For AirPods stem/crown play/pause controls, run: systemctl --user enable --now mpris-proxy.service" >&2
+  fi
+}
+
 systemctl --user daemon-reload
 systemctl --user enable fleetpods.service
 systemctl --user restart fleetpods.service
 systemctl --user is-active --quiet fleetpods.service
+configure_mpris_proxy
 ready=false
 for attempt in {1..25}; do
   if "$HOME/.local/bin/fleetpods" status >/dev/null 2>&1; then

@@ -51,6 +51,8 @@ ScanWindowDiscovery=18
 
 If you ran `./setup` non-interactively or skipped the prompt, update `/etc/bluetooth/main.conf`, restart Bluetooth (`sudo systemctl restart bluetooth.service`), and confirm `bluetoothctl show` reports `Modalias: bluetooth:v004Cp0000d0000`. If `Privacy = device` was active on the current boot while `fleetpodsd` was running, reboot once cleanly after disabling it so any already-armed kernel RPA timer is cleared.
 
+When run interactively, `./setup` also checks whether BlueZ's built-in user service `mpris-proxy.service` is installed and disabled, and offers to enable and start it (without restarting Bluetooth or touching masked/already-enabled units) so AirPods stem and Digital Crown taps control local media players. Non-interactive runs leave it unchanged and print the command; you can disable it anytime with `systemctl --user disable --now mpris-proxy.service`.
+
 Confirm the service is running:
 
 ```sh

@@ -91,5 +91,6 @@ fleetpods status
   ```
 
 - **No microphone input:** Confirm the daemon is connected, select the AirPods input in the application, and check that WirePlumber is running. If capture stops, close and reopen the application's input.
+- **Tapping the AirPods stem or Digital Crown does not pause or resume media:** BlueZ needs its user MPRIS bridge (`mpris-proxy.service`, shipped with `bluez-utils`) to report active MPRIS players over AVRCP. Check `systemctl --user status mpris-proxy.service` and, if disabled, enable it with `systemctl --user enable --now mpris-proxy.service` (this does not restart Bluetooth or disconnect other devices).
 
 For a bug report, include the FleetPods and Omarchy versions, AirPods model, what you did, what each laptop showed, and the relevant logs. Remove enrollment codes and personal device identifiers from shared output. Never include keyring secrets. The [coverage report](coverage.md) separates automated checks from hardware validation.
