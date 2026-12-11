@@ -1978,6 +1978,12 @@ impl Daemon {
         {
             return false;
         }
+        let peer_label = self
+            .membership
+            .fleet()
+            .and_then(|f| f.members.iter().find(|m| m.address == peer).map(|m| m.label.as_str()))
+            .unwrap_or("peer");
+        eprintln!("fleetpodsd: desktop activity claiming idle ownership from {peer_label}");
         (self.activity_at, self.idle_claimed) = (None, Some((peer, now.mono)));
         self.emit_ownership_claim();
         true
@@ -4142,5 +4148,59 @@ mod tests {
             .effects
             .iter()
             .any(|e| matches!(e, Effect::ResumePlayers(names) if names == &[service.to_string()])));
+    }
+
+    #[test]
+    fn restart_mid_playback_with_airpods_default_sink_reconciles_wants_output() {
+        use crate::pods::setup::Observation;
+
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        let at = |ms: u64| Clock::new(t0.mono.0 + ms, t0.unix.0 + ms);
+        let pods = addr(9);
+        let local = addr(2);
+        let service = "org.mpris.MediaPlayer2.brave";
+        let mut mbp = make_daemon("mbp", 2, Some((3, 0x11)), Some(pods));
+        mbp.accessory.model = Model::AirPodsMax2;
+        mbp.step(
+            Input::Players(vec![crate::audio::play::PlayerSeen {
+                service: service.into(),
+                playing: true,
+            }]),
+            t0,
+        );
+        mbp.step(
+            Input::Audio(crate::audio::route::Graph {
+                default_sink: "bluez_output.airpods".into(),
+                cards: Vec::new(),
+                sinks: vec![crate::audio::route::Sink {
+                    name: "bluez_output.airpods".into(),
+                    address: Some(pods),
+                    profile: Some("a2dp-sink".into()),
+                }],
+                streams: Vec::new(),
+            }),
+            t0,
+        );
+        mbp.step(Input::Command(Command::Connect), t0);
+        let generation = mbp.connection.generation;
+        mbp.step(Input::ControlSocket { up: true, generation }, t0);
+        for packet in [
+            vec![0x01, 0x00, 0x04, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x01, 0x01, 80, 0x02, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
+        ] {
+            mbp.step(Input::Accessory { generation, packet }, t0);
+        }
+        mbp.step(
+            Input::Observation(Observation::PodPeers { peers: vec![local], owner: Some(local) }),
+            at(100),
+        );
+        mbp.step(Input::Observation(Observation::Ownership(true)), at(100));
+        mbp.step(Input::Tick, at(150));
+        assert!(
+            mbp.output.wants_output(),
+            "restarting while already playing on the owned AirPods sink must reconcile wants_output"
+        );
     }
 }

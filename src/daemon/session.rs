@@ -333,11 +333,18 @@ impl Daemon {
                 }
             };
             if still_idle && still_blocked && self.audio.player_playing(&player) {
-                if reason == IdlePlayReason::RemoteOwned {
-                    self.audio.update_player(&player, Some(false));
+                match reason {
+                    IdlePlayReason::RemoteOwned => {
+                        eprintln!("fleetpodsd: paused idle non-owner playback ({player})");
+                        self.audio.update_player(&player, Some(false));
+                    }
+                    IdlePlayReason::Unworn => {
+                        eprintln!("fleetpodsd: paused unworn idle playback ({player})");
+                    }
                 }
                 self.effects.pause_players.push(player);
             } else if reason == IdlePlayReason::RemoteOwned && self.audio.player_playing(&player) {
+                eprintln!("fleetpodsd: local wake promoted idle playback ({player})");
                 self.claim_playback(now);
             }
         }
@@ -372,6 +379,7 @@ impl Daemon {
                         && !self.audio.player_playing(&player)
                         && !peer_playing
                     {
+                        eprintln!("fleetpodsd: stem pause reasserting ownership");
                         self.emit_ownership_claim();
                     }
                 }
@@ -385,6 +393,9 @@ impl Daemon {
                                 && !self.audio.player_playing(&player)
                                 && !peer_playing
                             {
+                                eprintln!(
+                                    "fleetpodsd: stem pause resuming paused player ({player})"
+                                );
                                 self.resume_now(vec![player], now.mono, &mut effects);
                             }
                         }
@@ -835,12 +846,19 @@ impl Daemon {
             self.release_playback(Release::Speakers, now);
             return;
         }
+        let already_on_pods = self.audio.local_playing
+            && self.config.accessory.is_some_and(|a| {
+                self.last_graph.as_ref().is_some_and(|g| {
+                    g.sinks.iter().any(|s| s.address == Some(a) && s.name == g.default_sink)
+                })
+            });
         if self.config.accessory.is_none()
             || self.output.wants_output()
             || !self.ready()
             || self.audio.yielded
             || self.accessory.playback_blocked()
             || (!new_stream
+                && !already_on_pods
                 && (!self.accessory.model.is_headset()
                     || !self.audio.local_playing
                     || self.accessory.wearing() != Some(true)))
@@ -1348,6 +1366,9 @@ impl Daemon {
         }
     }
     pub(crate) fn observe_ownership(&mut self, local: bool, now: Clock) {
+        if self.accessory.ownership.as_fresh() != Some(&local) {
+            eprintln!("fleetpodsd: ownership -> {}", if local { "local" } else { "remote" });
+        }
         self.accessory.note_ownership(local, now.mono);
         if let (Some(local_addr), Some(other)) = (self.local_address, self.pod_pair_other()) {
             if self.membership.contains(other) {
@@ -1613,6 +1634,7 @@ impl Daemon {
             self.session.idle_play.take_if(|(_, _, r)| *r == IdlePlayReason::RemoteOwned)
         {
             if self.audio.player_playing(&player) {
+                eprintln!("fleetpodsd: local input promoted idle playback ({player})");
                 self.claim_playback(now);
             }
         }
@@ -1639,6 +1661,7 @@ impl Daemon {
             .flatten()
             .filter(|i| *i > at && now.mono.saturating_since(*i) <= INPUT_INTENT_MS);
         if paused.iter().any(|n| n == service) && !self.owns_airpods() && input.is_none() {
+            eprintln!("fleetpodsd: re-paused yielded player ({service})");
             self.output.quiet_streams(self.last_graph.as_ref(), now.mono);
             self.effects.pause_players.push(service.to_string());
             return true;

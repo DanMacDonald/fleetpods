@@ -104,7 +104,8 @@ Item {
     var dir = Model.stateRoot(Quickshell.env("XDG_STATE_HOME"), Quickshell.env("HOME"))
     return dir ? dir + "/fleetpods/status.json" : ""
   }
-  onConnectedChanged: if (connected) releaseActivityHold()
+  onDaemonReachableChanged: if (daemonReachable) root.reportDesk(desk.isIdle)
+  onConnectedChanged: if (connected) { releaseActivityHold(); root.reportDesk(desk.isIdle) }
   property int _pendingNoise: Model.NOISE_UNKNOWN; property var _queued: null
 
   function setting(name, fallback) { var v = settings ? settings[name] : undefined; return v === undefined || v === null ? fallback : v }

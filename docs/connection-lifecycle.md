@@ -23,8 +23,8 @@ recovery returns to Routing. These transitions add no sleeps.
 
 | Owner | Lifetime and work |
 | --- | --- |
-| `daemon::session` | Admission cancellation, claim/release and link acquisition (`acquire_audio_link`, `upgrade_outgoing_route`); explicit `PendingJoin` (background/deferred/rejoin/post-Apple-reconnect), `HandoffGuard` (stem-pause vs yielded/intent-hold) and `SpeakerReturn` (`Manual` vs `OffEar`) enums; ownership timing, player resumes and recovery bookkeeping |
-| `Lifecycle` | Connection phases, once-per-generation OpenLink request, A2DP/codec launch conditions and success observations, optional HFP, resource cancellation |
+| `daemon::session` | Admission cancellation, claim/release and link acquisition (`acquire_audio_link`, `upgrade_outgoing_route`); explicit `PendingJoin` (background/deferred/rejoin/post-Apple-reconnect), `HandoffGuard` (stem-pause vs yielded/intent-hold), `IdlePlayReason` (unworn vs idle remote-owned mute/pause guard) and `SpeakerReturn` (`Manual` vs `OffEar`) enums; pause ownership hold, mid-playback startup reconciliation, player resumes and recovery bookkeeping |
+| `Lifecycle` | Connection phases, once-per-generation OpenLink request, A2DP/codec launch conditions (preferring AAC over SBC and SBC-XQ) and success observations, optional HFP, resource cancellation |
 | `retry::Task` | Control setup, A2DP, codec and output-verification attempt identity, retry timing and budget, callback/confirmation deadlines, stale-reply rejection; fleet advertisement registration budgets |
 | `pods::link` / `pods::setup` | Control socket setup, AACP exchange, bounded link retries and interruption; Connection contains the sole Apple reconnect sequence |
 | `audio::route::Router` | Saved stream identities, speaker muting, stream moves/restoration and output recovery |

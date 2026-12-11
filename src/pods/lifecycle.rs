@@ -371,6 +371,7 @@ impl Lifecycle {
             self.codec.0.reset();
         }
         if let Some(id) = self.codec.0.launch(&mut self.requests, f.generation, now) {
+            eprintln!("fleetpodsd: selecting audio profile {profile} on {}", card.name);
             actions.push(Action::SelectCodec {
                 id,
                 card: card.name.clone(),
