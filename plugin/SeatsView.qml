@@ -540,7 +540,7 @@ Item {
         id: unknownLabel; objectName: "unknownLabel" + seat.title; textFormat: Text.PlainText
         anchors.horizontalCenter: parent.horizontalCenter
         y: unknownBadge.height + (unknownOccupant.height - unknownBadge.height - height) / 2
-        text: "Apple\ndevice"; lineHeight: 1.05; horizontalAlignment: Text.AlignHCenter
+        text: "apple device"; horizontalAlignment: Text.AlignHCenter
         color: seat.unknownPlaying ? root.foreground : seat.ink; opacity: seat.unknownPlaying ? 1 : 0.75
         font { family: root.fontFamily; pixelSize: 11 }
       }
