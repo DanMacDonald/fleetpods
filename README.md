@@ -23,7 +23,7 @@ FleetPods adds that request and yield coordination between Omarchy machines, alo
 
 ## What the Plugin Shows
 
-![FleetPods showing Omarchy XPS playing audio, iPhone connected, and AirPods battery levels](docs/images/fleetpods-omarchy-playback.png)
+![FleetPods showing omarchy-mbp and omarchy-xps sharing the Omarchy seat, Reconnect in the Apple seat, one bud docked in the open case, and live battery levels](docs/images/fleetpods-omarchy-playback.png)
 
 The Omarchy plugin shows the state of play: which devices currently hold the two AirPods connections, which fleet devices are nearby, when an Apple device can take over seamlessly, and when a manual connection is still required.
 
