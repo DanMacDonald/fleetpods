@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::crypto::{fresh_within, FleetKeys, Reader};
 use super::presence::SKEW_MS;
 use crate::types::{Address, MonoMs, UnixMs};
@@ -8,6 +10,7 @@ const DOMAIN: &[u8] = b"fleetpods-activity-v1";
 const LIFETIME_MS: u64 = 15_000;
 const SETTLE_MS: u64 = 2_000;
 const MAGIC: &[u8] = b"FPAC1";
+const MAX_RECORDS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Record {
@@ -24,8 +27,8 @@ pub struct Offer {
 
 #[derive(Default)]
 pub struct Preference {
-    record: Option<Record>,
-    floor: Option<([u8; 16], Address, UnixMs)>,
+    records: BTreeMap<Address, Record>,
+    floors: BTreeMap<([u8; 16], Address), UnixMs>,
     dirty: bool,
     offered_at: Option<MonoMs>,
     available_since: Option<MonoMs>,
@@ -34,10 +37,21 @@ pub struct Preference {
 
 impl Preference {
     pub fn record(&self, fleet: [u8; 16], accessory: Address) -> Option<Record> {
-        self.record.filter(|r| r.fleet == fleet && r.accessory == accessory)
+        self.records.get(&accessory).copied().filter(|r| r.fleet == fleet)
     }
     fn floor_for(&self, fleet: [u8; 16], accessory: Address) -> Option<UnixMs> {
-        self.floor.filter(|&(f, a, _)| f == fleet && a == accessory).map(|(_, _, at)| at)
+        self.floors.get(&(fleet, accessory)).copied()
+    }
+    fn raise_floor(&mut self, fleet: [u8; 16], accessory: Address, at: UnixMs) {
+        let next = self.floor_for(fleet, accessory).map_or(at, |f| f.max(at));
+        self.floors.insert((fleet, accessory), next);
+        while self.floors.len() > MAX_RECORDS * 2 {
+            if let Some(oldest) = self.floors.iter().min_by_key(|(_, at)| **at).map(|(&k, _)| k) {
+                self.floors.remove(&oldest);
+            } else {
+                break;
+            }
+        }
     }
     pub fn note_local(&mut self, fleet: [u8; 16], accessory: Address, owner: Address, now: UnixMs) {
         let previous = self
@@ -60,35 +74,47 @@ impl Preference {
         {
             return false;
         }
-        self.record = Some(record);
-        self.floor = Some((
-            record.fleet,
-            record.accessory,
-            self.floor_for(record.fleet, record.accessory).map_or(record.at, |f| f.max(record.at)),
-        ));
+        self.records.insert(record.accessory, record);
+        while self.records.len() > MAX_RECORDS {
+            if let Some(oldest) = self.records.iter().min_by_key(|(_, r)| r.at).map(|(&a, _)| a) {
+                self.records.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.raise_floor(record.fleet, record.accessory, record.at);
         self.dirty = true;
         self.offered_at = None;
         true
     }
     pub fn clear(&mut self) {
-        let floor = self
-            .record
-            .map(|r| {
-                (
-                    r.fleet,
-                    r.accessory,
-                    self.floor_for(r.fleet, r.accessory).map_or(r.at, |f| f.max(r.at)),
-                )
-            })
-            .or(self.floor);
-        *self = Self { dirty: true, floor, ..Self::default() };
-    }
-    pub fn select_accessory(&mut self, accessory: Option<Address>) {
-        if accessory.is_none() || self.record.is_some_and(|r| Some(r.accessory) != accessory) {
-            self.clear();
+        let records = std::mem::take(&mut self.records);
+        for (_, r) in records {
+            self.raise_floor(r.fleet, r.accessory, r.at);
         }
+        let floors = std::mem::take(&mut self.floors);
+        *self = Self { dirty: true, floors, ..Self::default() };
+    }
+    pub fn forget_owner(&mut self, owner: Address) {
+        let removed: Vec<Record> =
+            self.records.values().copied().filter(|r| r.owner == owner).collect();
+        if removed.is_empty() {
+            return;
+        }
+        for r in removed {
+            self.records.remove(&r.accessory);
+            self.raise_floor(r.fleet, r.accessory, r.at);
+        }
+        self.dirty = true;
+        self.offered_at = None;
+        if self.attempted.is_some_and(|r| r.owner == owner) {
+            self.attempted = None;
+        }
+    }
+    pub fn select_accessory(&mut self, _accessory: Option<Address>) {
         self.available_since = None;
         self.attempted = None;
+        self.offered_at = None;
     }
     pub fn observe_availability(&mut self, available: bool, now: MonoMs) {
         if available {
@@ -133,7 +159,7 @@ impl Preference {
         &mut self,
         bytes: &[u8],
         keys: &FleetKeys,
-        accessory: Address,
+        known_accessory: impl Fn(Address) -> bool,
         local: Option<Address>,
         now: UnixMs,
         member: impl Fn(Address) -> bool,
@@ -144,7 +170,7 @@ impl Preference {
             let (sender, pods, owner, at, sent) =
                 (r.addr()?, r.addr()?, r.addr()?, r.unix()?, r.unix()?);
             (Some(sender) != local
-                && pods == accessory
+                && known_accessory(pods)
                 && sender != pods
                 && owner != pods
                 && member(sender)
@@ -153,7 +179,7 @@ impl Preference {
                 && at.0 != 0
                 && at.0 <= sent.0.saturating_add(SKEW_MS)
                 && at.0 <= now.0.saturating_add(SKEW_MS))
-            .then_some(Record { fleet: keys.id, accessory, owner, at })
+            .then_some(Record { fleet: keys.id, accessory: pods, owner, at })
         };
         parse().is_some_and(|record| self.merge(record))
     }
@@ -162,7 +188,7 @@ impl Preference {
             return None;
         }
         let mut bytes = MAGIC.to_vec();
-        if let Some(record) = self.record {
+        for record in self.records.values() {
             bytes.extend(record.fleet);
             bytes.extend(record.accessory.bytes());
             bytes.extend(record.owner.bytes());
@@ -176,18 +202,23 @@ impl Preference {
             *self = Self::default();
             return;
         }
-        if rest.len() != 36 {
+        let (chunks, rem) = rest.as_chunks::<36>();
+        if !rem.is_empty() || chunks.len() > MAX_RECORDS {
             return;
         }
-        let mut r = Reader::new(rest);
-        let (Some(fleet), Some(accessory), Some(owner), Some(at)) =
-            (r.take::<16>(), r.addr(), r.addr(), r.unix())
-        else {
-            return;
-        };
-        if at.0 != 0 && accessory != owner {
-            self.record = Some(Record { fleet, accessory, owner, at });
+        let mut parsed = BTreeMap::new();
+        for chunk in chunks {
+            let mut r = Reader::new(chunk);
+            let (Some(fleet), Some(accessory), Some(owner), Some(at)) =
+                (r.take::<16>(), r.addr(), r.addr(), r.unix())
+            else {
+                return;
+            };
+            if at.0 != 0 && accessory != owner {
+                parsed.insert(accessory, Record { fleet, accessory, owner, at });
+            }
         }
+        self.records = parsed;
     }
 }
 
@@ -215,26 +246,38 @@ mod tests {
         let mut p = Preference::default();
         let mut bad = valid.clone();
         bad[20] ^= 1;
-        assert!(!p.hear(&bad, &keys(), addr(9), Some(addr(2)), UnixMs(1_000), |_| true));
+        assert!(!p.hear(&bad, &keys(), |a| a == addr(9), Some(addr(2)), UnixMs(1_000), |_| true));
         assert!(!p.hear(
             &valid,
             &FleetKeys { id: [4; 16], key: [7; 32] },
-            addr(9),
+            |a| a == addr(9),
             Some(addr(2)),
             UnixMs(1_000),
             |_| true
         ));
-        assert!(!p.hear(&valid, &keys(), addr(8), Some(addr(2)), UnixMs(1_000), |_| true));
+        assert!(!p.hear(&valid, &keys(), |a| a == addr(8), Some(addr(2)), UnixMs(1_000), |_| true));
         for excluded in [addr(1), addr(2)] {
-            assert!(
-                !p.hear(&valid, &keys(), addr(9), Some(addr(3)), UnixMs(1_000), |a| a != excluded)
-            );
+            assert!(!p.hear(
+                &valid,
+                &keys(),
+                |a| a == addr(9),
+                Some(addr(3)),
+                UnixMs(1_000),
+                |a| a != excluded
+            ));
         }
-        assert!(!p.hear(&valid, &keys(), addr(9), Some(addr(2)), UnixMs(16_000), |_| true));
+        assert!(!p.hear(
+            &valid,
+            &keys(),
+            |a| a == addr(9),
+            Some(addr(2)),
+            UnixMs(16_000),
+            |_| true
+        ));
         assert!(!p.hear(
             &frame(2, 9_000, 9_000),
             &keys(),
-            addr(9),
+            |a| a == addr(9),
             Some(addr(2)),
             UnixMs(1_000),
             |_| true
@@ -242,7 +285,7 @@ mod tests {
         assert!(!p.hear(
             &frame(2, 9_000, 1_000),
             &keys(),
-            addr(9),
+            |a| a == addr(9),
             Some(addr(2)),
             UnixMs(1_000),
             |_| true
@@ -255,13 +298,30 @@ mod tests {
         let mut p = Preference::default();
         let valid = frame(2, 1_000, 1_000);
         // Self-sender (addr(1)) is rejected.
-        assert!(!p.hear(&valid, &keys(), addr(9), Some(addr(1)), UnixMs(1_000), |_| true));
+        assert!(!p.hear(&valid, &keys(), |a| a == addr(9), Some(addr(1)), UnixMs(1_000), |_| true));
         // Another peer accepts it, then clears; replaying the old timestamp is rejected.
-        assert!(p.hear(&valid, &keys(), addr(9), Some(addr(2)), UnixMs(1_000), |_| true));
+        assert!(p.hear(&valid, &keys(), |a| a == addr(9), Some(addr(2)), UnixMs(1_000), |_| true));
         p.clear();
-        assert!(!p.hear(&valid, &keys(), addr(9), Some(addr(2)), UnixMs(1_500), |_| true));
+        assert!(!p.hear(&valid, &keys(), |a| a == addr(9), Some(addr(2)), UnixMs(1_500), |_| true));
         // Strictly newer timestamp is accepted.
         let newer = frame(2, 2_000, 2_000);
-        assert!(p.hear(&newer, &keys(), addr(9), Some(addr(2)), UnixMs(2_000), |_| true));
+        assert!(p.hear(&newer, &keys(), |a| a == addr(9), Some(addr(2)), UnixMs(2_000), |_| true));
+    }
+
+    #[test]
+    fn switching_accessories_preserves_each_pairs_preference_and_round_trips() {
+        let mut p = Preference::default();
+        let (pro, max) = (addr(9), addr(10));
+        p.note_local(keys().id, pro, addr(1), UnixMs(1_000));
+        p.select_accessory(Some(max));
+        p.note_local(keys().id, max, addr(2), UnixMs(2_000));
+        p.select_accessory(Some(pro));
+        assert_eq!(p.record(keys().id, pro).map(|r| r.owner), Some(addr(1)));
+        assert_eq!(p.record(keys().id, max).map(|r| r.owner), Some(addr(2)));
+        let saved = p.take_save().unwrap();
+        let mut restored = Preference::default();
+        restored.restore(&saved);
+        assert_eq!(restored.record(keys().id, pro).map(|r| r.owner), Some(addr(1)));
+        assert_eq!(restored.record(keys().id, max).map(|r| r.owner), Some(addr(2)));
     }
 }

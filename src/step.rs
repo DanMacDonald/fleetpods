@@ -448,10 +448,22 @@ impl Daemon {
             } else if bytes.first() == Some(&crate::fleet::activity::VERSION)
                 && !self.keyring_locked
             {
-                if let (Some(f), Some(a)) = (self.membership.fleet(), self.config.accessory) {
-                    self.activity_preference.hear(bytes, &keys, a, local, now.unix, |addr| {
-                        Some(addr) == local || f.members.iter().any(|m| m.address == addr)
-                    });
+                if let Some(f) = self.membership.fleet() {
+                    let selected = self.config.accessory;
+                    let tracked = &self.tracked;
+                    let acc_keys = &self.membership.accessory_keys;
+                    self.activity_preference.hear(
+                        bytes,
+                        &keys,
+                        |pods| {
+                            selected == Some(pods)
+                                || tracked.contains_key(&pods)
+                                || acc_keys.contains_key(&pods)
+                        },
+                        local,
+                        now.unix,
+                        |addr| Some(addr) == local || f.members.iter().any(|m| m.address == addr),
+                    );
                 }
             } else if let Some(s) = crate::fleet::roster::read(bytes, &keys) {
                 self.hear_roster(s, now);

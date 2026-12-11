@@ -83,6 +83,8 @@ pub struct Accessory {
     pub one_bud: Evidence<bool>,
     pub ear: Evidence<EarBehavior>,
     pub ear_reported: bool,
+    control_ear_reported: bool,
+    pub last_worn: Option<(bool, MonoMs)>,
     pub advertised_at: Option<MonoMs>,
     pub advertised_self_at: [Option<MonoMs>; 2],
     pub pairing_at: Option<MonoMs>,
@@ -102,6 +104,7 @@ impl Accessory {
         if self.control_head_wear() {
             self.head_worn = Evidence::Unknown;
         }
+        self.control_ear_reported = false;
         if self.wear_state() == (None, None) {
             self.ear_reported = false;
         }
@@ -116,7 +119,7 @@ impl Accessory {
         self.source =
             Evidence::fresh(SourceReport { local, kind: SourceKind::from_wire(kind) }, at);
     }
-    pub fn note_pod(&mut self, right: bool, mut pod: Pod, at: MonoMs) {
+    fn store_pod(&mut self, right: bool, mut pod: Pod, at: MonoMs, from_control: bool) {
         let pl = if right { &self.right_placement } else { &self.left_placement };
         pod.in_ear = pod.in_ear.or(pl.known().and_then(|p| p.in_ear));
         let slot = if right { &mut self.right } else { &mut self.left };
@@ -124,7 +127,17 @@ impl Accessory {
             pod.in_ear = pod.in_ear.or(prev.in_ear);
         }
         *slot = Evidence::fresh(pod, at);
-        self.note_placement(right, pod.in_ear, pod.in_case, at);
+        if from_control {
+            self.note_placement(right, pod.in_ear, pod.in_case, at);
+        } else {
+            self.note_ble_placement(right, pod.in_ear, pod.in_case, at);
+        }
+    }
+    pub fn note_pod(&mut self, right: bool, pod: Pod, at: MonoMs) {
+        self.store_pod(right, pod, at, true);
+    }
+    pub fn note_ble_pod(&mut self, right: bool, pod: Pod, at: MonoMs) {
+        self.store_pod(right, pod, at, false);
     }
     pub fn note_placement(
         &mut self,
@@ -137,6 +150,42 @@ impl Accessory {
         *slot = Evidence::fresh(Placement { in_ear, in_case }, at);
         if in_ear.is_some() {
             self.ear_reported = true;
+            self.control_ear_reported = true;
+        }
+    }
+    pub fn note_ble_placement(
+        &mut self,
+        right: bool,
+        in_ear: Option<bool>,
+        in_case: Option<bool>,
+        at: MonoMs,
+    ) {
+        if self.control_ear_reported {
+            return;
+        }
+        let slot = if right { &mut self.right_placement } else { &mut self.left_placement };
+        *slot = Evidence::fresh(Placement { in_ear, in_case }, at);
+        if in_ear.is_some() {
+            self.ear_reported = true;
+        }
+    }
+    pub fn control_ear_reported(&self) -> bool {
+        self.control_ear_reported
+    }
+    /// Update `last_worn` from current `wearing()` state; returns true on a genuine
+    /// off -> worn insertion edge after being unworn for at least 1 second.
+    pub fn observe_wear_edge(&mut self, now: MonoMs) -> bool {
+        let Some(worn) = self.wearing() else { return false };
+        match self.last_worn {
+            Some((prev, _)) if prev == worn => false,
+            Some((false, since)) if now.saturating_since(since) >= 1_000 => {
+                self.last_worn = Some((true, now));
+                true
+            }
+            _ => {
+                self.last_worn = Some((worn, now));
+                false
+            }
         }
     }
     pub fn note_model(&mut self, model: Model) {
@@ -270,6 +319,7 @@ impl Accessory {
         );
         if self.wear_state() == (None, None) {
             self.ear_reported = false;
+            self.control_ear_reported = false;
         }
     }
 }

@@ -168,7 +168,6 @@ pub(crate) struct SelectedAccessory {
     pub(crate) case_opened_at: Option<MonoMs>,
     pub(crate) introduced_peers: (Generation, Vec<Address>),
     pub(crate) peer_media_sent: HashMap<Address, bool>,
-    pub(crate) worn: Option<(bool, MonoMs)>,
     pub(crate) inserted_at: Option<MonoMs>,
 }
 
@@ -1431,9 +1430,7 @@ impl Daemon {
         Ok(Some(fleet))
     }
     pub(crate) fn remove_fleet_member(&mut self, peer: Address, _stored: KeyringStoredFleet) {
-        if self.preferred_connector().is_some_and(|r| r.owner == peer) {
-            self.activity_preference.clear();
-        }
+        self.activity_preference.forget_owner(peer);
         self.fleet_sync_pending = None;
         self.membership.remove(peer);
         self.discovery.forget(peer);
@@ -1582,34 +1579,32 @@ impl Daemon {
         if Some(owner) != selected {
             let was_worn = self.tracked.get(&owner).is_some_and(|r| r.wearing() == Some(true));
             let report = self.tracked.entry(owner).or_default();
-            if apply_proximity_frame(report, &sight, keys.as_ref(), irk_match, true, true, now.mono)
+            if apply_proximity_frame(report, &sight, keys.as_ref(), irk_match, false, now.mono)
                 .is_some()
             {
                 if let Some(state) = sight.lid {
                     report.lid.observe(state, now.mono);
                 }
-            }
-            if !was_worn
-                && self.tracked.get(&owner).is_some_and(|r| r.wearing() == Some(true))
-                && self.try_promote(owner, Promotion::Worn, now)
-            {
-                self.selected.worn = Some((true, now.mono));
-                self.selected.inserted_at = Some(now.mono);
+                let _ = report.observe_wear_edge(now.mono);
+                if !was_worn
+                    && report.wearing() == Some(true)
+                    && self.try_promote(owner, Promotion::Worn, now)
+                {
+                    self.selected.inserted_at = Some(now.mono);
+                }
             }
             return;
         }
         if !irk_match && selected != Some(address) {
             return;
         }
-        let apply_levels = !self.ready();
-        let apply_placement = apply_levels || !self.accessory.ear_reported;
+        let linked = self.ready();
         let Some((buds, encrypted)) = apply_proximity_frame(
             &mut self.accessory,
             &sight,
             keys.as_ref(),
             irk_match,
-            apply_levels,
-            apply_placement,
+            linked,
             now.mono,
         ) else {
             return;
@@ -1676,12 +1671,8 @@ impl Daemon {
         if !worn {
             self.selected.inserted_at = None;
         }
-        match self.selected.worn {
-            Some((prev, _)) if prev == worn => {}
-            Some((false, since)) if now.saturating_since(since) >= 1_000 => {
-                (self.selected.inserted_at, self.selected.worn) = (Some(now), Some((true, now)));
-            }
-            _ => self.selected.worn = Some((worn, now)),
+        if self.accessory.observe_wear_edge(now) {
+            self.selected.inserted_at = Some(now);
         }
     }
     pub(crate) fn apply_ear_action(&mut self, action: crate::audio::play::EarAction) {
@@ -2286,8 +2277,7 @@ fn apply_proximity_frame(
     sight: &air::Frame,
     keys: Option<&AccessoryKeys>,
     irk_match: bool,
-    apply_levels: bool,
-    apply_placement: bool,
+    linked: bool,
     now: MonoMs,
 ) -> Option<(bool, bool)> {
     let recognized = sight.model != Model::Unknown;
@@ -2303,7 +2293,8 @@ fn apply_proximity_frame(
     if let Some(worn) = sight.head_worn {
         report.note_head_worn(worn, now);
     }
-    let buds = apply_placement && !headset;
+    let apply_levels = !linked;
+    let buds = (!linked || !report.control_ear_reported()) && !headset;
     let mut placements = [(None, None); 2];
     if buds {
         let sender_right = !sight.primary_left;
@@ -2328,7 +2319,7 @@ fn apply_proximity_frame(
                 )
             };
             placements[usize::from(right)] = p;
-            report.note_placement(right, p.0, p.1, now);
+            report.note_ble_placement(right, p.0, p.1, now);
         }
     }
     let mut encrypted = false;
@@ -2351,7 +2342,7 @@ fn apply_proximity_frame(
                     let in_case = in_case.or_else(|| {
                         cell.filter(|c| c.charging && in_ear != Some(true)).map(|_| true)
                     });
-                    report.note_pod(right, Pod { battery, in_ear, in_case }, now);
+                    report.note_ble_pod(right, Pod { battery, in_ear, in_case }, now);
                 }
             }
             if let Some(b) = levels.case.and_then(|c| Battery::new(c.level, c.charging)) {

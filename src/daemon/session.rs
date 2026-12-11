@@ -245,7 +245,7 @@ impl Daemon {
         self.apply_ear_action(ear_action);
         self.follow_insertion(now);
         let mut off_ear_resume = Vec::new();
-        if matches!(self.selected.worn, Some((false, since)) if now.mono.saturating_since(since) >= 1_000)
+        if matches!(self.accessory.last_worn, Some((false, since)) if now.mono.saturating_since(since) >= 1_000)
             && self.accessory.playback_blocked()
             && self.output.wants_output()
         {
@@ -497,7 +497,8 @@ impl Daemon {
                 }
             }
         }
-        if self.connection.note_socket(up, generation) {
+        let was_ready = self.ready();
+        if self.connection.note_socket(up, generation) || (!up && was_ready) {
             self.session.background_requested = false;
             self.drop_reports();
         }
