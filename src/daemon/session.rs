@@ -915,6 +915,7 @@ impl Daemon {
         self.step_back(now);
         self.effects.drop_link = true;
         self.hold.hold_slot(now.mono.saturating_add(SLOT_HOLD_MS));
+        self.hold.mark_displaced(Some(MonoMs(u64::MAX)));
     }
     pub(super) fn claim_handoff(&mut self, now: Clock) -> &'static str {
         self.remember_activity(now);
@@ -1170,6 +1171,7 @@ impl Daemon {
         }
         match self.connection.begin_apple_reconnect(now.mono) {
             Ok(()) => {
+                self.remember_activity(now);
                 self.session.pending_join = PendingJoin::None;
                 self.release_playback(Release::Handoff, now);
                 "accepted"

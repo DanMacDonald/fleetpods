@@ -617,6 +617,25 @@ impl World {
             }
             return;
         }
+        if bytes.len() >= 12 && bytes.starts_with(&[4, 0, 4, 0, 0x10, 0]) {
+            if let Some(target_addr) = fleetpods::types::Address::new([
+                bytes[11], bytes[10], bytes[9], bytes[8], bytes[7], bytes[6],
+            ]) {
+                if let Some((target, gen)) = self.hosts.iter().find_map(|(n, h)| {
+                    (h.addr() == target_addr
+                        && h.daemon.connection().stage() == fleetpods::pods::link::Stage::Ready)
+                        .then(|| (n.clone(), h.daemon.connection().generation))
+                }) {
+                    let mut relayed = bytes.to_vec();
+                    relayed[4] = 0x11;
+                    relayed[6..12].copy_from_slice(
+                        &self.hosts[name].addr().bytes().into_iter().rev().collect::<Vec<_>>(),
+                    );
+                    self.step_host(&target, Input::Accessory { generation: gen, packet: relayed });
+                }
+            }
+            return;
+        }
         let Some(kind) = setup::classify_outgoing(bytes) else { return };
         let packets = match kind {
             Outgoing::Handshake => vec![accessory::handshake_ack()],

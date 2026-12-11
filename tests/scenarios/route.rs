@@ -288,6 +288,45 @@ fn a19_b_apple_reconnect_waits_for_apple_ble_or_local_play() {
 }
 
 #[test]
+fn a19_c_apple_reconnect_keeps_preferred_peer_off_after_slot_hold() {
+    use fleetpods::pods::setup::Observation;
+
+    let mut w = World::joined_pair();
+    w.set_case(true);
+    let gram = w.host_address("gram");
+    let xps = w.host_address("xps");
+    w.command("gram", "connect");
+    w.run_for(5_000);
+    w.command("xps", "connect");
+    w.run_for(5_000);
+    assert_eq!(w.stage("gram"), "ready");
+    assert_eq!(w.stage("xps"), "ready");
+    w.defer_input("gram", Input::Observation(Observation::PodPeers { peers: vec![gram, xps], owner: None }));
+    w.settle();
+    // Give xps fleet preference, then run Apple-seat Reconnect from gram.
+    w.command("xps", "activity");
+    w.run_for(2_000);
+    assert_eq!(w.command("gram", "reconnect-peer").trim(), "accepted");
+    w.run_for(1_000);
+    // xps received omarchyReconnect and dropped; reflect peer departure on gram's pod list.
+    assert_ne!(w.stage("xps"), "ready");
+    w.defer_input("gram", Input::Observation(Observation::PodPeers { peers: vec![gram], owner: None }));
+    w.run_for(5_000);
+    assert_ne!(w.stage("gram"), "ready");
+    let xps_attempts = w.connect_attempts("xps");
+    // Wait well past SLOT_HOLD_MS (30 s): xps must not silently jump back in even on activity.
+    w.run_for(45_000);
+    w.command("xps", "activity");
+    w.run_for(5_000);
+    assert_eq!(w.connect_attempts("xps"), xps_attempts);
+    assert_ne!(w.stage("xps"), "ready");
+    // Explicit connect on xps still works immediately.
+    w.command("xps", "connect");
+    w.run_for(5_000);
+    assert_eq!(w.stage("xps"), "ready");
+}
+
+#[test]
 fn a20_stale_and_malformed_fleet_traffic_does_not_stick() {
     let mut w = World::joined_pair();
     w.open_case_on("xps");
