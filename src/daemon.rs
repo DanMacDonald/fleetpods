@@ -271,7 +271,7 @@ pub struct Daemon {
     pub(crate) apple_labels_dirty: bool,
     pub(crate) bluetooth_config: crate::step::BluetoothConfig,
     fleet_sync_pending: Option<Fleet>,
-    peer_playback: HashMap<Address, (bool, MonoMs)>,
+    peer_playback: HashMap<Address, PeerPlayback>,
     idle_claimed: Option<(Address, MonoMs)>,
     activity_at: Option<MonoMs>,
     pub(crate) activity_preference: ActivityPref,
@@ -281,6 +281,14 @@ pub struct Daemon {
     pub(crate) presence_public_next: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PeerPlayback {
+    playing: bool,
+    at: MonoMs,
+    last_played_at: Option<MonoMs>,
+}
+
+const PAUSE_OWNERSHIP_HOLD_MS: u64 = 15_000;
 pub const PANEL_OPEN_TTL_MS: u64 = 300_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -489,6 +497,9 @@ impl Daemon {
                 Some(t) => {
                     if self.session.desk.is_none_or(|(_, seen)| t >= seen) {
                         self.session.desk = Some((idle, t));
+                        if !idle {
+                            self.promote_idle_remote_play(now);
+                        }
                     }
                     "ok"
                 }
@@ -811,6 +822,11 @@ impl Daemon {
             outcome = Ingest::Stored;
         }
         if outcome == Ingest::Stored {
+            if !s.flag.is_pending() && !s.flag.is_audio_idle() {
+                if let Some(source) = s.audio_source {
+                    self.note_peer_active_playback(source, now.mono);
+                }
+            }
             if !remembered.is_empty() {
                 if !self.selected.pod_order_seen
                     && same_set(&remembered, &self.selected.pod_order)
@@ -1014,14 +1030,35 @@ impl Daemon {
         self.pod_peers.clone_from(&self.selected.pod_order);
         self.peer_playback.retain(|p, _| self.pod_peers.contains(p));
     }
+    pub(crate) fn note_peer_active_playback(&mut self, peer: Address, now: MonoMs) {
+        if self.local_address == Some(peer) || !self.pod_peers.contains(&peer) {
+            return;
+        }
+        self.peer_playback
+            .entry(peer)
+            .and_modify(|p| p.last_played_at = Some(now))
+            .or_insert(PeerPlayback { playing: true, at: now, last_played_at: Some(now) });
+    }
+    pub(crate) fn peer_recently_played(&self, peer: Address, now: MonoMs) -> bool {
+        self.peer_playback
+            .get(&peer)
+            .and_then(|p| p.last_played_at)
+            .is_some_and(|at| now.saturating_since(at) < PAUSE_OWNERSHIP_HOLD_MS)
+    }
     pub(crate) fn note_peer_playback(&mut self, peer: Address, playing: bool, now: Clock) {
         if self.local_address == Some(peer) || !self.pod_peers.contains(&peer) {
             return;
         }
-        if self.peer_playback.get(&peer).is_none_or(|old| old.0 != playing) {
+        let prev = self.peer_playback.get(&peer).copied();
+        if prev.is_none_or(|old| old.playing != playing) {
             self.idle_claimed = None;
         }
-        self.peer_playback.insert(peer, (playing, now.mono));
+        let last_played_at = if playing || prev.is_some_and(|old| old.playing) {
+            Some(now.mono)
+        } else {
+            prev.and_then(|old| old.last_played_at)
+        };
+        self.peer_playback.insert(peer, PeerPlayback { playing, at: now.mono, last_played_at });
         if playing
             && self.membership.contains(peer)
             && self.owns_airpods()
@@ -1037,9 +1074,14 @@ impl Daemon {
     }
     fn remote_playback(&self, peer: Address, now: Clock) -> Option<(bool, MonoMs)> {
         let linked = self.ready();
-        let relay = self.peer_playback.get(&peer).copied().filter(|(_, at)| {
-            linked || now.mono.saturating_since(*at) <= crate::pods::reports::REPORT_TTL_MS
-        });
+        let relay = self
+            .peer_playback
+            .get(&peer)
+            .copied()
+            .filter(|p| {
+                linked || now.mono.saturating_since(p.at) <= crate::pods::reports::REPORT_TTL_MS
+            })
+            .map(|p| (p.playing, p.at));
         let roster = self
             .fresh_roster(now)
             .filter(|r| {
@@ -1919,6 +1961,10 @@ impl Daemon {
         });
         let Some(peer) = peer else { return false };
         if !self.membership.contains(peer) {
+            self.activity_at = None;
+            return false;
+        }
+        if self.peer_recently_played(peer, now.mono) {
             self.activity_at = None;
             return false;
         }
@@ -3820,5 +3866,165 @@ mod tests {
         assert!(daemon.output.wants_output());
         assert_eq!(daemon.routing.phase, Phase::WaitingAdmission);
         assert_eq!(daemon.routing.peer, Some(xps));
+    }
+
+    #[test]
+    fn activity_while_peer_plays_or_briefly_paused_does_not_steal_ownership_or_preference() {
+        use crate::pods::setup::Observation;
+
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        let at = |ms: u64| Clock::new(t0.mono.0 + ms, t0.unix.0 + ms);
+        let pods = addr(9);
+        let local = addr(1);
+        let mbp = addr(2);
+        let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(pods));
+        xps.accessory.model = Model::AirPodsMax2;
+        xps.step(Input::Command(Command::Connect), t0);
+        let generation = xps.connection.generation;
+        xps.step(Input::ControlSocket { up: true, generation }, t0);
+        for packet in [
+            vec![0x01, 0x00, 0x04, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x01, 0x01, 80, 0x02, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
+        ] {
+            xps.step(Input::Accessory { generation, packet }, t0);
+        }
+        assert!(xps.ready());
+        xps.step(Input::Command(Command::HandoffRelease), t0);
+
+        let has_ownership_claim = |effects: &[Effect]| {
+            effects.iter().any(|e| {
+                matches!(e, Effect::WriteControl { bytes, .. } if *bytes == setup::ownership(true))
+            })
+        };
+
+        // Both xps and mbp are seated; mbp owns AirPods Max and is actively playing.
+        xps.activity_preference.note_local([3; 16], pods, mbp, at(100).unix);
+        xps.step(
+            Input::Observation(Observation::PodPeers { peers: vec![local, mbp], owner: Some(mbp) }),
+            at(100),
+        );
+        xps.step(Input::Observation(Observation::Ownership(false)), at(100));
+        xps.step(
+            Input::Observation(Observation::PeerPlaying { address: mbp, playing: true }),
+            at(100),
+        );
+
+        // Desktop activity on xps while mbp plays must not overwrite preference or arm a delayed steal.
+        let while_playing = xps.step(Input::Command(Command::Activity), at(1_000));
+        assert_eq!(while_playing.reply.as_deref(), Some("ignored\n"));
+        assert!(!has_ownership_claim(&while_playing.effects));
+        assert_eq!(xps.preferred_connector().map(|r| r.owner), Some(mbp));
+
+        // mbp pauses with the crown 2s later: stale activity must not steal ownership on tick.
+        let paused = xps.step(
+            Input::Observation(Observation::PeerPlaying { address: mbp, playing: false }),
+            at(3_000),
+        );
+        assert!(!has_ownership_claim(&paused.effects));
+        let ticked = xps.step(Input::Tick, at(3_500));
+        assert!(!has_ownership_claim(&ticked.effects));
+
+        // Fresh passive activity on xps during the brief pause hold must also leave ownership on mbp.
+        let during_hold = xps.step(Input::Command(Command::Activity), at(6_000));
+        assert_eq!(during_hold.reply.as_deref(), Some("ignored\n"));
+        assert!(!has_ownership_claim(&during_hold.effects));
+        assert_eq!(xps.preferred_connector().map(|r| r.owner), Some(mbp));
+
+        // Once the pause hold expires, fresh activity on xps claims the idle seat normally.
+        let after_hold = xps.step(Input::Command(Command::Activity), at(19_000));
+        assert_eq!(after_hold.reply.as_deref(), Some("accepted\n"));
+        assert!(has_ownership_claim(&after_hold.effects));
+        assert_eq!(xps.preferred_connector().map(|r| r.owner), Some(local));
+    }
+
+    #[test]
+    fn idle_non_owner_crown_play_repauses_without_stealing_while_local_play_claims() {
+        use crate::pods::setup::Observation;
+
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        let at = |ms: u64| Clock::new(t0.mono.0 + ms, t0.unix.0 + ms);
+        let pods = addr(9);
+        let local = addr(1);
+        let mbp = addr(2);
+        let service = "org.mpris.MediaPlayer2.brave";
+        let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(pods));
+        xps.accessory.model = Model::AirPodsMax2;
+        xps.step(Input::Command(Command::Connect), t0);
+        let generation = xps.connection.generation;
+        xps.step(Input::ControlSocket { up: true, generation }, t0);
+        for packet in [
+            vec![0x01, 0x00, 0x04, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x01, 0x01, 80, 0x02, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
+        ] {
+            xps.step(Input::Accessory { generation, packet }, t0);
+        }
+        xps.step(
+            Input::Players(vec![crate::audio::play::PlayerSeen {
+                service: service.into(),
+                playing: false,
+            }]),
+            t0,
+        );
+        xps.step(
+            Input::Observation(Observation::PodPeers { peers: vec![local, mbp], owner: Some(mbp) }),
+            at(100),
+        );
+        xps.step(Input::Observation(Observation::Ownership(false)), at(100));
+        xps.step(
+            Input::Observation(Observation::PeerPlaying { address: mbp, playing: false }),
+            at(100),
+        );
+        xps.step(Input::Command(Command::DeskIdle { idle: true, at: at(200).unix }), at(200));
+
+        let has_ownership_claim = |effects: &[Effect]| {
+            effects.iter().any(|e| {
+                matches!(e, Effect::WriteControl { bytes, .. } if *bytes == setup::ownership(true))
+            })
+        };
+        let paused_brave = |effects: &[Effect]| {
+            effects.iter().any(
+                |e| matches!(e, Effect::PausePlayers(names) if names == &[service.to_string()]),
+            )
+        };
+
+        // Case 1: Crown press toggles Brave on idle non-owning xps (never previously yielded).
+        let crown =
+            xps.step(Input::Player { service: service.into(), playing: Some(true) }, at(1_000));
+        assert!(!has_ownership_claim(&crown.effects));
+        assert!(!xps.output.wants_output());
+        assert!(!paused_brave(&crown.effects));
+
+        // Audible PipeWire stream from Brave during the grace window must not sneak a claim.
+        let stream = xps.step(
+            Input::AudibleStreams(vec![crate::audio::play::AudibleStream {
+                target: crate::audio::route::StreamTarget { id: 7, generation: 7 },
+                initial: false,
+            }]),
+            at(1_050),
+        );
+        assert!(!has_ownership_claim(&stream.effects));
+        assert!(!xps.output.wants_output());
+
+        // After 250ms with desk still idle, xps re-pauses Brave without ever stealing ownership.
+        let settled = xps.step(Input::Tick, at(1_300));
+        assert!(paused_brave(&settled.effects));
+        assert!(!has_ownership_claim(&settled.effects));
+        assert!(!xps.output.wants_output());
+        assert!(!xps.audio.local_playing);
+
+        // Case 2: User presses Spacebar on idle xps; DeskIdle(false) arrives 20ms after Player(true).
+        xps.step(Input::Player { service: service.into(), playing: Some(false) }, at(1_350));
+        let start =
+            xps.step(Input::Player { service: service.into(), playing: Some(true) }, at(2_000));
+        assert!(!has_ownership_claim(&start.effects));
+        let woke = xps
+            .step(Input::Command(Command::DeskIdle { idle: false, at: at(2_020).unix }), at(2_020));
+        assert!(xps.output.wants_output());
+        assert!(has_ownership_claim(&woke.effects));
+        assert!(!paused_brave(&woke.effects));
     }
 }

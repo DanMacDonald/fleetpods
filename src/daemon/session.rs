@@ -18,6 +18,7 @@ const APPLE_RECONNECT_DROP_GUARD_MS: u64 = 2_000;
 const APPLE_RECONNECT_SETTLE_MS: u64 = 2_500;
 const APPLE_RECONNECT_WAIT_MS: u64 = 300_000;
 const UNWORN_PLAY_GRACE_MS: u64 = 800;
+const IDLE_REMOTE_PLAY_GRACE_MS: u64 = 250;
 const RESUMED_ECHO_TTL_MS: u64 = 5_000;
 
 enum ConnectionHold {
@@ -209,6 +210,12 @@ impl SpeakerReturn {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IdlePlayReason {
+    Unworn,
+    RemoteOwned,
+}
+
 #[derive(Default)]
 pub(crate) struct Session {
     pub(super) pending_join: PendingJoin,
@@ -227,7 +234,7 @@ pub(crate) struct Session {
     pub(crate) resumed_players: Vec<(String, MonoMs)>,
     release_output_until: Option<MonoMs>,
     pub(super) desk: Option<(bool, MonoMs)>,
-    unworn_play: Option<(String, MonoMs)>,
+    idle_play: Option<(String, MonoMs, IdlePlayReason)>,
 }
 
 impl Session {
@@ -246,6 +253,7 @@ impl Session {
     fn clear_playback_guards(&mut self, keep_yield_guard: bool) {
         (self.claim_settle_until, self.yield_pending) = Default::default();
         self.resumed_players.clear();
+        self.idle_play = None;
         if !keep_yield_guard || !matches!(self.handoff, HandoffGuard::Yielded { .. }) {
             self.handoff = HandoffGuard::None;
         }
@@ -310,16 +318,27 @@ impl Daemon {
             off_ear_resume = self.audio.release_ear_pause();
         }
         self.route_owned_playback(false, now);
-        if let Some((player, at)) = self
-            .session
-            .unworn_play
-            .take_if(|(_, at)| now.mono.saturating_since(*at) >= UNWORN_PLAY_GRACE_MS)
-        {
-            if self.session.desk.is_some_and(|(idle, since)| idle && since <= at)
-                && self.accessory.wearing() == Some(false)
-                && self.audio.player_playing(&player)
-            {
+        if let Some((player, at, reason)) = self.session.idle_play.take_if(|(_, at, reason)| {
+            let grace = match reason {
+                IdlePlayReason::Unworn => UNWORN_PLAY_GRACE_MS,
+                IdlePlayReason::RemoteOwned => IDLE_REMOTE_PLAY_GRACE_MS,
+            };
+            now.mono.saturating_since(*at) >= grace
+        }) {
+            let still_idle = self.session.desk.is_some_and(|(idle, since)| idle && since <= at);
+            let still_blocked = match reason {
+                IdlePlayReason::Unworn => self.accessory.wearing() == Some(false),
+                IdlePlayReason::RemoteOwned => {
+                    self.ready() && self.accessory.ownership.as_fresh() == Some(&false)
+                }
+            };
+            if still_idle && still_blocked && self.audio.player_playing(&player) {
+                if reason == IdlePlayReason::RemoteOwned {
+                    self.audio.update_player(&player, Some(false));
+                }
                 self.effects.pause_players.push(player);
+            } else if reason == IdlePlayReason::RemoteOwned && self.audio.player_playing(&player) {
+                self.claim_playback(now);
             }
         }
         let mut effects = self.collect_background_effects(now);
@@ -551,7 +570,7 @@ impl Daemon {
                     && !self.seat.held()
                     && !self.routing.phase.busy()
                 {
-                    let playing = self.peer_playback.get(&other).is_some_and(|(p, _)| *p);
+                    let playing = self.peer_playback.get(&other).is_some_and(|p| p.playing);
                     self.hold.mark_displaced(
                         playing.then(|| now.saturating_add(OUTSIDE_PLAYING_HOLD_MS)),
                     );
@@ -658,11 +677,37 @@ impl Daemon {
         self.session.last_input_at = Some(input);
         if self.session.desk.is_none_or(|(_, seen)| input >= seen) {
             self.session.desk = Some((false, input));
+            self.promote_idle_remote_play(now);
         }
         if reported
             && matches!(self.session.handoff, HandoffGuard::Yielded { at, .. } if input <= at)
         {
             return "ignored";
+        }
+        if self.ready() {
+            if self.remote_is_playing(now) {
+                self.activity_at = None;
+                return "ignored";
+            }
+            if let Holder::Remote { address: Some(peer), playing: false } =
+                self.resolved(now).holder
+            {
+                if self.peer_recently_played(peer, now.mono) {
+                    self.activity_at = None;
+                    return "ignored";
+                }
+            }
+            self.remember_activity(Clock { mono: input, unix: observed_at });
+            if self.config.accessory.is_none()
+                || self.radio_quiet()
+                || !self.enforce_connection_admission(now.mono)
+                || self.routing_busy()
+                || self.connection.stage().is_attempting()
+            {
+                return "ignored";
+            }
+            self.activity_at = Some(input);
+            return if self.claim_idle_on_activity(now) { "accepted" } else { "ignored" };
         }
         self.remember_activity(Clock { mono: input, unix: observed_at });
         if self.config.accessory.is_none()
@@ -672,10 +717,6 @@ impl Daemon {
             || self.connection.stage().is_attempting()
         {
             return "ignored";
-        }
-        if self.ready() {
-            self.activity_at = Some(input);
-            return if self.claim_idle_on_activity(now) { "accepted" } else { "ignored" };
         }
         if self.outside_device_playing(now)
             || self.hold.outside_playing_blocks_input(now.mono)
@@ -1352,6 +1393,9 @@ impl Daemon {
             self.accessory.remote_address = Evidence::fresh(address, now.mono);
         }
         if !local && kind > 0 {
+            if let Some(address) = remote {
+                self.note_peer_active_playback(address, now.mono);
+            }
             if matches!(self.session.handoff, HandoffGuard::StemPause { .. }) {
                 self.session.handoff = HandoffGuard::None;
             }
@@ -1501,13 +1545,26 @@ impl Daemon {
             if self.replay_after_yield(&service, now) {
                 return;
             }
-            self.claim_playback(now);
+            let desk_idle =
+                self.session.desk.is_some_and(|(idle, since)| idle && since <= now.mono);
             if self.ready()
-                && self.accessory.wearing() == Some(false)
-                && self.session.desk.is_some_and(|(idle, since)| idle && since <= now.mono)
+                && desk_idle
+                && self.accessory.wearing() != Some(false)
+                && self.accessory.ownership.as_fresh() == Some(&false)
             {
-                self.session.unworn_play = Some((service.clone(), now.mono));
+                self.session.idle_play =
+                    Some((service.clone(), now.mono, IdlePlayReason::RemoteOwned));
+                return;
             }
+            self.claim_playback(now);
+            if self.ready() && self.accessory.wearing() == Some(false) && desk_idle {
+                self.session.idle_play = Some((service.clone(), now.mono, IdlePlayReason::Unworn));
+            }
+        }
+        if playing == Some(false)
+            && self.session.idle_play.as_ref().is_some_and(|(p, _, _)| p == &service)
+        {
+            self.session.idle_play = None;
         }
         if playing == Some(false) && was_playing {
             if !self.audio.any_mpris_playing() && !self.audio.audible_streams.is_empty() {
@@ -1545,7 +1602,19 @@ impl Daemon {
             _ => false,
         }
     }
+    pub(crate) fn promote_idle_remote_play(&mut self, now: Clock) {
+        if let Some((player, _, _)) =
+            self.session.idle_play.take_if(|(_, _, r)| *r == IdlePlayReason::RemoteOwned)
+        {
+            if self.audio.player_playing(&player) {
+                self.claim_playback(now);
+            }
+        }
+    }
     pub(crate) fn may_claim_from_stream(&self, now: Clock) -> bool {
+        if matches!(self.session.idle_play, Some((_, _, IdlePlayReason::RemoteOwned))) {
+            return false;
+        }
         let idle = self
             .session
             .desk
@@ -1556,9 +1625,10 @@ impl Daemon {
         let HandoffGuard::Yielded { at, ref paused, .. } = self.session.handoff else {
             return false;
         };
-        let input = self
-            .session
-            .last_input_at
+        let desk_idle = self.session.desk.is_some_and(|(idle, since)| idle && since <= now.mono);
+        let input = (!desk_idle)
+            .then_some(self.session.last_input_at)
+            .flatten()
             .filter(|i| *i > at && now.mono.saturating_since(*i) <= INPUT_INTENT_MS);
         if paused.iter().any(|n| n == service) && !self.owns_airpods() && input.is_none() {
             self.effects.pause_players.push(service.to_string());
