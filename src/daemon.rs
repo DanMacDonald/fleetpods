@@ -1576,7 +1576,7 @@ impl Daemon {
         if Some(owner) != selected {
             let was_worn = self.tracked.get(&owner).is_some_and(|r| r.wearing() == Some(true));
             let report = self.tracked.entry(owner).or_default();
-            if apply_proximity_frame(report, &sight, keys.as_ref(), irk_match, true, now.mono)
+            if apply_proximity_frame(report, &sight, keys.as_ref(), irk_match, true, true, now.mono)
                 .is_some()
             {
                 if let Some(state) = sight.lid {
@@ -1592,12 +1592,14 @@ impl Daemon {
             return;
         }
         let apply_levels = !self.ready();
+        let apply_placement = apply_levels || !self.accessory.ear_reported;
         let Some((buds, encrypted)) = apply_proximity_frame(
             &mut self.accessory,
             &sight,
             keys.as_ref(),
             irk_match,
             apply_levels,
+            apply_placement,
             now.mono,
         ) else {
             return;
@@ -2257,6 +2259,7 @@ fn apply_proximity_frame(
     keys: Option<&AccessoryKeys>,
     irk_match: bool,
     apply_levels: bool,
+    apply_placement: bool,
     now: MonoMs,
 ) -> Option<(bool, bool)> {
     let recognized = sight.model != Model::Unknown;
@@ -2272,7 +2275,7 @@ fn apply_proximity_frame(
     if let Some(worn) = sight.head_worn {
         report.note_head_worn(worn, now);
     }
-    let buds = apply_levels && !headset;
+    let buds = apply_placement && !headset;
     let mut placements = [(None, None); 2];
     if buds {
         let sender_right = !sight.primary_left;
@@ -2961,6 +2964,51 @@ mod tests {
             has_ownership_claim(&after.effects),
             "stem-pause ownership refresh should fire once after the settle window when still owner"
         );
+    }
+
+    #[test]
+    fn ready_link_without_aap_ear_report_seeds_placement_from_ble_without_overwriting_battery() {
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        let at = |ms: u64| Clock::new(t0.mono.0 + ms, t0.unix.0 + ms);
+        let pods = addr(9);
+        let mut xps = make_daemon("xps", 1, None, Some(pods));
+        xps.accessory.model = Model::AirPodsPro3;
+        xps.step(Input::Command(Command::Connect), t0);
+        let generation = xps.connection.generation;
+        xps.step(Input::ControlSocket { up: true, generation }, t0);
+        // Setup reaches Ready via battery (25% / 24%) + roster (0x2e), WITHOUT an AAP ear report (0x06).
+        let mut roster = vec![0x04, 0x00, 0x04, 0x00, 0x2e, 0x00, 0x00, 0x00, 0x01];
+        roster.extend_from_slice(&addr(2).bytes());
+        roster.extend_from_slice(&[0x02, 0x00]);
+        for packet in [
+            vec![0x01, 0x00, 0x04, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
+            vec![
+                0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x02, 0x04, 0x01, 25, 0x02, 0x01, 0x02, 0x01,
+                24, 0x02, 0x01,
+            ],
+            roster,
+        ] {
+            xps.step(Input::Accessory { generation, packet }, t0);
+        }
+        assert!(xps.ready());
+        assert!(!xps.accessory.ear_reported);
+        assert_eq!(xps.accessory.left.as_fresh().map(|p| p.battery.level()), Some(25));
+        assert_eq!(xps.accessory.right.as_fresh().map(|p| p.battery.level()), Some(24));
+
+        // Fresh BLE proximity frame (status 0x2a = primary_left, both buds in ear) seeds placement
+        // while keeping 1%-accurate AAP battery levels untouched.
+        let mut payload = vec![0x07, 0x19, 0x01, 0x27, 0x20, 0x2a, 0x80, 0x08, 0x00, 0x00, 0x09];
+        payload.extend_from_slice(&[0u8; 16]);
+        xps.step(Input::Proximity { address: pods, payload }, at(500));
+
+        assert!(xps.accessory.ear_reported);
+        assert_eq!(xps.accessory.left_placement.as_fresh().and_then(|p| p.in_ear), Some(true));
+        assert_eq!(xps.accessory.left_placement.as_fresh().and_then(|p| p.in_case), Some(false));
+        assert_eq!(xps.accessory.right_placement.as_fresh().and_then(|p| p.in_ear), Some(true));
+        assert_eq!(xps.accessory.right_placement.as_fresh().and_then(|p| p.in_case), Some(false));
+        assert_eq!(xps.accessory.left.as_fresh().map(|p| p.battery.level()), Some(25));
+        assert_eq!(xps.accessory.right.as_fresh().map(|p| p.battery.level()), Some(24));
     }
 
     #[test]
