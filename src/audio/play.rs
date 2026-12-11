@@ -18,10 +18,12 @@ pub struct Profile {
 }
 
 pub fn best_playback(candidates: &[Profile]) -> Option<&Profile> {
-    let kbps = |c: &str| match c {
-        "SBC-XQ" => 453,
-        "SBC" => 328,
-        "AAC" => 256,
+    // AirPods decode AAC natively and PipeWire ranks AAC highest; SBC-XQ uses
+    // dual-channel SBC which drops the right earcup on AirPods Max 2 firmware.
+    let rank = |c: &str| match c {
+        "AAC" => 3,
+        "SBC" => 2,
+        "SBC-XQ" => 1,
         _ => 0,
     };
     candidates.iter().filter(|c| c.available && c.sinks > 0 && c.sources == 0).max_by_key(|c| {
@@ -30,17 +32,20 @@ pub fn best_playback(candidates: &[Profile]) -> Option<&Profile> {
             .rsplit_once('-')
             .map(|(_, s)| s)
             .filter(|s| !matches!(*s, "sink" | "source" | "unit" | "headset"))
-            .map(|s| kbps(&s.to_ascii_uppercase().replace('_', "-")))
+            .map(|s| rank(&s.to_ascii_uppercase().replace('_', "-")))
             .unwrap_or(0);
-        let br = if from_name != 0 {
+        let codec_rank = if from_name != 0 {
             from_name
+        } else if let Some((_, r)) = c.description.split_once("codec ") {
+            rank(r.split(')').next().unwrap_or(r).trim())
+        } else if c.name == "a2dp-sink" {
+            // PipeWire names the default highest-priority A2DP profile (AAC on AirPods)
+            // simply "a2dp-sink" with no codec suffix.
+            rank("AAC")
         } else {
-            c.description
-                .split_once("codec ")
-                .map(|(_, r)| kbps(r.split(')').next().unwrap_or(r).trim()))
-                .unwrap_or(0)
+            0
         };
-        (br, c.priority)
+        (codec_rank, c.priority)
     })
 }
 

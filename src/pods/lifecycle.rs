@@ -514,10 +514,11 @@ mod tests {
     #[test]
     fn best_a2dp_profile_is_chosen_from_off_card() {
         let g =
-            graph(Some("off"), &["off", "a2dp-sink-aac", "a2dp-sink-sbc_xq", "a2dp-sink"], false);
-        assert!(Lifecycle::default().advance(&facts(&g), MonoMs(0)).iter().any(
-            |a| matches!(a, Action::SelectCodec { profile, .. } if profile == "a2dp-sink-sbc_xq")
-        ));
+            graph(Some("off"), &["off", "a2dp-sink-sbc", "a2dp-sink-sbc_xq", "a2dp-sink"], false);
+        assert!(Lifecycle::default()
+            .advance(&facts(&g), MonoMs(0))
+            .iter()
+            .any(|a| matches!(a, Action::SelectCodec { profile, .. } if profile == "a2dp-sink")));
     }
 
     #[test]

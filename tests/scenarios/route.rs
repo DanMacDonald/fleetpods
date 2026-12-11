@@ -185,7 +185,7 @@ fn a16_local_play_takes_audio_on_both_panels() {
     w.settle();
     assert_eq!((w.holder("xps").as_str(), w.holder("gram").as_str()), ("local", "remote"));
     assert!(w.seat_up("xps"));
-    assert_eq!(w.selected_profile("xps").as_deref(), Some("a2dp-sink-sbc_xq"));
+    assert_eq!(w.selected_profile("xps").as_deref(), Some("a2dp-sink-aac"));
 }
 
 #[test]

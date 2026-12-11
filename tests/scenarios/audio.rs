@@ -13,7 +13,7 @@ fn a21_activation_reselects_the_highest_ranked_stereo_profile() {
         w.defer_input("gram", Input::Profiles(default_profiles()));
         w.defer_input("gram", Input::ActivateAudio);
         w.settle();
-        assert_eq!(w.selected_profile("gram").as_deref(), Some("a2dp-sink-sbc_xq"));
+        assert_eq!(w.selected_profile("gram").as_deref(), Some("a2dp-sink-aac"));
     }
 }
 
@@ -70,7 +70,7 @@ fn a24_recording_uses_the_airpods_input_and_keeps_stereo() {
     w.tone("gram", 1_000);
     w.settle();
     assert!(w.mic_samples("gram") > 0);
-    assert_eq!(w.selected_profile("gram").as_deref(), Some("a2dp-sink-sbc_xq"));
+    assert_eq!(w.selected_profile("gram").as_deref(), Some("a2dp-sink-aac"));
     assert_eq!(w.status("gram")["model_number"], "A3064");
 }
 
@@ -84,7 +84,7 @@ fn a25_sustained_capture_counts_gaps_without_sleeping() {
     w.tone("gram", 120_000);
     w.step_ms(120_000);
     assert!(w.mic_samples("gram") > 0);
-    assert_eq!(w.selected_profile("gram").as_deref(), Some("a2dp-sink-sbc_xq"));
+    assert_eq!(w.selected_profile("gram").as_deref(), Some("a2dp-sink-aac"));
     assert!(w.has_device("gram", "xps", true));
 }
 
@@ -107,7 +107,7 @@ fn a26_mute_stop_and_reconnect_follow_the_control_link() {
     w.command("gram", "connect");
     w.settle();
     assert_eq!(w.stage("gram"), "ready");
-    assert_eq!(w.selected_profile("gram").as_deref(), Some("a2dp-sink-sbc_xq"));
+    assert_eq!(w.selected_profile("gram").as_deref(), Some("a2dp-sink-aac"));
 }
 
 #[test]
