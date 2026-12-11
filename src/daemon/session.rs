@@ -18,7 +18,7 @@ const APPLE_RECONNECT_DROP_GUARD_MS: u64 = 2_000;
 const APPLE_RECONNECT_SETTLE_MS: u64 = 2_500;
 const APPLE_RECONNECT_WAIT_MS: u64 = 300_000;
 const UNWORN_PLAY_GRACE_MS: u64 = 800;
-const IDLE_REMOTE_PLAY_GRACE_MS: u64 = 250;
+const IDLE_REMOTE_PLAY_GRACE_MS: u64 = 120;
 const RESUMED_ECHO_TTL_MS: u64 = 5_000;
 
 enum ConnectionHold {
@@ -1500,6 +1500,9 @@ impl Daemon {
         });
         let has_pods_sink =
             self.config.accessory.is_some_and(|a| graph.sinks.iter().any(|s| s.address == Some(a)));
+        if matches!(self.session.idle_play, Some((_, _, IdlePlayReason::RemoteOwned))) {
+            self.output.quiet_streams(Some(graph), now.mono);
+        }
         self.route_owned_playback(
             started
                 && (has_pods_sink || self.audio.local_playing || self.accessory.playback_blocked()),
@@ -1552,6 +1555,7 @@ impl Daemon {
                 && self.accessory.wearing() != Some(false)
                 && self.accessory.ownership.as_fresh() == Some(&false)
             {
+                self.output.quiet_streams(self.last_graph.as_ref(), now.mono);
                 self.session.idle_play =
                     Some((service.clone(), now.mono, IdlePlayReason::RemoteOwned));
                 return;
@@ -1619,7 +1623,9 @@ impl Daemon {
             .session
             .desk
             .is_some_and(|(idle, since)| idle && now.mono.saturating_since(since) >= 3_000);
-        !(idle && self.remote_is_playing(now))
+        !(idle
+            && (self.remote_is_playing(now)
+                || (self.ready() && self.accessory.ownership.as_fresh() == Some(&false))))
     }
     fn replay_after_yield(&mut self, service: &str, now: Clock) -> bool {
         let HandoffGuard::Yielded { at, ref paused, .. } = self.session.handoff else {
@@ -1631,6 +1637,7 @@ impl Daemon {
             .flatten()
             .filter(|i| *i > at && now.mono.saturating_since(*i) <= INPUT_INTENT_MS);
         if paused.iter().any(|n| n == service) && !self.owns_airpods() && input.is_none() {
+            self.output.quiet_streams(self.last_graph.as_ref(), now.mono);
             self.effects.pause_players.push(service.to_string());
             return true;
         }

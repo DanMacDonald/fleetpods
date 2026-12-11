@@ -3998,6 +3998,39 @@ mod tests {
         assert!(!xps.output.wants_output());
         assert!(!paused_brave(&crown.effects));
 
+        // Newly appearing Brave speaker stream during the grace window is muted immediately
+        // so nothing leaks out of the PC speakers before the crown pause lands.
+        let graph = xps.step(
+            Input::Audio(crate::audio::route::Graph {
+                default_sink: "omarchy_speaker_tuning".into(),
+                cards: Vec::new(),
+                sinks: vec![crate::audio::route::Sink {
+                    name: "omarchy_speaker_tuning".into(),
+                    address: None,
+                    profile: None,
+                }],
+                streams: vec![crate::audio::route::LiveStream {
+                    id: 7,
+                    generation: 7,
+                    sink: "omarchy_speaker_tuning".into(),
+                    role: "Music".into(),
+                    node: "Chromium".into(),
+                    binary: "brave".into(),
+                    corked: false,
+                    mute: false,
+                    temporarily_muted: false,
+                    volume: 1.0,
+                    pinned: false,
+                }],
+            }),
+            at(1_020),
+        );
+        assert!(graph.effects.iter().any(|e| matches!(
+            e,
+            Effect::MuteStreams(targets)
+                if targets == &[crate::audio::route::StreamTarget { id: 7, generation: 7 }]
+        )));
+
         // Audible PipeWire stream from Brave during the grace window must not sneak a claim.
         let stream = xps.step(
             Input::AudibleStreams(vec![crate::audio::play::AudibleStream {
@@ -4009,15 +4042,22 @@ mod tests {
         assert!(!has_ownership_claim(&stream.effects));
         assert!(!xps.output.wants_output());
 
-        // After 250ms with desk still idle, xps re-pauses Brave without ever stealing ownership.
-        let settled = xps.step(Input::Tick, at(1_300));
+        // After 120ms with desk still idle, xps re-pauses Brave without ever stealing ownership.
+        let settled = xps.step(Input::Tick, at(1_150));
         assert!(paused_brave(&settled.effects));
         assert!(!has_ownership_claim(&settled.effects));
         assert!(!xps.output.wants_output());
         assert!(!xps.audio.local_playing);
 
+        // Once paused and drained, the temporary mute is restored cleanly.
+        let restored = xps.step(Input::Tick, at(1_700));
+        assert!(restored.effects.iter().any(|e| matches!(
+            e,
+            Effect::Restore(snaps) if snaps.iter().any(|s| s.id == 7 && !s.mute)
+        )));
+
         // Case 2: User presses Spacebar on idle xps; DeskIdle(false) arrives 20ms after Player(true).
-        xps.step(Input::Player { service: service.into(), playing: Some(false) }, at(1_350));
+        xps.step(Input::Player { service: service.into(), playing: Some(false) }, at(1_750));
         let start =
             xps.step(Input::Player { service: service.into(), playing: Some(true) }, at(2_000));
         assert!(!has_ownership_claim(&start.effects));

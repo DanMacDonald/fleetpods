@@ -473,6 +473,29 @@ impl Router {
         });
         push_unique_snap(&mut h.streams, saved);
     }
+    pub fn quiet_streams(&mut self, graph: Option<&Graph>, now: MonoMs) {
+        let Some(graph) = graph else { return };
+        for s in &graph.streams {
+            if s.mute
+                || s.temporarily_muted
+                || fixed(s)
+                || system_sound(s)
+                || self.handoff.as_ref().is_some_and(|h| {
+                    h.streams.iter().any(|old| old.id == s.id && old.generation == s.generation)
+                })
+            {
+                continue;
+            }
+            self.push_handoff(snap(s), now);
+            let t = target(s);
+            if !self.handoff_quiet.contains(&t) {
+                self.handoff_quiet.push(t);
+            }
+        }
+        if let Some(h) = &mut self.handoff {
+            h.quiet_since = None;
+        }
+    }
     pub fn handoff(&mut self, accessory: Option<Address>, graph: Option<&Graph>, now: MonoMs) {
         self.restores.extend(self.state.drain_held());
         self.defer_restores(now);
