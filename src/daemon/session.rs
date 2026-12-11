@@ -696,30 +696,16 @@ impl Daemon {
         {
             return "ignored";
         }
-        if self.ready() {
-            if self.remote_is_playing(now) {
-                self.activity_at = None;
-                return "ignored";
-            }
-            if let Holder::Remote { address: Some(peer), playing: false } =
-                self.resolved(now).holder
-            {
-                if self.peer_recently_played(peer, now.mono) {
-                    self.activity_at = None;
-                    return "ignored";
-                }
-            }
-            self.remember_activity(Clock { mono: input, unix: observed_at });
-            if self.config.accessory.is_none()
-                || self.radio_quiet()
-                || !self.enforce_connection_admission(now.mono)
-                || self.routing_busy()
-                || self.connection.stage().is_attempting()
-            {
-                return "ignored";
-            }
-            self.activity_at = Some(input);
-            return if self.claim_idle_on_activity(now) { "accepted" } else { "ignored" };
+        if self.ready()
+            && (self.remote_is_playing(now)
+                || matches!(
+                    self.resolved(now).holder,
+                    Holder::Remote { address: Some(peer), playing: false }
+                        if self.peer_recently_played(peer, now.mono)
+                ))
+        {
+            self.activity_at = None;
+            return "ignored";
         }
         self.remember_activity(Clock { mono: input, unix: observed_at });
         if self.config.accessory.is_none()
@@ -729,6 +715,10 @@ impl Daemon {
             || self.connection.stage().is_attempting()
         {
             return "ignored";
+        }
+        if self.ready() {
+            self.activity_at = Some(input);
+            return if self.claim_idle_on_activity(now) { "accepted" } else { "ignored" };
         }
         if self.outside_device_playing(now)
             || self.hold.outside_playing_blocks_input(now.mono)

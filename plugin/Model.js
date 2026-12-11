@@ -240,13 +240,10 @@ function elsewhereDevice(pods) {
   var addr = normalizeAddress(pods.remoteSourceAddress), peer = addr && pods.devices && pods.devices[addr]
   return peer && peer.kind === "apple" ? peer.label || "" : ""
 }
-function bleLinkedFresh(bleState, lastMs, nowMs, discMs, projected) {
+function connectionElsewhere(connected, bleState, lastMs, nowMs, discMs, bluez, projected) {
   var last = Number(lastMs || 0), age = Number(nowMs || 0) - last
   var linked = typeof projected === "boolean" ? projected : [4, 5, 6, 7, 9, 13].indexOf(bleState) !== -1
-  return last > 0 && last > Number(discMs || 0) && age >= 0 && age < 20000 && linked
-}
-function connectionElsewhere(connected, bleState, lastMs, nowMs, discMs, bluez, projected) {
-  return !connected && !bluez && bleLinkedFresh(bleState, lastMs, nowMs, discMs, projected)
+  return !connected && !bluez && last > 0 && last > Number(discMs || 0) && age >= 0 && age < 20000 && linked
 }
 function budsOut(lid, left, right, lastMs, nowMs, connected, nearbyMs, caseBat) {
   left = left || defaultPod(); right = right || defaultPod()
@@ -684,10 +681,13 @@ function orderSeatedPair(list, soloKey, prevPairOrder, savedPair, traySideByKey)
   var a = normalizeAddress(list[0].address), b = normalizeAddress(list[1].address)
   if (!a || !b || a === b) return list
   var byKey = {}; byKey[a] = list[0]; byKey[b] = list[1]
-  if (prevPairOrder && prevPairOrder.length === 2) {
-    var p0 = normalizeAddress(prevPairOrder[0]), p1 = normalizeAddress(prevPairOrder[1])
-    if (byKey[p0] && byKey[p1]) return [byKey[p0], byKey[p1]]
+  var pairOf = function (p) {
+    if (!p || p.length !== 2) return null
+    var k0 = normalizeAddress(p[0]), k1 = normalizeAddress(p[1])
+    return byKey[k0] && byKey[k1] ? [byKey[k0], byKey[k1]] : null
   }
+  var kept = pairOf(prevPairOrder)
+  if (kept) return kept
   var solo = normalizeAddress(soloKey)
   if (solo && (solo === a || solo === b)) {
     var incoming = solo === a ? b : a, side = ""
@@ -697,11 +697,7 @@ function orderSeatedPair(list, soloKey, prevPairOrder, savedPair, traySideByKey)
     }
     return side === "left" ? [byKey[incoming], byKey[solo]] : [byKey[solo], byKey[incoming]]
   }
-  if (savedPair && savedPair.length === 2) {
-    var s0 = normalizeAddress(savedPair[0]), s1 = normalizeAddress(savedPair[1])
-    if (byKey[s0] && byKey[s1]) return [byKey[s0], byKey[s1]]
-  }
-  return list
+  return pairOf(savedPair) || list
 }
 function trayDevices(waiting, departedAt) {
   var dep = function (d) { return departedAt[normalizeAddress(d.address || "")] || 0 }

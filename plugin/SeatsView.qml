@@ -316,10 +316,9 @@ Item {
     onSavedOrderChanged: restoreSavedPair()
     onLastPairOrderChanged: if (orderName && !root.sameOrder(lastPairOrder, savedOrder.pair || [])) root.orderDrawn(orderName, "pair", lastPairOrder.slice())
     onRawSeatedChanged: {
-      const list = rawSeated || []
+      const list = seated || []
       if (list.length === 2) {
-        const ordered = Model.orderSeatedPair(list, soloOccupant, lastPairOrder, savedOrder.pair, traySideByKey)
-        const keys = ordered.map(root.norm)
+        const keys = list.map(root.norm)
         if (!root.sameOrder(keys, lastPairOrder)) lastPairOrder = keys.slice()
       } else if (list.length === 1 && !list[0].standIn) {
         const key = root.norm(list[0])
@@ -404,14 +403,14 @@ Item {
         if (!risenPair && last !== "" && beforeKeys.length > 0 && beforeKeys.indexOf(last) < 0 && last !== root.norm(seat.occupant))
           for (var m = 0; m < waitingModel.count; ++m) if (waitingModel.get(m).key === last && m < waitingModel.count - 1) { waitingModel.move(m, waitingModel.count - 1, 1); break }
         if (waitingModel.count === 2) {
-          var sides = Object.assign({}, seat.traySideByKey)
+          const sides = Object.assign({}, seat.traySideByKey)
           sides[waitingModel.get(0).key] = "left"
           sides[waitingModel.get(1).key] = "right"
           seat.traySideByKey = sides
         } else if (waitingModel.count === 1) {
-          var soloKey = waitingModel.get(0).key
+          const soloKey = waitingModel.get(0).key
           if (seat.traySideByKey[soloKey]) {
-            var cleared = Object.assign({}, seat.traySideByKey)
+            const cleared = Object.assign({}, seat.traySideByKey)
             delete cleared[soloKey]
             seat.traySideByKey = cleared
           }
