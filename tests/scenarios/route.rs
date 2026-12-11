@@ -327,6 +327,34 @@ fn a19_c_apple_reconnect_keeps_preferred_peer_off_after_slot_hold() {
 }
 
 #[test]
+fn activity_on_admitting_helper_does_not_supersede_incoming_peer_connect() {
+    use fleetpods::pods::setup::Observation;
+
+    let mut w = World::joined_pair();
+    w.set_case(true);
+    let xps = w.host_address("xps");
+    let iphone = fleetpods::types::Address::parse("02:00:00:00:00:99").unwrap();
+    w.command("xps", "connect");
+    w.run_for(5_000);
+    assert_eq!(w.stage("xps"), "ready");
+    // Fill both pod slots with [iphone, xps] so gram routes admission through xps.
+    w.defer_input(
+        "xps",
+        Input::Observation(Observation::PodPeers { peers: vec![iphone, xps], owner: None }),
+    );
+    w.run_for(1_000);
+    assert_eq!(w.command("gram", "connect").trim(), "accepted");
+    // Advance slightly so xps has received gram's admission request and is waiting for gram.
+    w.run_for(500);
+    // Desktop activity on the admitting helper (xps) must not overwrite fleet_preference
+    // and supersede gram's in-flight connection.
+    assert_eq!(w.command("xps", "activity").trim(), "ignored");
+    w.run_for(6_000);
+    assert_eq!(w.stage("gram"), "ready");
+    assert_ne!(w.status("gram")["fleet"]["routing"]["error"], "interrupted");
+}
+
+#[test]
 fn a20_stale_and_malformed_fleet_traffic_does_not_stick() {
     let mut w = World::joined_pair();
     w.open_case_on("xps");

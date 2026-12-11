@@ -707,11 +707,13 @@ impl Daemon {
             self.activity_at = None;
             return "ignored";
         }
+        if self.routing_busy() {
+            return "ignored";
+        }
         self.remember_activity(Clock { mono: input, unix: observed_at });
         if self.config.accessory.is_none()
             || self.radio_quiet()
             || !self.enforce_connection_admission(now.mono)
-            || self.routing_busy()
             || self.connection.stage().is_attempting()
         {
             return "ignored";
