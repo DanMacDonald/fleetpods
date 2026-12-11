@@ -679,6 +679,30 @@ function seatedDevices(devices, hold, busy) {
     return devices.length === 1 && normalizeAddress(devices[0].address) === normalizeAddress(d.address) ? devices[0] : Object.assign({}, d, { onAcl: false, standIn: true })
   })
 }
+function orderSeatedPair(list, soloKey, prevPairOrder, savedPair, traySideByKey) {
+  if (!list || list.length !== 2) return list || []
+  var a = normalizeAddress(list[0].address), b = normalizeAddress(list[1].address)
+  if (!a || !b || a === b) return list
+  var byKey = {}; byKey[a] = list[0]; byKey[b] = list[1]
+  if (prevPairOrder && prevPairOrder.length === 2) {
+    var p0 = normalizeAddress(prevPairOrder[0]), p1 = normalizeAddress(prevPairOrder[1])
+    if (byKey[p0] && byKey[p1]) return [byKey[p0], byKey[p1]]
+  }
+  var solo = normalizeAddress(soloKey)
+  if (solo && (solo === a || solo === b)) {
+    var incoming = solo === a ? b : a, side = ""
+    if (traySideByKey) {
+      side = traySideByKey[incoming] || ""
+      if (!side) for (var k in traySideByKey) if (normalizeAddress(k) === incoming) { side = traySideByKey[k]; break }
+    }
+    return side === "left" ? [byKey[incoming], byKey[solo]] : [byKey[solo], byKey[incoming]]
+  }
+  if (savedPair && savedPair.length === 2) {
+    var s0 = normalizeAddress(savedPair[0]), s1 = normalizeAddress(savedPair[1])
+    if (byKey[s0] && byKey[s1]) return [byKey[s0], byKey[s1]]
+  }
+  return list
+}
 function trayDevices(waiting, departedAt) {
   var dep = function (d) { return departedAt[normalizeAddress(d.address || "")] || 0 }
   var ordered = waiting.slice().sort(function (a, b) { return dep(a) - dep(b) })

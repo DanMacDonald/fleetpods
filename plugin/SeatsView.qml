@@ -97,7 +97,7 @@ Item {
     function departure(addr, pt, iconScale, labelSize, label) {
       if (!addr) return
       var now = Date.now()
-      if (seatedSpots[addr]) seatedSpots[addr].leftAt = now
+      seatedSpots[addr] = { x: pt.x, y: pt.y, seated: true, leftAt: now }
       capture(addr, pt, true, iconScale, labelSize)
       departedAt[addr] = now; departed[addr] = { address: addr, label: label || "", at: now }; ++departures
     }
@@ -277,7 +277,7 @@ Item {
     readonly property bool arriving: firstPerson.arriving || secondPerson.arriving
     property bool drawnConnected: false; property bool switching: false; property bool connecting: false
     readonly property bool connectorConnected: drawnConnected || switching || connecting || (effectiveConnected && arriving)
-    Component.onCompleted: { drawnConnected = effectiveConnected; restoreSavedPair() }
+    Component.onCompleted: { drawnConnected = effectiveConnected; restoreSavedPair(); if (rawSeated && rawSeated.length === 1 && !rawSeated[0].standIn) soloOccupant = root.norm(rawSeated[0]) }
     function holdTray() { waitingStack.captureHold() }
     function syncDrawn() { if (effectiveConnected && !arriving) drawnConnected = true }
     onEffectiveConnectedChanged: { if (!effectiveConnected) drawnConnected = false; else Qt.callLater(syncDrawn) }
@@ -297,27 +297,44 @@ Item {
     property var pairHold: ({ pair: [], emptied: false }); property bool reconnectEmptied: false
     onDevicesChanged: { pairHold = Model.seatPairHold(pairHold, devices, root.reconnectBusy); if (devices.length === 2) reconnectEmptied = false; else if (root.reconnectBusy && pairHold.emptied) reconnectEmptied = true }
     Connections { target: root; function onReconnectBusyChanged() { if (!root.reconnectBusy) seat.reconnectEmptied = false } }
-    readonly property var seated: {
+    readonly property var rawSeated: {
       const list = Model.seatedDevices(devices, pairHold, root.reconnectBusy)
       return reconnectSeatGuard && root.reconnectBusy && reconnectEmptied ? list.filter(function (d) { return root.norm(d) === root.norm(root.localAddress) }) : list
     }
+    property string soloOccupant: ""
     property var lastPairOrder: []
+    property var traySideByKey: ({})
+    function traySideFor(key) { return key && traySideByKey[key] ? traySideByKey[key] : "" }
+    readonly property var seated: {
+      const list = rawSeated || []
+      return list.length === 2 ? Model.orderSeatedPair(list, soloOccupant, lastPairOrder, savedOrder.pair, traySideByKey) : list
+    }
     function restoreSavedPair() {
       const saved = savedOrder.pair
       if (saved && saved.length === 2 && (lastPairOrder.length === 0 || root.restoredOrder(saved, lastPairOrder))) lastPairOrder = saved.slice()
     }
     onSavedOrderChanged: restoreSavedPair()
     onLastPairOrderChanged: if (orderName && !root.sameOrder(lastPairOrder, savedOrder.pair || [])) root.orderDrawn(orderName, "pair", lastPairOrder.slice())
-    onSeatedChanged: {
-      const list = seated || [], keys = list.map(root.norm)
-      if (list.length === 2) { if (!root.sameOrder(keys, lastPairOrder)) lastPairOrder = keys.slice() }
-      else if (list.length === 1 && !list[0].standIn && lastPairOrder.length === 2 && lastPairOrder.indexOf(keys[0]) >= 0) lastPairOrder = []
+    onRawSeatedChanged: {
+      const list = rawSeated || []
+      if (list.length === 2) {
+        const ordered = Model.orderSeatedPair(list, soloOccupant, lastPairOrder, savedOrder.pair, traySideByKey)
+        const keys = ordered.map(root.norm)
+        if (!root.sameOrder(keys, lastPairOrder)) lastPairOrder = keys.slice()
+      } else if (list.length === 1 && !list[0].standIn) {
+        const key = root.norm(list[0])
+        soloOccupant = key
+        if (lastPairOrder.length === 2 && lastPairOrder.indexOf(key) >= 0) lastPairOrder = []
+      } else if (list.length === 0) {
+        soloOccupant = ""
+      }
     }
     readonly property var occupant: seated && seated.length ? seated[0] : null
     readonly property var occupantTwo: seated && seated.length > 1 ? seated[1] : null
     property string lastOccupantAddress: ""; onOccupantChanged: if (occupant) lastOccupantAddress = root.norm(occupant)
     readonly property var incomingDevice: (waiting || []).find(function (d) { return root.norm(d) === root.norm(root.localAddress) }) || null
     readonly property bool pairIncoming: switching && !occupantTwo && !!occupant && root.localAddress !== "" && root.norm(occupant) !== root.norm(root.localAddress) && !!incomingDevice
+    readonly property bool pairIncomingLeft: pairIncoming && traySideFor(root.norm(incomingDevice)) === "left"
     readonly property string occupantLabel: occupant ? String(occupant.label) : "Empty"
     readonly property string occupantTwoLabel: occupantTwo ? String(occupantTwo.label) : ""
     readonly property bool occupantOnAcl: occupant ? occupant.onAcl !== false : false
@@ -386,6 +403,19 @@ Item {
         const risenPair = seat.lastPairOrder.length === 2 && waitingModel.count === 2 && seat.lastPairOrder.indexOf(waitingModel.get(0).key) >= 0 && seat.lastPairOrder.indexOf(waitingModel.get(1).key) >= 0
         if (!risenPair && last !== "" && beforeKeys.length > 0 && beforeKeys.indexOf(last) < 0 && last !== root.norm(seat.occupant))
           for (var m = 0; m < waitingModel.count; ++m) if (waitingModel.get(m).key === last && m < waitingModel.count - 1) { waitingModel.move(m, waitingModel.count - 1, 1); break }
+        if (waitingModel.count === 2) {
+          var sides = Object.assign({}, seat.traySideByKey)
+          sides[waitingModel.get(0).key] = "left"
+          sides[waitingModel.get(1).key] = "right"
+          seat.traySideByKey = sides
+        } else if (waitingModel.count === 1) {
+          var soloKey = waitingModel.get(0).key
+          if (seat.traySideByKey[soloKey]) {
+            var cleared = Object.assign({}, seat.traySideByKey)
+            delete cleared[soloKey]
+            seat.traySideByKey = cleared
+          }
+        }
         if (seat.orderName && waitingModel.count === 2) {
           const drawn = [waitingModel.get(0).key, waitingModel.get(1).key]
           if (!root.sameOrder(drawn, seat.savedOrder.tray)) root.orderDrawn(seat.orderName, "tray", drawn)
@@ -491,7 +521,7 @@ Item {
       readonly property real centerDistance: !(seat.occupantTwo || seat.pairIncoming) ? 0
         : Math.max(26 + firstPerson.iconWidth / 2 + secondPerson.iconWidth / 2, 16 + firstPerson.labelWidth / 2 + secondPerson.labelWidth / 2)
       height: Math.max(firstPerson.height, secondPerson.height); y: seat.ellipseTop - seat.stackChipH + 14
-      Occupant { id: firstPerson; x: seat.occupantTwo || seat.pairIncoming ? parent.width / 2 - iconStack.centerDistance / 2 - iconWidth / 2 : (parent.width - iconWidth) / 2; channel: seat; visible: !!seat.occupant && !seat.occupant.standIn; label: seat.occupantLabel; phone: Model.isPhone(seat.occupantLabel); onAcl: seat.occupantOnAcl; deviceIndex: 0; address: seat.occupant ? seat.occupant.address || "" : "" }
+      Occupant { id: firstPerson; x: seat.occupantTwo ? parent.width / 2 - iconStack.centerDistance / 2 - iconWidth / 2 : seat.pairIncoming ? parent.width / 2 + (seat.pairIncomingLeft ? 1 : -1) * iconStack.centerDistance / 2 - iconWidth / 2 : (parent.width - iconWidth) / 2; channel: seat; visible: !!seat.occupant && !seat.occupant.standIn; label: seat.occupantLabel; phone: Model.isPhone(seat.occupantLabel); onAcl: seat.occupantOnAcl; deviceIndex: 0; address: seat.occupant ? seat.occupant.address || "" : "" }
       Occupant { id: secondPerson; x: parent.width / 2 + iconStack.centerDistance / 2 - iconWidth / 2; channel: seat; visible: !!seat.occupantTwo && !seat.occupantTwo.standIn; label: seat.occupantTwo ? seat.occupantTwoLabel : (seat.incomingDevice ? String(seat.incomingDevice.label || "") : ""); phone: Model.isPhone(seat.occupantTwoLabel); onAcl: seat.occupantTwo ? seat.occupantTwo.onAcl !== false : false; deviceIndex: 1; address: seat.occupantTwo ? seat.occupantTwo.address || "" : "" }
     }
 
@@ -594,7 +624,7 @@ Item {
     }
     onAddressChanged: {
       if (!seated) return
-      if (lastAddress) motionHistory.departure(lastAddress, destination(), icon.scale, labelItem.font.pixelSize * labelItem.scale, labelItem.text)
+      if (lastAddress) motionHistory.departure(lastAddress, paintedPoint(), icon.scale, labelItem.font.pixelSize * labelItem.scale, labelItem.text)
       lastAddress = address; slotFrom = address ? motionHistory.seatedOrigin(address) : null; Qt.callLater(recordRest)
       if (address) { pending = true; Qt.callLater(arrive) }
     }

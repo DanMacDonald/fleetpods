@@ -164,5 +164,23 @@ rejoinLog = Model.statusLog(rejoinLog, {
 })
 check("unknown Apple placeholder hands off simultaneously to seated iPhone and Omarchy", [rejoinLog.seat.appleElsewhere, rejoinLog.seat.seats.apple.length, rejoinLog.seat.seats.omarchy.length], [false, 1, 1])
 
+const xpsDev = { address: localAddr, label: "omarchy-xps", onAcl: true }
+const mbpDev = { address: peerAddr, label: "omarchy-mbp", onAcl: true }
+check(
+  "incoming device from right tray moves incumbent left and takes right seat",
+  Model.orderSeatedPair([xpsDev, mbpDev], peerAddr, [], [], { [localAddr]: "right" }).map(d => d.address),
+  [peerAddr, localAddr]
+)
+check(
+  "incoming device from left tray moves incumbent right and takes left seat",
+  Model.orderSeatedPair([mbpDev, xpsDev], peerAddr, [], [], { [localAddr]: "left" }).map(d => d.address),
+  [localAddr, peerAddr]
+)
+check(
+  "existing pair order stays stable while both remain seated",
+  Model.orderSeatedPair([mbpDev, xpsDev], "", [localAddr, peerAddr], [], { [localAddr]: "right" }).map(d => d.address),
+  [localAddr, peerAddr]
+)
+
 if (failures > 0) Deno.exit(1)
 console.log("model.test.js: all checks passed")
