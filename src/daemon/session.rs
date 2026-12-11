@@ -365,7 +365,8 @@ impl Daemon {
                     *reassert_at = None;
                     let player = player.clone();
                     if self.ready()
-                        && self.output.wants_output()
+                        && !self.audio.yielded
+                        && !self.session.speaker_return.is_returning()
                         && self.owns_airpods()
                         && !self.audio.local_playing
                         && !self.audio.player_playing(&player)
@@ -1577,7 +1578,8 @@ impl Daemon {
             }
             if !self.audio.local_playing
                 && self.ready()
-                && self.output.wants_output()
+                && !self.audio.yielded
+                && !self.session.speaker_return.is_returning()
                 && self.owns_airpods()
             {
                 self.session.handoff = HandoffGuard::StemPause {

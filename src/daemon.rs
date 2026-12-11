@@ -4067,4 +4067,80 @@ mod tests {
         assert!(has_ownership_claim(&woke.effects));
         assert!(!paused_brave(&woke.effects));
     }
+
+    #[test]
+    fn stem_pause_reasserts_and_resumes_after_daemon_restart_mid_playback() {
+        use crate::pods::setup::Observation;
+
+        let t0 = Clock::new(10_000, 1_700_000_010_000);
+        let at = |ms: u64| Clock::new(t0.mono.0 + ms, t0.unix.0 + ms);
+        let pods = addr(9);
+        let local = addr(2);
+        let xps = addr(1);
+        let service = "org.mpris.MediaPlayer2.brave";
+        let mut mbp = make_daemon("mbp", 2, Some((3, 0x11)), Some(pods));
+        mbp.accessory.model = Model::AirPodsMax2;
+
+        // Daemon restarts while Brave is already playing on AirPods Max 2: startup_players
+        // observes local_playing=true without calling claim_playback (wants_output is false).
+        mbp.step(
+            Input::Players(vec![crate::audio::play::PlayerSeen {
+                service: service.into(),
+                playing: true,
+            }]),
+            t0,
+        );
+        mbp.step(Input::Command(Command::Connect), t0);
+        let generation = mbp.connection.generation;
+        mbp.step(Input::ControlSocket { up: true, generation }, t0);
+        for packet in [
+            vec![0x01, 0x00, 0x04, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x2b, 0x00, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x01, 0x01, 80, 0x02, 0x01],
+            vec![0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02],
+        ] {
+            mbp.step(Input::Accessory { generation, packet }, t0);
+        }
+        assert!(mbp.ready());
+        assert!(!mbp.output.wants_output());
+        mbp.step(
+            Input::Observation(Observation::PodPeers {
+                peers: vec![xps, local],
+                owner: Some(local),
+            }),
+            at(100),
+        );
+        mbp.step(Input::Observation(Observation::Ownership(true)), at(100));
+
+        let has_ownership_claim = |effects: &[Effect]| {
+            effects.iter().any(|e| {
+                matches!(e, Effect::WriteControl { bytes, .. } if *bytes == setup::ownership(true))
+            })
+        };
+
+        // First crown click pauses Brave: must enter StemPause and reassert ownership after 800ms.
+        let paused =
+            mbp.step(Input::Player { service: service.into(), playing: Some(false) }, at(1_000));
+        assert!(!has_ownership_claim(&paused.effects));
+        let reasserted = mbp.step(Input::Tick, at(1_850));
+        assert!(
+            has_ownership_claim(&reasserted.effects),
+            "first crown pause after restart must reassert ownership so the next tap stays on mbp"
+        );
+
+        // If the second crown tap still blips xps briefly, mbp resumes its paused player.
+        mbp.step(
+            Input::Observation(Observation::PeerPlaying { address: xps, playing: true }),
+            at(2_000),
+        );
+        mbp.step(
+            Input::Observation(Observation::PeerPlaying { address: xps, playing: false }),
+            at(2_150),
+        );
+        let resumed = mbp.step(Input::Tick, at(2_650));
+        assert!(resumed
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::ResumePlayers(names) if names == &[service.to_string()])));
+    }
 }
