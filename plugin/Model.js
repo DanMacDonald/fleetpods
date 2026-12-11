@@ -572,9 +572,9 @@ function seatAudioOwner(s, fleet, prev, carried) {
   return { from: "live", apple: !!apO || apA, omarchy: omA, address: addr || "", playing: !docked && (audioOwner(s).playing === true || remPlay) }
 }
 
-function seatPresentation(s, taking, held) {
+function seatPresentation(s, taking, held, holdForRoster) {
   var conn = s.connectionPresentation || {}, caseClosed = podsInClosedCase(s), docked = podsDocked(s) || caseClosed
-  var local = normalizeAddress(s.localAddress), localConn = s.daemonReachable && localSeatConnected(s)
+  var local = normalizeAddress(s.localAddress), localConn = s.daemonReachable && localSeatConnected(s) && !holdForRoster
   var fleet = s.daemonReachable && !s.connected && !bluetoothSetupPending(s) && !joinReleased(s) ? fleetRosterView(s) : null
   var refreshing = !!(s.daemonReachable && !transportPlaybackConfirmed(s) && conn.refreshing
     && ((!taking && !s.connecting) || (conn.snapshot && conn.snapshot.unconfirmed) || (s.controlConnection && s.controlConnection.peer_reconnect)))
@@ -613,7 +613,7 @@ function seatPresentation(s, taking, held) {
   if (local) names[local] = { label: hostLabel(s.localName), kind: "omarchy", nearby: true }
   var waiting = fleet ? fleet.availableOmarchy.slice() : availableDevices("omarchy", seated, names, local, s.remoteSourceAddress, localConn && !localWaiting)
   if (!localConn && local && !waiting.some(function (d) { return d.address === local })) waiting.push(peerInfo(local, local, s.localName, names))
-  var c = s.controlConnection || {}, localAttempt = taking || controlOpening(c) || routeRequesting(r)
+  var c = s.controlConnection || {}, localAttempt = taking || controlOpening(c) || routeRequesting(r) || !!holdForRoster
   var attemptKind = caseClosed ? "none" : c.peer_reconnect ? "waiting"
     : !localConn && !seats.omarchy.length ? (takingOver ? "switching" : localAttempt ? (c.recovering ? "reconnecting" : "connecting") : "none")
     : switching ? (replacingOm ? "switching" : "connecting") : "none"
@@ -705,7 +705,7 @@ function statusLogState() {
     showSeats: false, guidanceVisible: true, taking: false,
     seat: seatPresentation(Object.assign(defaultStatus(), { connectionPresentation: { refreshing: false, snapshot: null } }), false, false),
     daemonReachable: false, statusLoaded: false, lastError: "", action: "", actionUntil: 0, switchFailed: null,
-    disconnectedMs: 0, claimHold: false, claimSeen: false, linuxHeld: false, leaveAt: 0, seen: {}
+    disconnectedMs: 0, connectedAtMs: 0, rosterHoldUntil: 0, claimHold: false, claimSeen: false, linuxHeld: false, leaveAt: 0, seen: {}
   }, statusLogDaemonState())
   s.view = statusLogPods(s); return s
 }
@@ -735,7 +735,7 @@ function statusLog(previous, event) {
   var pods = statusLogPods(s)
   if (s.started) { statusLogPanel(s, pods, now); statusLogRecord(s, statusLogInputs(s, pods, now)) }
   s.view = pods
-  var wake = [s.joinedUntil, s.actionUntil, s.pendingUntil, s.seatHoldUntil, s.presentationUntil, s.leaveAt, s.handedOverUntil,
+  var wake = [s.joinedUntil, s.actionUntil, s.pendingUntil, s.seatHoldUntil, s.presentationUntil, s.leaveAt, s.handedOverUntil, s.rosterHoldUntil,
     s.presentation.audio ? s.presentation.audio.seenMs + AUDIO_CARRY_MS : 0].filter(function (at) { return at > 0 })
   s.wakeAt = wake.length ? Math.min.apply(null, wake) : 0
   return s
@@ -776,7 +776,7 @@ function statusLogApply(s, status, now) {
   if (s.nativeHandoff && !status.nativeHandoff) { s.connecting = false; s.connectionUpdatedMs = 0 }
   s.nativeHandoff = !!status.nativeHandoff
   if (s.nativeHandoff) { s.connectionUpdatedMs = Number(status.nativeHandoff.updated_ms || 0); s.connecting = status.nativeHandoff.connecting === true }
-  if (status.connected !== s.connected) { if (status.connected) s.seatHold = true; else { s.disconnectedMs = now; s.seatHoldUntil = now + 3000 } }
+  if (status.connected !== s.connected) { if (status.connected) { s.seatHold = true; s.connectedAtMs = now } else { s.disconnectedMs = now; s.connectedAtMs = 0; s.seatHoldUntil = now + 3000 } }
   s.connected = status.connected; s.wantOmarchySeat = status.wantOmarchySeat === true
   if (s.pendingIntent === null) s.ownershipIntent = status.ownershipIntent
   else if (status.ownershipIntent === s.pendingIntent) { s.ownershipIntent = status.ownershipIntent; s.pendingIntent = null; s.pendingUntil = 0 }
@@ -892,7 +892,11 @@ function subtitleText(e) {
 }
 
 function statusLogInputs(s, pods, now) {
-  var taking = s.taking, seat = seatPresentation(pods, taking, s.linuxHeld)
+  var taking = s.taking
+  var awaitingDirectRoster = !!(s.seat && s.seat.appleElsewhere) && pods.connected && !(pods.peerListUpdated > 0)
+    && !pods.transportPlaybackConfirmed && (now - Number(s.connectedAtMs || 0) < 2000)
+  s.rosterHoldUntil = awaitingDirectRoster ? Number(s.connectedAtMs || now) + 2000 : 0
+  var seat = seatPresentation(pods, taking, s.linuxHeld, awaitingDirectRoster)
   var fleetView = seat.fleetView, prev = seat.previousConnection
   var inCase = caseDocked(pods, pods.iconLidState), caseClosed = podsInClosedCase(pods)
   var c = pods.controlConnection
@@ -946,10 +950,11 @@ function statusLogInputs(s, pods, now) {
   caption = accessoryEvent(caption, accessoryLabel(pods))
   s.caption = caption; s.description = statusText(caption); s.subtitle = subtitleText(sub)
   s.showSeats = pods.daemonReachable || connVis; s.guidanceVisible = guidVis; s.pairingRequired = pairReq
-  var bleLinked = pods.daemonReachable && bleLinkedFresh(pods.bleConnectionState, pods.lastAdvertisementMs, now, pods.disconnectedMs, pods.bleElsewhereConnected)
-  var heldAppleElsewhere = !!(s.seat && s.seat.appleElsewhere) && !seat.seats.apple.length && (opening || pods.connecting || pods.bluezConnected || (pods.connected && !(pods.peerListUpdated > 0)))
-  var appleElsewhere = !pairReq && !caseClosed && !seat.seats.apple.length && ((seat.appleSeatUnknown && elsewhere) || (heldAppleElsewhere && bleLinked))
-  var appleElsewherePlaying = appleElsewhere && (typeof pods.bleElsewherePlaying === "boolean" ? pods.bleElsewherePlaying : [5, 7, 9, 13].indexOf(pods.bleConnectionState) >= 0)
+  var rejoiningWithUnknownApple = !!(s.seat && s.seat.appleElsewhere) && !seat.seats.apple.length
+    && ((!pods.connected && (opening || pods.connecting || pods.bluezConnected)) || awaitingDirectRoster)
+  var appleElsewhere = !pairReq && !caseClosed && !seat.seats.apple.length && ((seat.appleSeatUnknown && elsewhere) || rejoiningWithUnknownApple)
+  var blePlaying = typeof pods.bleElsewherePlaying === "boolean" ? pods.bleElsewherePlaying : [5, 7, 9, 13].indexOf(pods.bleConnectionState) >= 0
+  var appleElsewherePlaying = appleElsewhere && (blePlaying || (rejoiningWithUnknownApple && !!(s.seat && s.seat.appleElsewherePlaying)))
   s.seat = pairReq ? Object.assign({}, seat, {
     seats: { apple: [], omarchy: [] }, availableApple: [], availableOmarchy: [],
     appleTrayAvailable: false, appleTrayRemembered: false, appleSeatUnknown: false, appleElsewhere: false, appleElsewherePlaying: false, appleOwnsAudio: false, omarchyOwnsAudio: false,

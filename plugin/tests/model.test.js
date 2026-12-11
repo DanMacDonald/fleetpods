@@ -140,11 +140,11 @@ check("unknown Apple placeholder shows while disconnected and BLE linked elsewhe
 rejoinLog = Model.statusLog(rejoinLog, {
   t: 12000, ev: "status", status: Model.parseStatus(wire({
     connected: false, bluez_connected: true, local_address: localAddr, local_name: "omarchy-xps", devices,
-    ble_connection_state: 9, ble_elsewhere_connected: true, ble_elsewhere_playing: true, last_advertisement_ms: 11900,
+    ble_connection_state: 8, ble_elsewhere_connected: false, ble_elsewhere_playing: false, last_advertisement_ms: 11900,
     control_connection: { stage: "connecting" }
   }))
 })
-check("unknown Apple placeholder stays seated while Omarchy connects in background", [rejoinLog.seat.appleElsewhere, rejoinLog.seat.appleElsewherePlaying], [true, true])
+check("unknown Apple placeholder stays seated across BLE flicker while Omarchy connects", [rejoinLog.seat.appleElsewhere, rejoinLog.seat.seats.omarchy.length], [true, 0])
 rejoinLog = Model.statusLog(rejoinLog, {
   t: 12500, ev: "status", status: Model.parseStatus(wire({
     connected: true, bluez_connected: true, peer_list_updated_ms: 0, connected_peers: [],
@@ -153,7 +153,7 @@ rejoinLog = Model.statusLog(rejoinLog, {
     control_connection: { stage: "ready" }
   }))
 })
-check("unknown Apple placeholder stays seated until direct peer roster arrives", rejoinLog.seat.appleElsewhere, true)
+check("both seats wait for direct peer roster so iPhone and Omarchy animate together", [rejoinLog.seat.appleElsewhere, rejoinLog.seat.seats.omarchy.length, rejoinLog.seat.attempt.kind], [true, 0, "connecting"])
 rejoinLog = Model.statusLog(rejoinLog, {
   t: 12800, ev: "status", status: Model.parseStatus(wire({
     connected: true, bluez_connected: true, peer_list_updated_ms: 12800, connected_peers: [iphoneAddr, localAddr],
@@ -162,7 +162,7 @@ rejoinLog = Model.statusLog(rejoinLog, {
     control_connection: { stage: "ready" }
   }))
 })
-check("unknown Apple placeholder hands off directly to seated iPhone", [rejoinLog.seat.appleElsewhere, rejoinLog.seat.seats.apple.length], [false, 1])
+check("unknown Apple placeholder hands off simultaneously to seated iPhone and Omarchy", [rejoinLog.seat.appleElsewhere, rejoinLog.seat.seats.apple.length, rejoinLog.seat.seats.omarchy.length], [false, 1, 1])
 
 if (failures > 0) Deno.exit(1)
 console.log("model.test.js: all checks passed")
