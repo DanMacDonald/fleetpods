@@ -144,7 +144,6 @@ pub(super) struct StemPause {
 #[derive(Clone, Copy)]
 struct AppleReconnectWait {
     dropped_at: MonoMs,
-    saw_disconnected: bool,
     apple_seen_at: Option<MonoMs>,
 }
 
@@ -414,11 +413,8 @@ impl Daemon {
             Advance::DropLink => self.effects.drop_link = true,
             Advance::Done => {
                 self.seat.updated = Some(now.unix);
-                self.session.apple_reconnect_wait = Some(AppleReconnectWait {
-                    dropped_at: now.mono,
-                    saw_disconnected: false,
-                    apple_seen_at: None,
-                });
+                self.session.apple_reconnect_wait =
+                    Some(AppleReconnectWait { dropped_at: now.mono, apple_seen_at: None });
                 self.hold.mark_displaced(Some(MonoMs(u64::MAX)));
             }
             Advance::Fail(reason) => {
@@ -457,29 +453,15 @@ impl Daemon {
         {
             return;
         }
-        let fresh = self
-            .accessory
-            .advertised_at
-            .filter(|at| at.0 > wait.dropped_at.0 && now.mono.saturating_since(*at) < 20_000);
-        let Some(ad_at) = fresh else { return };
-        let state = self.accessory.ble_connection;
-        if state == Some(0) {
-            wait.saw_disconnected = true;
-            wait.apple_seen_at = None;
-            self.session.apple_reconnect_wait = Some(wait);
-            return;
-        }
-        if ad_at.0 <= wait.dropped_at.saturating_add(APPLE_RECONNECT_DROP_GUARD_MS).0 {
-            return;
-        }
-        // AirPods Pro 3 UTP byte: 0 = disconnected, 4 = connected idle (only trust after
-        // observing 0 post-drop so teardown residue cannot false-trigger), 5/7/9/13 = active audio.
-        let apple_connected = match state {
-            Some(5 | 7 | 9 | 13) => true,
-            Some(4) => wait.saw_disconnected,
-            _ => false,
-        };
-        if !apple_connected {
+        let fresh_after_drop = self.accessory.advertised_at.is_some_and(|at| {
+            at.0 > wait.dropped_at.saturating_add(APPLE_RECONNECT_DROP_GUARD_MS).0
+                && now.mono.saturating_since(at) < 20_000
+        });
+        // Wait for active Apple playback (5/7/9/13) before rejoining so the AirPods firmware
+        // suppresses the second connection chime and never races an idle Apple attach.
+        let apple_playing =
+            self.accessory.ble_connection.is_some_and(|state| matches!(state, 5 | 7 | 9 | 13));
+        if !fresh_after_drop || !apple_playing {
             wait.apple_seen_at = None;
             self.session.apple_reconnect_wait = Some(wait);
             return;

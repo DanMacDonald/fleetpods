@@ -267,16 +267,18 @@ fn a19_b_apple_reconnect_waits_for_apple_ble_or_local_play() {
     w.settle();
     assert_eq!(w.stage("gram"), "ready");
 
-    // Path 2: once BLE drops to 0 (disconnected) and then transitions to 4 (Apple connected idle),
-    // immediately projects "connecting" during the settle window and rejoins passively without claiming audio.
+    // Path 2: stays quiet across disconnected (0) and idle (4) BLE states, then once Apple starts
+    // playback (state 5), shows "connecting" during the settle window and rejoins silently without claiming audio.
     assert_eq!(w.command("gram", "reconnect-peer").trim(), "accepted");
     w.run_for(10_000);
     assert_ne!(w.stage("gram"), "ready");
     let after_drop = w.connect_attempts("gram");
     w.defer_input("gram", Input::Proximity { address: pods, payload: ble_frame(0x00) });
     w.run_for(3_000);
-    assert_eq!(w.connect_attempts("gram"), after_drop);
     w.defer_input("gram", Input::Proximity { address: pods, payload: ble_frame(0x04) });
+    w.run_for(4_000);
+    assert_eq!(w.connect_attempts("gram"), after_drop);
+    w.defer_input("gram", Input::Proximity { address: pods, payload: ble_frame(0x05) });
     w.run_for(1_000);
     assert_eq!(w.connect_attempts("gram"), after_drop);
     assert_eq!(w.status("gram")["control_connection"]["stage"], "connecting");
