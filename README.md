@@ -32,7 +32,7 @@ The Omarchy plugin shows the state of play: which devices currently hold the two
 
 ## Supported AirPods
 
-![FleetPods showing AirPods Max 2 connected to an iPhone and an Omarchy machine](docs/images/fleetpods-airpods-max.png)
+![FleetPods showing AirPods Max 2 connected to iPhone and omarchy-xps alongside nearby AirPods Pro 3 in their closed case](docs/images/fleetpods-airpods-max.png)
 
 FleetPods keeps track of every pair of AirPods you have paired and follows the one you are using. Putting a pair on, or pressing play on it, makes it the active pair. Each pair keeps its own listening settings.
 
