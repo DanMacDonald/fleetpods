@@ -914,9 +914,14 @@ function subtitleText(e) {
 
 function statusLogInputs(s, pods, now) {
   var taking = s.taking
-  var awaitingDirectRoster = !!(s.seat && s.seat.appleElsewhere) && pods.connected && !(pods.peerListUpdated > 0)
-    && !pods.transportPlaybackConfirmed && (now - Number(s.connectedAtMs || 0) < 2000)
-  s.rosterHoldUntil = awaitingDirectRoster ? Number(s.connectedAtMs || now) + 2000 : 0
+  var hasApplePeer = (pods.connectedPeers || []).some(function (a) {
+    var p = peerInfo(a, pods.localAddress, pods.localName, pods.devices)
+    return p && p.kind === "apple"
+  })
+  var awaitingDirectRoster = !!(s.seat && s.seat.appleElsewhere) && pods.connected
+    && (!(pods.peerListUpdated > 0) || (pods.bleElsewherePlaying === true && !hasApplePeer))
+    && !pods.transportPlaybackConfirmed && (now - Number(s.connectedAtMs || 0) < 4000)
+  s.rosterHoldUntil = awaitingDirectRoster ? Number(s.connectedAtMs || now) + 4000 : 0
   var seat = seatPresentation(pods, taking, s.linuxHeld, awaitingDirectRoster)
   var fleetView = seat.fleetView, prev = seat.previousConnection
   var inCase = caseDocked(pods, pods.iconLidState), caseClosed = podsInClosedCase(pods)

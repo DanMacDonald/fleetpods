@@ -93,8 +93,16 @@ TestCase {
     })
     var appleSeat = findChild(item, "appleSeat")
     appleSeat.unknownStable = true
-    verify(appleSeat.unknownWasPlaying)
+    verify(appleSeat.unknownShownAt > 0 && appleSeat.unknownMorphPlaying)
     tryVerify(function() { return findChild(findChild(item, "unknownBadgeApple"), "musicNotes").emitting }, 500)
+    // Simulate a brief intermediate tick where appleElsewhere clears before iPhone lands in connected_peers.
+    item.presentation = {
+      seats: { apple: [], omarchy: [xps] }, availableApple: [iphone], availableOmarchy: [],
+      appleElsewhere: false, appleElsewherePlaying: false, appleSeatUnknown: false, appleTrayAvailable: true, appleTrayRemembered: false,
+      appleOwnsAudio: false, omarchyOwnsAudio: false, audioPlaying: false, connectedToOmarchy: true,
+      audioDeviceAddress: "", omarchyTransitionLabel: "", attempt: { kind: "none" }
+    }
+    wait(30)
     item.presentation = {
       seats: { apple: [iphone], omarchy: [xps] }, availableApple: [], availableOmarchy: [],
       appleElsewhere: false, appleElsewherePlaying: false, appleSeatUnknown: false, appleTrayAvailable: true, appleTrayRemembered: false,

@@ -267,19 +267,21 @@ Item {
     readonly property bool showWaiting: layout.showWaiting; readonly property bool linkConnected: layout.linkConnected
     property bool unknownConnected: false; property bool unknownPlaying: false
     property bool unknownStable: false
-    property bool unknownWasPlaying: false
+    property double unknownShownAt: 0
+    property bool unknownMorphPlaying: false
     property bool unknownMorphing: false
     property real morphProgress: 1
     readonly property bool unknownActive: unknownConnected && !occupant
-    readonly property bool unknownPlayingShown: unknownStable && unknownPlaying && !occupant
-    onUnknownPlayingShownChanged: {
-      if (unknownPlayingShown) unknownWasPlaying = true
-      else Qt.callLater(function () { if (!seat.unknownPlayingShown && !seat.unknownMorphing) seat.unknownWasPlaying = false })
+    readonly property bool unknownShown: unknownStable && !occupant
+    onUnknownShownChanged: {
+      if (unknownShown) { unknownShownAt = Date.now(); unknownMorphPlaying = unknownPlaying }
+      else if (unknownShownAt > 0) unknownShownAt = Date.now()
     }
+    onUnknownPlayingChanged: if (unknownShown) unknownMorphPlaying = unknownPlaying
     Timer { id: unknownHold; interval: 1500; onTriggered: if (seat.unknownActive) seat.unknownStable = true }
     NumberAnimation {
-      id: unknownMorphAnim; target: seat; property: "morphProgress"; from: 0; to: 1; duration: 280; easing.type: Easing.OutCubic
-      onFinished: seat.unknownMorphing = false
+      id: unknownMorphAnim; target: seat; property: "morphProgress"; from: 0; to: 1; duration: 320; easing.type: Easing.OutCubic
+      onFinished: { seat.unknownMorphing = false; seat.unknownMorphPlaying = false }
     }
     onUnknownActiveChanged: {
       if (unknownActive) { if (!unknownStable) unknownHold.restart() }
@@ -345,16 +347,22 @@ Item {
     property string lastOccupantAddress: ""
     onOccupantChanged: {
       if (occupant) {
-        lastOccupantAddress = root.norm(occupant)
-        if (!occupant.standIn && unknownWasPlaying) {
-          unknownWasPlaying = false
+        const key = root.norm(occupant)
+        lastOccupantAddress = key
+        const recentlyUnknown = unknownStable || (unknownShownAt > 0 && Date.now() - unknownShownAt < 4000)
+        if (!occupant.standIn && recentlyUnknown) {
+          unknownShownAt = 0
+          delete motionHistory.placements[key]
           unknownMorphing = true
           morphProgress = 0
           unknownMorphAnim.restart()
+        } else {
+          unknownShownAt = 0
         }
       } else if (unknownMorphing) {
         unknownMorphAnim.stop()
         unknownMorphing = false
+        unknownMorphPlaying = false
         morphProgress = 1
       }
     }
@@ -553,20 +561,18 @@ Item {
 
     Item {
       id: unknownOccupant; objectName: "unknownOccupant" + seat.title; z: 8
-      readonly property bool shown: seat.unknownStable && !seat.occupant
+      readonly property bool shown: seat.unknownShown
       property real fadeOpacity: shown ? 1 : 0
       Behavior on fadeOpacity { enabled: !seat.occupant && !seat.unknownMorphing; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
       opacity: seat.unknownMorphing ? 1 - seat.morphProgress : fadeOpacity
-      scale: seat.unknownMorphing ? 1 - 0.14 * seat.morphProgress : 1
-      transformOrigin: Item.Center
       visible: (!seat.occupant || seat.unknownMorphing) && opacity > 0
       anchors.horizontalCenter: parent.horizontalCenter
       y: seat.ellipseTop - 19; width: parent.width; height: seat.ellipseBottom - y
       DeviceIcon {
         id: unknownBadge; objectName: "unknownBadge" + seat.title
         anchors.horizontalCenter: parent.horizontalCenter; y: 0
-        unknown: true; level: seat.unknownPlaying || seat.unknownMorphing ? 2 : 1
-        playing: (unknownOccupant.shown && seat.unknownPlaying) || seat.unknownMorphing
+        unknown: true; level: seat.unknownPlaying || (seat.unknownMorphing && seat.unknownMorphPlaying) ? 2 : 1
+        playing: (unknownOccupant.shown && seat.unknownPlaying) || (seat.unknownMorphing && seat.unknownMorphPlaying)
         lineColor: root.foreground; screenFill: root.screenFill
         fontFamily: root.fontFamily; markObjectName: "unknownMark" + seat.title
       }
@@ -575,8 +581,8 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         y: unknownBadge.height + (unknownOccupant.height - unknownBadge.height - height) / 2
         text: "apple device"; horizontalAlignment: Text.AlignHCenter
-        color: seat.unknownPlaying || seat.unknownMorphing ? root.foreground : seat.ink
-        opacity: seat.unknownPlaying || seat.unknownMorphing ? 1 : 0.75
+        color: seat.unknownPlaying || (seat.unknownMorphing && seat.unknownMorphPlaying) ? root.foreground : seat.ink
+        opacity: seat.unknownPlaying || (seat.unknownMorphing && seat.unknownMorphPlaying) ? 1 : 0.75
         font { family: root.fontFamily; pixelSize: 11 }
       }
     }
@@ -666,8 +672,6 @@ Item {
     readonly property string shown: visible ? root.norm(address) : ""
     readonly property bool morphingIn: person.deviceIndex === 0 && person.channel.unknownMorphing
     opacity: motion.pending ? 0 : morphingIn ? person.channel.morphProgress : 1
-    scale: morphingIn ? 0.86 + 0.14 * person.channel.morphProgress : 1
-    transformOrigin: Item.Center
     readonly property bool arriving: motion.arriving
     onXChanged: motion.relayout(x); transform: motion.shift
     Glide { id: motion; icon: device; labelItem: name; address: person.shown; seated: true; suppressGlide: person.morphingIn; shouldRecenter: function () { return !person.channel.occupantTwo && !person.channel.pairIncoming } }
