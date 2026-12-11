@@ -130,5 +130,39 @@ check(
   ["/run/state", "/home/u/.local/state", ""]
 )
 
+let rejoinLog = Model.statusLog(null, {
+  t: 10000, ev: "status", status: Model.parseStatus(wire({
+    connected: false, bluez_connected: false, local_address: localAddr, local_name: "omarchy-xps", devices,
+    ble_connection_state: 4, ble_elsewhere_connected: true, ble_elsewhere_playing: false, last_advertisement_ms: 9900
+  }))
+})
+check("unknown Apple placeholder shows while disconnected and BLE linked elsewhere", rejoinLog.seat.appleElsewhere, true)
+rejoinLog = Model.statusLog(rejoinLog, {
+  t: 12000, ev: "status", status: Model.parseStatus(wire({
+    connected: false, bluez_connected: true, local_address: localAddr, local_name: "omarchy-xps", devices,
+    ble_connection_state: 9, ble_elsewhere_connected: true, ble_elsewhere_playing: true, last_advertisement_ms: 11900,
+    control_connection: { stage: "connecting" }
+  }))
+})
+check("unknown Apple placeholder stays seated while Omarchy connects in background", [rejoinLog.seat.appleElsewhere, rejoinLog.seat.appleElsewherePlaying], [true, true])
+rejoinLog = Model.statusLog(rejoinLog, {
+  t: 12500, ev: "status", status: Model.parseStatus(wire({
+    connected: true, bluez_connected: true, peer_list_updated_ms: 0, connected_peers: [],
+    local_address: localAddr, local_name: "omarchy-xps", devices,
+    ble_connection_state: 9, ble_elsewhere_connected: true, ble_elsewhere_playing: true, last_advertisement_ms: 12400,
+    control_connection: { stage: "ready" }
+  }))
+})
+check("unknown Apple placeholder stays seated until direct peer roster arrives", rejoinLog.seat.appleElsewhere, true)
+rejoinLog = Model.statusLog(rejoinLog, {
+  t: 12800, ev: "status", status: Model.parseStatus(wire({
+    connected: true, bluez_connected: true, peer_list_updated_ms: 12800, connected_peers: [iphoneAddr, localAddr],
+    local_address: localAddr, local_name: "omarchy-xps", devices,
+    ble_connection_state: 9, ble_elsewhere_connected: true, ble_elsewhere_playing: true, last_advertisement_ms: 12700,
+    control_connection: { stage: "ready" }
+  }))
+})
+check("unknown Apple placeholder hands off directly to seated iPhone", [rejoinLog.seat.appleElsewhere, rejoinLog.seat.seats.apple.length], [false, 1])
+
 if (failures > 0) Deno.exit(1)
 console.log("model.test.js: all checks passed")

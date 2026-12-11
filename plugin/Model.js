@@ -240,10 +240,13 @@ function elsewhereDevice(pods) {
   var addr = normalizeAddress(pods.remoteSourceAddress), peer = addr && pods.devices && pods.devices[addr]
   return peer && peer.kind === "apple" ? peer.label || "" : ""
 }
-function connectionElsewhere(connected, bleState, lastMs, nowMs, discMs, bluez, projected) {
+function bleLinkedFresh(bleState, lastMs, nowMs, discMs, projected) {
   var last = Number(lastMs || 0), age = Number(nowMs || 0) - last
   var linked = typeof projected === "boolean" ? projected : [4, 5, 6, 7, 9, 13].indexOf(bleState) !== -1
-  return !connected && !bluez && last > 0 && last > Number(discMs || 0) && age >= 0 && age < 20000 && linked
+  return last > 0 && last > Number(discMs || 0) && age >= 0 && age < 20000 && linked
+}
+function connectionElsewhere(connected, bleState, lastMs, nowMs, discMs, bluez, projected) {
+  return !connected && !bluez && bleLinkedFresh(bleState, lastMs, nowMs, discMs, projected)
 }
 function budsOut(lid, left, right, lastMs, nowMs, connected, nearbyMs, caseBat) {
   left = left || defaultPod(); right = right || defaultPod()
@@ -943,7 +946,9 @@ function statusLogInputs(s, pods, now) {
   caption = accessoryEvent(caption, accessoryLabel(pods))
   s.caption = caption; s.description = statusText(caption); s.subtitle = subtitleText(sub)
   s.showSeats = pods.daemonReachable || connVis; s.guidanceVisible = guidVis; s.pairingRequired = pairReq
-  var appleElsewhere = !pairReq && !caseClosed && seat.appleSeatUnknown && elsewhere && !seat.seats.apple.length
+  var bleLinked = pods.daemonReachable && bleLinkedFresh(pods.bleConnectionState, pods.lastAdvertisementMs, now, pods.disconnectedMs, pods.bleElsewhereConnected)
+  var heldAppleElsewhere = !!(s.seat && s.seat.appleElsewhere) && !seat.seats.apple.length && (opening || pods.connecting || pods.bluezConnected || (pods.connected && !(pods.peerListUpdated > 0)))
+  var appleElsewhere = !pairReq && !caseClosed && !seat.seats.apple.length && ((seat.appleSeatUnknown && elsewhere) || (heldAppleElsewhere && bleLinked))
   var appleElsewherePlaying = appleElsewhere && (typeof pods.bleElsewherePlaying === "boolean" ? pods.bleElsewherePlaying : [5, 7, 9, 13].indexOf(pods.bleConnectionState) >= 0)
   s.seat = pairReq ? Object.assign({}, seat, {
     seats: { apple: [], omarchy: [] }, availableApple: [], availableOmarchy: [],
