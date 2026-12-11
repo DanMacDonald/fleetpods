@@ -33,35 +33,17 @@ Item {
       else if (observedIdle && !screensaverCheck.running) { screensaverCheck.observedMs = Date.now(); screensaverCheck.running = true }
     }
   }
-  property string deskPending: ""
-  function reportDesk(idle) {
-    var report = "desktop-idle:" + (idle ? "1" : "0") + ":" + Date.now().toFixed(0)
-    if (deskProcess.running) deskPending = report; else { deskProcess.report = report; deskProcess.running = true }
+  component CtlChannel: Process {
+    property string arg: ""; property string pending: ""; command: [root.ctlPath, arg]
+    function send(next) { if (running) pending = next; else { arg = next; running = true } }
+    onExited: { if (!pending) return; arg = pending; pending = ""; running = true }
   }
-  Process {
-    id: deskProcess; property string report: ""; command: [root.ctlPath, report]
-    onExited: { if (!root.deskPending) return; report = root.deskPending; root.deskPending = ""; running = true }
-  }
-  property string scanPausePending: ""
-  function setScanPaused(paused) {
-    var verb = paused ? "scan:pause" : "scan:resume"
-    if (scanPauseProcess.running) scanPausePending = verb
-    else { scanPauseProcess.verb = verb; scanPauseProcess.running = true }
-  }
-  Process {
-    id: scanPauseProcess; property string verb: ""; command: [root.ctlPath, verb]
-    onExited: { if (!root.scanPausePending) return; verb = root.scanPausePending; root.scanPausePending = ""; running = true }
-  }
-  property string panelOpenPending: ""
-  function setPanelOpen(open) {
-    var verb = open ? "panel:open" : "panel:closed"
-    if (panelOpenProcess.running) panelOpenPending = verb
-    else { panelOpenProcess.verb = verb; panelOpenProcess.running = true }
-  }
-  Process {
-    id: panelOpenProcess; property string verb: ""; command: [root.ctlPath, verb]
-    onExited: { if (!root.panelOpenPending) return; verb = root.panelOpenPending; root.panelOpenPending = ""; running = true }
-  }
+  CtlChannel { id: deskProcess }
+  CtlChannel { id: scanPauseProcess }
+  CtlChannel { id: panelOpenProcess }
+  function reportDesk(idle) { deskProcess.send("desktop-idle:" + (idle ? "1" : "0") + ":" + Date.now().toFixed(0)) }
+  function setScanPaused(paused) { scanPauseProcess.send(paused ? "scan:pause" : "scan:resume") }
+  function setPanelOpen(open) { panelOpenProcess.send(open ? "panel:open" : "panel:closed") }
   Process {
     id: screensaverCheck; property real observedMs: 0
     command: ["sh", "-c", "up() { hyprctl clients -j | grep -q '\"class\": \"org.omarchy.screensaver\"'; }; up || exit 0; for i in $(seq 12); do sleep 0.25; up || exit 0; done; exit 1"]

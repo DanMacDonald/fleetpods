@@ -7,9 +7,8 @@ import qs.Commons as Commons
 
 Item {
   id: root
-  required property var source
-  property var presentation: source.presentation
-  property real iconSize: Commons.Style.space(40); property real contentOpacity: 1; property bool fillBackground: true
+  required property var presentation
+  property real iconSize: Commons.Style.space(40)
   readonly property bool volume: presentation.phase === "volume"
   readonly property bool invite: presentation.phase === "invite"
   readonly property bool chargeRing: volume && presentation.battery >= 0
@@ -17,13 +16,9 @@ Item {
     return { visible: visible, phase: presentation.phase, rotation: ring.rotation, running: spin.running, duration: spin.duration,
       width: width, height: height, battery: presentation.battery, artworkYaw: artwork.yaw, artworkProgress: presentation.artworkProgress }
   }
-  function retire() { presentation = presentation; source = null }
 
-  Rectangle { visible: root.fillBackground; anchors.fill: parent; color: Qt.rgba(Commons.Color.notifications.background.r, Commons.Color.notifications.background.g, Commons.Color.notifications.background.b, 1) }
   Item {
-    anchors.fill: parent; opacity: root.contentOpacity
-    Item {
-      id: device; width: root.iconSize; height: width; y: (root.height - height) / 2
+    id: device; width: root.iconSize; height: width; y: (root.height - height) / 2
       DotPods {
         id: artwork; objectName: "notificationDotArtwork"; visible: !root.invite; anchors.centerIn: parent
         anchors.verticalCenterOffset: root.presentation.variant === "max" ? -Commons.Style.space(2) : 0
@@ -92,5 +87,4 @@ Item {
         }
       }
     }
-  }
 }

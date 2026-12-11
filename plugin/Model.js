@@ -1,7 +1,7 @@
 var NOISE_OFF = 0, NOISE_ANC = 1, NOISE_TRANSPARENCY = 2, NOISE_ADAPTIVE = 3
 var LID_OPEN = 0, LID_CLOSED = 1, LID_UNKNOWN = 2
 var TELEMETRY_EXPIRY_MS = 120000, AUDIO_CARRY_MS = 15000
-var EAR_PAUSE_ONE_OUT = 0, EAR_PAUSE_BOTH_OUT = 1, EAR_DISABLED = 2
+var EAR_PAUSE_ONE_OUT = 0, EAR_PAUSE_BOTH_OUT = 1
 var SUPPORTED_SCHEMA = 1, LEVEL_UNKNOWN = -1, NOISE_UNKNOWN = -1
 var CONTROL_OPENING_STAGES = ["connecting", "handshake", "features", "notifications", "retrying"]
 var ROUTE_REQUESTING_PHASES = ["waiting_admission", "connecting", "waiting_completion"]
@@ -25,7 +25,8 @@ function defaultStatus() {
     left: defaultPod(), right: defaultPod(), caseBattery: { level: LEVEL_UNKNOWN, charging: false },
     headset: { level: LEVEL_UNKNOWN, charging: false, worn: null }, pairingKeysReady: true, bluetoothPaired: true,
     bluetoothBonded: null, bluetoothConfig: { bleAdvertisingBlocked: false, privacyMode: "", appleVendorId: null },
-    pairingMode: false, pairingCandidates: 0, bluezConnected: false
+    pairingMode: false, pairingCandidates: 0, bluezConnected: false, wantOmarchySeat: false, holdingOmarchySeat: false,
+    connectedPeers: [], localAddress: "", localName: "", lastAdvertisementMs: 0, remoteSourceAddress: "", rosterAudioOwner: ""
   }
 }
 
@@ -744,7 +745,7 @@ function statusLog(previous, event) {
   if (s.actionUntil && now >= s.actionUntil) { s.action = ""; s.actionUntil = 0 }
   if (s.pendingUntil && now >= s.pendingUntil) clearPendingIntent(s)
   if (s.seatHoldUntil && now >= s.seatHoldUntil) { if (!s.connected) s.seatHold = false; s.seatHoldUntil = 0 }
-  if (s.presentationUntil && now >= s.presentationUntil) { s.presentation = Object.assign({}, s.presentation, { waiting: false, refreshing: false, snapshot: null, remainingMs: 0 }); s.presentationUntil = 0 }
+  if (s.presentationUntil && now >= s.presentationUntil) { s.presentation = Object.assign({}, s.presentation, { refreshing: false, snapshot: null, remainingMs: 0 }); s.presentationUntil = 0 }
   if (s.presentation.audio && now >= s.presentation.audio.seenMs + AUDIO_CARRY_MS) s.presentation = Object.assign({}, s.presentation, { audio: null })
   if (s.connecting && now - s.connectionUpdatedMs >= 60000) s.connecting = false
 
@@ -820,10 +821,7 @@ function statusLogPods(s) {
     localAudioState: nat ? nat.audio_state || "" : "", localAudioFailure: nat ? nat.failure || "" : "", nativeHandoff: s.nativeHandoff,
     connecting: !transport && (s.connecting || openingControlLink(s.connected === true, st.controlConnection, s.fleet && s.fleet.routing)),
     connected: s.connected, ownershipIntent: s.ownershipIntent, wantOmarchySeat: s.wantOmarchySeat,
-    bluezConnected: st.bluezConnected === true, holdingOmarchySeat: !transport && st.holdingOmarchySeat === true,
-    connectedPeers: st.connectedPeers || [], localAddress: st.localAddress || "", localName: st.localName || "",
-    lastAdvertisementMs: Number(st.lastAdvertisementMs || 0), remoteSourceAddress: st.remoteSourceAddress || "",
-    rosterAudioOwner: st.rosterAudioOwner || "", devices: st.devices || {},
+    holdingOmarchySeat: !transport && st.holdingOmarchySeat === true,
     iconLidState: s.iconLidState, seatHold: s.seatHold, disconnectedMs: s.disconnectedMs
   })
   pods.audioHere = pods.localPlaybackConfirmed || (pods.ownershipIntent !== "release" && audioOwner(pods).holder === "local")
@@ -883,7 +881,7 @@ function statusText(e) {
     case "joinedAlongside": return "Connected to " + acc + " alongside " + e.peer + "."
     case "pairedAlongside": return e.device + " connected alongside " + e.peer + "."
     case "fleetSwitching": return "Switching Omarchy Fleet connection to " + e.device + "…"
-    case "fleetSwitched": return "Omarchy Fleet connection switched to " + e.device + "." + (e.keeper != null ? " " + e.keeper + " keeps the audio." : "")
+    case "fleetSwitched": return "Omarchy Fleet connection switched to " + e.device + "."
     case "reporterConnected": return acc + " connected to " + e.device + "."
     case "fleetUnconfirmed": return "Omarchy fleet switching. Last reported: " + e.device + "."
     case "connection": return controlConnectionLabel(e.connection, acc)
@@ -957,7 +955,7 @@ function statusLogInputs(s, pods, now) {
     : connHold || s.joined
     || (fleetView && fleetView.pending ? { kind: "fleetSwitching", device: fleetView.reporterLabel }
     : fleetView ? (fleetView.sourceLabel ? null : { kind: "reporterConnected", device: fleetView.reporterLabel })
-    : prev && prev.handover ? { kind: "fleetSwitching", device: prev.peerLabel || "another laptop", keeper: prev.appleOwnsAudio ? prev.label : null }
+    : prev && prev.handover ? { kind: "fleetSwitching", device: prev.peerLabel || "another laptop" }
     : prev && prev.unconfirmed ? { kind: "fleetUnconfirmed", device: prev.label }
     : cDesc ? { kind: "connection", connection: c } : seat.refreshingConnection ? null
     : !pods.isHeadset && idle && inCase ? { kind: "inCase" } : opening ? null

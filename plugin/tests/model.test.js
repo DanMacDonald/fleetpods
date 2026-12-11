@@ -70,13 +70,13 @@ const devices = [
   { address: peerAddr, label: "lg-gram", kind: "omarchy", fleet_enrolled: true, nearby: true },
   { address: iphoneAddr, label: "iPhone", kind: "apple", model: "iPhone16,1" }
 ]
-let log = Model.statusLog(null, {
-  t: 1000, ev: "status", status: Model.parseStatus(wire({
-    connected: true, control_connection: { stage: "ready" }, local_address: localAddr, local_name: "omarchy-xps",
-    connected_peers: [localAddr, iphoneAddr], peer_list_updated_ms: 1000, devices,
-    audio_owner: { holder: "remote", playing: true }, remote_source_address: iphoneAddr,
-    left: { available: true, level: 90, in_ear: true }, right: { available: true, level: 90, in_ear: true }
-  }))
+const stepStatus = (prev, t, fields) => Model.statusLog(prev, {
+  t, ev: "status", status: Model.parseStatus(wire({ local_address: localAddr, local_name: "omarchy-xps", devices, ...fields }))
+})
+const bothInEar = { left: { available: true, level: 90, in_ear: true }, right: { available: true, level: 90, in_ear: true } }
+let log = stepStatus(null, 1000, {
+  connected: true, control_connection: { stage: "ready" }, connected_peers: [localAddr, iphoneAddr], peer_list_updated_ms: 1000,
+  audio_owner: { holder: "remote", playing: true }, remote_source_address: iphoneAddr, ...bothInEar
 })
 check("remote iPhone playing lights Apple seat", [log.seat.appleOwnsAudio, log.seat.omarchyOwnsAudio, log.seat.audioPlaying], [true, false, true])
 check("subtitle names playing Apple device", log.subtitle, "Apple fleet · iPhone · Playing")
@@ -85,32 +85,25 @@ log = Model.statusLog(log, { t: 1100, ev: "click" })
 log = Model.statusLog(log, { t: 1100, ev: "send", verb: "connect" })
 check("optimistic click claims Omarchy seat", [log.taking, log.view.ownershipIntent, log.view.wantOmarchySeat], [true, "claim", true])
 
-log = Model.statusLog(log, {
-  t: 1500, ev: "status", status: Model.parseStatus(wire({
-    connected: true, bluez_connected: true, audio_transport_active: true, control_connection: { stage: "ready" },
-    local_address: localAddr, local_name: "omarchy-xps", connected_peers: [localAddr, iphoneAddr], peer_list_updated_ms: 1500,
-    devices, ownership_intent: "claim", audio_owner: { holder: "local", playing: true },
-    native_handoff: { enabled: true, audio_active: true, audio_output: "airpods", audio_state: "playing" },
-    left: { available: true, level: 90, in_ear: true }, right: { available: true, level: 90, in_ear: true }
-  }))
+log = stepStatus(log, 1500, {
+  connected: true, bluez_connected: true, audio_transport_active: true, control_connection: { stage: "ready" },
+  connected_peers: [localAddr, iphoneAddr], peer_list_updated_ms: 1500, ownership_intent: "claim",
+  audio_owner: { holder: "local", playing: true },
+  native_handoff: { enabled: true, audio_active: true, audio_output: "airpods", audio_state: "playing" }, ...bothInEar
 })
 check("local playback lights Omarchy seat", [log.seat.omarchyOwnsAudio, log.seat.appleOwnsAudio, log.seat.audioPlaying], [true, false, true])
 check("subtitle names playing Omarchy laptop", log.subtitle, "Omarchy fleet · omarchy-xps · Playing")
 
-const offPods = Model.statusLog(null, {
-  t: 2000, ev: "status", status: Model.parseStatus(wire({
-    connected: false, local_address: localAddr, local_name: "omarchy-xps", devices,
-    fleet: { phase: "idle", roster: { reporter: peerAddr, peers: [peerAddr, iphoneAddr], audio_source: peerAddr, audio_idle: false, pending: false } }
-  }))
+const offPods = stepStatus(null, 2000, {
+  connected: false,
+  fleet: { phase: "idle", roster: { reporter: peerAddr, peers: [peerAddr, iphoneAddr], audio_source: peerAddr, audio_idle: false, pending: false } }
 })
 check("fleet broadcast populates remote Omarchy seat and subtitle", [offPods.seat.omarchyOwnsAudio, offPods.subtitle], [true, "Omarchy fleet · lg-gram · Playing"])
 
 const gone = Model.statusLog(log, { t: 3000, ev: "gone" })
 check("gone marks daemon offline", [gone.daemonReachable, gone.subtitle], [false, "Daemon offline"])
 
-const unpaired = Model.statusLog(null, {
-  t: 4000, ev: "status", status: Model.parseStatus(wire({ connected: false, bluetooth_paired: false, pairing_keys_ready: false, devices }))
-})
+const unpaired = stepStatus(null, 4000, { connected: false, bluetooth_paired: false, pairing_keys_ready: false })
 check("unpaired suppresses populated seats and sets guidance", [unpaired.pairingRequired, unpaired.guidanceVisible, unpaired.seat.seats.apple.length], [true, true, 0])
 
 const pair = [{ address: localAddr, label: "xps", onAcl: true }, { address: peerAddr, label: "gram", onAcl: true }]
@@ -130,59 +123,26 @@ check(
   ["/run/state", "/home/u/.local/state", ""]
 )
 
-let rejoinLog = Model.statusLog(null, {
-  t: 10000, ev: "status", status: Model.parseStatus(wire({
-    connected: false, bluez_connected: false, local_address: localAddr, local_name: "omarchy-xps", devices,
-    ble_connection_state: 4, ble_elsewhere_connected: true, ble_elsewhere_playing: false, last_advertisement_ms: 9900
-  }))
+let rejoinLog = stepStatus(null, 10000, {
+  connected: false, bluez_connected: false, ble_connection_state: 4, ble_elsewhere_connected: true, ble_elsewhere_playing: false, last_advertisement_ms: 9900
 })
 check("unknown Apple placeholder shows while disconnected and BLE linked elsewhere", rejoinLog.seat.appleElsewhere, true)
-rejoinLog = Model.statusLog(rejoinLog, {
-  t: 12000, ev: "status", status: Model.parseStatus(wire({
-    connected: false, bluez_connected: true, local_address: localAddr, local_name: "omarchy-xps", devices,
-    ble_connection_state: 8, ble_elsewhere_connected: false, ble_elsewhere_playing: false, last_advertisement_ms: 11900,
-    control_connection: { stage: "connecting" }
-  }))
+rejoinLog = stepStatus(rejoinLog, 12000, {
+  connected: false, bluez_connected: true, ble_connection_state: 8, ble_elsewhere_connected: false, ble_elsewhere_playing: false, last_advertisement_ms: 11900, control_connection: { stage: "connecting" }
 })
 check("unknown Apple placeholder stays seated across BLE flicker while Omarchy connects", [rejoinLog.seat.appleElsewhere, rejoinLog.seat.seats.omarchy.length], [true, 0])
-rejoinLog = Model.statusLog(rejoinLog, {
-  t: 12500, ev: "status", status: Model.parseStatus(wire({
-    connected: true, bluez_connected: true, peer_list_updated_ms: 0, connected_peers: [],
-    local_address: localAddr, local_name: "omarchy-xps", devices,
-    ble_connection_state: 9, ble_elsewhere_connected: true, ble_elsewhere_playing: true, last_advertisement_ms: 12400,
-    control_connection: { stage: "ready" }
-  }))
+rejoinLog = stepStatus(rejoinLog, 12500, {
+  connected: true, bluez_connected: true, peer_list_updated_ms: 0, connected_peers: [], ble_connection_state: 9, ble_elsewhere_connected: true, ble_elsewhere_playing: true, last_advertisement_ms: 12400, control_connection: { stage: "ready" }
 })
 check("both seats wait for direct peer roster so iPhone and Omarchy animate together", [rejoinLog.seat.appleElsewhere, rejoinLog.seat.seats.omarchy.length, rejoinLog.seat.attempt.kind], [true, 0, "connecting"])
-rejoinLog = Model.statusLog(rejoinLog, {
-  t: 12800, ev: "status", status: Model.parseStatus(wire({
-    connected: true, bluez_connected: true, peer_list_updated_ms: 12800, connected_peers: [iphoneAddr, localAddr],
-    local_address: localAddr, local_name: "omarchy-xps", devices,
-    ble_connection_state: 9, ble_elsewhere_connected: true, ble_elsewhere_playing: true, last_advertisement_ms: 12700,
-    control_connection: { stage: "ready" }
-  }))
+rejoinLog = stepStatus(rejoinLog, 12800, {
+  connected: true, bluez_connected: true, peer_list_updated_ms: 12800, connected_peers: [iphoneAddr, localAddr], ble_connection_state: 9, ble_elsewhere_connected: true, ble_elsewhere_playing: true, last_advertisement_ms: 12700, control_connection: { stage: "ready" }
 })
 check("unknown Apple placeholder hands off simultaneously to seated iPhone and Omarchy", [rejoinLog.seat.appleElsewhere, rejoinLog.seat.seats.apple.length, rejoinLog.seat.seats.omarchy.length], [false, 1, 1])
 
-let dropLog = Model.statusLog(null, {
-  t: 20000, ev: "status", status: Model.parseStatus(wire({
-    connected: true, bluez_connected: true, local_address: localAddr, local_name: "omarchy-xps", devices,
-    connected_peers: [localAddr], peer_list_updated_ms: 20000,
-    ble_connection_state: 4, ble_elsewhere_connected: true, last_advertisement_ms: 19900
-  }))
-})
-dropLog = Model.statusLog(dropLog, {
-  t: 21000, ev: "status", status: Model.parseStatus(wire({
-    connected: false, bluez_connected: true, local_address: localAddr, local_name: "omarchy-xps", devices,
-    ble_connection_state: 4, ble_elsewhere_connected: true, last_advertisement_ms: 21500
-  }))
-})
-dropLog = Model.statusLog(dropLog, {
-  t: 22000, ev: "status", status: Model.parseStatus(wire({
-    connected: false, bluez_connected: false, local_address: localAddr, local_name: "omarchy-xps", devices,
-    ble_connection_state: 4, ble_elsewhere_connected: true, last_advertisement_ms: 21500
-  }))
-})
+let dropLog = stepStatus(null, 20000, { connected: true, bluez_connected: true, connected_peers: [localAddr], peer_list_updated_ms: 20000, ble_connection_state: 4, ble_elsewhere_connected: true, last_advertisement_ms: 19900 })
+dropLog = stepStatus(dropLog, 21000, { connected: false, bluez_connected: true, ble_connection_state: 4, ble_elsewhere_connected: true, last_advertisement_ms: 21500 })
+dropLog = stepStatus(dropLog, 22000, { connected: false, bluez_connected: false, ble_connection_state: 4, ble_elsewhere_connected: true, last_advertisement_ms: 21500 })
 check("stale BLE ad during BlueZ teardown does not flash connected elsewhere", [dropLog.subtitle, dropLog.seat.appleElsewhere], ["Not connected", false])
 
 const xpsDev = { address: localAddr, label: "omarchy-xps", onAcl: true }

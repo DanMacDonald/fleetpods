@@ -92,14 +92,14 @@ Item {
 
   QtObject {
     id: motionHistory
-    property var placements: ({}); property var seatedSpots: ({}); property var departedAt: ({}); property var departed: ({}); property int departures: 0
+    property var placements: ({}); property var seatedSpots: ({}); property var departedAt: ({}); property int departures: 0
     function capture(addr, pt, seated, iconScale, labelSize) { if (addr) placements[addr] = { x: pt.x, y: pt.y, seated: seated, iconScale: iconScale, labelSize: labelSize, at: Date.now() } }
-    function departure(addr, pt, iconScale, labelSize, label) {
+    function departure(addr, pt, iconScale, labelSize) {
       if (!addr) return
       var now = Date.now()
       seatedSpots[addr] = { x: pt.x, y: pt.y, seated: true, leftAt: now }
       capture(addr, pt, true, iconScale, labelSize)
-      departedAt[addr] = now; departed[addr] = { address: addr, label: label || "", at: now }; ++departures
+      departedAt[addr] = now; ++departures
     }
     function rest(addr, pt) { if (addr) seatedSpots[addr] = { x: pt.x, y: pt.y, seated: true } }
     function seatedOrigin(addr) { const r = seatedSpots[addr]; return r && (!r.leftAt || Date.now() - r.leftAt < 1000) ? r : null }
@@ -445,18 +445,11 @@ Item {
         const risenPair = seat.lastPairOrder.length === 2 && waitingModel.count === 2 && seat.lastPairOrder.indexOf(waitingModel.get(0).key) >= 0 && seat.lastPairOrder.indexOf(waitingModel.get(1).key) >= 0
         if (!risenPair && last !== "" && beforeKeys.length > 0 && beforeKeys.indexOf(last) < 0 && last !== root.norm(seat.occupant))
           for (var m = 0; m < waitingModel.count; ++m) if (waitingModel.get(m).key === last && m < waitingModel.count - 1) { waitingModel.move(m, waitingModel.count - 1, 1); break }
-        if (waitingModel.count === 2) {
+        if (waitingModel.count === 2 || (waitingModel.count === 1 && seat.traySideByKey[waitingModel.get(0).key])) {
           const sides = Object.assign({}, seat.traySideByKey)
-          sides[waitingModel.get(0).key] = "left"
-          sides[waitingModel.get(1).key] = "right"
+          if (waitingModel.count === 2) { sides[waitingModel.get(0).key] = "left"; sides[waitingModel.get(1).key] = "right" }
+          else delete sides[waitingModel.get(0).key]
           seat.traySideByKey = sides
-        } else if (waitingModel.count === 1) {
-          const soloKey = waitingModel.get(0).key
-          if (seat.traySideByKey[soloKey]) {
-            const cleared = Object.assign({}, seat.traySideByKey)
-            delete cleared[soloKey]
-            seat.traySideByKey = cleared
-          }
         }
         if (seat.orderName && waitingModel.count === 2) {
           const drawn = [waitingModel.get(0).key, waitingModel.get(1).key]
@@ -476,8 +469,8 @@ Item {
           readonly property string label: String(device.label || ""); readonly property bool phone: Model.isPhone(label)
           readonly property string key: root.norm(device); property real entryFade: 1
           Component.onCompleted: {
-            var fresh = false; for (var other in motionHistory.departed) if (Date.now() - motionHistory.departed[other].at < 1000) fresh = true
-            if (!motionHistory.departed[key] && fresh) { entryFade = 0; entryFadeTimer.start() }
+            var fresh = false; for (var other in motionHistory.departedAt) if (Date.now() - motionHistory.departedAt[other] < 1000) fresh = true
+            if (!motionHistory.departedAt[key] && fresh) { entryFade = 0; entryFadeTimer.start() }
           }
           Timer { id: entryFadeTimer; interval: root.moveMs + 150; onTriggered: entryFadeAnim.start() }
           NumberAnimation { id: entryFadeAnim; target: waitingDevice; property: "entryFade"; to: 1; duration: 300; easing.type: Easing.OutCubic }
@@ -570,6 +563,7 @@ Item {
     Item {
       id: unknownOccupant; objectName: "unknownOccupant" + seat.title; z: 8
       readonly property bool shown: seat.unknownShown
+      readonly property bool activePlay: seat.unknownPlaying || (seat.unknownMorphing && seat.unknownMorphPlaying)
       property real fadeOpacity: shown ? 1 : 0
       Behavior on fadeOpacity { enabled: !seat.occupant && !seat.unknownMorphing; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
       opacity: seat.unknownMorphing ? 1 - seat.morphProgress : fadeOpacity
@@ -579,7 +573,7 @@ Item {
       DeviceIcon {
         id: unknownBadge; objectName: "unknownBadge" + seat.title
         anchors.horizontalCenter: parent.horizontalCenter; y: 0
-        unknown: true; level: seat.unknownPlaying || (seat.unknownMorphing && seat.unknownMorphPlaying) ? 2 : 1
+        unknown: true; level: unknownOccupant.activePlay ? 2 : 1
         playing: (unknownOccupant.shown && seat.unknownPlaying) || (seat.unknownMorphing && seat.unknownMorphPlaying)
         lineColor: root.foreground; screenFill: root.screenFill
         fontFamily: root.fontFamily; markObjectName: "unknownMark" + seat.title
@@ -589,8 +583,8 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         y: unknownBadge.height + (unknownOccupant.height - unknownBadge.height - height) / 2
         text: "apple device"; horizontalAlignment: Text.AlignHCenter
-        color: seat.unknownPlaying || (seat.unknownMorphing && seat.unknownMorphPlaying) ? root.foreground : seat.ink
-        opacity: seat.unknownPlaying || (seat.unknownMorphing && seat.unknownMorphPlaying) ? 1 : 0.75
+        color: unknownOccupant.activePlay ? root.foreground : seat.ink
+        opacity: unknownOccupant.activePlay ? 1 : 0.75
         font { family: root.fontFamily; pixelSize: 11 }
       }
     }

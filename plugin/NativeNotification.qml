@@ -91,26 +91,15 @@ Item {
       dismissed: dismissedEpisode !== null && dismissedEpisode === presentation.episode
     }
   }
-  function sync(next, now) {
+  function sync(next) {
     presentation = next
-    if (blocked || !next || !next.visible) {
-      pendingPresentation = null
-      close(blocked)
-      return
+    const failed = failedEpisode !== null && next && failedEpisode === next.episode
+    if (blocked || !next || !next.visible || failed) {
+      pendingPresentation = null; close(blocked || failed); return
     }
-    if (failedEpisode !== null && failedEpisode === next.episode) {
-      pendingPresentation = null
-      close(true)
-      return
-    }
-    if (active && mapped && policyKnown && next.episode === activeEpisode) {
-      pendingPresentation = null
-      reveal(next)
-      return
-    }
+    if (active && mapped && policyKnown && next.episode === activeEpisode) { pendingPresentation = null; reveal(next); return }
     if (mapped) close(true)
-    pendingPresentation = next
-    checkDnd(next.episode)
+    pendingPresentation = next; checkDnd(next.episode)
   }
   function diagnostics() {
     return {
@@ -153,19 +142,10 @@ Item {
         root.policyKnown = false
       }
       const pending = root.pendingPresentation
-      if (!known) {
+      if (!known || root.quieted) {
         root.pendingPresentation = null
-        const failed = pending ? pending.episode : checked
-        if (failed !== null) root.failedEpisode = failed
-        root.close(true)
-        root.changed()
-        return
-      }
-      if (root.quieted) {
-        root.pendingPresentation = null
-        root.close(true)
-        root.changed()
-        return
+        if (!known) { const failed = pending ? pending.episode : checked; if (failed !== null) root.failedEpisode = failed }
+        root.close(true); root.changed(); return
       }
       if (pending && pending.visible && root.presentation && root.presentation.visible && root.presentation.episode === pending.episode) {
         if (checked !== pending.episode) {
@@ -193,11 +173,6 @@ Item {
     interval: Math.max(1, Style.duration(120))
     repeat: false
     onTriggered: if (!root.active) root.mapped = false
-  }
-
-  QtObject {
-    id: overlaySource
-    property var presentation: root.shownPresentation
   }
 
   OverlayWindow {
@@ -237,10 +212,8 @@ Item {
           topMargin: card.borderTop + card.contentPadY
           bottomMargin: card.borderBottom + card.contentPadY
         }
-        source: overlaySource
-        fillBackground: false
+        presentation: root.shownPresentation
         iconSize: card.iconExtent
-        contentOpacity: 1
       }
 
       MouseArea {

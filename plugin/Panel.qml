@@ -105,23 +105,14 @@ Panel {
   implicitWidth: root.vertical ? root.barSize : button.implicitWidth
   implicitHeight: root.vertical ? button.implicitHeight : root.barSize
   readonly property bool foreignPopoutOpen: !!(bar && bar.activePopout && bar.activePopout.foreign === true)
-  function anyForeignPopout(excludeSelf) {
+  function anySibling(prop, excludeSelf) {
     var items = bar && typeof bar.moduleWidgets === "function" ? bar.moduleWidgets(moduleName) : [root]
-    for (var i = 0; i < items.length; i++) {
-      if (items[i] && (!excludeSelf || items[i] !== root) && items[i].foreignPopoutOpen === true) return true
-    }
-    return !excludeSelf && root.foreignPopoutOpen
-  }
-  function anyPanelOpen(excludeSelf) {
-    var items = bar && typeof bar.moduleWidgets === "function" ? bar.moduleWidgets(moduleName) : [root]
-    for (var i = 0; i < items.length; i++) {
-      if (items[i] && (!excludeSelf || items[i] !== root) && items[i].opened === true) return true
-    }
-    return !excludeSelf && root.opened
+    for (var i = 0; i < items.length; i++) if (items[i] && (!excludeSelf || items[i] !== root) && items[i][prop] === true) return true
+    return !excludeSelf && root[prop] === true
   }
   onForeignPopoutOpenChanged: {
     if (foreignPopoutOpen) { foreignScanResume.stop(); pods.setScanPaused(true) }
-    else if (!anyForeignPopout(false)) foreignScanResume.restart()
+    else if (!anySibling("foreignPopoutOpen", false)) foreignScanResume.restart()
   }
   Component.onCompleted: {
     console.log("fleetpods-ring panel-ready fade_ms=200 activity_hold_ms=" + pods.activityHoldMs + " keys=arrows-enter activity=fresh-input audio=domain roster=fleet local-link=explicit caption=local")
@@ -129,13 +120,13 @@ Panel {
     if (opened) pods.setPanelOpen(true)
   }
   Component.onDestruction: {
-    if ((foreignPopoutOpen || foreignScanResume.running) && !anyForeignPopout(true)) pods.setScanPaused(false)
-    if (opened && !anyPanelOpen(true)) pods.setPanelOpen(false)
+    if ((foreignPopoutOpen || foreignScanResume.running) && !anySibling("foreignPopoutOpen", true)) pods.setScanPaused(false)
+    if (opened && !anySibling("opened", true)) pods.setPanelOpen(false)
   }
   onOpenedChanged: {
     connectionNotification.tick()
     if (opened) pods.setPanelOpen(true)
-    else if (!anyPanelOpen(false)) pods.setPanelOpen(false)
+    else if (!anySibling("opened", false)) pods.setPanelOpen(false)
     if (!opened) return
     statusConsole.expanded = false; cursor = -1; pods.refresh()
     if (!fleetVisible) pods.requestActivity("panel-opened", Date.now())

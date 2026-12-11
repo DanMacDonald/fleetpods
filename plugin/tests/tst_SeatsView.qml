@@ -82,13 +82,16 @@ TestCase {
   function test_playingUnknownAppleMorphsInPlaceToIphone() {
     var iphone = { address: "28:02:2E:BF:7F:7D", label: "iPhone", onAcl: true }
     var xps = { address: "A8:72:4D:0C:7C:EE", label: "omarchy-xps", onAcl: true }
-    var item = createTemporaryObject(view, this, {
-      presentation: {
-        seats: { apple: [], omarchy: [] }, availableApple: [iphone], availableOmarchy: [xps],
-        appleElsewhere: true, appleElsewherePlaying: true, appleSeatUnknown: true, appleTrayAvailable: true, appleTrayRemembered: true,
+    var pres = function(over) {
+      return Object.assign({
+        seats: { apple: [], omarchy: [] }, availableApple: [], availableOmarchy: [],
+        appleElsewhere: false, appleElsewherePlaying: false, appleSeatUnknown: false, appleTrayAvailable: true, appleTrayRemembered: false,
         appleOwnsAudio: false, omarchyOwnsAudio: false, audioPlaying: false, connectedToOmarchy: false,
-        audioDeviceAddress: "", omarchyTransitionLabel: "Connecting…", attempt: { kind: "connecting" }
-      },
+        audioDeviceAddress: "", omarchyTransitionLabel: "", attempt: { kind: "none" }
+      }, over)
+    }
+    var item = createTemporaryObject(view, this, {
+      presentation: pres({ availableApple: [iphone], availableOmarchy: [xps], appleElsewhere: true, appleElsewherePlaying: true, appleSeatUnknown: true, appleTrayRemembered: true, omarchyTransitionLabel: "Connecting…", attempt: { kind: "connecting" } }),
       localAddress: xps.address, animatePlacement: false
     })
     var appleSeat = findChild(item, "appleSeat")
@@ -96,19 +99,9 @@ TestCase {
     verify(appleSeat.unknownShownAt > 0 && appleSeat.unknownMorphPlaying)
     tryVerify(function() { return findChild(findChild(item, "unknownBadgeApple"), "musicNotes").emitting }, 500)
     // Simulate a brief intermediate tick where appleElsewhere clears before iPhone lands in connected_peers.
-    item.presentation = {
-      seats: { apple: [], omarchy: [xps] }, availableApple: [iphone], availableOmarchy: [],
-      appleElsewhere: false, appleElsewherePlaying: false, appleSeatUnknown: false, appleTrayAvailable: true, appleTrayRemembered: false,
-      appleOwnsAudio: false, omarchyOwnsAudio: false, audioPlaying: false, connectedToOmarchy: true,
-      audioDeviceAddress: "", omarchyTransitionLabel: "", attempt: { kind: "none" }
-    }
+    item.presentation = pres({ seats: { apple: [], omarchy: [xps] }, availableApple: [iphone], connectedToOmarchy: true })
     wait(30)
-    item.presentation = {
-      seats: { apple: [iphone], omarchy: [xps] }, availableApple: [], availableOmarchy: [],
-      appleElsewhere: false, appleElsewherePlaying: false, appleSeatUnknown: false, appleTrayAvailable: true, appleTrayRemembered: false,
-      appleOwnsAudio: true, omarchyOwnsAudio: false, audioPlaying: true, connectedToOmarchy: true,
-      audioDeviceAddress: iphone.address, omarchyTransitionLabel: "", attempt: { kind: "none" }
-    }
+    item.presentation = pres({ seats: { apple: [iphone], omarchy: [xps] }, appleOwnsAudio: true, audioPlaying: true, connectedToOmarchy: true, audioDeviceAddress: iphone.address })
     verify(appleSeat.unknownMorphing)
     wait(30)
     verify(!appleSeat.arriving)

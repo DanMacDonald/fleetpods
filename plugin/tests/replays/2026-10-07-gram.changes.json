@@ -92,18 +92,6 @@
       "why": "Current availability is shown after the old connection evidence expires."
     },
     {
-      "t": 1791426183878,
-      "kind": "status",
-      "message": "Connected elsewhere. The AirPods are available.",
-      "why": "Current availability is shown after the old connection evidence expires."
-    },
-    {
-      "t": 1791426182374,
-      "kind": "status",
-      "message": "lg-gram is not connected to the AirPods.",
-      "why": "Expired remote evidence no longer keeps a disconnected laptop looking connected."
-    },
-    {
       "t": 1791426402388,
       "kind": "status",
       "message": "Connected elsewhere. The AirPods are available.",
