@@ -15,21 +15,23 @@ macro_rules! suite_tests {
     ($name:expr, $model:ident, [$(($bug:expr, $prop:expr $(,)?)),* $(,)?]) => {
         #[test]
         fn production() {
-            super::verify($name, $model(Bug::None));
+            crate::suite::verify($name, $model(Bug::None));
         }
 
         #[test]
         fn replays() {
-            super::replay($name, [$(($bug, $prop, $model($bug))),*]);
+            crate::suite::replay($name, [$(($bug, $prop, $model($bug))),*]);
         }
     };
 }
 
+mod apple_reconnect;
 mod audio_recovery;
 mod bluez_adv;
 mod fleet_handoff;
 mod pods_lifecycle;
 mod session_ownership;
+mod stem_pause_handoff;
 mod suspend_wake;
 
 pub fn addr(bytes: [u8; 6]) -> Address {

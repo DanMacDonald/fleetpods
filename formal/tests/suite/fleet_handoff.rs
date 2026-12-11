@@ -175,3 +175,258 @@ suite_tests!(
         (Bug::SelfRetainOnStaleSeatedCache, "helper never retains the requester itself"),
     ]
 );
+
+mod three_host {
+    use fleetpods::fleet::route::{Intent, Phase, Routing, Start};
+    use fleetpods::types::{Address, MonoMs, UnixMs};
+    use stateright::{Model, Property};
+
+    use super::super::addr;
+
+    const LINK_RELEASE_TIMEOUT_MS: u64 = 8_000;
+    const PRIORITY_ACK_TIMEOUT_MS: u64 = 5_000;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Bug {
+        None,
+        EvictIdleRemoteAudioOwner,
+        StuckPendingAdmission,
+        UpgradeRestartsTx,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Host {
+        A,
+        B,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Prereq {
+        LinkRelease { until: MonoMs },
+        PriorityAck { until: MonoMs },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct ThreeHostState {
+        // Seated hosts: A and B. Requester: C.
+        // Helper handling C's request is A.
+        audio_owner: Option<Host>,
+        audio_playing: bool,
+        helper: Routing,
+        requester: Routing,
+        pending: Option<Prereq>,
+        now: MonoMs,
+        steps: u8,
+        evicted_remote_owner: bool,
+        pending_stuck_after_timeout: bool,
+        upgrade_broke_or_restarted_tx: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    enum Act {
+        RequesterStartsBackground,
+        RequesterUpgradesToClaim(bool),
+        HelperReceivesRequest,
+        PrereqSucceeds,
+        PrereqLinkLost,
+        Tick(u64),
+    }
+
+    struct ThreeHostAdmissionModel(Bug);
+
+    fn host_addr(h: Host) -> Address {
+        match h {
+            Host::A => addr([0x10, 0, 0, 0, 0, 1]),
+            Host::B => addr([0x20, 0, 0, 0, 0, 2]),
+        }
+    }
+
+    impl Model for ThreeHostAdmissionModel {
+        type State = ThreeHostState;
+        type Action = Act;
+
+        fn init_states(&self) -> Vec<Self::State> {
+            // Cover all ownership combinations on the two seated hosts A and B:
+            // B owns (playing or idle), A owns (playing or idle), or neither owns.
+            [
+                (Some(Host::B), true),
+                (Some(Host::B), false),
+                (Some(Host::A), true),
+                (Some(Host::A), false),
+                (None, false),
+            ]
+            .into_iter()
+            .map(|(audio_owner, audio_playing)| ThreeHostState {
+                audio_owner,
+                audio_playing,
+                helper: Routing::default(),
+                requester: Routing::default(),
+                pending: None,
+                now: MonoMs(1_000),
+                steps: 0,
+                evicted_remote_owner: false,
+                pending_stuck_after_timeout: false,
+                upgrade_broke_or_restarted_tx: false,
+            })
+            .collect()
+        }
+
+        fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
+            if s.steps >= 5 {
+                return;
+            }
+            if s.requester.phase == Phase::Idle {
+                actions.push(Act::RequesterStartsBackground);
+            }
+            if matches!(
+                s.requester.phase,
+                Phase::WaitingAdmission | Phase::Connecting | Phase::WaitingCompletion
+            ) {
+                actions.extend([
+                    Act::RequesterUpgradesToClaim(false),
+                    Act::RequesterUpgradesToClaim(true),
+                ]);
+            }
+            if s.requester.phase == Phase::WaitingAdmission && s.helper.phase == Phase::Idle {
+                actions.push(Act::HelperReceivesRequest);
+            }
+            if s.pending.is_some() {
+                actions.extend([Act::PrereqSucceeds, Act::PrereqLinkLost]);
+            }
+            actions.extend([Act::Tick(5_000), Act::Tick(8_000)]);
+        }
+
+        fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
+            let (a, b, c) =
+                (host_addr(Host::A), host_addr(Host::B), addr([0x30, 0, 0, 0, 0, 3]));
+            let mut next = state.clone();
+            next.steps += 1;
+            match action {
+                Act::RequesterStartsBackground => {
+                    let _ = next.requester.start(a);
+                }
+                Act::RequesterUpgradesToClaim(claim_seat) => {
+                    let before_tx = next.requester.tx;
+                    let upgradable = if claim_seat {
+                        matches!(next.requester.phase, Phase::WaitingAdmission | Phase::Connecting)
+                    } else {
+                        matches!(
+                            next.requester.phase,
+                            Phase::WaitingAdmission | Phase::Connecting | Phase::WaitingCompletion
+                        )
+                    };
+                    if upgradable {
+                        if self.0 == Bug::UpgradeRestartsTx {
+                            next.requester.restart();
+                            if let Start::Sent { .. } = next.requester.start(a) {
+                                next.requester.claim_audio();
+                            }
+                            if next.requester.tx != before_tx {
+                                next.upgrade_broke_or_restarted_tx = true;
+                            }
+                        } else {
+                            if claim_seat {
+                                next.requester.want_seat = true;
+                            }
+                            next.requester.claim_audio();
+                            if next.requester.tx != before_tx
+                                || next.requester.intent != Intent::Claim
+                            {
+                                next.upgrade_broke_or_restarted_tx = true;
+                            }
+                        }
+                    }
+                }
+                Act::HelperReceivesRequest => {
+                    let tx = next.requester.tx;
+                    // Mirror production admission_retain() when A & B are seated and C requests:
+                    let keep_remote = match next.audio_owner {
+                        Some(Host::B) => {
+                            next.audio_playing || self.0 != Bug::EvictIdleRemoteAudioOwner
+                        }
+                        _ => false,
+                    };
+                    let retain = if keep_remote { b } else { a };
+                    if next.audio_owner == Some(Host::B) && retain != b {
+                        next.evicted_remote_owner = true;
+                    }
+                    assert!(next.helper.accept_request(c, tx));
+                    assert!(next.helper.grant(tx, Some(retain)));
+                    next.pending = Some(if retain != a {
+                        Prereq::LinkRelease {
+                            until: next.now.saturating_add(LINK_RELEASE_TIMEOUT_MS),
+                        }
+                    } else {
+                        Prereq::PriorityAck {
+                            until: next.now.saturating_add(PRIORITY_ACK_TIMEOUT_MS),
+                        }
+                    });
+                }
+                Act::PrereqSucceeds => {
+                    let _ = next.pending.take()?;
+                    let tx = next.helper.tx;
+                    let retain = next.helper.retain;
+                    let _ = next.requester.admit(tx, retain);
+                }
+                Act::PrereqLinkLost => {
+                    let _ = next.pending.take()?;
+                    let tx = next.helper.tx;
+                    let _ = next.helper.fail(tx, "control_unavailable", UnixMs(next.now.0));
+                    let _ = next.requester.fail(tx, "control_unavailable", UnixMs(next.now.0));
+                }
+                Act::Tick(ms) => {
+                    next.now = next.now.saturating_add(ms);
+                    if let Some(prereq) = next.pending {
+                        let until = match prereq {
+                            Prereq::LinkRelease { until } | Prereq::PriorityAck { until } => until,
+                        };
+                        if next.now >= until {
+                            if self.0 == Bug::StuckPendingAdmission {
+                                next.pending_stuck_after_timeout = true;
+                            } else {
+                                next.pending = None;
+                                let tx = next.helper.tx;
+                                let _ = next.helper.fail(tx, "timed_out", UnixMs(next.now.0));
+                                let _ = next.requester.fail(tx, "timed_out", UnixMs(next.now.0));
+                            }
+                        }
+                    }
+                }
+            }
+            Some(next)
+        }
+
+        fn properties(&self) -> Vec<Property<Self>> {
+            vec![
+                prop!("full-seat admission retains seated remote audio owner (idle or playing)", |s| {
+                    !s.evicted_remote_owner
+                }),
+                prop!("PendingAdmission always retires on timeout or link loss", |s| {
+                    !s.pending_stuck_after_timeout
+                }),
+                prop!("upgrading an in-flight route claims audio without restarting tx", |s| {
+                    !s.upgrade_broke_or_restarted_tx
+                }),
+            ]
+        }
+    }
+
+    suite_tests!(
+        "fleet_handoff_three_host",
+        ThreeHostAdmissionModel,
+        [
+            (
+                Bug::EvictIdleRemoteAudioOwner,
+                "full-seat admission retains seated remote audio owner (idle or playing)",
+            ),
+            (
+                Bug::StuckPendingAdmission,
+                "PendingAdmission always retires on timeout or link loss",
+            ),
+            (
+                Bug::UpgradeRestartsTx,
+                "upgrading an in-flight route claims audio without restarting tx",
+            ),
+        ]
+    );
+}
