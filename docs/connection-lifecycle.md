@@ -23,7 +23,7 @@ recovery returns to Routing. These transitions add no sleeps.
 
 | Owner | Lifetime and work |
 | --- | --- |
-| `daemon::session` | Admission cancellation, claim/release and rejoin operations; private background intent, deferred claims, ownership timing, player resumes and recovery bookkeeping |
+| `daemon::session` | Admission cancellation, claim/release and link acquisition (`acquire_audio_link`, `upgrade_outgoing_route`); explicit `PendingJoin` (background/deferred/rejoin/post-Apple-reconnect), `HandoffGuard` (stem-pause vs yielded/intent-hold) and `SpeakerReturn` (`Manual` vs `OffEar`) enums; ownership timing, player resumes and recovery bookkeeping |
 | `Lifecycle` | Connection phases, once-per-generation OpenLink request, A2DP/codec launch conditions and success observations, optional HFP, resource cancellation |
 | `retry::Task` | Control setup, A2DP, codec and output-verification attempt identity, retry timing and budget, callback/confirmation deadlines, stale-reply rejection; fleet advertisement registration budgets |
 | `pods::link` / `pods::setup` | Control socket setup, AACP exchange, bounded link retries and interruption; Connection contains the sole Apple reconnect sequence |
@@ -255,8 +255,15 @@ The tick-only distinction is passed to this call; it is not another stored flag.
 
 `daemon::session` is the coordination point. Command handlers and input dispatch
 call operations there instead of resetting setup, routing intent and player
-queues separately. `apply_claim` starts a claim; `release_playback` retires its
-setup requests and deferred player work together. Release behavior is explicit:
+queues separately. `claim_playback` promotes any worn/connected secondary pair
+before recording per-accessory fleet preference (`ActivityPref`), then acquires
+the link through `acquire_audio_link` (routing through `evictable_seated_peer`
+when two fleet peers fill both seats, or upgrading an in-flight outgoing route).
+Incoming route admission uses `admission_retain` to keep any remote audio owner
+seated when admitting a third host. `release_playback` retires setup requests
+and deferred player work together; `Release::Speakers` keeps `audio.yielded`
+clear so re-inserting or putting on another pair while playing on speakers can
+reclaim immediately. Release behavior is explicit:
 
 | Operation | Playback after release |
 | --- | --- |
@@ -287,7 +294,16 @@ An established control link and an explicit user disconnect keep their existing
 rules. Playback release remains a separate operation: waiting for availability
 must not pause media on the speakers.
 
-Apple reconnect has one phase owner, `Reconnect`, contained by `Connection`.
+`pods::air::BleLinkState` decodes the AirPods BLE UTP connection byte once
+(connected-elsewhere and active-streaming predicates), and `status.rs` projects
+those booleans for the plugin alongside the raw byte. `Accessory` tracks
+BLE-vs-control ear provenance (`control_ear_reported`) and per-accessory wear
+edges (`last_worn`) so BLE fills placement until AAP reports on the active link
+and secondary-pair wear transitions feed `follow_insertion` uniformly.
+
+Apple reconnect has one phase owner, `Reconnect`, contained by `Connection`,
+followed by `PendingJoin::AppleReconnect` once the link drops (waiting for
+active Apple BLE streaming before a silent background rejoin).
 Connection applies rejoin/failure transitions and cancels the sequence when the
 link is interrupted. Session supplies whether players are quiet and peers have
 left, then handles peer requests and playback feedback. It does not maintain a
