@@ -876,7 +876,7 @@ impl Daemon {
         {
             let _ = self.routing.fail(tx, "timed_out", now.unix);
             self.outbound.route = None;
-            self.session.background_requested = false;
+            self.session.pending_join.clear_background();
             if self.output.wants_output() {
                 self.begin_direct_open(now);
             }
@@ -1027,9 +1027,11 @@ impl Daemon {
             && self.owns_airpods()
             && !self.audio.local_playing
         {
-            if let Some(stem) = &mut self.session.stem_pause {
-                stem.reassert_at = None;
-                stem.resume_at = Some(now.mono.saturating_add(600));
+            if let session::HandoffGuard::StemPause { reassert_at, resume_at, .. } =
+                &mut self.session.handoff
+            {
+                *reassert_at = None;
+                *resume_at = Some(now.mono.saturating_add(600));
             }
         }
     }
@@ -1170,12 +1172,13 @@ impl Daemon {
             (RouteKind::Admission, other) => {
                 let _ = self.routing.fail(tx, other.text(), now.unix);
                 if other == Answer::Unavailable && self.output.wants_output() {
-                    self.session.background_requested = false;
+                    self.session.pending_join.clear_background();
                     self.begin_direct_open(now);
-                } else if other == Answer::Unavailable && self.session.background_requested {
+                } else if other == Answer::Unavailable && self.session.pending_join.is_background()
+                {
                     self.open_background_connection(now);
                 } else {
-                    self.session.background_requested = false;
+                    self.session.pending_join.clear_background();
                 }
             }
             (RouteKind::Connection, _) => {
@@ -1493,7 +1496,7 @@ impl Daemon {
         if self.output.wants_output() {
             self.routing.claim_audio();
         }
-        self.session.intent_hold = None;
+        self.session.handoff = session::HandoffGuard::None;
         self.routing_session(None);
     }
     pub fn restore_fleet(&mut self, fleet: Fleet) {
@@ -1882,7 +1885,7 @@ impl Daemon {
             self.activity_at = None;
             return false;
         }
-        if self.session.manual_output
+        if self.session.speaker_return.is_manual()
             || !self.ready()
             || self.routing_busy()
             || self.accessory.playback_blocked()
@@ -2107,13 +2110,13 @@ impl Daemon {
         }
         let Some(graph) = self.last_graph.as_ref() else { return };
         if !self.ready() {
-            if self.session.manual_output
+            if self.session.speaker_return.is_manual()
                 || !self.audio.local_playing
                 || self.radio_quiet()
                 || self.disconnected()
                 || self.pairing_elsewhere(now.mono)
                 || self.connection.apple_reconnect()
-                || self.session.apple_reconnect_wait.is_some()
+                || self.session.pending_join.is_apple_reconnect()
                 || self.config.accessory.is_none()
                 || !crate::audio::route::playing_on_speakers(graph, self.output.source_sink())
                 || self.outside_device_playing(now)
@@ -2122,11 +2125,14 @@ impl Daemon {
             {
                 return;
             }
-            (self.selected.inserted_at, self.session.moved_off_ear) = (None, false);
+            self.selected.inserted_at = None;
+            if self.session.speaker_return == session::SpeakerReturn::OffEar {
+                self.session.speaker_return = session::SpeakerReturn::None;
+            }
             self.claim_playback(now);
             return;
         }
-        let returning = self.session.manual_output || self.session.moved_off_ear;
+        let returning = self.session.speaker_return.is_returning();
         if !returning && !crate::audio::route::playing_on_speakers(graph, self.output.source_sink())
         {
             return;
@@ -2142,8 +2148,8 @@ impl Daemon {
         if !free || self.outside_device_playing(now) {
             return;
         }
-        (self.selected.inserted_at, self.session.moved_off_ear, self.session.manual_output) =
-            (None, false, false);
+        self.selected.inserted_at = None;
+        self.session.speaker_return = session::SpeakerReturn::None;
         self.claim_playback(now);
     }
     pub(crate) fn playback(

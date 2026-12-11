@@ -147,6 +147,10 @@ impl Audio {
         self.recompute_local();
         playing
     }
+    pub fn release_to_speakers(&mut self) {
+        self.socket_playing = false;
+        self.recompute_local();
+    }
     pub fn playing_players(&self) -> Vec<String> {
         self.known_players.iter().filter(|(_, on)| **on).map(|(s, _)| s.clone()).collect()
     }
