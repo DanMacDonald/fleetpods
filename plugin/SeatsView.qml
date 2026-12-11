@@ -113,7 +113,6 @@ Item {
     id: appleSeat; objectName: "appleSeat"; title: "Apple"; orderName: "apple"; waitingUnconfirmed: root.rememberedAppleTray
     unknownConnected: !!(root.presentation && root.presentation.appleElsewhere)
     unknownPlaying: !!(root.presentation && root.presentation.appleElsewherePlaying)
-    waitingLit: root.reconnectBusy || (!!occupant && occupantOnAcl && !root.audioPlaying && Model.seatDeviceLit({ address: occupant.address, onAcl: occupantOnAcl }, layout, ownsAudio))
     layout: Model.appleSeat(root.appleDevices, root.presentation ? root.presentation.availableApple : [], root.activeDeviceAddress,
       { busy: root.reconnectBusy, connected: root.connectedToOmarchy, enabled: root.reconnectEnabled }, root.presentation ? root.presentation.appleTrayAvailable : true, root.rememberedAppleTray)
     ownsAudio: root.appleOwnsAudio; clickSuspended: root.reconnectBusy
@@ -124,7 +123,7 @@ Item {
     statusText: root.presentation ? root.presentation.omarchyTransitionLabel : ""; switching: root.attemptKind === "switching"; connecting: root.attemptActive
     layout: Model.omarchySeat(root.omarchyDevices, root.availableOmarchy, root.activeDeviceAddress, root.connectedToOmarchy,
       !!(root.presentation && root.presentation.linuxHeld), !!(root.presentation && root.presentation.viewOwnershipUnknown))
-    ownsAudio: root.omarchyOwnsAudio; reconnectSeatGuard: true; waitingAlwaysActive: true; clickSuspended: root.reconnectBusy
+    ownsAudio: root.omarchyOwnsAudio; reconnectSeatGuard: true; clickSuspended: root.reconnectBusy
     width: parent.width * 0.46; height: root.seatsHeight; x: parent.width - width; onClicked: root.omarchyClicked()
   }
   SeatLink { seat: appleSeat; towardCenter: 1 }
@@ -307,7 +306,7 @@ Item {
     onEffectiveConnectedChanged: { if (!effectiveConnected) drawnConnected = false; else Qt.callLater(syncDrawn) }
     onArrivingChanged: Qt.callLater(syncDrawn)
     property bool ownsAudio: false; property string title: ""; property string statusText: ""
-    property bool waitingUnconfirmed: false; property bool waitingLit: false; property bool waitingAlwaysActive: false
+    property bool waitingUnconfirmed: false
     property bool reconnectSeatGuard: false; property bool clickSuspended: false; signal clicked
     readonly property string linkState: !drawnConnected ? "disconnected" : (ownsAudio || (unknownStable && unknownPlaying && !occupant)) ? "claimed" : "connected"
     readonly property real linkOpacity: linkState === "claimed" ? 1 : drawnConnected ? 0.5 : 0.25
@@ -482,7 +481,7 @@ Item {
           onXChanged: motion.relayout(x); spacing: 6
           Item {
             width: parent.width; height: 32.5 * 0.75
-            DeviceIcon { id: waitingIcon; anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom } scale: 0.75 * motion.iconGrow; transformOrigin: Item.Bottom; phone: waitingDevice.phone; level: seat.waitingLit || seat.waitingAlwaysActive ? 1 : 0; lineColor: root.foreground; screenFill: root.screenFill }
+            DeviceIcon { id: waitingIcon; anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom } scale: 0.75 * motion.iconGrow; transformOrigin: Item.Bottom; phone: waitingDevice.phone; level: 1; lineColor: root.foreground; screenFill: root.screenFill }
           }
           Text { id: waitingLabel; width: parent.width; textFormat: Text.PlainText; text: waitingDevice.label; color: waitingIcon.strokeColor; font { family: root.fontFamily; pixelSize: 9 } scale: motion.labelGrow; transformOrigin: Item.Top; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight }
           Button {
