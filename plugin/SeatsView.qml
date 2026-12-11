@@ -574,7 +574,7 @@ Item {
     function capture() { motionHistory.capture(address, paintedPoint(), seated, icon.scale, labelItem.font.pixelSize * labelItem.scale) }
     function recordRest() { if (seated && address && !running) motionHistory.rest(address, paintedPoint()) }
     function arrive() {
-      pending = false; const from = motionHistory.origin(address, seated, slotFrom); slotFrom = null
+      pending = false; restAddress = address; const from = motionHistory.origin(address, seated, slotFrom); slotFrom = null
       if (!address || !from) return
       const here = destination(); if (Math.abs(from.x - here.x) < 1 && Math.abs(from.y - here.y) < 1) return
       leavingSeat = !seated && from.seated; slidingLeftInTray = !seated && !from.seated && from.x > here.x
@@ -585,7 +585,10 @@ Item {
     function relayout(x) {
       if (seated) {
         Qt.callLater(recordRest)
-        if (laidOut && !isNaN(restX) && address && address === restAddress && !running && Math.abs(x - restX) > 1) { holdMs = shouldRecenter() ? root.moveMs : 0; offset.x += restX - x; horizontal.restart(); settle.restart() }
+        if (laidOut && !pending && !isNaN(restX) && address && address === restAddress && Math.abs(x - restX) > 1) {
+          if (!horizontal.running) holdMs = shouldRecenter() ? root.moveMs : 0
+          offset.x += restX - x; horizontal.restart()
+        }
       } else if (!pending && !isNaN(restX) && Math.abs(x - restX) > 1) { holdMs = !running && shouldRecenter() ? 25 : 0; slidingLeftInTray = x < restX; offset.x += restX - x; horizontal.restart() }
       restX = x; restAddress = address
     }
@@ -595,7 +598,7 @@ Item {
       lastAddress = address; slotFrom = address ? motionHistory.seatedOrigin(address) : null; Qt.callLater(recordRest)
       if (address) { pending = true; Qt.callLater(arrive) }
     }
-    Component.onCompleted: { if (seated) Qt.callLater(function () { laidOut = true; recordRest() }); else Qt.callLater(arrive) }
+    Component.onCompleted: { if (seated) Qt.callLater(function () { laidOut = true; restAddress = address; recordRest() }); else Qt.callLater(arrive) }
     Translate { id: offset }
     SequentialAnimation {
       id: horizontal; onFinished: if (!settle.running) motion.recordRest(); PauseAnimation { duration: motion.holdMs }
