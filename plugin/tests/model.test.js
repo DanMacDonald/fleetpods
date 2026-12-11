@@ -164,6 +164,27 @@ rejoinLog = Model.statusLog(rejoinLog, {
 })
 check("unknown Apple placeholder hands off simultaneously to seated iPhone and Omarchy", [rejoinLog.seat.appleElsewhere, rejoinLog.seat.seats.apple.length, rejoinLog.seat.seats.omarchy.length], [false, 1, 1])
 
+let dropLog = Model.statusLog(null, {
+  t: 20000, ev: "status", status: Model.parseStatus(wire({
+    connected: true, bluez_connected: true, local_address: localAddr, local_name: "omarchy-xps", devices,
+    connected_peers: [localAddr], peer_list_updated_ms: 20000,
+    ble_connection_state: 4, ble_elsewhere_connected: true, last_advertisement_ms: 19900
+  }))
+})
+dropLog = Model.statusLog(dropLog, {
+  t: 21000, ev: "status", status: Model.parseStatus(wire({
+    connected: false, bluez_connected: true, local_address: localAddr, local_name: "omarchy-xps", devices,
+    ble_connection_state: 4, ble_elsewhere_connected: true, last_advertisement_ms: 21500
+  }))
+})
+dropLog = Model.statusLog(dropLog, {
+  t: 22000, ev: "status", status: Model.parseStatus(wire({
+    connected: false, bluez_connected: false, local_address: localAddr, local_name: "omarchy-xps", devices,
+    ble_connection_state: 4, ble_elsewhere_connected: true, last_advertisement_ms: 21500
+  }))
+})
+check("stale BLE ad during BlueZ teardown does not flash connected elsewhere", [dropLog.subtitle, dropLog.seat.appleElsewhere], ["Not connected", false])
+
 const xpsDev = { address: localAddr, label: "omarchy-xps", onAcl: true }
 const mbpDev = { address: peerAddr, label: "omarchy-mbp", onAcl: true }
 check(

@@ -797,6 +797,7 @@ function statusLogApply(s, status, now) {
   s.nativeHandoff = !!status.nativeHandoff
   if (s.nativeHandoff) { s.connectionUpdatedMs = Number(status.nativeHandoff.updated_ms || 0); s.connecting = status.nativeHandoff.connecting === true }
   if (status.connected !== s.connected) { if (status.connected) { s.seatHold = true; s.connectedAtMs = now } else { s.disconnectedMs = now; s.connectedAtMs = 0; s.seatHoldUntil = now + 3000 } }
+  if (s.status && s.status.bluezConnected && !status.bluezConnected) s.disconnectedMs = now
   s.connected = status.connected; s.wantOmarchySeat = status.wantOmarchySeat === true
   if (s.pendingIntent === null) s.ownershipIntent = status.ownershipIntent
   else if (status.ownershipIntent === s.pendingIntent) { s.ownershipIntent = status.ownershipIntent; s.pendingIntent = null; s.pendingUntil = 0 }
