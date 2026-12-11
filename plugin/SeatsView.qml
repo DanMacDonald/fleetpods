@@ -111,6 +111,8 @@ Item {
 
   SeatChannel {
     id: appleSeat; objectName: "appleSeat"; title: "Apple"; orderName: "apple"; waitingUnconfirmed: root.rememberedAppleTray
+    unknownConnected: !!(root.presentation && root.presentation.appleElsewhere)
+    unknownPlaying: !!(root.presentation && root.presentation.appleElsewherePlaying)
     waitingLit: root.reconnectBusy || (!!occupant && occupantOnAcl && !root.audioPlaying && Model.seatDeviceLit({ address: occupant.address, onAcl: occupantOnAcl }, layout, ownsAudio))
     layout: Model.appleSeat(root.appleDevices, root.presentation ? root.presentation.availableApple : [], root.activeDeviceAddress,
       { busy: root.reconnectBusy, connected: root.connectedToOmarchy, enabled: root.reconnectEnabled }, root.presentation ? root.presentation.appleTrayAvailable : true, root.rememberedAppleTray)
@@ -263,18 +265,20 @@ Item {
     readonly property var savedOrder: root.savedOrders && root.savedOrders[orderName] || ({})
     readonly property string actionLabel: layout.actionLabel; readonly property bool actionEnabled: layout.actionEnabled
     readonly property bool showWaiting: layout.showWaiting; readonly property bool linkConnected: layout.linkConnected
+    property bool unknownConnected: false; property bool unknownPlaying: false
+    readonly property bool effectiveConnected: linkConnected || (unknownConnected && !occupant)
     readonly property bool arriving: firstPerson.arriving || secondPerson.arriving
     property bool drawnConnected: false; property bool switching: false; property bool connecting: false
-    readonly property bool connectorConnected: drawnConnected || switching || connecting || (linkConnected && arriving)
-    Component.onCompleted: { drawnConnected = linkConnected; restoreSavedPair() }
+    readonly property bool connectorConnected: drawnConnected || switching || connecting || (effectiveConnected && arriving)
+    Component.onCompleted: { drawnConnected = effectiveConnected; restoreSavedPair() }
     function holdTray() { waitingStack.captureHold() }
-    function syncDrawn() { if (linkConnected && !arriving) drawnConnected = true }
-    onLinkConnectedChanged: { if (!linkConnected) drawnConnected = false; else Qt.callLater(syncDrawn) }
+    function syncDrawn() { if (effectiveConnected && !arriving) drawnConnected = true }
+    onEffectiveConnectedChanged: { if (!effectiveConnected) drawnConnected = false; else Qt.callLater(syncDrawn) }
     onArrivingChanged: Qt.callLater(syncDrawn)
     property bool ownsAudio: false; property string title: ""; property string statusText: ""
     property bool waitingUnconfirmed: false; property bool waitingLit: false; property bool waitingAlwaysActive: false
     property bool reconnectSeatGuard: false; property bool clickSuspended: false; signal clicked
-    readonly property string linkState: !drawnConnected ? "disconnected" : ownsAudio ? "claimed" : "connected"
+    readonly property string linkState: !drawnConnected ? "disconnected" : (ownsAudio || (unknownPlaying && !occupant)) ? "claimed" : "connected"
     readonly property real linkOpacity: linkState === "claimed" ? 1 : drawnConnected ? 0.5 : 0.25
     readonly property real linkWidth: drawnConnected ? 1.25 : 1; readonly property real ellipseOpacity: drawnConnected ? 0.3 : linkOpacity
     function paint(f) { return Qt.rgba(root.screenFill.r + (root.foreground.r - root.screenFill.r) * f, root.screenFill.g + (root.foreground.g - root.screenFill.g) * f, root.screenFill.b + (root.foreground.b - root.screenFill.b) * f, 1) }
@@ -482,6 +486,25 @@ Item {
       height: Math.max(firstPerson.height, secondPerson.height); y: seat.ellipseTop - seat.stackChipH + 14
       Occupant { id: firstPerson; x: seat.occupantTwo || seat.pairIncoming ? parent.width / 2 - iconStack.centerDistance / 2 - iconWidth / 2 : (parent.width - iconWidth) / 2; channel: seat; visible: !!seat.occupant && !seat.occupant.standIn; label: seat.occupantLabel; phone: Model.isPhone(seat.occupantLabel); onAcl: seat.occupantOnAcl; deviceIndex: 0; address: seat.occupant ? seat.occupant.address || "" : "" }
       Occupant { id: secondPerson; x: parent.width / 2 + iconStack.centerDistance / 2 - iconWidth / 2; channel: seat; visible: !!seat.occupantTwo && !seat.occupantTwo.standIn; label: seat.occupantTwo ? seat.occupantTwoLabel : (seat.incomingDevice ? String(seat.incomingDevice.label || "") : ""); phone: Model.isPhone(seat.occupantTwoLabel); onAcl: seat.occupantTwo ? seat.occupantTwo.onAcl !== false : false; deviceIndex: 1; address: seat.occupantTwo ? seat.occupantTwo.address || "" : "" }
+    }
+
+    Item {
+      id: unknownOccupant; objectName: "unknownOccupant" + seat.title; z: 8
+      visible: seat.unknownConnected && !seat.occupant
+      anchors.horizontalCenter: parent.horizontalCenter
+      y: seat.ellipseTop - 16; width: parent.width; height: seat.ellipseBottom - y
+      Text {
+        id: unknownMark; objectName: "unknownMark" + seat.title; textFormat: Text.PlainText
+        anchors.horizontalCenter: parent.horizontalCenter; y: 0
+        text: "???"; color: seat.unknownPlaying ? root.foreground : seat.ink; opacity: seat.unknownPlaying ? 1 : 0.85
+        font { family: root.fontFamily; pixelSize: 16; letterSpacing: 1.5; weight: Font.Medium }
+      }
+      Text {
+        id: unknownLabel; objectName: "unknownLabel" + seat.title; textFormat: Text.PlainText
+        anchors.horizontalCenter: parent.horizontalCenter; y: seat.ellipseCenter - unknownOccupant.y - height / 2
+        text: "Apple device"; color: seat.unknownPlaying ? root.foreground : seat.ink; opacity: seat.unknownPlaying ? 1 : 0.75
+        font { family: root.fontFamily; pixelSize: 11 }
+      }
     }
 
     Text { objectName: "seatAction" + seat.title; textFormat: Text.PlainText; visible: !seat.occupant && text !== ""; z: 8; anchors.horizontalCenter: parent.horizontalCenter; y: seat.ellipseCenter - height / 2; text: seat.actionLabel; color: root.foreground; opacity: seat.actionEnabled ? 1 : seat.ellipseOpacity; font { family: root.fontFamily; pixelSize: 12 } }

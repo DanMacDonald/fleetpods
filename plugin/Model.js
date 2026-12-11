@@ -239,7 +239,7 @@ function elsewhereDevice(pods) {
 }
 function connectionElsewhere(connected, bleState, lastMs, nowMs, discMs, bluez) {
   var last = Number(lastMs || 0), age = Number(nowMs || 0) - last
-  return !connected && !bluez && last > 0 && last > Number(discMs || 0) && age >= 0 && age < 20000 && [4, 5, 6, 7, 9].indexOf(bleState) !== -1
+  return !connected && !bluez && last > 0 && last > Number(discMs || 0) && age >= 0 && age < 20000 && [4, 5, 6, 7, 9, 13].indexOf(bleState) !== -1
 }
 function budsOut(lid, left, right, lastMs, nowMs, connected, nearbyMs, caseBat) {
   left = left || defaultPod(); right = right || defaultPod()
@@ -939,13 +939,15 @@ function statusLogInputs(s, pods, now) {
   caption = accessoryEvent(caption, accessoryLabel(pods))
   s.caption = caption; s.description = statusText(caption); s.subtitle = subtitleText(sub)
   s.showSeats = pods.daemonReachable || connVis; s.guidanceVisible = guidVis; s.pairingRequired = pairReq
+  var appleElsewhere = !pairReq && !caseClosed && seat.appleSeatUnknown && elsewhere && !seat.seats.apple.length
+  var appleElsewherePlaying = appleElsewhere && [5, 7, 9, 13].indexOf(pods.bleConnectionState) >= 0
   s.seat = pairReq ? Object.assign({}, seat, {
     seats: { apple: [], omarchy: [] }, availableApple: [], availableOmarchy: [],
-    appleTrayAvailable: false, appleTrayRemembered: false, appleSeatUnknown: false, appleOwnsAudio: false, omarchyOwnsAudio: false,
+    appleTrayAvailable: false, appleTrayRemembered: false, appleSeatUnknown: false, appleElsewhere: false, appleElsewherePlaying: false, appleOwnsAudio: false, omarchyOwnsAudio: false,
     linuxHeld: false, connectedToOmarchy: false, viewOwnershipUnknown: true, audioPlaying: false, audioDeviceAddress: "",
     audioSubtitle: "", audioPeer: { label: "", address: "", kind: "" }, switching: false,
     omarchyTransitionLabel: "", attempt: { kind: "none" }
-  }) : seat
+  }) : Object.assign({}, seat, { appleElsewhere: appleElsewhere, appleElsewherePlaying: appleElsewherePlaying })
   var alongside = connectedFleetPeer(s.status), r = pods.fleet && pods.fleet.routing, roster = pods.fleet && pods.fleet.roster
   var pLabel = function (a) { return peerInfo(a, pods.localAddress, pods.localName, pods.devices).label }
   var admission = pods.daemonReachable && !pods.connected && r && r.busy && (r.phase === "waiting_admission" || r.phase === "connecting") && r.peer
