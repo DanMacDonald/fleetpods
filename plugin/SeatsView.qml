@@ -266,7 +266,14 @@ Item {
     readonly property string actionLabel: layout.actionLabel; readonly property bool actionEnabled: layout.actionEnabled
     readonly property bool showWaiting: layout.showWaiting; readonly property bool linkConnected: layout.linkConnected
     property bool unknownConnected: false; property bool unknownPlaying: false
-    readonly property bool effectiveConnected: linkConnected || (unknownConnected && !occupant)
+    property bool unknownStable: false
+    readonly property bool unknownActive: unknownConnected && !occupant
+    Timer { id: unknownHold; interval: 1500; onTriggered: if (seat.unknownActive) seat.unknownStable = true }
+    onUnknownActiveChanged: {
+      if (unknownActive) { if (!unknownStable) unknownHold.restart() }
+      else { unknownHold.stop(); unknownStable = false }
+    }
+    readonly property bool effectiveConnected: linkConnected || (unknownStable && !occupant)
     readonly property bool arriving: firstPerson.arriving || secondPerson.arriving
     property bool drawnConnected: false; property bool switching: false; property bool connecting: false
     readonly property bool connectorConnected: drawnConnected || switching || connecting || (effectiveConnected && arriving)
@@ -278,7 +285,7 @@ Item {
     property bool ownsAudio: false; property string title: ""; property string statusText: ""
     property bool waitingUnconfirmed: false; property bool waitingLit: false; property bool waitingAlwaysActive: false
     property bool reconnectSeatGuard: false; property bool clickSuspended: false; signal clicked
-    readonly property string linkState: !drawnConnected ? "disconnected" : (ownsAudio || (unknownPlaying && !occupant)) ? "claimed" : "connected"
+    readonly property string linkState: !drawnConnected ? "disconnected" : (ownsAudio || (unknownStable && unknownPlaying && !occupant)) ? "claimed" : "connected"
     readonly property real linkOpacity: linkState === "claimed" ? 1 : drawnConnected ? 0.5 : 0.25
     readonly property real linkWidth: drawnConnected ? 1.25 : 1; readonly property real ellipseOpacity: drawnConnected ? 0.3 : linkOpacity
     function paint(f) { return Qt.rgba(root.screenFill.r + (root.foreground.r - root.screenFill.r) * f, root.screenFill.g + (root.foreground.g - root.screenFill.g) * f, root.screenFill.b + (root.foreground.b - root.screenFill.b) * f, 1) }
@@ -490,19 +497,51 @@ Item {
 
     Item {
       id: unknownOccupant; objectName: "unknownOccupant" + seat.title; z: 8
-      visible: seat.unknownConnected && !seat.occupant
+      readonly property bool shown: seat.unknownStable && !seat.occupant
+      readonly property color strokeColor: seat.unknownPlaying ? root.foreground : seat.paint(0.65)
+      opacity: shown ? 1 : 0; visible: !seat.occupant && opacity > 0
+      Behavior on opacity { enabled: !seat.occupant; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
       anchors.horizontalCenter: parent.horizontalCenter
-      y: seat.ellipseTop - 16; width: parent.width; height: seat.ellipseBottom - y
-      Text {
-        id: unknownMark; objectName: "unknownMark" + seat.title; textFormat: Text.PlainText
-        anchors.horizontalCenter: parent.horizontalCenter; y: 0
-        text: "???"; color: seat.unknownPlaying ? root.foreground : seat.ink; opacity: seat.unknownPlaying ? 1 : 0.85
-        font { family: root.fontFamily; pixelSize: 16; letterSpacing: 1.5; weight: Font.Medium }
+      y: seat.ellipseTop - 19; width: parent.width; height: seat.ellipseBottom - y
+      Item {
+        id: unknownBadge; width: 26; height: 32; anchors.horizontalCenter: parent.horizontalCenter; y: 0
+        Rectangle {
+          anchors { fill: parent; margins: -2 }
+          radius: 7; color: root.screenFill
+        }
+        Rectangle {
+          anchors.fill: parent; radius: 5
+          color: Qt.darker(Qt.rgba(root.screenFill.r, root.screenFill.g, root.screenFill.b, 1), 1.2)
+        }
+        Shape {
+          anchors.fill: parent; preferredRendererType: Shape.CurveRenderer
+          ShapePath {
+            strokeColor: unknownOccupant.strokeColor; strokeWidth: 1.25; strokeStyle: ShapePath.DashLine
+            dashPattern: [3, 3]; capStyle: ShapePath.RoundCap; fillColor: "transparent"
+            startX: 5.5; startY: 0.75
+            PathLine { x: 20.5; y: 0.75 }
+            PathQuad { x: 25.25; y: 5.5; controlX: 25.25; controlY: 0.75 }
+            PathLine { x: 25.25; y: 26.5 }
+            PathQuad { x: 20.5; y: 31.25; controlX: 25.25; controlY: 31.25 }
+            PathLine { x: 5.5; y: 31.25 }
+            PathQuad { x: 0.75; y: 26.5; controlX: 0.75; controlY: 31.25 }
+            PathLine { x: 0.75; y: 5.5 }
+            PathQuad { x: 5.5; y: 0.75; controlX: 0.75; controlY: 0.75 }
+          }
+        }
+        Text {
+          id: unknownMark; objectName: "unknownMark" + seat.title; textFormat: Text.PlainText
+          anchors.centerIn: parent; text: "?"
+          color: unknownOccupant.strokeColor
+          font { family: root.fontFamily; pixelSize: 21; weight: Font.Normal }
+        }
       }
       Text {
         id: unknownLabel; objectName: "unknownLabel" + seat.title; textFormat: Text.PlainText
-        anchors.horizontalCenter: parent.horizontalCenter; y: seat.ellipseCenter - unknownOccupant.y - height / 2
-        text: "Apple device"; color: seat.unknownPlaying ? root.foreground : seat.ink; opacity: seat.unknownPlaying ? 1 : 0.75
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: unknownBadge.height + (unknownOccupant.height - unknownBadge.height - height) / 2
+        text: "Apple\ndevice"; lineHeight: 1.05; horizontalAlignment: Text.AlignHCenter
+        color: seat.unknownPlaying ? root.foreground : seat.ink; opacity: seat.unknownPlaying ? 1 : 0.75
         font { family: root.fontFamily; pixelSize: 11 }
       }
     }
