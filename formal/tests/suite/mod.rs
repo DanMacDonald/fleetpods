@@ -30,6 +30,7 @@ mod apple_reconnect;
 mod audio_recovery;
 mod bluez_adv;
 mod fleet_handoff;
+mod fleet_roster;
 mod pods_lifecycle;
 mod session_ownership;
 mod stem_pause_handoff;

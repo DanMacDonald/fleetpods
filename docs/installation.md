@@ -118,6 +118,6 @@ systemctl --user restart wireplumber
 
 Omarchy backs up the plugin folder installed by `./setup`. Saved FleetPods data, keyring records, and Bluetooth pairing remain available for a later reinstall. The last command briefly interrupts audio while removing microphone support.
 
-To leave this computer's fleet before uninstalling, run `fleetpods fleet reset` while its daemon is still running. To remove this computer from another member's saved list, run `fleetpods fleet remove <Bluetooth address>` on that other computer. Removing a member does not rotate the shared fleet key.
+To leave this computer's fleet before uninstalling, run `fleetpods fleet reset` while its daemon is still running. To revoke this computer from another member's fleet and rotate the fleet's encryption and admin keys, open **Fleet settings** in the plugin or run `fleetpods fleet remove <Bluetooth address>` (which prompts for your fleet passphrase). Removing a member locks it out of all future fleet traffic and updates remaining members automatically when nearby.
 
 For connection problems, see [Support and troubleshooting](support.md).

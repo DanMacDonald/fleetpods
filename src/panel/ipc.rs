@@ -1,5 +1,6 @@
-use serde_json::Value;
+use serde_json::{Map, Value};
 
+use crate::fleet::crypto::SecretText;
 use crate::types::{
     valid_name, Address, Code, EarBehavior, InvitationId, NoiseMode, PlayKind, PlaybackEvent,
     UnixMs,
@@ -9,13 +10,17 @@ pub const MAX_BYTES: usize = 8192;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FleetCommand {
-    Remove { address: Address },
+    Create { address: Address, name: String, passphrase: SecretText, stay_signed_in: bool },
+    Remove { address: Address, passphrase: Option<SecretText>, new_passphrase: Option<SecretText> },
     Invite { address: Address, name: String },
     Join { address: Address, name: String, leave: bool },
     Submit { id: InvitationId, code: Code },
     LeaveInvitation { id: InvitationId },
     Cancel { id: InvitationId },
     Dismiss { id: InvitationId },
+    AdminUnlock { passphrase: SecretText, stay_signed_in: bool },
+    AdminLock,
+    ChangePassphrase { passphrase: SecretText, new_passphrase: SecretText },
     Bad,
 }
 
@@ -156,25 +161,55 @@ fn parse_text(text: &str) -> Command {
     SIMPLE.iter().find(|(wire, _, _)| *wire == text).map_or(Command::Unknown, |(_, _, make)| make())
 }
 
+fn take_secret(obj: &mut Map<String, Value>, key: &str) -> Option<SecretText> {
+    match obj.remove(key)? {
+        Value::String(s) => Some(SecretText::new(s)),
+        _ => None,
+    }
+}
+
 fn parse_fleet(json: &str) -> Result<FleetCommand, ()> {
-    let value: Value = serde_json::from_str(json).map_err(|_| ())?;
-    let obj = value.as_object().ok_or(())?;
+    let mut value: Value = serde_json::from_str(json).map_err(|_| ())?;
+    let obj = value.as_object_mut().ok_or(())?;
+    // Move secret fields directly into Zeroizing<String> before inspecting action so they are
+    // zeroized even if parsing fails or action is malformed.
+    let passphrase = take_secret(obj, "passphrase");
+    let new_passphrase = take_secret(obj, "new_passphrase");
     let s = |k| obj.get(k).and_then(Value::as_str);
+    let b = |k, default| obj.get(k).and_then(Value::as_bool).unwrap_or(default);
     let action = s("action").unwrap_or("");
     let cmd = match action {
-        "remove" => {
-            s("address").and_then(Address::parse).map(|address| FleetCommand::Remove { address })
+        "create" => s("address")
+            .and_then(Address::parse)
+            .zip(s("name").filter(|n| valid_name(n)))
+            .zip(passphrase)
+            .map(|((address, name), passphrase)| FleetCommand::Create {
+                address,
+                name: name.to_string(),
+                passphrase,
+                stay_signed_in: b("stay_signed_in", true),
+            }),
+        "remove" => s("address").and_then(Address::parse).map(|address| FleetCommand::Remove {
+            address,
+            passphrase: passphrase.filter(|p| !p.is_empty()),
+            new_passphrase: new_passphrase.filter(|p| !p.is_empty()),
+        }),
+        "admin_unlock" => passphrase.map(|passphrase| FleetCommand::AdminUnlock {
+            passphrase,
+            stay_signed_in: b("stay_signed_in", true),
+        }),
+        "admin_lock" => Some(FleetCommand::AdminLock),
+        "change_passphrase" => {
+            passphrase.zip(new_passphrase).map(|(passphrase, new_passphrase)| {
+                FleetCommand::ChangePassphrase { passphrase, new_passphrase }
+            })
         }
         "invite" | "join" => s("address")
             .and_then(Address::parse)
             .zip(s("name").filter(|n| valid_name(n)))
             .map(|(address, name)| {
                 if action == "join" {
-                    FleetCommand::Join {
-                        address,
-                        name: name.to_string(),
-                        leave: obj.get("leave").and_then(Value::as_bool).unwrap_or(false),
-                    }
+                    FleetCommand::Join { address, name: name.to_string(), leave: b("leave", false) }
                 } else {
                     FleetCommand::Invite { address, name: name.to_string() }
                 }
@@ -233,5 +268,8 @@ mod tests {
         ));
         assert!(matches!(push(b"fleet:nope\n"), Incoming::Ready(Command::Fleet(Err(())))));
         assert_eq!(push(&vec![b'x'; 8193]), Incoming::TooLarge);
+        let secret_cmd =
+            push(b"fleet:{\"action\":\"admin_unlock\",\"passphrase\":\"my-super-secret\"}\n");
+        assert!(!format!("{secret_cmd:?}").contains("my-super-secret"));
     }
 }

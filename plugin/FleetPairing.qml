@@ -31,12 +31,20 @@ ColumnLayout {
   readonly property int codeAttempt: Number(pairing.code_attempt || 0)
   readonly property string peer: pairing.peer_name || "the other laptop"
   readonly property string phase: submittingCode && pairing.phase === "incoming" ? "exchanging" : pairing.phase || "idle"
+  readonly property bool upgrading: pairing.upgrading === true
+  readonly property int transferReceived: Number(pairing.transfer_received || 0)
+  readonly property int transferSent: Number(pairing.transfer_sent || 0)
+  readonly property int transferTotal: Number(pairing.transfer_total || 0)
+  readonly property bool receivingKeys: !pairing.initiator && phase === "exchanging" && transferTotal > 1 && transferReceived > 0
+  readonly property bool sendingKeys: pairing.initiator === true && phase === "waiting_done" && !peerSaved && transferTotal > 1
+  readonly property bool savingGrant: !pairing.initiator && phase === "exchanging" && pairing.saving_grant === true
+  readonly property bool peerSaved: pairing.initiator === true && phase === "waiting_done" && pairing.peer_saved === true
   readonly property bool incoming: phase === "incoming"
-  readonly property bool entering: incoming || phase === "inviting"
-  readonly property bool handshaking: ["exchanging", "waiting_ack", "waiting_commit", "waiting_done"].includes(phase)
+  readonly property bool entering: incoming || (phase === "inviting" && !upgrading)
+  readonly property bool handshaking: ["exchanging", "waiting_ack", "waiting_commit", "waiting_done"].includes(phase) || (upgrading && phase === "inviting")
   readonly property bool preparing: phase === "connecting" || phase === "waiting_offer"
   readonly property bool active: preparing || entering || handshaking
-  readonly property int step: preparing ? 0 : entering || phase === "exchanging" ? 1 : handshaking ? 2 : 3
+  readonly property int step: preparing ? 0 : (entering || (phase === "exchanging" && !receivingKeys && !savingGrant) || (upgrading && phase === "inviting")) ? 1 : handshaking ? 2 : 3
   readonly property bool slow: nowMs - waitStartedMs >= (preparing ? 6000 : 12000)
   readonly property int remainingSeconds: Math.max(0, Math.ceil((Number(pairing.expires_ms || 0) - nowMs) / 1000))
   readonly property string expiryText: "EXPIRES IN " + String(Math.floor(remainingSeconds / 60)).padStart(2, "0") + ":" + String(remainingSeconds % 60).padStart(2, "0")
@@ -94,8 +102,10 @@ ColumnLayout {
     FleetIcon { visible: root.phase === "success"; ink: root.foreground; paired: true }
     Text {
       objectName: "fleetHeading"; Layout.fillWidth: true; textFormat: Text.PlainText; color: root.foreground; wrapMode: Text.Wrap
-      text: ({ success: "Fleet joined", error: "Could not join fleet", expired: "Invitation expired", cancelled: "Invitation cancelled" })[root.phase]
-        || (root.pairing.initiator ? "Add to fleet" : "Join fleet")
+      text: root.upgrading
+        ? (({ success: "Fleet upgraded", error: "Could not upgrade fleet", expired: "Upgrade expired", cancelled: "Upgrade cancelled" })[root.phase] || "Upgrading fleet")
+        : (({ success: "Fleet joined", error: "Could not join fleet", expired: "Invitation expired", cancelled: "Invitation cancelled" })[root.phase]
+          || (root.pairing.initiator ? (root.pairing.enrolled === false ? "Start a fleet" : "Add to fleet") : "Join fleet"))
       font { family: root.fontFamily; bold: true; pixelSize: 15 }
     }
     DialogButton {
@@ -146,22 +156,32 @@ ColumnLayout {
         font { family: root.fontFamily; pixelSize: 13 }
         text: ({
           connecting: "Reaching " + root.peer + "…",
-          waiting_offer: "Receiving invitation from " + root.peer + "…",
-          inviting: "Enter this code on " + root.peer + ".",
+          waiting_offer: root.upgrading ? ("Upgrading fleet with " + root.peer + "…") : ("Receiving invitation from " + root.peer + "…"),
+          inviting: root.upgrading ? ("Verifying " + root.peer + "…") : ("Enter this code on " + root.peer + "."),
           incoming: "Enter the code from " + root.peer + ".",
-          exchanging: "Checking code with " + root.peer + "…",
-          waiting_ack: "Adding " + root.peer + " to your fleet…",
-          waiting_commit: "Confirming with " + root.peer + "…",
-          waiting_done: "Confirming with " + root.peer + "…",
-          success: root.pairing.initiator ? root.peer + " joined your fleet." : "You joined " + root.peer + "’s fleet.",
-          error: root.pairing.error || "Start a new invitation to try again.",
-          cancelled: "Start a new invitation to try again.",
-          expired: "Start a new invitation to try again."
+          exchanging: root.savingGrant
+            ? "Saving encrypted fleet…"
+            : root.receivingKeys
+              ? ("Receiving encrypted fleet keys (" + root.transferReceived + "/" + root.transferTotal + ")…")
+              : root.upgrading ? ("Verifying " + root.peer + "…") : ("Checking code with " + root.peer + "…"),
+          waiting_ack: root.upgrading ? "Saving upgraded fleet…" : "Saving encrypted fleet…",
+          waiting_commit: "Finalizing with " + root.peer + "…",
+          waiting_done: root.peerSaved
+            ? ("Finalizing with " + root.peer + "…")
+            : root.sendingKeys
+              ? ("Sending encrypted fleet keys to " + root.peer + " (" + root.transferSent + "/" + root.transferTotal + ")…")
+              : ("Sending encrypted fleet keys to " + root.peer + "…"),
+          success: root.upgrading
+            ? (root.pairing.initiator ? ("Fleet upgraded with " + root.peer + ".") : (root.peer + " upgraded your fleet."))
+            : (root.pairing.initiator ? root.peer + " joined your fleet." : "You joined " + root.peer + "’s fleet."),
+          error: root.pairing.error || (root.upgrading ? "Try upgrading again." : "Start a new invitation to try again."),
+          cancelled: root.upgrading ? "Try upgrading again." : "Start a new invitation to try again.",
+          expired: root.upgrading ? "Try upgrading again." : "Start a new invitation to try again."
         })[root.phase] || ""
       }
       Item {
         Layout.fillWidth: true; implicitHeight: 40
-        visible: root.entering || root.phase === "exchanging"
+        visible: root.entering || (!root.upgrading && root.phase === "exchanging" && !root.receivingKeys && !root.savingGrant)
         Text {
           objectName: "fleetDisplayCode"; anchors.centerIn: parent; visible: root.phase === "inviting" && !!root.pairing.code
           text: visible ? root.pairing.code.slice(0, 3) + " " + root.pairing.code.slice(3) : ""
@@ -233,7 +253,10 @@ ColumnLayout {
           if (root.entering) return root.pairing.expires_ms ? root.expiryText : "The code expires after two minutes."
           if (root.slow && root.preparing) return "Still trying. Keep both laptops nearby."
           if (root.slow && root.handshaking) return root.pairing.initiator ? "Still working. Keep both laptops nearby." : "Still working…"
-          return root.step === 2 ? "✓ Code matched" : ""
+          if (root.step !== 2) return ""
+          if (root.peerSaved || root.savingGrant) return "✓ Fleet keys received"
+          if (root.phase === "waiting_commit") return "✓ Fleet keys saved"
+          return root.upgrading ? "✓ Fleet key verified" : "✓ Code matched"
         }
         color: failed ? root.urgent : Qt.alpha(root.foreground, 0.7)
         font { family: root.codeFontFamily; pixelSize: root.entering && !failed ? 11 : 12 }

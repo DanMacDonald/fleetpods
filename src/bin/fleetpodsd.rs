@@ -161,12 +161,13 @@ fn same_user(stream: &UnixStream) -> bool {
 
 fn read_command(stream: &mut UnixStream) -> Option<fleetpods::panel::ipc::Command> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-    let (mut buf, mut tmp) = (Vec::new(), [0u8; 1024]);
+    let (mut buf, mut tmp) =
+        (zeroize::Zeroizing::new(Vec::new()), zeroize::Zeroizing::new([0u8; 1024]));
     loop {
         if buf.len() > ipc::MAX_BYTES {
             return None;
         }
-        match stream.read(&mut tmp) {
+        match stream.read(&mut *tmp) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

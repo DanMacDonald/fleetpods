@@ -40,7 +40,10 @@ pub struct Inputs<'a> {
 pub(crate) enum SeatState {
     #[default]
     Neutral,
-    Held,
+    Held {
+        ownership_at_claim: Option<MonoMs>,
+        user_claimed_at: Option<MonoMs>,
+    },
     Yielded,
 }
 
@@ -49,29 +52,45 @@ pub struct Seat {
     pub(crate) state: SeatState,
     pub failure: &'static str,
     pub updated: Option<UnixMs>,
-    pub ownership_at_claim: Option<MonoMs>,
-    user_claimed_at: Option<MonoMs>,
 }
 
 impl Seat {
     pub fn held(&self) -> bool {
-        self.state == SeatState::Held
+        matches!(self.state, SeatState::Held { .. })
     }
     pub fn yielded(&self) -> bool {
         self.state == SeatState::Yielded
     }
-    pub fn claim(&mut self, now: Clock, user: bool) {
-        if user {
-            self.user_claimed_at = Some(now.mono);
+    pub fn clear_yield(&mut self) {
+        if self.state == SeatState::Yielded {
+            self.state = SeatState::Neutral;
         }
-        (self.state, self.failure, self.updated) = (SeatState::Held, "", Some(now.unix));
+    }
+    pub fn claim(&mut self, now: Clock, user: bool) {
+        let (ownership_at_claim, prev_user) = match self.state {
+            SeatState::Held { ownership_at_claim, user_claimed_at } => {
+                (ownership_at_claim, user_claimed_at)
+            }
+            _ => (None, None),
+        };
+        let user_claimed_at = if user { Some(now.mono) } else { prev_user };
+        (self.state, self.failure, self.updated) =
+            (SeatState::Held { ownership_at_claim, user_claimed_at }, "", Some(now.unix));
+    }
+    pub fn note_ownership_at_claim(&mut self, at: Option<MonoMs>) {
+        if let SeatState::Held { ownership_at_claim, .. } = &mut self.state {
+            *ownership_at_claim = at;
+        }
     }
     pub fn user_intent_fresh(&self, now: MonoMs) -> bool {
-        self.user_claimed_at.is_some_and(|at| now.saturating_since(at) < USER_WINDOW_MS)
+        matches!(
+            self.state,
+            SeatState::Held { user_claimed_at: Some(at), .. }
+                if now.saturating_since(at) < USER_WINDOW_MS
+        )
     }
     pub fn step_back(&mut self, now: Clock) {
-        (self.state, self.failure, self.updated, self.user_claimed_at) =
-            (SeatState::Yielded, "", Some(now.unix), None);
+        (self.state, self.failure, self.updated) = (SeatState::Yielded, "", Some(now.unix));
     }
     pub fn note_failure(&mut self, reason: &'static str, now: Clock) {
         (self.failure, self.updated) = (reason, Some(now.unix));
@@ -87,9 +106,13 @@ impl Seat {
         if !want || audio_yielded || (!local_playing && !self.user_intent_fresh(now)) {
             return false;
         }
+        let ownership_at_claim = match self.state {
+            SeatState::Held { ownership_at_claim, .. } => ownership_at_claim,
+            _ => None,
+        };
         match ownership {
             Evidence::Fresh { value: false, at } => {
-                self.ownership_at_claim.is_some_and(|seen| *at <= seen)
+                ownership_at_claim.is_some_and(|seen| *at <= seen)
             }
             _ => true,
         }

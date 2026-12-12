@@ -89,6 +89,7 @@ fn done_does_not_wait_for_or_interrupt_another_members_update() {
     let mut w = World::trio();
     w.set_case(false);
     w.enroll("gram", "xps");
+    w.unlock_admin("xps", "secret");
     w.defer_input("gram", Input::KeyringLocked(true));
     w.enroll("xps", "mbp");
     assert_eq!(w.phase("mbp"), "success");
@@ -221,10 +222,75 @@ fn a09_a_lost_final_ack_survives_restart() {
     w.command("xps", "panel:open");
     w.enroll("gram", "xps");
     assert!(both_hold_each_other(&w));
-    for host in ["gram", "xps"] {
-        let after = w.saved_fleet(host).expect("membership survives retry");
-        assert!(after.id == saved.id && after.key == saved.key);
-    }
+    let gram_after = w.saved_fleet("gram").expect("gram membership survives retry");
+    let xps_after = w.saved_fleet("xps").expect("xps membership survives retry");
+    assert_eq!(gram_after.id, saved.id);
+    assert_eq!(xps_after.id, saved.id);
+    assert_eq!(gram_after.admin_pk, saved.admin_pk);
+    assert_eq!(xps_after.admin_pk, saved.admin_pk);
+    assert!(gram_after.epoch > saved.epoch && gram_after.key != saved.key);
+    assert_eq!(gram_after.key, xps_after.key);
+}
+
+#[test]
+fn removed_member_is_revoked_and_sleeping_peer_catches_up_via_old_keys() {
+    use fleetpods::step::Input;
+
+    let mut w = World::joined_trio();
+    let old_admin_pk = w.saved_fleet("gram").unwrap().admin_pk;
+    let old_key = w.saved_fleet("gram").unwrap().key.clone();
+
+    // Put gram's keyring to sleep while xps removes mbp (rotating K_epoch + admin_pk).
+    w.defer_input("gram", Input::KeyringLocked(true));
+    assert!(w.remove_member("xps", "mbp", "secret", Some("newpass")));
+    w.run_for(6_000);
+    let xps_after = w.saved_fleet("xps").unwrap();
+    assert_eq!(xps_after.members.len(), 2);
+    assert_ne!(xps_after.admin_pk, old_admin_pk);
+    assert_ne!(xps_after.key, old_key);
+    assert!(!w.has_device("xps", "mbp", false));
+
+    // When gram unlocks and advertises stale-epoch presence, xps pushes the signed RosterSync.
+    w.defer_input("gram", Input::KeyringLocked(false));
+    w.run_for(12_000);
+    let gram_after = w.saved_fleet("gram").unwrap();
+    assert_eq!(gram_after.epoch, xps_after.epoch);
+    assert_eq!(gram_after.admin_pk, xps_after.admin_pk);
+    assert_eq!(gram_after.key, xps_after.key);
+    assert_eq!(gram_after.members.len(), 2);
+    assert!(!w.has_device("gram", "mbp", false));
+    // Old passphrase no longer works; new passphrase unlocks admin on gram.
+    assert!(!w.unlock_admin("gram", "secret"));
+    assert!(w.unlock_admin("gram", "newpass"));
+    // Removed mbp never learned the new epoch key.
+    assert_eq!(w.saved_fleet("mbp").unwrap().key, old_key);
+}
+
+#[test]
+fn locked_member_challenges_for_admin_on_join_request_when_panel_open() {
+    let mut w = World::trio();
+    w.set_case(false);
+    w.enroll("gram", "xps");
+    assert_eq!(w.status("gram")["fleet"]["admin_unlocked"], true);
+    assert_eq!(w.status("xps")["fleet"]["admin_unlocked"], false);
+
+    // xps opens its panel (still a locked member) and mbp clicks Join fleet on xps.
+    w.command("xps", "panel:open");
+    let xps_addr = w.host_address("xps").display();
+    w.command("mbp", &format!(r#"fleet:{{"action":"join","address":"{xps_addr}","name":"xps"}}"#));
+    w.run_for(4_000);
+    assert_eq!(w.phase("xps"), "awaiting_admin");
+    assert_eq!(w.phase("mbp"), "waiting_offer");
+
+    // Unlocking admin on xps immediately sends Offer and lets mbp enter the 6-digit code.
+    assert!(w.unlock_admin("xps", "secret"));
+    w.run_for(4_000);
+    let code = w.fleet_str("xps", "code").expect("code shown after admin unlock");
+    w.submit("mbp", "xps", &code);
+    w.run_for(12_000);
+    assert_eq!(w.phase("xps"), "success");
+    assert_eq!(w.phase("mbp"), "success");
+    assert_eq!(w.saved_fleet("gram").unwrap().members.len(), 3);
 }
 
 #[test]

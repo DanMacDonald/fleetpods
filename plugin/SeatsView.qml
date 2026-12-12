@@ -71,7 +71,7 @@ Item {
   property int connectorPhase: 0; property real connectorOpacity: 0; property real connectionProgress: 0
   readonly property bool connectionAnimating: connectorPhase !== 0
   readonly property bool attemptActive: connectionAnimating || attemptKind === "connecting" || attemptKind === "reconnecting"
-  property bool attemptQuiet: false; property bool reconnectBusy: false; property bool reconnectEnabled: true; property bool fleetWaitingForKeyring: false; property bool pairingRequired: false
+  property bool attemptQuiet: false; property bool reconnectBusy: false; property bool reconnectEnabled: true; property bool fleetWaitingForKeyring: false; property bool fleetEnrolled: false; property var fleetLegacyMembers: []; property bool pairingRequired: false
   signal enrollClicked(string address, string name, bool peerEnrolled); signal reconnectClicked; signal appleClicked; signal omarchyClicked
   function activateApple() {
     if (root.reconnectBusy || root.rememberedAppleTray || root.pairingRequired) return
@@ -486,9 +486,12 @@ Item {
           Text { id: waitingLabel; width: parent.width; textFormat: Text.PlainText; text: waitingDevice.label; color: waitingIcon.strokeColor; font { family: root.fontFamily; pixelSize: 9 } scale: motion.labelGrow; transformOrigin: Item.Top; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight }
           Button {
             id: enrollButton; objectName: seat.title === "Omarchy" ? "fleetEnrollButton" : ""
+            readonly property bool isLegacyPeer: root.fleetLegacyMembers && root.fleetLegacyMembers.indexOf(waitingDevice.device.address) >= 0
+            readonly property bool legacyUpgradePending: !root.fleetEnrolled && root.fleetLegacyMembers && root.fleetLegacyMembers.length > 0
             visible: seat.title === "Omarchy" && waitingDevice.device.discovered === true && !root.fleetWaitingForKeyring
+              && (!legacyUpgradePending || isLegacyPeer || waitingDevice.device.fleetEnrolled === true)
             width: Math.min(waitingStack.slotWidth + 12, contentItem.implicitWidth + 12); x: (parent.width - width) / 2; height: 20
-            text: waitingDevice.device.fleetEnrolled === true ? "Join fleet" : "+ Add to fleet"; hoverEnabled: true
+            text: root.fleetEnrolled ? "+ Add to fleet" : (waitingDevice.device.fleetEnrolled === true ? "Join fleet" : (isLegacyPeer ? "Upgrade fleet" : "Start a fleet")); hoverEnabled: true
             HoverHandler { cursorShape: Qt.PointingHandCursor }
             onClicked: root.enrollClicked(waitingDevice.device.address, waitingDevice.label, waitingDevice.device.fleetEnrolled === true)
             contentItem: Text { textFormat: Text.PlainText; text: enrollButton.text; color: root.foreground; font { family: root.fontFamily; pixelSize: 8 } horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }

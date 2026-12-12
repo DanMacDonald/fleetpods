@@ -112,18 +112,17 @@ impl Model for BluezAdvModel {
                 next.req_ops += 1;
                 next.adv.request_advertisement(vec![p]);
                 if self.0 == Bug::MutateInFlight
-                    && (next.adv.registered || next.in_flight.is_some())
+                    && (next.adv.registered() || next.in_flight.is_some())
                 {
                     next.mutated_in_flight |= next.in_flight.is_some();
-                    next.adv.updated_at = Some(at);
+                    next.adv.force_update_at(at);
                     next.last_prop_change = Some(next.now);
                 } else if self.0 == Bug::OverlapUpdate
-                    && next.adv.registered
+                    && next.adv.registered()
                     && next.in_flight.is_none()
                 {
                     next.overlapped_update |= next.in_settle(settle_ms);
-                    next.adv.pending_update = false;
-                    next.adv.updated_at = Some(at);
+                    next.adv.force_update_at(at);
                     next.last_prop_change = Some(next.now);
                 }
             }
@@ -132,7 +131,7 @@ impl Model for BluezAdvModel {
                 next.adv.release_advertisement();
                 next.withdrew_before_settle |= self.0 == Bug::SkipUpdateSettle
                     && next.in_flight.is_none()
-                    && next.adv.registered
+                    && next.adv.registered()
                     && next.in_settle(settle_ms);
             }
             Act::Advance => {

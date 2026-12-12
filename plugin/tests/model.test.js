@@ -163,5 +163,23 @@ check(
   [localAddr, peerAddr]
 )
 
+const snap = Model.parseStatus(wire({
+  local_address: localAddr,
+  local_name: "omarchy-xps",
+  devices: [
+    { address: localAddr, label: "omarchy-xps", kind: "omarchy", discovered: false, nearby: false },
+    { address: peerAddr, label: "omarchy-mbp", kind: "omarchy", discovered: false, nearby: true },
+    { address: "AA:BB:CC:DD:EE:99", label: "stranger", kind: "omarchy", discovered: true, nearby: true }
+  ]
+}))
+check(
+  "fleetMembersList preserves map-key addresses and puts local first",
+  Model.fleetMembersList(snap.devices, snap.localAddress, snap.localName),
+  [
+    { address: localAddr, label: "omarchy-xps", isLocal: true, nearby: false },
+    { address: peerAddr, label: "omarchy-mbp", isLocal: false, nearby: true }
+  ]
+)
+
 if (failures > 0) Deno.exit(1)
 console.log("model.test.js: all checks passed")

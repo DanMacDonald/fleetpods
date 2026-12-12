@@ -94,7 +94,10 @@ impl Model for SessionOwnershipModel {
             Act::MarkDisplaced(outside_playing) => {
                 let until =
                     outside_playing.then(|| next.now.saturating_add(OUTSIDE_PLAYING_HOLD_MS));
-                next.hold.mark_displaced(until);
+                next.hold.mark_displaced(match until {
+                    Some(u) => fleetpods::daemon::Displacement::BlockInputUntil(u),
+                    None => fleetpods::daemon::Displacement::PassiveOnly,
+                });
                 next.hold.hold_slot(next.now.saturating_add(5_000));
                 next.displaced_until = until;
             }

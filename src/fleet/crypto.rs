@@ -1,3 +1,6 @@
+use std::fmt;
+use std::ops::Deref;
+
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
@@ -5,11 +8,118 @@ use hmac::{digest::CtOutput, Hmac, Mac};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde_json::{json, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::types::{Address, InvitationId, UnixMs};
+use crate::types::{Address, FleetId, InvitationId, UnixMs};
+
+/// Zeroizing secret text whose `Debug` output is always redacted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretText(Zeroizing<String>);
+
+impl SecretText {
+    pub fn new(text: String) -> Self {
+        Self(Zeroizing::new(text))
+    }
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Deref for SecretText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+/// Zeroizing secret bytes whose `Debug` output is always redacted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretBytes(Zeroizing<Vec<u8>>);
+
+impl SecretBytes {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Deref for SecretBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+/// An X25519 public key whose possession was proven under an active PAKE session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthenticatedPeerKey([u8; 32]);
+
+impl AuthenticatedPeerKey {
+    pub fn as_bytes(self) -> [u8; 32] {
+        self.0
+    }
+}
+
+/// Authenticated acknowledgement for a signed roster sync epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RosterAckProof {
+    pub epoch: u32,
+    pub hash_prefix: [u8; 8],
+    pub mac: [u8; 8],
+}
+
+impl RosterAckProof {
+    pub fn sign(
+        fleet_id: FleetId,
+        fleet_key: &[u8; 32],
+        epoch: u32,
+        envelope_hash: &[u8; 32],
+    ) -> Self {
+        let mut hash_prefix = [0u8; 8];
+        hash_prefix.copy_from_slice(&envelope_hash[..8]);
+        let mac = roster_ack_mac(fleet_id.bytes(), fleet_key, epoch, &hash_prefix);
+        Self { epoch, hash_prefix, mac }
+    }
+    pub fn verify(
+        &self,
+        fleet_id: FleetId,
+        fleet_key: &[u8; 32],
+        current_epoch: u32,
+        current_hash: &[u8; 32],
+    ) -> bool {
+        self.epoch == current_epoch
+            && self.hash_prefix == current_hash[..8]
+            && verify_roster_ack_mac(
+                fleet_id.bytes(),
+                fleet_key,
+                self.epoch,
+                &self.hash_prefix,
+                &self.mac,
+            )
+    }
+}
 
 pub const FLEET_SERVICE_UUID: &str = "bf3f771e-2938-4a3e-b227-746d5d706f64";
 pub const ENROLLMENT_CONTEXT: &str = "omnipods-fleet-v1";
@@ -109,11 +219,43 @@ impl Pake {
             _ => None,
         }
     }
-    pub fn confirm(&self) -> Option<[u8; 32]> {
-        self.mac(self.initiator)?.finalize().into_bytes().as_slice().try_into().ok()
+    pub fn confirm_response(&self, x25519_pk: &[u8; 32]) -> Option<[u8; 16]> {
+        let mut mac = self.mac(self.initiator)?;
+        mac.update(b"/pk/");
+        mac.update(x25519_pk);
+        let bytes = mac.finalize().into_bytes();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&bytes[..16]);
+        Some(out)
     }
-    pub fn verify(&self, tag: &[u8]) -> bool {
-        self.mac(!self.initiator).is_some_and(|mac| mac.verify_slice(tag).is_ok())
+    pub fn verify_response_key(
+        &self,
+        raw_x25519_pk: [u8; 32],
+        tag: &[u8; 16],
+    ) -> Option<AuthenticatedPeerKey> {
+        if raw_x25519_pk == [0u8; 32] {
+            return None;
+        }
+        let mut mac = self.mac(!self.initiator)?;
+        mac.update(b"/pk/");
+        mac.update(&raw_x25519_pk);
+        mac.verify_truncated_left(tag).ok()?;
+        Some(AuthenticatedPeerKey(raw_x25519_pk))
+    }
+    pub fn grant_tag(&self, envelope: &[u8]) -> Option<[u8; 16]> {
+        let mut mac = self.mac(self.initiator)?;
+        mac.update(b"/grant/");
+        mac.update(&Sha256::digest(envelope));
+        let bytes = mac.finalize().into_bytes();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&bytes[..16]);
+        Some(out)
+    }
+    pub fn verify_grant_tag(&self, envelope: &[u8], tag: &[u8; 16]) -> bool {
+        let Some(mut mac) = self.mac(!self.initiator) else { return false };
+        mac.update(b"/grant/");
+        mac.update(&Sha256::digest(envelope));
+        mac.verify_truncated_left(tag).is_ok()
     }
     pub(super) fn dismissal(&self) -> Option<Dismissal> {
         let proof = |initiator| {
@@ -215,6 +357,14 @@ impl<'a> Reader<'a> {
         let bytes = self.take::<6>()?;
         Some(if bytes == [0; 6] { None } else { Some(Address::new(bytes)?) })
     }
+    pub fn take_slice(&mut self, len: usize) -> Option<&'a [u8]> {
+        if self.0.len() < len {
+            return None;
+        }
+        let (head, tail) = self.0.split_at(len);
+        self.0 = tail;
+        Some(head)
+    }
     pub fn rest(self) -> &'a [u8] {
         self.0
     }
@@ -255,6 +405,82 @@ fn hkdf_aead(
     }
 }
 
+fn roster_ack_hmac(
+    fleet_id: [u8; 16],
+    fleet_key: &[u8; 32],
+    epoch: u32,
+    hash_prefix: &[u8; 8],
+) -> Hmac<Sha256> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(fleet_key).expect("32-byte HMAC key");
+    mac.update(b"fleetpods-roster-ack-v1");
+    mac.update(&fleet_id);
+    mac.update(&epoch.to_be_bytes());
+    mac.update(hash_prefix);
+    mac
+}
+
+pub fn roster_ack_mac(
+    fleet_id: [u8; 16],
+    fleet_key: &[u8; 32],
+    epoch: u32,
+    hash_prefix: &[u8; 8],
+) -> [u8; 8] {
+    let bytes = roster_ack_hmac(fleet_id, fleet_key, epoch, hash_prefix).finalize().into_bytes();
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&bytes[..8]);
+    out
+}
+
+pub fn verify_roster_ack_mac(
+    fleet_id: [u8; 16],
+    fleet_key: &[u8; 32],
+    epoch: u32,
+    hash_prefix: &[u8; 8],
+    tag: &[u8; 8],
+) -> bool {
+    roster_ack_hmac(fleet_id, fleet_key, epoch, hash_prefix).verify_truncated_left(tag).is_ok()
+}
+
+fn upgrade_hello_hmac(
+    secret: &[u8; 32],
+    id: InvitationId,
+    source: Address,
+    target: Address,
+    name: &str,
+) -> Hmac<Sha256> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("32-byte HMAC key");
+    mac.update(b"fleetpods-v1-hello-v1");
+    mac.update(&id.bytes());
+    mac.update(&source.bytes());
+    mac.update(&target.bytes());
+    mac.update(name.as_bytes());
+    mac
+}
+
+pub fn upgrade_hello_mac(
+    secret: &[u8; 32],
+    id: InvitationId,
+    source: Address,
+    target: Address,
+    name: &str,
+) -> [u8; 16] {
+    let bytes = upgrade_hello_hmac(secret, id, source, target, name).finalize().into_bytes();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&bytes[..16]);
+    out
+}
+
+pub fn verify_upgrade_hello_mac(
+    secret: &[u8; 32],
+    id: InvitationId,
+    source: Address,
+    target: Address,
+    name: &str,
+    tag: &[u8; 16],
+) -> bool {
+    upgrade_hello_hmac(secret, id, source, target, name).verify_truncated_left(tag).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,13 +500,19 @@ mod tests {
             .unwrap()
             .ends_with(",2]"));
 
+        let pk = [0x42; 32];
         let (mut inv, offer) = Pake::start(true, b"012345", &from_inviter);
         let (mut join, resp) = Pake::start(false, b"012345", &from_inviter);
-        assert!(join.finish(&offer) && inv.finish(&resp) && inv.verify(&join.confirm().unwrap()));
+        assert!(join.finish(&offer) && inv.finish(&resp));
+        let tag = join.confirm_response(&pk).unwrap();
+        assert_eq!(inv.verify_response_key(pk, &tag).map(AuthenticatedPeerKey::as_bytes), Some(pk));
+        assert!(inv.verify_response_key([0; 32], &tag).is_none());
 
         let (mut inv, offer) = Pake::start(true, b"012345", &from_inviter);
         let (mut join, resp) = Pake::start(false, b"999999", &from_inviter);
-        assert!(join.finish(&offer) && inv.finish(&resp) && !inv.verify(&join.confirm().unwrap()));
+        assert!(join.finish(&offer) && inv.finish(&resp));
+        let bad_tag = join.confirm_response(&pk).unwrap();
+        assert!(inv.verify_response_key(pk, &bad_tag).is_none());
     }
 
     #[test]

@@ -1,11 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fleetpods::audio::play::{Profile, StreamSnap};
-use fleetpods::fleet::members::Fleet;
+use fleetpods::fleet::envelope::{
+    open_envelope, push_rotation_link, seal_envelope, AdminKeybox, AdminKeypair, AdminRotationLink,
+    AdminSession, DeviceKeypair, RosterBody, RosterMember, KDF_PROFILE_TEST_FAST,
+};
+use fleetpods::fleet::members::{Fleet, GroupKey};
 use fleetpods::panel::ipc::{self, Incoming};
 use fleetpods::pods::setup::{self, Observation, Outgoing};
 use fleetpods::step::{Effect, Input};
-use fleetpods::types::{Address, Clock, Generation, MonoMs};
+use fleetpods::types::{Address, Clock, FleetId, Generation, MonoMs};
 use fleetpods::Daemon;
 use sha2::{Digest, Sha256};
 
@@ -40,8 +44,14 @@ struct Host {
 }
 
 impl Host {
+    fn dev_key(address: Address) -> DeviceKeypair {
+        let mut seed = [0x5a; 32];
+        seed[4..10].copy_from_slice(&address.bytes());
+        DeviceKeypair::from_secret(seed)
+    }
     fn new(name: &str, address: Address, pods: Address) -> Self {
         let mut daemon = Daemon::new(name);
+        daemon.set_device_key(Self::dev_key(address));
         daemon.set_local_address(Some(address));
         daemon.select_accessory(Some(pods));
         daemon.set_identity("AirPods Pro", "A3064");
@@ -64,6 +74,7 @@ pub struct World {
     case_open: bool,
     faults: BTreeSet<String>,
     saved: BTreeMap<String, Fleet>,
+    saved_admin: BTreeMap<String, AdminSession>,
     locked: BTreeSet<String>,
     plays: u64,
     dropped_letters: BTreeSet<(String, String)>,
@@ -109,6 +120,7 @@ impl World {
         let mut w = Self::trio();
         w.set_case(false);
         w.enroll("gram", "xps");
+        w.unlock_admin("xps", "secret");
         w.enroll("xps", "mbp");
         w.run_for(12_000);
         assert!(w.enrolled("gram") && w.enrolled("xps") && w.enrolled("mbp"));
@@ -248,7 +260,126 @@ impl World {
         self.step_host(host, Input::Command(cmd)).unwrap_or_default()
     }
 
+    pub fn create_fleet(&mut self, from: &str, to: &str, passphrase: &str) -> String {
+        let addr = self.hosts[to].addr();
+        let clock = Clock::new(self.mono, self.unix);
+        let fleet_id = FleetId::new(
+            Sha256::digest(format!("{from}:{to}:{}", self.mono).as_bytes())[..16]
+                .try_into()
+                .unwrap(),
+        );
+        let admin = AdminKeypair::generate();
+        let Ok((keybox, wrap_key)) =
+            AdminKeybox::wrap_session(passphrase, fleet_id, &admin, KDF_PROFILE_TEST_FAST)
+        else {
+            return "error: invalid passphrase".into();
+        };
+        let session = AdminSession { keypair: admin, wrap_key };
+        let ok = self
+            .hosts
+            .get_mut(from)
+            .unwrap()
+            .daemon
+            .begin_create_fleet(addr, to, fleet_id, session, keybox, true, clock);
+        self.step_host(from, Input::Tick);
+        if ok {
+            "ok".into()
+        } else {
+            "error: create failed".into()
+        }
+    }
+    pub fn unlock_admin(&mut self, host: &str, passphrase: &str) -> bool {
+        let clock = Clock::new(self.mono, self.unix);
+        let Some(fleet) = self.hosts[host].daemon.saved_fleet() else { return false };
+        let Ok((keypair, wrap_key)) =
+            fleet.admin_keybox.unwrap_session(passphrase, fleet.id, fleet.admin_pk)
+        else {
+            return false;
+        };
+        let session = AdminSession { keypair, wrap_key };
+        self.saved_admin.insert(host.into(), session.clone());
+        self.hosts.get_mut(host).unwrap().daemon.on_admin_unlocked(session, true, clock);
+        self.step_host(host, Input::Tick);
+        true
+    }
+    pub fn remove_member(
+        &mut self,
+        admin_host: &str,
+        target_host: &str,
+        passphrase: &str,
+        new_passphrase: Option<&str>,
+    ) -> bool {
+        let clock = Clock::new(self.mono, self.unix);
+        let target_addr = self.hosts[target_host].addr();
+        let Some(current) = self.hosts[admin_host].daemon.saved_fleet() else { return false };
+        let Ok((old_admin, old_wrap_key)) =
+            current.admin_keybox.unwrap_session(passphrase, current.id, current.admin_pk)
+        else {
+            return false;
+        };
+        let new_admin = AdminKeypair::generate();
+        let link = AdminRotationLink::sign(current.id, &old_admin, new_admin.public());
+        let chain = push_rotation_link(&current.admin_key_chain, link);
+        let (keybox, next_wrap_key) = if let Some(next_pw) = new_passphrase {
+            let Ok(v) =
+                AdminKeybox::wrap_session(next_pw, current.id, &new_admin, KDF_PROFILE_TEST_FAST)
+            else {
+                return false;
+            };
+            v
+        } else {
+            let Ok(kb) = AdminKeybox::wrap_with_key(&old_wrap_key, current.id, &new_admin) else {
+                return false;
+            };
+            (kb, old_wrap_key)
+        };
+        let new_session = AdminSession { keypair: new_admin.clone(), wrap_key: next_wrap_key };
+        let mut key_bytes = [0u8; 32];
+        key_bytes.copy_from_slice(&Sha256::digest(
+            format!("rot:{}:{}", current.epoch, self.mono).as_bytes(),
+        ));
+        let fresh_key = GroupKey::new(key_bytes);
+        let members: Vec<RosterMember> = current
+            .members
+            .iter()
+            .filter(|m| m.address != target_addr)
+            .map(|m| RosterMember {
+                x25519_pk: m.x25519_pk,
+                address: m.address,
+                label: m.label.clone(),
+            })
+            .collect();
+        let body = RosterBody {
+            fleet_id: current.id,
+            epoch: current.epoch + 1,
+            prev_hash: current.envelope_hash(),
+            issued_at: clock.unix,
+            admin_pk: new_admin.public(),
+            admin_keybox: keybox,
+            admin_key_chain: chain,
+            members,
+        };
+        let raw = seal_envelope(&body, &fresh_key, &new_admin).unwrap();
+        let dev = Host::dev_key(self.hosts[admin_host].addr());
+        let opened = open_envelope(raw.as_bytes(), &dev).unwrap();
+        let mut ring = current.old_keys.clone();
+        ring.push_front(current.key.clone());
+        let next_fleet = Fleet::from_opened(opened, ring);
+        self.saved.insert(admin_host.into(), next_fleet.clone());
+        self.saved_admin.insert(admin_host.into(), new_session.clone());
+        self.hosts.get_mut(admin_host).unwrap().daemon.apply_rotated_for_test(
+            next_fleet,
+            new_session,
+            Some(target_addr),
+            clock,
+        );
+        self.step_host(admin_host, Input::Tick);
+        true
+    }
     pub fn invite(&mut self, from: &str, to: &str) -> String {
+        if !self.enrolled(from) {
+            return self.create_fleet(from, to, "secret");
+        }
         let addr = self.hosts[to].addr().display();
         self.command(
             from,
@@ -413,12 +544,7 @@ impl World {
         let (_, to, bytes) = self
             .letters
             .iter()
-            .find(|(from, _, bytes)| {
-                from == host
-                    && serde_json::from_slice::<serde_json::Value>(bytes)
-                        .ok()
-                        .is_some_and(|v| v["type"] == kind)
-            })
+            .find(|(from, _, bytes)| from == host && letter_kind(bytes) == Some(kind))
             .expect("captured enrollment letter");
         for frame in
             fleetpods::fleet::radio::fragments(bytes, self.hosts[host].addr(), *to, [0xfe; 8])
@@ -545,11 +671,8 @@ impl World {
         match effect {
             Effect::OpenLink { generation } => self.run_open(name, generation),
             Effect::Send { to, bytes } => {
-                if let Some(kind) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                    .ok()
-                    .and_then(|v| v["type"].as_str().map(str::to_owned))
-                {
-                    if self.dropped_letters.contains(&(name.to_owned(), kind)) {
+                if let Some(kind) = letter_kind(&bytes) {
+                    if self.dropped_letters.contains(&(name.to_owned(), kind.to_owned())) {
                         self.blocked_frames.insert((
                             name.to_owned(),
                             Sha256::digest(&bytes)[..8].try_into().unwrap(),
@@ -581,21 +704,25 @@ impl World {
                 }
             }
             Effect::Restore(s) => self.hosts.get_mut(name).unwrap().restorations.extend(s),
-            Effect::WriteKeyring(ref fleet) | Effect::SyncFleet(ref fleet) => {
-                let sync = matches!(effect, Effect::SyncFleet(_));
+            Effect::ClearAdminKey => {
+                self.saved_admin.remove(name);
+            }
+            Effect::ClearFleet => {
+                self.saved.remove(name);
+                self.saved_admin.remove(name);
+            }
+            Effect::WriteKeyring { id, ref fleet, ref admin } => {
                 let input = if self.locked.contains(name) {
-                    if sync {
-                        Input::FleetSyncFailed
-                    } else {
-                        Input::KeyringFailed
-                    }
+                    Input::KeyringWriteResult { id, ok: false, admin_persisted: false }
                 } else {
-                    self.saved.insert(name.into(), fleet.clone());
-                    if sync {
-                        Input::FleetSynced
+                    self.saved.insert(name.into(), (**fleet).clone());
+                    let admin_persisted = if let Some(admin) = admin {
+                        self.saved_admin.insert(name.into(), (**admin).clone());
+                        true
                     } else {
-                        Input::KeyringStored
-                    }
+                        false
+                    };
+                    Input::KeyringWriteResult { id, ok: true, admin_persisted }
                 };
                 self.step_host(name, input);
             }
@@ -709,7 +836,13 @@ impl World {
         let Some(prev) = self.hosts.remove(name) else { return };
         let mut next = Host::new(&prev.name, prev.addr(), self.pods.unwrap());
         if let Some(fleet) = self.saved.get(name).cloned() {
+            let pk = fleet.admin_pk;
             next.daemon.restore_fleet(fleet);
+            if let Some(admin) =
+                self.saved_admin.get(name).filter(|s| s.keypair.public() == pk).cloned()
+            {
+                next.daemon.set_admin_session(Some(admin), true);
+            }
         }
         if let Some(w) = &prev.watermark {
             next.daemon.import_roster_watermark(w);
@@ -732,6 +865,29 @@ pub fn default_profiles() -> Vec<Profile> {
         profile("a2dp-sink-sbc_xq", "High Fidelity Playback (A2DP Sink, codec SBC-XQ)", 10, 0),
         profile("headset-head-unit-msbc", "Headset Head Unit (HSP/HFP, codec mSBC)", 100, 1),
     ]
+}
+
+fn letter_kind(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.first() != Some(&fleetpods::fleet::cppmsg::WIRE_V2) {
+        return None;
+    }
+    Some(match *bytes.get(1)? {
+        1 => "join_request",
+        2 => "invite",
+        3 => "ready",
+        4 => "offer",
+        5 => "response",
+        6 => "grant",
+        7 => "saved",
+        8 => "commit",
+        9 => "done",
+        10 => "dismiss",
+        11 => "cancel",
+        12 => "code_rejected",
+        13 => "roster_sync",
+        14 => "roster_ack",
+        _ => return None,
+    })
 }
 
 fn text(value: &serde_json::Value, path: &[&str]) -> String {

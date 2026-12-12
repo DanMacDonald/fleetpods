@@ -40,12 +40,43 @@ Panel {
   }
 
   property string shownFleetId: ""; property string dismissedFleetId: "-"; property var fleetChoicePeer: null
-  readonly property bool incomingInvitePending: fleetPane.incoming && fleetPane.invitationId !== dismissedFleetId
-  readonly property bool fleetVisible: fleetChoicePeer !== null || (fleetPane.phase !== "idle" && fleetPane.invitationId !== dismissedFleetId && !fleetPane.hiddenWhilePairing)
+  property string fleetPendingAction: ""; property var fleetPendingPeer: null
+  readonly property bool incomingInvitePending: (fleetPane.incoming || pods.view.fleet.phase === "awaiting_admin") && fleetPane.invitationId !== dismissedFleetId
+  readonly property bool fleetSettingsVisible: fleetChoicePeer === null && fleetSettings.mode !== ""
+  readonly property bool fleetPassphraseFormOpen: fleetSettingsVisible && fleetSettings.mode !== "settings"
+  readonly property bool fleetPairingVisible: fleetChoicePeer === null && !fleetSettingsVisible && fleetPane.phase !== "idle" && fleetPane.phase !== "awaiting_admin" && fleetPane.invitationId !== dismissedFleetId && !fleetPane.hiddenWhilePairing
+  readonly property bool fleetVisible: fleetChoicePeer !== null || fleetSettingsVisible || fleetPairingVisible
+  property bool panelYielding: false
+  property bool panelSawActive: false
+  onFleetPassphraseFormOpenChanged: { if (!fleetPassphraseFormOpen) panelYielding = false }
+  onPanelYieldingChanged: { if (!panelYielding) panelSawActive = fleetOverlay.Window.active }
   function chooseFleet(address, name, peerEnrolled) {
     if (pods.fleetBusy || pods.view.fleetWaitingForKeyring) return
     if (peerEnrolled && pods.view.fleet.enrolled === true) { fleetChoice.error = ""; fleetChoicePeer = { address: address, name: name } }
-    else { dismissedFleetId = "-"; pods.fleetCommand({ action: peerEnrolled ? "join" : "invite", address: address, name: name }) }
+    else if (peerEnrolled) { dismissedFleetId = "-"; pods.fleetCommand({ action: "join", address: address, name: name }) }
+    else if (pods.view.fleet.enrolled !== true) {
+      fleetPendingAction = "create"; fleetPendingPeer = { address: address, name: name }
+      fleetSettings.upgrading = pods.view.fleetLegacyMembers.indexOf(Model.normalizeAddress(address)) >= 0
+      fleetSettings.peerAddress = address; fleetSettings.peerName = name; fleetSettings.incomingJoinPeer = ""
+      fleetSettings.openMode("create")
+    } else if (pods.view.fleet.admin_unlocked !== true) {
+      fleetPendingAction = "invite"; fleetPendingPeer = { address: address, name: name }
+      fleetSettings.peerAddress = address; fleetSettings.peerName = name; fleetSettings.incomingJoinPeer = ""
+      fleetSettings.openMode("signin")
+    } else {
+      dismissedFleetId = "-"; pods.fleetCommand({ action: "invite", address: address, name: name })
+    }
+  }
+  function openFleetAdmin() {
+    if (pods.fleetBusy || pods.view.fleetWaitingForKeyring || pods.view.fleet.enrolled !== true) return
+    fleetSettings.incomingJoinPeer = ""; fleetPendingPeer = null
+    if (pods.view.fleet.admin_unlocked === true) { fleetPendingAction = ""; fleetSettings.openMode("settings") }
+    else { fleetPendingAction = "settings"; fleetSettings.openMode("signin") }
+  }
+  function closeFleetSettings() {
+    var awaitingId = pods.view.fleet.phase === "awaiting_admin" ? String(pods.view.fleet.id || "") : ""
+    fleetSettings.mode = ""; fleetSettings.incomingJoinPeer = ""; fleetPendingAction = ""; fleetPendingPeer = null
+    if (awaitingId) { dismissedFleetId = awaitingId; pods.fleetCommand({ action: "cancel", id: awaitingId }) }
   }
   function dismissFleetChoice() {
     if (pods.fleetBusy) return
@@ -56,20 +87,70 @@ Panel {
   function sendFleetChoice(join) {
     if (!fleetChoicePeer || pods.fleetBusy) return
     if (join && fleetChoicePeer.invitationId) { pods.fleetCommand({ action: "leave_invitation", id: fleetChoicePeer.invitationId }); return }
+    if (!join && pods.view.fleet.admin_unlocked !== true) {
+      var target = fleetChoicePeer; fleetChoicePeer = null
+      fleetPendingAction = "invite"; fleetPendingPeer = { address: target.address, name: target.name }
+      fleetSettings.incomingJoinPeer = ""; fleetSettings.openMode("signin")
+      return
+    }
     pods.fleetCommand({ action: join ? "join" : "invite", address: fleetChoicePeer.address, name: fleetChoicePeer.name, leave: join })
   }
   Connections {
     target: pods
     function onFleetRequestFinished(ok, error) {
       if (!ok && fleetPane.submittingCode) fleetPane.resetCode(error)
-      if (!root.fleetChoicePeer) return
-      if (ok) { root.fleetChoicePeer = null; root.dismissedFleetId = "-" }
-      else fleetChoice.error = error
+      if (root.fleetChoicePeer) {
+        if (ok) { root.fleetChoicePeer = null; root.dismissedFleetId = "-" }
+        else fleetChoice.error = error
+        return
+      }
+      if (fleetSettings.mode !== "") {
+        if (!ok) { fleetSettings.errorText = error; return }
+        var action = root.fleetPendingAction, peer = root.fleetPendingPeer
+        root.fleetPendingAction = ""; root.fleetPendingPeer = null
+        if (fleetSettings.mode === "create") {
+          root.dismissedFleetId = "-"; fleetSettings.mode = ""
+        } else if (fleetSettings.mode === "signin") {
+          fleetSettings.incomingJoinPeer = ""
+          if (action === "settings") fleetSettings.openMode("settings")
+          else if (action === "invite" && peer) {
+            fleetSettings.mode = ""; root.dismissedFleetId = "-"
+            pods.fleetCommand({ action: "invite", address: peer.address, name: peer.name })
+          } else {
+            fleetSettings.mode = ""
+          }
+        } else if (fleetSettings.mode === "remove") {
+          fleetSettings.openResult(
+            "Device removed",
+            fleetSettings.removeTargetName + " was removed from your fleet.",
+            "Fleet keys rotated. Other computers update when nearby."
+          )
+        } else if (fleetSettings.mode === "passwd") {
+          fleetSettings.openResult(
+            "Admin password updated",
+            "Your fleet admin password was changed.",
+            "Fleet keys rotated. Other computers update when nearby."
+          )
+        } else if (fleetSettings.mode === "settings") {
+          fleetSettings.mode = ""
+        }
+      }
     }
   }
   function syncFleet() {
     var st = pods.view.fleet
     if (fleetChoicePeer && fleetChoicePeer.invitationId && (st.phase !== "incoming" || st.id !== fleetChoicePeer.invitationId)) fleetChoicePeer = null
+    if (st.phase === "awaiting_admin" && st.id !== dismissedFleetId) {
+      if (fleetSettings.mode !== "signin" || fleetSettings.incomingJoinPeer !== st.peer_name) {
+        fleetPendingAction = "approve_join"; fleetPendingPeer = null
+        fleetSettings.incomingJoinPeer = st.peer_name || "Another computer"
+        fleetSettings.openMode("signin")
+      }
+      return
+    } else if (fleetSettings.incomingJoinPeer !== "" && st.phase !== "awaiting_admin") {
+      fleetSettings.incomingJoinPeer = ""
+      if (fleetSettings.mode === "signin" && fleetPendingAction === "approve_join") fleetSettings.mode = ""
+    }
     if ((st.phase === "incoming" || st.phase === "inviting") && st.id !== shownFleetId) {
       shownFleetId = st.id; dismissedFleetId = "-"
       var addr = Model.normalizeAddress(st.peer_address), known = pods.view.devices[addr]
@@ -130,7 +211,7 @@ Panel {
   onOpenedChanged: {
     connectionNotification.tick()
     if (opened) pods.setPanelOpen(true)
-    else if (!anySibling("opened", false)) pods.setPanelOpen(false)
+    else { panelYielding = false; panelSawActive = false; if (!anySibling("opened", false)) pods.setPanelOpen(false) }
     if (!opened) return
     statusConsole.expanded = false; cursor = -1; fleetPane.hiddenWhilePairing = false; pods.refresh()
     if (!fleetVisible) pods.requestActivity("panel-opened", Date.now())
@@ -242,9 +323,10 @@ Panel {
 
   KeyboardPanel {
     id: panel; anchorItem: button; owner: root; bar: root.bar; open: root.opened
-    focusTarget: root.fleetVisible ? (root.fleetChoicePeer ? fleetOverlay : fleetPane.focusTarget) : keyCatcher
+    yielding: root.panelYielding && root.fleetPassphraseFormOpen
+    focusTarget: root.fleetVisible ? (root.fleetChoicePeer ? fleetOverlay : root.fleetSettingsVisible ? fleetSettings.focusTarget : fleetPane.focusTarget) : keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(440))
-    contentHeight: panel.fittedContentHeight(Math.max(column.implicitHeight + statusConsole.height + (statusConsole.visible ? Style.space(12) : 0), root.fleetVisible ? fleetPane.implicitHeight + Style.space(64) : 0))
+    contentHeight: panel.fittedContentHeight(Math.max(column.implicitHeight + statusConsole.height + (statusConsole.visible ? Style.space(12) : 0), root.fleetVisible ? (root.fleetSettingsVisible ? fleetSettings.implicitHeight : fleetPane.implicitHeight) + Style.space(64) : 0))
 
     Item {
       id: keyCatcher; anchors.fill: parent; focus: true; Keys.priority: Keys.BeforeItem
@@ -270,9 +352,28 @@ Panel {
             Column {
               id: headerLabels; anchors { left: headerIcon.right; leftMargin: Style.space(14); right: parent.right; verticalCenter: parent.verticalCenter } spacing: Style.space(2)
               RowLayout {
-                width: parent.width; spacing: Style.space(12)
+                width: parent.width; spacing: Style.space(8)
                 Text { textFormat: Text.PlainText; Layout.fillWidth: true; text: pods.view.modelName || pods.view.deviceName || "FleetPods"; color: root.foreground; font { family: root.fontFamily; pixelSize: Style.font.title; bold: true } elide: Text.ElideRight }
                 Text { textFormat: Text.PlainText; visible: root.pluginVersion !== ""; text: "beta v" + root.pluginVersion; color: root.dim; font { family: root.fontFamily; pixelSize: Style.font.caption } }
+                Rectangle {
+                  id: fleetAdminButton; objectName: "fleetAdminButton"
+                  visible: pods.view.fleet.enrolled === true && !pods.view.fleetWaitingForKeyring
+                  Layout.preferredWidth: 26; Layout.preferredHeight: 26; radius: 4
+                  color: fleetAdminMouse.containsMouse || fleetAdminButton.activeFocus ? Qt.alpha(root.foreground, 0.1) : "transparent"
+                  Accessible.role: Accessible.Button
+                  Accessible.name: pods.view.fleet.admin_unlocked === true ? "Fleet settings" : "Sign in to manage fleet"
+                  Keys.onReturnPressed: root.openFleetAdmin()
+                  Keys.onEnterPressed: root.openFleetAdmin()
+                  FleetAdminIcon {
+                    anchors.centerIn: parent; width: 18; height: 18
+                    adminUnlocked: pods.view.fleet.admin_unlocked === true
+                    ink: pods.view.fleet.admin_unlocked === true ? Commons.Color.accent : (fleetAdminMouse.containsMouse ? root.foreground : root.dim)
+                  }
+                  MouseArea {
+                    id: fleetAdminMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                    onClicked: root.openFleetAdmin()
+                  }
+                }
               }
               Text { textFormat: Text.PlainText; visible: text !== ""; width: parent.width; text: (pods.statusLogState.subtitle || "").toUpperCase(); color: Qt.darker(root.foreground, 1.4); font { family: root.fontFamily; pixelSize: Style.font.caption; bold: true; letterSpacing: 1.2 } elide: Text.ElideRight }
             }
@@ -281,9 +382,30 @@ Panel {
           Text { visible: pods.fleetRequestError !== ""; width: parent.width; text: pods.fleetRequestError; textFormat: Text.PlainText; color: root.urgent; font { family: root.fontFamily; pixelSize: Style.font.body } wrapMode: Text.WordWrap }
           Text { readonly property string warning: Model.bluetoothConfigWarning(pods.view); visible: warning !== ""; width: parent.width; text: warning; textFormat: Text.PlainText; color: root.urgent; font { family: root.fontFamily; pixelSize: Style.font.body } wrapMode: Text.WordWrap }
           Text { visible: pods.view.fleetWaitingForKeyring; width: parent.width; text: "Waiting for keyring…\nFleet membership will load automatically once it is available."; textFormat: Text.PlainText; color: root.dim; font { family: root.fontFamily; pixelSize: Style.font.body } wrapMode: Text.WordWrap }
+          Rectangle {
+            objectName: "fleetLegacyUpgradeNotice"
+            visible: pods.view.fleetLegacyUpgrade && !pods.view.fleetWaitingForKeyring
+            width: parent.width; implicitHeight: upgradeNoticeText.implicitHeight + Style.space(12); radius: 4
+            color: Qt.alpha(Commons.Color.accent, 0.1)
+            border { color: Qt.alpha(Commons.Color.accent, 0.35); width: 1 }
+            Text {
+              id: upgradeNoticeText
+              anchors { fill: parent; margins: Style.space(6) }
+              text: {
+                var nearbyLegacy = root.seatPresentation.availableOmarchy.some(function(d) {
+                  return pods.view.fleetLegacyMembers.indexOf(Model.normalizeAddress(d.address)) >= 0
+                })
+                return nearbyLegacy
+                  ? "Fleet upgrade ready — click Upgrade fleet below to set an admin password."
+                  : "Fleet upgrade needed — bring a fleet computer nearby to set an admin password."
+              }
+              textFormat: Text.PlainText; color: root.foreground; font { family: root.fontFamily; pixelSize: Style.font.caption }
+              wrapMode: Text.WordWrap; horizontalAlignment: Text.AlignHCenter
+            }
+          }
           SeatsView {
             id: seats; pairingRequired: root.pairingRequired; visible: root.showSeats; width: parent.width; height: implicitHeight
-            captionGap: Style.space(12); presentation: root.seatPresentation; fleetWaitingForKeyring: pods.view.fleetWaitingForKeyring
+            captionGap: Style.space(12); presentation: root.seatPresentation; fleetWaitingForKeyring: pods.view.fleetWaitingForKeyring; fleetEnrolled: pods.view.fleet.enrolled === true; fleetLegacyMembers: pods.view.fleetLegacyMembers
             audioPlaying: root.opened && root.seatPresentation.audioPlaying
             localAddress: pods.view && pods.view.localAddress ? String(pods.view.localAddress) : ""
             savedOrders: root.seatOrders; onOrderDrawn: function (s, slot, keys) { root.saveSeatOrder(s, slot, keys) }
@@ -325,22 +447,54 @@ Panel {
       FocusScope {
         id: fleetOverlay; anchors.fill: parent; visible: root.fleetVisible; z: 10
         onVisibleChanged: if (root.opened) Qt.callLater(function() { panel.focusTarget.forceActiveFocus() })
-        Keys.onEscapePressed: if (root.fleetChoicePeer) root.dismissFleetChoice(); else fleetPane.closeDialog()
+        Connections {
+          target: fleetOverlay.Window.window
+          function onActiveChanged() {
+            if (fleetOverlay.Window.active) root.panelSawActive = true
+            else if (root.panelSawActive && root.opened && panel.focusPrimed && root.fleetPassphraseFormOpen) root.panelYielding = true
+          }
+        }
+        Keys.onEscapePressed: if (root.fleetChoicePeer) root.dismissFleetChoice(); else if (root.fleetSettingsVisible) fleetSettings.handleClose(); else fleetPane.closeDialog()
         Rectangle { anchors { fill: parent; margins: -panel.padding } color: "#88000000"; MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onWheel: function(e) { e.accepted = true } } }
         Rectangle {
           id: fleetCard; anchors.centerIn: parent; width: parent.width - Style.space(24); readonly property int padding: Style.space(18)
-          height: Math.min(parent.height - Style.space(24), (root.fleetChoicePeer ? fleetChoice.implicitHeight : fleetPane.implicitHeight) + 2 * padding)
+          readonly property real activeCardHeight: root.fleetChoicePeer ? fleetChoice.implicitHeight : root.fleetSettingsVisible ? fleetSettings.implicitHeight : fleetPane.implicitHeight
+          height: Math.min(parent.height - Style.space(24), activeCardHeight + 2 * padding)
           color: Commons.Color.popups.background; border { color: Commons.Color.accent; width: 1 }
+          MouseArea {
+            anchors.fill: parent; z: 100; enabled: root.panelYielding; acceptedButtons: Qt.AllButtons
+            onPressed: function(e) { e.accepted = false; root.panelYielding = false }
+          }
           Flickable {
             anchors { fill: parent; margins: fleetCard.padding } contentWidth: width
-            contentHeight: root.fleetChoicePeer ? fleetChoice.implicitHeight : fleetPane.implicitHeight; clip: true; boundsBehavior: Flickable.StopAtBounds; interactive: contentHeight > height
+            contentHeight: fleetCard.activeCardHeight; clip: true; boundsBehavior: Flickable.StopAtBounds; interactive: contentHeight > height
             FleetChoice {
               id: fleetChoice; visible: root.fleetChoicePeer !== null; width: parent.width; peerName: root.fleetChoicePeer ? root.fleetChoicePeer.name : ""
               incoming: !!(root.fleetChoicePeer && root.fleetChoicePeer.invitationId); foreground: root.foreground; background: Commons.Color.popups.background; urgent: root.urgent; fontFamily: root.fontFamily; busy: pods.fleetBusy
               onLeaveAndJoin: root.sendFleetChoice(true); onInviteInstead: root.sendFleetChoice(false); onDismiss: root.dismissFleetChoice()
             }
+            FleetSettings {
+              id: fleetSettings; visible: root.fleetSettingsVisible; width: parent.width
+              members: Model.fleetMembersList(pods.view.devices, pods.view.localAddress, pods.view.localName)
+              foreground: root.foreground; background: Commons.Color.popups.background; accent: Commons.Color.accent; urgent: root.urgent; fontFamily: root.fontFamily; busy: pods.fleetBusy
+              onCreateRequested: function(passphrase, staySignedIn) {
+                if (!root.fleetPendingPeer) return
+                pods.fleetCommand({ action: "create", address: root.fleetPendingPeer.address, name: root.fleetPendingPeer.name, passphrase: passphrase, stay_signed_in: staySignedIn })
+              }
+              onUnlockRequested: function(passphrase, staySignedIn) {
+                pods.fleetCommand({ action: "admin_unlock", passphrase: passphrase, stay_signed_in: staySignedIn })
+              }
+              onLockRequested: pods.fleetCommand({ action: "admin_lock" })
+              onRemoveRequested: function(address) {
+                pods.fleetCommand({ action: "remove", address: address })
+              }
+              onChangePassphraseRequested: function(passphrase, newPassphrase) {
+                pods.fleetCommand({ action: "change_passphrase", passphrase: passphrase, new_passphrase: newPassphrase })
+              }
+              onClosed: root.closeFleetSettings()
+            }
             FleetPairing {
-              id: fleetPane; visible: root.fleetChoicePeer === null && panel.visible; width: parent.width; pairing: pods.view.fleet
+              id: fleetPane; visible: root.fleetPairingVisible && panel.visible; width: parent.width; pairing: pods.view.fleet
               hasOtherMembers: phase === "success" && Object.values(pods.view.devices).filter(d => d.kind === "omarchy" && !d.discovered).length > 2
               foreground: root.foreground; background: Commons.Color.popups.background; accent: Commons.Color.accent; urgent: root.urgent; fontFamily: root.fontFamily; codeFontFamily: root.fontFamily; busy: pods.fleetBusy
               onSubmit: function(code) { pods.fleetCommand({ action: "submit", id: pods.view.fleet.id, code: code }) }

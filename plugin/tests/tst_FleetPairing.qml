@@ -52,9 +52,9 @@ TestCase {
     compare(cell.mapToItem(item, 0, 0), initial)
     compare(submitted, ["001234"])
     item.pairing = state("waiting_commit")
-    verify(text(item, "fleetCaption").includes("Code matched"))
+    verify(text(item, "fleetCaption").includes("Fleet keys saved"))
     verify(!cell.visible)
-    compare(text(item, "fleetMessage"), "Confirming with omarchy-xps…")
+    compare(text(item, "fleetMessage"), "Finalizing with omarchy-xps…")
   }
 
   function test_wrongCodeRearmsEvenIfExchangeWasNotObserved() {
@@ -245,5 +245,66 @@ TestCase {
     compare(findChild(item, "fleetHeading").textFormat, Text.PlainText)
     compare(findChild(item, "fleetMessage").textFormat, Text.PlainText)
     verify(text(item, "fleetMessage").includes("<b>other</b>"))
+  }
+
+  function test_legacyUpgradeShowsUpgradeCopyWithoutCode() {
+    const item = openDialog("connecting", { initiator: true, upgrading: true, peer_name: "lg-gram" })
+    compare(text(item, "fleetHeading"), "Upgrading fleet")
+    compare(text(item, "fleetMessage"), "Reaching lg-gram…")
+    verify(!findChild(item, "fleetDisplayCode").visible)
+
+    item.pairing = state("inviting", { initiator: true, upgrading: true, peer_name: "lg-gram" })
+    compare(text(item, "fleetMessage"), "Verifying lg-gram…")
+    verify(!findChild(item, "fleetDisplayCode").visible)
+
+    item.pairing = state("waiting_ack", { initiator: true, upgrading: true, peer_name: "lg-gram" })
+    compare(text(item, "fleetMessage"), "Saving upgraded fleet…")
+    compare(text(item, "fleetCaption"), "✓ Fleet key verified")
+
+    item.pairing = state("waiting_done", { initiator: true, upgrading: true, peer_name: "lg-gram" })
+    compare(text(item, "fleetMessage"), "Sending encrypted fleet keys to lg-gram…")
+    compare(text(item, "fleetCaption"), "✓ Fleet key verified")
+
+    item.pairing = state("waiting_done", { initiator: true, upgrading: true, peer_saved: true, peer_name: "lg-gram" })
+    compare(text(item, "fleetMessage"), "Finalizing with lg-gram…")
+    compare(text(item, "fleetCaption"), "✓ Fleet keys received")
+
+    item.pairing = state("success", { initiator: true, upgrading: true, peer_name: "lg-gram" })
+    compare(text(item, "fleetHeading"), "Fleet upgraded")
+    compare(text(item, "fleetMessage"), "Fleet upgraded with lg-gram.")
+
+    item.pairing = state("success", { initiator: false, upgrading: true, peer_name: "omarchy-xps" })
+    compare(text(item, "fleetHeading"), "Fleet upgraded")
+    compare(text(item, "fleetMessage"), "omarchy-xps upgraded your fleet.")
+  }
+
+  function test_postCodeMatchKeyTransferProgressOnBothSides() {
+    const item = openDialog("exchanging", { initiator: false, peer_name: "omarchy-xps" })
+    compare(text(item, "fleetMessage"), "Checking code with omarchy-xps…")
+    verify(item.codeInput.visible)
+
+    // As soon as encrypted fleet key fragments arrive, hide dots and show live progress.
+    item.pairing = state("exchanging", { initiator: false, peer_name: "omarchy-xps", transfer_received: 3, transfer_total: 6 })
+    compare(text(item, "fleetMessage"), "Receiving encrypted fleet keys (3/6)…")
+    compare(text(item, "fleetCaption"), "✓ Code matched")
+    verify(!item.codeInput.parent.visible)
+    compare(item.step, 2)
+
+    item.pairing = state("exchanging", { initiator: false, peer_name: "omarchy-xps", saving_grant: true })
+    compare(text(item, "fleetMessage"), "Saving encrypted fleet…")
+    compare(text(item, "fleetCaption"), "✓ Fleet keys received")
+
+    item.pairing = state("waiting_commit", { initiator: false, peer_name: "omarchy-xps" })
+    compare(text(item, "fleetMessage"), "Finalizing with omarchy-xps…")
+    compare(text(item, "fleetCaption"), "✓ Fleet keys saved")
+
+    // Inviter side shows outbound x/y packet progress while sending encrypted fleet keys.
+    item.pairing = state("waiting_done", { initiator: true, peer_name: "lg-gram", transfer_sent: 2, transfer_total: 6 })
+    compare(text(item, "fleetMessage"), "Sending encrypted fleet keys to lg-gram (2/6)…")
+    compare(text(item, "fleetCaption"), "✓ Code matched")
+
+    item.pairing = state("waiting_done", { initiator: true, peer_name: "lg-gram", peer_saved: true })
+    compare(text(item, "fleetMessage"), "Finalizing with lg-gram…")
+    compare(text(item, "fleetCaption"), "✓ Fleet keys received")
   }
 }

@@ -99,18 +99,16 @@ pub enum EarAction {
 }
 
 #[derive(Clone, Debug)]
-struct Ears {
-    settled: Option<Removal>,
-    pending: Option<(Removal, MonoMs)>,
-    paused_by_us: bool,
-    paused: Vec<String>,
+struct EarPause {
+    players: Vec<String>,
     resume_at: u8,
 }
 
-impl Default for Ears {
-    fn default() -> Self {
-        Self { settled: None, pending: None, paused_by_us: false, paused: Vec::new(), resume_at: 2 }
-    }
+#[derive(Clone, Debug, Default)]
+struct Ears {
+    settled: Option<Removal>,
+    pending: Option<(Removal, MonoMs)>,
+    pause: Option<EarPause>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,7 +131,6 @@ pub struct Audio {
     pub routed: bool,
     tokens: VecDeque<String>,
     ears: Ears,
-    pub(crate) conversation_suspended: Option<bool>,
     known_players: BTreeMap<String, bool>,
     pub(crate) audible_streams: BTreeMap<StreamTarget, bool>,
     stream_observed: bool,
@@ -145,8 +142,8 @@ pub struct Audio {
 impl Audio {
     pub fn reset_accessory(&mut self) {
         self.offers.clear();
-        (self.selected, self.routed, self.ears, self.conversation_suspended, self.yielded) =
-            (None, false, Ears::default(), None, false);
+        (self.selected, self.routed, self.ears, self.yielded) =
+            (None, false, Ears::default(), false);
     }
     pub fn step_aside(&mut self) -> Vec<String> {
         let playing = self.playing_players();
@@ -295,7 +292,7 @@ impl Audio {
         let _ = self.release_ear_pause();
     }
     fn recompute_local(&mut self) {
-        if !self.ears.paused_by_us {
+        if self.ears.pause.is_none() {
             self.local_playing = self.socket_playing
                 || self.known_players.values().any(|p| *p)
                 || self.audible_streams.values().any(|a| *a);
@@ -351,19 +348,18 @@ impl Audio {
         self.ears.settled = Some(removal);
         let now_worn = worn(removal);
         if now_worn < before && removal == Removal::One && behavior == EarBehavior::PauseOne {
-            if self.ears.paused_by_us || !self.routed || self.yielded {
+            if self.ears.pause.is_some() || !self.routed || self.yielded {
                 return EarAction::Hold;
             }
             let playing = self.playing_players();
             if playing.is_empty() {
                 return EarAction::Hold;
             }
-            (self.ears.paused_by_us, self.ears.paused, self.ears.resume_at, self.local_playing) =
-                (true, playing.clone(), before, false);
+            self.ears.pause = Some(EarPause { players: playing.clone(), resume_at: before });
+            self.local_playing = false;
             EarAction::Pause(playing)
-        } else if self.ears.paused_by_us && now_worn >= self.ears.resume_at {
-            self.ears.paused_by_us = false;
-            let players = std::mem::take(&mut self.ears.paused);
+        } else if self.ears.pause.as_ref().is_some_and(|p| now_worn >= p.resume_at) {
+            let players = self.ears.pause.take().unwrap().players;
             if self.routed && !self.yielded {
                 self.local_playing = true;
                 EarAction::Resume(players)
@@ -376,7 +372,6 @@ impl Audio {
         }
     }
     pub fn release_ear_pause(&mut self) -> Vec<String> {
-        self.ears.paused_by_us = false;
-        std::mem::take(&mut self.ears.paused)
+        self.ears.pause.take().map_or_else(Vec::new, |p| p.players)
     }
 }

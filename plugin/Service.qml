@@ -16,6 +16,7 @@ Item {
   Process {
     id: fleetProcess; property string request: ""; command: [root.ctlPath, "fleet"]; stdinEnabled: true
     onStarted: { write(request + "\n"); request = "" }
+    onRunningChanged: if (!running) request = ""
     stdout: StdioCollector { id: fleetReply; waitForEnd: true }
     stderr: StdioCollector { id: fleetError; waitForEnd: true }
     onExited: function(code) {

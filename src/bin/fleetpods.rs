@@ -1,5 +1,6 @@
 use std::env;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -7,10 +8,69 @@ use std::time::Duration;
 use fleetpods::linux::paths::SOCKET_NAME;
 use fleetpods::panel::ipc;
 use fleetpods::types::Address;
+use zeroize::Zeroizing;
 
 fn die(msg: &str) -> ! {
     eprintln!("{msg}");
     std::process::exit(1);
+}
+
+fn read_passphrase(prompt: &str) -> Zeroizing<String> {
+    let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty");
+    if let Ok(mut file) = tty {
+        let fd = file.as_raw_fd();
+        let mut old: libc::termios = unsafe { std::mem::zeroed() };
+        let echoed = unsafe { libc::tcgetattr(fd, &mut old) == 0 };
+        if echoed {
+            let mut hidden = old;
+            hidden.c_lflag &= !libc::ECHO;
+            let _ = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &hidden) };
+        }
+        let _ = write!(file, "{prompt}");
+        let _ = file.flush();
+        let mut line = Zeroizing::new(String::new());
+        let res = io::BufReader::new(&file).read_line(&mut line);
+        if echoed {
+            let _ = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &old) };
+            let _ = writeln!(file);
+        }
+        if res.is_err() {
+            die("Could not read passphrase");
+        }
+        trim_newline(&mut line);
+        return line;
+    }
+    let mut line = Zeroizing::new(String::new());
+    if io::stdin().read_line(&mut line).is_err() {
+        die("Could not read passphrase from stdin");
+    }
+    trim_newline(&mut line);
+    line
+}
+
+fn trim_newline(s: &mut Zeroizing<String>) {
+    while s.ends_with(['\n', '\r']) {
+        s.pop();
+    }
+}
+
+fn push_json_str(out: &mut Zeroizing<String>, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 fn main() {
@@ -36,46 +96,97 @@ fn main() {
 
     let rest: Vec<String> = args.collect();
     let rest_str: Vec<&str> = rest.iter().map(String::as_str).collect();
-    let (command, wire) = match (cmd.as_str(), rest_str.as_slice()) {
-        ("fleet", ["remove", addr]) => {
+    let (command, wire): (String, Zeroizing<String>) = match (cmd.as_str(), rest_str.as_slice()) {
+        ("fleet", ["remove", addr]) | ("fleet", ["remove", addr, "--change-passphrase"]) => {
             let Some(address) = Address::parse(addr) else {
-                die(&format!("Usage: {name} fleet remove <Bluetooth address>"));
+                die(&format!(
+                    "Usage: {name} fleet remove <Bluetooth address> [--change-passphrase]"
+                ));
             };
-            let wire = format!(
-                "fleet:{}\n",
-                serde_json::json!({"action": "remove", "address": address.display()})
-            );
+            let change = rest_str.len() == 3;
+            let passphrase = read_passphrase("Fleet passphrase: ");
+            let mut wire = Zeroizing::new(format!(
+                "fleet:{{\"action\":\"remove\",\"address\":\"{}\",\"passphrase\":",
+                address.display()
+            ));
+            push_json_str(&mut wire, passphrase.as_str());
+            if change {
+                let new_pw = read_passphrase("New fleet passphrase: ");
+                let confirm = read_passphrase("Confirm new passphrase: ");
+                if new_pw.as_str() != confirm.as_str() {
+                    die("Passphrases do not match");
+                }
+                wire.push_str(",\"new_passphrase\":");
+                push_json_str(&mut wire, new_pw.as_str());
+            }
+            wire.push_str("}\n");
             (cmd, wire)
         }
         ("fleet", ["remove", ..]) => {
-            die(&format!("Usage: {name} fleet remove <Bluetooth address>"))
+            die(&format!("Usage: {name} fleet remove <Bluetooth address> [--change-passphrase]"))
         }
-        ("fleet", ["reset"]) => ("fleet-reset".to_string(), "fleet-reset".to_string()),
-        ("audio", ["reset"]) => ("audio-reset".to_string(), "audio-reset".to_string()),
+        ("fleet", ["admin", "unlock"]) | ("fleet", ["admin", "unlock", "--session"]) => {
+            let stay_signed_in = rest_str.len() == 2;
+            let passphrase = read_passphrase("Fleet passphrase: ");
+            let mut wire = Zeroizing::new(format!(
+                "fleet:{{\"action\":\"admin_unlock\",\"stay_signed_in\":{stay_signed_in},\"passphrase\":"
+            ));
+            push_json_str(&mut wire, passphrase.as_str());
+            wire.push_str("}\n");
+            (cmd, wire)
+        }
+        ("fleet", ["admin", "lock"]) => {
+            (cmd, Zeroizing::new("fleet:{\"action\":\"admin_lock\"}\n".to_string()))
+        }
+        ("fleet", ["admin", "passwd"]) => {
+            let passphrase = read_passphrase("Current fleet passphrase: ");
+            let new_pw = read_passphrase("New fleet passphrase: ");
+            let confirm = read_passphrase("Confirm new passphrase: ");
+            if new_pw.as_str() != confirm.as_str() {
+                die("Passphrases do not match");
+            }
+            let mut wire = Zeroizing::new(
+                "fleet:{\"action\":\"change_passphrase\",\"passphrase\":".to_string(),
+            );
+            push_json_str(&mut wire, passphrase.as_str());
+            wire.push_str(",\"new_passphrase\":");
+            push_json_str(&mut wire, new_pw.as_str());
+            wire.push_str("}\n");
+            (cmd, wire)
+        }
+        ("fleet", ["admin", ..]) => {
+            die(&format!("Usage: {name} fleet admin <unlock [--session]|lock|passwd>"))
+        }
+        ("fleet", ["reset"]) => {
+            ("fleet-reset".to_string(), Zeroizing::new("fleet-reset".to_string()))
+        }
+        ("audio", ["reset"]) => {
+            ("audio-reset".to_string(), Zeroizing::new("audio-reset".to_string()))
+        }
         ("select", [addr]) => {
             let Some(address) = Address::parse(addr) else {
                 die(&format!("Usage: {name} select <Bluetooth address>"));
             };
             let s = format!("select:{}", address.display());
-            (s.clone(), s)
+            (s.clone(), Zeroizing::new(s))
         }
         ("select", _) => die(&format!("Usage: {name} select <Bluetooth address>")),
         ("fleet", []) => {
-            let mut line = String::new();
+            let mut line = Zeroizing::new(String::new());
             if io::stdin().read_line(&mut line).is_err()
                 || !line.ends_with('\n')
                 || line.len() > ipc::MAX_BYTES
             {
                 die("Fleet expects one JSON line on stdin");
             }
-            (cmd, format!("fleet:{line}"))
+            (cmd, Zeroizing::new(format!("fleet:{}", line.as_str())))
         }
         (_, []) => {
             let mut wire = cmd.clone();
             if cmd.starts_with("desktop-activity:") || cmd.starts_with("desktop-idle:") {
                 wire.push('\n');
             }
-            (cmd, wire)
+            (cmd, Zeroizing::new(wire))
         }
         _ => {
             usage(&name);
@@ -96,6 +207,7 @@ fn main() {
     if stream.write_all(wire.as_bytes()).is_err() {
         die("Could not write to the daemon socket");
     }
+    drop(wire);
     if !ipc::cli_waits(&command) {
         return;
     }
@@ -128,28 +240,31 @@ fn usage(name: &str) {
         "\
 Usage: {name} <command>
 Commands:
-  fleet               Read a fleet request as JSON from stdin
-  fleet reset         Reset this machine's fleet; preserve AirPods pairing
-  fleet remove ADDR   Remove one member from this machine's saved fleet
-  status              Print one-line JSON status snapshot to stdout
-  audio reset         Reopen the local AirPods audio output; preserve pairing
-  noise:off           Request noise control off
-  noise:anc           Request active noise cancellation
-  noise:transparency  Request transparency
-  noise:adaptive      Request adaptive noise control
-  ear:off             Disable ear-detection pause
-  ear:one             Pause when either bud is removed
-  ear:both            Pause only when both buds are removed
-  ca:on               Request conversation awareness on
-  ca:off              Request conversation awareness off
-  select ADDR         Make the named known AirPods pair the selected pair
-  connect             Request the local seat
-  reconnect-peer      Request the Apple-device reconnect
-  activity            Submit fresh desktop activity
-  desktop-activity:UNIX_MS    Report the original desktop resume time
-  handoff:release     Release local audio ownership
-  adaptive:N          Request adaptive level 0-100
-  onebud:on           Request one-bud noise cancellation on
-  onebud:off          Request one-bud noise cancellation off"
+  fleet                        Read a fleet request as JSON from stdin
+  fleet reset                  Reset this machine's fleet; preserve AirPods pairing
+  fleet remove ADDR            Remove a member and rotate fleet keys (prompts for passphrase)
+  fleet admin unlock [--session]  Sign in as fleet admin (prompts for passphrase)
+  fleet admin lock             Sign out of fleet admin on this machine
+  fleet admin passwd           Change fleet passphrase and rotate fleet keys
+  status                       Print one-line JSON status snapshot to stdout
+  audio reset                  Reopen the local AirPods audio output; preserve pairing
+  noise:off                    Request noise control off
+  noise:anc                    Request active noise cancellation
+  noise:transparency           Request transparency
+  noise:adaptive               Request adaptive noise control
+  ear:off                      Disable ear-detection pause
+  ear:one                      Pause when either bud is removed
+  ear:both                     Pause only when both buds are removed
+  ca:on                        Request conversation awareness on
+  ca:off                       Request conversation awareness off
+  select ADDR                  Make the named known AirPods pair the selected pair
+  connect                      Request the local seat
+  reconnect-peer               Request the Apple-device reconnect
+  activity                     Submit fresh desktop activity
+  desktop-activity:UNIX_MS     Report the original desktop resume time
+  handoff:release              Release local audio ownership
+  adaptive:N                   Request adaptive level 0-100
+  onebud:on                    Request one-bud noise cancellation on
+  onebud:off                   Request one-bud noise cancellation off"
     );
 }

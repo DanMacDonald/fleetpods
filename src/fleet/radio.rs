@@ -16,18 +16,27 @@ pub struct PresenceMark {
     pub public_setup: bool,
 }
 
-#[derive(Default)]
-pub struct PresenceAir {
-    pub(crate) mark: Option<PresenceMark>,
+pub struct AirStamp<M> {
+    pub(crate) mark: Option<M>,
     pub(crate) aired: Option<MonoMs>,
 }
 
-impl PresenceAir {
-    pub fn due(&self, mark: &PresenceMark, now: MonoMs, refresh_ms: u64) -> bool {
-        self.mark.as_ref() != Some(mark)
-            || self.aired.is_none_or(|at| now.saturating_since(at) >= refresh_ms)
+impl<M> Default for AirStamp<M> {
+    fn default() -> Self {
+        Self { mark: None, aired: None }
     }
 }
+
+impl<M: PartialEq> AirStamp<M> {
+    pub fn aged(&self, now: MonoMs, refresh_ms: u64) -> bool {
+        self.aired.is_none_or(|at| now.saturating_since(at) >= refresh_ms)
+    }
+    pub fn due(&self, mark: &M, now: MonoMs, refresh_ms: u64) -> bool {
+        self.mark.as_ref() != Some(mark) || self.aged(now, refresh_ms)
+    }
+}
+
+pub type PresenceAir = AirStamp<PresenceMark>;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct RosterMark {
@@ -41,8 +50,7 @@ pub struct RosterMark {
 
 #[derive(Default)]
 pub struct RosterAir {
-    pub mark: Option<RosterMark>,
-    pub aired: Option<MonoMs>,
+    pub stamp: AirStamp<RosterMark>,
     pub seq: u64,
 }
 
@@ -52,12 +60,30 @@ pub const MAX_FRAME: usize = 8192;
 pub const MAX_PARTS: usize = 80;
 const MAX_PENDING: usize = 8;
 const MAX_DONE: usize = 64;
-const EXPIRE_MS: u64 = 10_000;
+const EXPIRE_MS: u64 = 15_000;
 
 const AIR_MS: u64 = 500;
 const MAX_LETTERS: usize = 4;
 const REPEAT_MS: u64 = 120_000;
 const TERMINAL_REPEAT_MS: u64 = 10_000;
+const ROSTER_SYNC_REPEAT_MS: u64 = 18_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepeatKind {
+    Enrollment,
+    Terminal,
+    RosterSync,
+}
+
+impl RepeatKind {
+    fn ttl_ms(self) -> u64 {
+        match self {
+            Self::Enrollment => REPEAT_MS,
+            Self::Terminal => TERMINAL_REPEAT_MS,
+            Self::RosterSync => ROSTER_SYNC_REPEAT_MS,
+        }
+    }
+}
 
 pub fn fragments(frame: &[u8], source: Address, target: Address, id: [u8; 8]) -> Vec<Vec<u8>> {
     let count = frame.len().div_ceil(CHUNK);
@@ -160,13 +186,27 @@ impl Inbox {
         }
         Some((source, payload))
     }
+    pub fn progress_from(&self, source: Address) -> Option<(usize, usize)> {
+        let src = source.bytes();
+        self.pending
+            .iter()
+            .filter(|(k, a)| k[..6] == src && a.count > 1)
+            .max_by_key(|(_, a)| (a.seen, a.parts.len()))
+            .map(|(_, a)| (a.parts.len(), usize::from(a.count)))
+    }
+}
+
+struct QueuedLetter {
+    parts: Vec<Vec<u8>>,
+    next: usize,
+    kind: RepeatKind,
 }
 
 struct RepeatSlot {
     parts: Vec<Vec<u8>>,
     next: usize,
     until: MonoMs,
-    terminal: bool,
+    kind: RepeatKind,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,22 +219,31 @@ pub enum RosterKind {
 pub(crate) struct RosterSlot {
     frame: Vec<u8>,
     remaining: u8,
-    urgent: bool,
     kind: RosterKind,
+}
+
+impl RosterSlot {
+    fn is_urgent(&self) -> bool {
+        self.kind != RosterKind::Routine && self.remaining == 3
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoutePace {
+    Urgent,
+    Cycling(u8),
 }
 
 pub(crate) struct RouteSlot {
     frame: Vec<u8>,
-    urgent: bool,
+    pace: RoutePace,
     pub(crate) until: MonoMs,
-    slot: u8,
 }
 
 #[derive(Default)]
 pub struct Schedule {
-    waiting: VecDeque<(Address, Vec<u8>, bool)>,
-    parts: VecDeque<(Vec<Vec<u8>>, bool)>,
-    part_at: usize,
+    waiting: VecDeque<(Address, Vec<u8>, RepeatKind)>,
+    parts: VecDeque<QueuedLetter>,
     repeat: Option<RepeatSlot>,
     letter_slot: u8,
     on_air: Option<MonoMs>,
@@ -213,25 +262,23 @@ impl Schedule {
         self.activity = Some(offer);
     }
     pub fn offer_roster(&mut self, frame: Vec<u8>, kind: RosterKind) {
-        let urgent = kind != RosterKind::Routine;
-        self.roster =
-            Some(RosterSlot { frame, remaining: if urgent { 3 } else { 1 }, urgent, kind });
+        let remaining = if kind != RosterKind::Routine { 3 } else { 1 };
+        self.roster = Some(RosterSlot { frame, remaining, kind });
     }
     pub fn offer_route(&mut self, frame: Vec<u8>, until: MonoMs) {
         if let Some(existing) = self.route.as_mut().filter(|e| e.frame == frame) {
             existing.until = until;
         } else {
-            self.route = Some(RouteSlot { frame, urgent: true, until, slot: 2 });
+            self.route = Some(RouteSlot { frame, pace: RoutePace::Urgent, until });
         }
     }
-    pub fn push(&mut self, to: Address, frame: Vec<u8>, terminal: bool) {
+    pub fn push(&mut self, to: Address, frame: Vec<u8>, kind: RepeatKind) {
         while self.waiting.len() + self.parts.len() >= MAX_LETTERS {
             if self.waiting.pop_front().is_none() {
                 self.parts.pop_front();
-                self.part_at = 0;
             }
         }
-        self.waiting.push_back((to, frame, terminal));
+        self.waiting.push_back((to, frame, kind));
     }
     pub fn has_repeat(&self) -> bool {
         self.repeat.is_some()
@@ -239,19 +286,31 @@ impl Schedule {
     pub fn stop_repeat(&mut self) {
         self.repeat = None;
     }
-    pub fn stop_non_terminal_repeat(&mut self) {
-        self.repeat.take_if(|r| !r.terminal);
+    pub fn stop_enrollment_repeat(&mut self) {
+        self.repeat.take_if(|r| r.kind == RepeatKind::Enrollment);
+    }
+    pub fn outbound_progress(&self) -> Option<(usize, usize)> {
+        if let Some(front) = self.parts.front() {
+            return (front.parts.len() > 1).then_some((front.next, front.parts.len()));
+        }
+        self.repeat
+            .as_ref()
+            .and_then(|r| (r.parts.len() > 1).then_some((r.parts.len(), r.parts.len())))
     }
     pub fn note_source(&mut self, source: Address, mut ident: impl FnMut() -> Option<[u8; 8]>) {
-        for (to, frame, terminal) in std::mem::take(&mut self.waiting) {
+        for (to, frame, kind) in std::mem::take(&mut self.waiting) {
             let Some(id) = ident() else {
-                self.waiting.push_back((to, frame, terminal));
+                self.waiting.push_back((to, frame, kind));
                 continue;
             };
             let parts = fragments(&frame, source, to, id);
             if !parts.is_empty() {
-                self.repeat = None;
-                self.parts.push_back((parts, terminal));
+                if !(kind == RepeatKind::Terminal
+                    && self.repeat.as_ref().is_some_and(|r| r.kind == RepeatKind::RosterSync))
+                {
+                    self.repeat = None;
+                }
+                self.parts.push_back(QueuedLetter { parts, next: 0, kind });
             }
         }
     }
@@ -280,15 +339,21 @@ impl Schedule {
         Some(item)
     }
     fn take_part(&mut self, now: MonoMs) -> Option<Item> {
-        let (letter, _) = self.parts.front()?;
-        let part = letter[self.part_at].clone();
-        self.part_at += 1;
-        if self.part_at >= letter.len() {
-            let (parts, terminal) = self.parts.pop_front()?;
-            let ttl = if terminal { TERMINAL_REPEAT_MS } else { REPEAT_MS };
-            self.repeat =
-                Some(RepeatSlot { parts, next: 0, until: now.saturating_add(ttl), terminal });
-            self.part_at = 0;
+        let front = self.parts.front_mut()?;
+        let part = front.parts[front.next].clone();
+        front.next += 1;
+        if front.next >= front.parts.len() {
+            let letter = self.parts.pop_front()?;
+            let preserve_sync = letter.kind == RepeatKind::Terminal
+                && self.repeat.as_ref().is_some_and(|r| r.kind == RepeatKind::RosterSync);
+            if !preserve_sync {
+                self.repeat = Some(RepeatSlot {
+                    parts: letter.parts,
+                    next: 0,
+                    until: now.saturating_add(letter.kind.ttl_ms()),
+                    kind: letter.kind,
+                });
+            }
         }
         self.emit(now, Item::Letter(part))
     }
@@ -299,15 +364,15 @@ impl Schedule {
         self.emit(now, Item::Letter(part))
     }
     fn take_idle(&mut self, now: MonoMs) -> Option<Item> {
-        if self.roster.as_ref().is_some_and(|r| r.urgent && r.kind == RosterKind::Intent) {
+        if self.roster.as_ref().is_some_and(|r| r.is_urgent() && r.kind == RosterKind::Intent) {
             return self.take_roster(now);
         }
-        if let Some(route) = self.route.as_mut().filter(|r| r.urgent) {
-            (route.urgent, route.slot) = (false, 0);
+        if let Some(route) = self.route.as_mut().filter(|r| r.pace == RoutePace::Urgent) {
+            route.pace = RoutePace::Cycling(0);
             let bytes = route.frame.clone();
             return self.emit(now, Item::Route(bytes));
         }
-        if self.roster.as_ref().is_some_and(|r| r.urgent) {
+        if self.roster.as_ref().is_some_and(RosterSlot::is_urgent) {
             return self.take_roster(now);
         }
         if self.presence.as_ref().is_some_and(|(_, u)| *u) && self.route.is_none() {
@@ -342,8 +407,11 @@ impl Schedule {
             return self.take_announcement(now);
         }
         let route = self.route.as_mut().unwrap();
-        let slot = route.slot % 3;
-        route.slot = route.slot.wrapping_add(1);
+        let RoutePace::Cycling(ref mut counter) = route.pace else {
+            unreachable!("urgent route handled above");
+        };
+        let slot = *counter % 3;
+        *counter = counter.wrapping_add(1);
         let bytes = route.frame.clone();
         match slot {
             0 => self.take_presence(now),
@@ -367,7 +435,6 @@ impl Schedule {
         let slot = self.roster.as_mut()?;
         let bytes = slot.frame.clone();
         slot.remaining = slot.remaining.saturating_sub(1);
-        slot.urgent = false;
         if slot.remaining == 0 {
             self.roster = None;
         }
@@ -427,19 +494,35 @@ mod tests {
     #[test]
     fn non_terminal_repeats_stop_immediately_and_terminal_repeats_expire_early() {
         let mut sched = Schedule::default();
-        sched.push(addr(2), b"offer".to_vec(), false);
+        sched.push(addr(2), b"offer".to_vec(), RepeatKind::Enrollment);
         sched.note_source(addr(1), || Some([1; 8]));
         assert!(matches!(sched.due(MonoMs(0)), Duty::Publish(Item::Letter(_))));
-        sched.stop_non_terminal_repeat();
+        sched.stop_enrollment_repeat();
         assert_eq!(sched.due(MonoMs(AIR_MS)), Duty::Release);
         assert_eq!(sched.due(MonoMs(AIR_MS * 2)), Duty::Hold);
 
-        sched.push(addr(2), b"done".to_vec(), true);
+        sched.push(addr(2), b"done".to_vec(), RepeatKind::Terminal);
         sched.note_source(addr(1), || Some([2; 8]));
         assert!(matches!(sched.due(MonoMs(2_000)), Duty::Publish(Item::Letter(_))));
-        sched.stop_non_terminal_repeat();
+        sched.stop_enrollment_repeat();
         assert!(matches!(sched.due(MonoMs(2_000 + AIR_MS)), Duty::Publish(Item::Letter(_))));
         assert_eq!(sched.due(MonoMs(2_000 + TERMINAL_REPEAT_MS + 1)), Duty::Release);
+
+        // RosterSync survives enrollment end and a concurrent terminal Dismiss, repeating up to 18s.
+        sched.push(addr(3), vec![9u8; 200], RepeatKind::RosterSync);
+        sched.note_source(addr(1), || Some([3; 8]));
+        assert!(matches!(sched.due(MonoMs(20_000)), Duty::Publish(Item::Letter(_))));
+        assert!(matches!(sched.due(MonoMs(20_000 + AIR_MS)), Duty::Publish(Item::Letter(_))));
+        sched.push(addr(2), b"dismiss".to_vec(), RepeatKind::Terminal);
+        sched.note_source(addr(1), || Some([4; 8]));
+        sched.stop_enrollment_repeat();
+        // Dismiss goes out once, then RosterSync keeps repeating past TERMINAL_REPEAT_MS until 18s.
+        assert!(matches!(sched.due(MonoMs(20_000 + AIR_MS * 2)), Duty::Publish(Item::Letter(_))));
+        assert!(matches!(
+            sched.due(MonoMs(20_000 + AIR_MS + TERMINAL_REPEAT_MS + 1_000)),
+            Duty::Publish(Item::Letter(_))
+        ));
+        assert_eq!(sched.due(MonoMs(20_000 + AIR_MS + ROSTER_SYNC_REPEAT_MS + 1)), Duty::Release);
     }
 
     #[test]
@@ -454,5 +537,18 @@ mod tests {
         assert!(inbox.accept(&spoofed, Some(addr(2)), MonoMs(5)).is_none());
         let got = inbox.accept(&parts[1], Some(addr(2)), MonoMs(10)).unwrap();
         assert_eq!(got, (addr(1), frame));
+
+        let mut sched = Schedule::default();
+        sched.push(addr(2), vec![3u8; 300], RepeatKind::Enrollment);
+        sched.note_source(addr(1), || Some([4; 8]));
+        assert_eq!(sched.outbound_progress(), Some((0, 3)));
+        assert!(matches!(sched.due(MonoMs(0)), Duty::Publish(Item::Letter(_))));
+        assert_eq!(sched.outbound_progress(), Some((1, 3)));
+        assert!(matches!(sched.due(MonoMs(AIR_MS)), Duty::Publish(Item::Letter(_))));
+        assert_eq!(sched.outbound_progress(), Some((2, 3)));
+        assert!(matches!(sched.due(MonoMs(AIR_MS * 2)), Duty::Publish(Item::Letter(_))));
+        assert_eq!(sched.outbound_progress(), Some((3, 3)));
+        sched.stop_repeat();
+        assert_eq!(sched.outbound_progress(), None);
     }
 }

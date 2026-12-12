@@ -10,12 +10,18 @@ use std::time::{Duration, Instant};
 use dbus::arg::{RefArg, Variant};
 
 use crate::audio::mic::{MicConsumer, MicPath};
-use crate::fleet::members::{AccessoryKeys, Fleet};
+use crate::fleet::crypto::{SecretBytes, SecretText};
+use crate::fleet::envelope::{
+    open_envelope, push_rotation_link, seal_envelope, AdminKeybox, AdminKeypair, AdminRotationLink,
+    AdminSession, DeviceKeypair, RevocationNotice, RosterBody, RosterMember,
+    KDF_PROFILE_ARGON2ID_V1,
+};
+use crate::fleet::members::{AccessoryKeys, Fleet, GroupKey};
 use crate::panel::ipc::{Command, FleetCommand};
 use crate::pods::lifecycle::{Profiles, RequestId};
 use crate::retry::{Delay, Limit, Policy, Requests, State as TaskState, Task};
-use crate::step::{BluetoothConfig, Effect, Input, TransportReply};
-use crate::types::{Address, Clock, Generation, MonoMs};
+use crate::step::{BluetoothConfig, Effect, Input, TransportReply, WriteId};
+use crate::types::{Address, Clock, FleetId, Generation, MonoMs, UnixMs};
 use crate::Daemon;
 
 use super::bluez::{self, Bus, CallResult, Device, Notice, Props};
@@ -35,6 +41,12 @@ const DEFAULT_SCAN_OFF: Duration = Duration::from_secs(30);
 const MAX_SCAN_SECS: f64 = 3_600.0;
 const UPDATE_SETTLE: Duration = Duration::from_secs(1);
 const TX_POWER_SETTLE: Duration = Duration::from_secs(5);
+const KEYRING_RETRY_POLICY: Policy = Policy {
+    delay: Delay::Staged(&[5_000, 15_000, 60_000]),
+    limit: Limit::UntilCancelled,
+    request_timeout_ms: None,
+    confirmation_timeout_ms: None,
+};
 const ADVERTISEMENT_POLICY: Policy = Policy {
     delay: Delay::Staged(&[5_000, 10_000, 20_000, 40_000]),
     limit: Limit::Attempts(5),
@@ -67,14 +79,54 @@ enum Job {
     Select { address: Option<Address> },
 }
 
+type RotateResult =
+    Result<(Fleet, AdminSession, bool, Option<RevocationNotice>, KeyringStoredFleet), String>;
+
 enum SecretJob {
     ResetFleet(Sender<Result<KeyringCleared, String>>),
-    ReplaceFleet { fleet: Fleet, reply: Sender<Result<KeyringStoredFleet, String>> },
-    Fleet(Fleet),
-    SyncFleet(Fleet),
-    Item { name: String, bytes: Vec<u8> },
+    WrapNewAdmin {
+        passphrase: SecretText,
+        reply: Sender<Result<(FleetId, AdminSession, AdminKeybox), String>>,
+    },
+    UnlockAdmin {
+        fleet_id: FleetId,
+        admin_pk: [u8; 32],
+        keybox: AdminKeybox,
+        passphrase: SecretText,
+        stay_signed_in: bool,
+        reply: Sender<Result<AdminSession, String>>,
+    },
+    RotateFleet {
+        current: Box<Fleet>,
+        device_key: DeviceKeypair,
+        unlocked_admin: Option<AdminSession>,
+        remove: Option<Address>,
+        passphrase: Option<SecretText>,
+        new_passphrase: Option<SecretText>,
+        now_unix: UnixMs,
+        persist_admin: bool,
+        prune_chain: bool,
+        prune_revocation_chain: bool,
+        reply: Sender<RotateResult>,
+    },
+    ClearAdminKey(Option<Sender<Result<(), String>>>),
+    ClearFleetAsync,
+    WriteKeyring {
+        id: WriteId,
+        fleet: Fleet,
+        admin: Option<AdminSession>,
+    },
+    Item {
+        name: String,
+        bytes: SecretBytes,
+    },
     Reload,
     Stop,
+}
+
+enum MicSlot {
+    Parked(MicConsumer),
+    Running(super::micsource::Running),
 }
 
 pub struct Session {
@@ -90,16 +142,16 @@ pub struct Session {
     warned: bool,
     watermark: Option<PathBuf>,
     mic_path: Arc<MicPath>,
-    mic_consumer: Option<MicConsumer>,
-    mic_source: Option<super::micsource::Running>,
+    mic: Option<MicSlot>,
     mic_picture: Option<(bool, bool)>,
-    keyring_retry_at: Option<MonoMs>,
+    keyring_retry: Task,
+    keyring_requests: Requests,
 }
 
 impl Session {
     fn shell(mut daemon: Daemon, reports: Receiver<Input>) -> Self {
         let mic_path = Arc::clone(&daemon.mic_path);
-        let mic_consumer = daemon.mic_ring.consumer.take();
+        let mic = daemon.mic_ring.consumer.take().map(MicSlot::Parked);
         Self {
             daemon,
             radio: None,
@@ -113,10 +165,10 @@ impl Session {
             warned: false,
             watermark: None,
             mic_path,
-            mic_consumer,
-            mic_source: None,
+            mic,
             mic_picture: None,
-            keyring_retry_at: None,
+            keyring_retry: Task::new(KEYRING_RETRY_POLICY),
+            keyring_requests: Requests::default(),
         }
     }
     pub fn start(name: impl Into<String>) -> Self {
@@ -132,14 +184,27 @@ impl Session {
         let mut daemon = Daemon::new(name);
         daemon.apple_labels = crate::devices::load();
         match keyring::load() {
-            Ok(Load::Open(fleet)) => daemon.restore_fleet(fleet),
-            Ok(Load::Missing) => {}
+            Ok(Load::Open { device_key, fleet, admin_session }) => {
+                daemon.set_device_key(device_key);
+                daemon.restore_fleet(*fleet);
+                daemon.set_admin_session(admin_session, true);
+            }
+            Ok(Load::LegacyV1 { device_key, legacy }) => {
+                daemon.set_device_key(device_key);
+                daemon.membership.set_legacy_v1(legacy);
+            }
+            Ok(Load::Missing { device_key }) => {
+                daemon.set_device_key(device_key);
+            }
+            Ok(Load::Invalid(err)) => {
+                eprintln!("fleetpodsd: {err}; run 'fleetpods fleet-reset' to clear it");
+                daemon.membership.mark_unavailable(true);
+            }
             other => {
                 if let Err(err) = other {
                     eprintln!("fleetpodsd: keyring unavailable; retrying: {err}");
                 }
-                daemon.keyring_locked = true;
-                daemon.membership.store = crate::fleet::members::Store::Unavailable;
+                daemon.membership.mark_unavailable(false);
             }
         }
         if let Some(keys) = load_accessory_keys() {
@@ -178,8 +243,21 @@ impl Session {
                 Some("ok\n".into())
             }
             Command::FleetReset => Some(self.reset_fleet(now).unwrap_or_else(|e| e)),
-            Command::Fleet(Ok(FleetCommand::Remove { address })) => {
-                Some(self.remove_fleet_member(address, now))
+            Command::Fleet(Ok(FleetCommand::Create {
+                address,
+                name,
+                passphrase,
+                stay_signed_in,
+            })) => Some(self.create_fleet(address, &name, passphrase, stay_signed_in, now)),
+            Command::Fleet(Ok(FleetCommand::AdminUnlock { passphrase, stay_signed_in })) => {
+                Some(self.unlock_admin(passphrase, stay_signed_in, now))
+            }
+            Command::Fleet(Ok(FleetCommand::AdminLock)) => Some(self.lock_admin(now)),
+            Command::Fleet(Ok(FleetCommand::Remove { address, passphrase, new_passphrase })) => {
+                Some(self.rotate_fleet(Some(address), passphrase, new_passphrase, now))
+            }
+            Command::Fleet(Ok(FleetCommand::ChangePassphrase { passphrase, new_passphrase })) => {
+                Some(self.rotate_fleet(None, Some(passphrase), Some(new_passphrase), now))
             }
             Command::Fleet(Ok(FleetCommand::LeaveInvitation { id })) => {
                 let save = match self.daemon.take_invitation(id) {
@@ -226,47 +304,152 @@ impl Session {
         let cleared =
             self.secret_rpc(SecretJob::ResetFleet, "fleet was not reset", "fleet reset failed")?;
         self.daemon.reset_fleet(cleared);
-        self.keyring_retry_at = None;
+        self.keyring_retry.reset();
         self.radio(Job::Air(None));
         self.drain_prior_keyring_reports(now);
         self.step_and_perform(Input::Tick, now);
         Ok("Fleet reset on this machine. AirPods pairing preserved.\n".into())
     }
-    fn remove_fleet_member(&mut self, address: Address, now: Clock) -> String {
-        let fleet = match self.daemon.fleet_without(address) {
-            Ok(Some(f)) => f,
-            Ok(None) => return "Device is not a member of this machine's fleet.\n".into(),
-            Err(e) => return format!("error: {e}\n"),
-        };
-        let stored = match self.secret_rpc(
-            |reply| SecretJob::ReplaceFleet { fleet, reply },
-            "member was not removed",
-            "fleet member removal failed",
+    fn create_fleet(
+        &mut self,
+        address: Address,
+        name: &str,
+        passphrase: SecretText,
+        stay_signed_in: bool,
+        now: Clock,
+    ) -> String {
+        if let Err(e) = self.daemon.check_create_fleet(address, name, &passphrase) {
+            return format!("error: {e}\n");
+        }
+        let (fleet_id, admin, keybox) = match self.secret_rpc(
+            |reply| SecretJob::WrapNewAdmin { passphrase, reply },
+            "fleet was not started",
+            "fleet setup failed",
         ) {
-            Ok(s) => s,
+            Ok(v) => v,
             Err(e) => return e,
         };
-        self.daemon.remove_fleet_member(address, stored);
+        if !self.daemon.begin_create_fleet(
+            address,
+            name,
+            fleet_id,
+            admin,
+            keybox,
+            stay_signed_in,
+            now,
+        ) {
+            return "error: fleet request could not be completed\n".into();
+        }
+        self.step_and_perform(Input::Tick, now);
+        "ok\n".into()
+    }
+    fn unlock_admin(&mut self, passphrase: SecretText, stay_signed_in: bool, now: Clock) -> String {
+        let (fleet_id, admin_pk, keybox) = match self.daemon.admin_unlock_target(now) {
+            Ok(v) => v,
+            Err(e) => return format!("error: {e}\n"),
+        };
+        let admin = match self.secret_rpc(
+            |reply| SecretJob::UnlockAdmin {
+                fleet_id,
+                admin_pk,
+                keybox,
+                passphrase,
+                stay_signed_in,
+                reply,
+            },
+            "admin sign-in failed",
+            "admin sign-in failed",
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                self.daemon.note_admin_fail(now);
+                return e;
+            }
+        };
+        self.daemon.on_admin_unlocked(admin, stay_signed_in, now);
+        self.step_and_perform(Input::Tick, now);
+        "ok\n".into()
+    }
+    fn lock_admin(&mut self, now: Clock) -> String {
+        if let Err(e) = self.secret_rpc(
+            |reply| SecretJob::ClearAdminKey(Some(reply)),
+            "could not clear saved admin sign-in",
+            "admin sign-out failed",
+        ) {
+            return e;
+        }
+        self.daemon.on_admin_locked();
+        self.step_and_perform(Input::Tick, now);
+        "ok\n".into()
+    }
+    fn rotate_fleet(
+        &mut self,
+        remove: Option<Address>,
+        passphrase: Option<SecretText>,
+        new_passphrase: Option<SecretText>,
+        now: Clock,
+    ) -> String {
+        let target = match self.daemon.rotation_target(
+            remove,
+            passphrase.is_some(),
+            new_passphrase.as_deref(),
+            now,
+        ) {
+            Ok(v) => v,
+            Err(e) => return format!("error: {e}\n"),
+        };
+        let (next_fleet, new_admin, admin_persisted, revocation, stored) = match self.secret_rpc(
+            |reply| SecretJob::RotateFleet {
+                current: Box::new(target.fleet),
+                device_key: target.device_key,
+                unlocked_admin: target.unlocked_admin,
+                remove,
+                passphrase,
+                new_passphrase,
+                now_unix: now.unix,
+                persist_admin: target.persist_admin,
+                prune_chain: target.prune_chain,
+                prune_revocation_chain: target.prune_revocation_chain,
+                reply,
+            },
+            "fleet was not updated",
+            "fleet update failed",
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.daemon.note_admin_fail(now);
+                return e;
+            }
+        };
+        let removed = remove.zip(revocation);
+        self.daemon.apply_rotated_fleet(
+            next_fleet,
+            new_admin,
+            admin_persisted,
+            removed,
+            stored,
+            now,
+        );
         self.drain_prior_keyring_reports(now);
         self.step_and_perform(Input::Tick, now);
-        format!(
-            "Removed {} from this machine's fleet. AirPods pairing preserved.\n",
-            address.display()
-        )
+        match remove {
+            Some(address) => format!(
+                "Removed {} from the fleet and rotated fleet keys. AirPods pairing preserved.\n",
+                address.display()
+            ),
+            None => "Updated fleet passphrase and rotated fleet keys.\n".into(),
+        }
     }
     fn drain_prior_keyring_reports(&mut self, now: Clock) {
         for input in self.reports.try_iter().collect::<Vec<_>>() {
             match input {
-                Input::KeyringStored
-                | Input::KeyringFailed
-                | Input::FleetSynced
-                | Input::FleetSyncFailed => {}
-                Input::KeyringUnlocked { keys: Some(keys), .. }
+                Input::KeyringWriteResult { .. } => {}
+                Input::KeyringLoaded { keys: Some(keys), .. }
                     if self.daemon.membership.accessory_keys.is_empty() =>
                 {
                     self.daemon.membership.accessory_keys.extend(keys);
                 }
-                Input::KeyringUnlocked { .. } => {}
+                Input::KeyringLoaded { .. } => {}
                 other => {
                     self.step_and_perform(other, now);
                 }
@@ -285,10 +468,12 @@ impl Session {
         }
         self.step_and_perform(Input::Tick, now);
         self.observe_microphone(now);
-        if !self.daemon.keyring_locked {
-            self.keyring_retry_at = None;
-        } else if self.keyring_retry_at.is_none_or(|at| now.mono.saturating_since(at) >= 5_000) {
-            self.keyring_retry_at = Some(now.mono);
+        if !self.daemon.membership.is_unavailable() || self.daemon.membership.is_invalid() {
+            self.keyring_retry.reset();
+        } else if let Some(req) =
+            self.keyring_retry.launch(&mut self.keyring_requests, Generation(0), now.mono)
+        {
+            self.keyring_retry.fail(req, crate::retry::Failure::Retry, now.mono);
             self.secret(SecretJob::Reload);
         }
     }
@@ -378,17 +563,19 @@ impl Session {
                         Effect::FollowLink => self.radio(Job::Follow),
                         Effect::ShowMicrophone { address, rate, description } => {
                             self.park_microphone();
-                            if let Some(consumer) = self.mic_consumer.take() {
-                                match super::micsource::Running::start(
-                                    Arc::clone(&self.mic_path),
-                                    consumer,
-                                    *address,
-                                    *rate,
-                                    description.clone(),
-                                ) {
-                                    Ok(r) => self.mic_source = Some(r),
-                                    Err(c) => self.mic_consumer = Some(c),
-                                }
+                            if let Some(MicSlot::Parked(consumer)) = self.mic.take() {
+                                self.mic = Some(
+                                    match super::micsource::Running::start(
+                                        Arc::clone(&self.mic_path),
+                                        consumer,
+                                        *address,
+                                        *rate,
+                                        description.clone(),
+                                    ) {
+                                        Ok(r) => MicSlot::Running(r),
+                                        Err(c) => MicSlot::Parked(c),
+                                    },
+                                );
                             }
                             ops.push(Op::DefaultSource(crate::audio::mic::SOURCE_NAME.into()));
                         }
@@ -430,10 +617,15 @@ impl Session {
                                 bytes: bytes.clone(),
                             });
                         }
-                        Effect::WriteKeyring(fleet) => self.secret(SecretJob::Fleet(fleet.clone())),
-                        Effect::SyncFleet(fleet) => {
-                            self.secret(SecretJob::SyncFleet(fleet.clone()))
+                        Effect::WriteKeyring { id, fleet, admin } => {
+                            self.secret(SecretJob::WriteKeyring {
+                                id: *id,
+                                fleet: (**fleet).clone(),
+                                admin: admin.as_deref().cloned(),
+                            });
                         }
+                        Effect::ClearAdminKey => self.secret(SecretJob::ClearAdminKey(None)),
+                        Effect::ClearFleet => self.secret(SecretJob::ClearFleetAsync),
                         Effect::Advertise(bytes) => self.radio(Job::Air(Some(bytes.clone()))),
                         Effect::ReleaseAir => self.radio(Job::Air(None)),
                         Effect::Listen => self.radio(Job::Scan(true)),
@@ -456,9 +648,10 @@ impl Session {
         self.flush_audio(&mut ops);
     }
     fn park_microphone(&mut self) {
-        if let Some(consumer) = self.mic_source.take().and_then(|r| r.stop()) {
-            self.mic_consumer = Some(consumer);
-        }
+        self.mic = match self.mic.take() {
+            Some(MicSlot::Running(running)) => running.stop().map(MicSlot::Parked),
+            other => other,
+        };
         self.mic_path.streaming.store(false, Ordering::Relaxed);
         self.mic_path.muted.store(false, Ordering::Relaxed);
         self.mic_path.format_ok.store(false, Ordering::Relaxed);
@@ -515,8 +708,8 @@ fn load_accessory_keys() -> Option<BTreeMap<Address, AccessoryKeys>> {
     Some(BTreeMap::from([(
         address,
         AccessoryKeys {
-            irk: irk.as_slice().try_into().ok()?,
-            encryption: enc.as_slice().try_into().ok()?,
+            irk: irk.as_bytes().try_into().ok()?,
+            encryption: enc.as_bytes().try_into().ok()?,
         },
     )]))
 }
@@ -570,27 +763,208 @@ fn spawn_secrets(reports: Sender<Input>) -> (Option<Sender<SecretJob>>, Option<J
                     SecretJob::ResetFleet(r) => {
                         let _ = r.send(keyring::clear_fleet());
                     }
-                    SecretJob::ReplaceFleet { fleet, reply } => {
-                        let _ = reply.send(keyring::store(&fleet));
+                    SecretJob::WrapNewAdmin { passphrase, reply } => {
+                        let res = (|| {
+                            let fleet_id = FleetId::new(
+                                os::random_array()
+                                    .ok_or_else(|| "OS randomness unavailable".to_string())?,
+                            );
+                            let admin = AdminKeypair::generate();
+                            let (keybox, wrap_key) = AdminKeybox::wrap_session(
+                                &passphrase,
+                                fleet_id,
+                                &admin,
+                                KDF_PROFILE_ARGON2ID_V1,
+                            )
+                            .map_err(|e| e.message().to_string())?;
+                            Ok((fleet_id, AdminSession { keypair: admin, wrap_key }, keybox))
+                        })();
+                        let _ = reply.send(res);
                     }
-                    SecretJob::Fleet(ref fleet) | SecretJob::SyncFleet(ref fleet) => {
-                        let sync = matches!(job, SecretJob::SyncFleet(_));
-                        let input = match keyring::store(fleet) {
-                            Ok(_) if sync => Input::FleetSynced,
-                            Ok(_) => Input::KeyringStored,
-                            Err(err) => {
-                                eprintln!(
-                                    "fleetpodsd: could not {}: {err}",
-                                    if sync { "sync fleet members" } else { "store the fleet" }
-                                );
-                                if sync {
-                                    Input::FleetSyncFailed
-                                } else {
-                                    Input::KeyringFailed
+                    SecretJob::UnlockAdmin {
+                        fleet_id,
+                        admin_pk,
+                        keybox,
+                        passphrase,
+                        stay_signed_in,
+                        reply,
+                    } => {
+                        let res = (|| {
+                            let (keypair, wrap_key) = keybox
+                                .unwrap_session(&passphrase, fleet_id, admin_pk)
+                                .map_err(|e| e.message().to_string())?;
+                            let session = AdminSession { keypair, wrap_key };
+                            if stay_signed_in {
+                                keyring::store_admin_session(&session)?;
+                            }
+                            Ok(session)
+                        })();
+                        let _ = reply.send(res);
+                    }
+                    SecretJob::RotateFleet {
+                        current,
+                        device_key,
+                        unlocked_admin,
+                        remove,
+                        passphrase,
+                        new_passphrase,
+                        now_unix,
+                        persist_admin,
+                        prune_chain,
+                        prune_revocation_chain,
+                        reply,
+                    } => {
+                        let res = (|| {
+                            let old_session = match passphrase.as_deref() {
+                                Some(pw) => {
+                                    let (keypair, wrap_key) = current
+                                        .admin_keybox
+                                        .unwrap_session(pw, current.id, current.admin_pk)
+                                        .map_err(|e| e.message().to_string())?;
+                                    AdminSession { keypair, wrap_key }
                                 }
+                                None => unlocked_admin
+                                    .ok_or_else(|| "sign in as fleet admin first".to_string())?,
+                            };
+                            let next_epoch = current
+                                .epoch
+                                .checked_add(1)
+                                .ok_or_else(|| "fleet epoch overflow".to_string())?;
+                            let revocation = remove.and_then(|peer| {
+                                current.members.iter().find(|m| m.address == peer).map(|m| {
+                                    let rev_chain = if prune_revocation_chain {
+                                        Vec::new()
+                                    } else {
+                                        current.admin_key_chain.clone()
+                                    };
+                                    RevocationNotice::sign(
+                                        current.id,
+                                        next_epoch,
+                                        m.address,
+                                        m.x25519_pk,
+                                        &old_session.keypair,
+                                        rev_chain,
+                                    )
+                                })
+                            });
+                            // Always rotate admin_sk on removal or password change. When keeping
+                            // the same password, re-wrap with the cached Argon2id AdminWrapKey
+                            // and a fresh random nonce (instant, zero password re-prompt).
+                            let new_admin = AdminKeypair::generate();
+                            let link = AdminRotationLink::sign(
+                                current.id,
+                                &old_session.keypair,
+                                new_admin.public(),
+                            );
+                            let base_chain =
+                                if prune_chain { &[][..] } else { &current.admin_key_chain[..] };
+                            let chain = push_rotation_link(base_chain, link);
+                            let (keybox, next_wrap_key) =
+                                if let Some(next_pw) = new_passphrase.as_deref() {
+                                    AdminKeybox::wrap_session(
+                                        next_pw,
+                                        current.id,
+                                        &new_admin,
+                                        KDF_PROFILE_ARGON2ID_V1,
+                                    )
+                                    .map_err(|e| e.message().to_string())?
+                                } else {
+                                    let kb = AdminKeybox::wrap_with_key(
+                                        &old_session.wrap_key,
+                                        current.id,
+                                        &new_admin,
+                                    )
+                                    .map_err(|e| e.message().to_string())?;
+                                    (kb, old_session.wrap_key.clone())
+                                };
+                            let next_session =
+                                AdminSession { keypair: new_admin, wrap_key: next_wrap_key };
+                            let fresh_key = GroupKey::new(
+                                os::random_array()
+                                    .ok_or_else(|| "OS randomness unavailable".to_string())?,
+                            );
+                            let members: Vec<RosterMember> = current
+                                .members
+                                .iter()
+                                .filter(|m| Some(m.address) != remove)
+                                .map(|m| RosterMember {
+                                    x25519_pk: m.x25519_pk,
+                                    address: m.address,
+                                    label: m.label.clone(),
+                                })
+                                .collect();
+                            let body = RosterBody {
+                                fleet_id: current.id,
+                                epoch: next_epoch,
+                                prev_hash: current.envelope_hash(),
+                                issued_at: now_unix,
+                                admin_pk: next_session.keypair.public(),
+                                admin_keybox: keybox,
+                                admin_key_chain: chain,
+                                members,
+                            };
+                            let raw = seal_envelope(&body, &fresh_key, &next_session.keypair)
+                                .map_err(|e| e.message().to_string())?;
+                            let opened = open_envelope(raw.as_bytes(), &device_key)
+                                .map_err(|e| e.message().to_string())?;
+                            let mut ring = current.old_keys.clone();
+                            ring.push_front(current.key.clone());
+                            ring.truncate(crate::fleet::envelope::OLD_KEY_RING_LIMIT);
+                            let next_fleet = Fleet::from_opened(opened, ring);
+                            let stored = keyring::store(&next_fleet)?;
+                            let admin_persisted = if persist_admin {
+                                match keyring::store_admin_session(&next_session) {
+                                    Ok(()) => true,
+                                    Err(err) => {
+                                        eprintln!(
+                                            "fleetpodsd: could not store rotated admin session: {err}"
+                                        );
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            };
+                            Ok((next_fleet, next_session, admin_persisted, revocation, stored))
+                        })();
+                        let _ = reply.send(res);
+                    }
+                    SecretJob::ClearAdminKey(reply) => {
+                        let res = keyring::clear_admin_key();
+                        if let Some(r) = reply {
+                            let _ = r.send(res);
+                        } else if let Err(err) = res {
+                            eprintln!("fleetpodsd: could not clear fleet admin key: {err}");
+                        }
+                    }
+                    SecretJob::ClearFleetAsync => {
+                        if let Err(err) = keyring::clear_fleet() {
+                            eprintln!("fleetpodsd: could not clear revoked fleet: {err}");
+                        }
+                    }
+                    SecretJob::WriteKeyring { id, fleet, admin } => {
+                        let (ok, admin_persisted) = match keyring::store(&fleet) {
+                            Ok(_) => {
+                                let persisted = match admin.as_ref() {
+                                    Some(session) => match keyring::store_admin_session(session) {
+                                        Ok(()) => true,
+                                        Err(err) => {
+                                            eprintln!(
+                                                "fleetpodsd: could not store fleet admin key: {err}"
+                                            );
+                                            false
+                                        }
+                                    },
+                                    None => false,
+                                };
+                                (true, persisted)
+                            }
+                            Err(err) => {
+                                eprintln!("fleetpodsd: could not store the fleet: {err}");
+                                (false, false)
                             }
                         };
-                        let _ = reports.send(input);
+                        let _ = reports.send(Input::KeyringWriteResult { id, ok, admin_persisted });
                     }
                     SecretJob::Item { name, bytes } => {
                         if let Err(err) = keyring::store_secret(&name, &bytes) {
@@ -598,13 +972,14 @@ fn spawn_secrets(reports: Sender<Input>) -> (Option<Sender<SecretJob>>, Option<J
                         }
                     }
                     SecretJob::Reload => {
-                        let fleet = match keyring::load() {
-                            Ok(Load::Open(f)) => Some(f),
-                            Ok(Load::Missing) => None,
-                            Ok(Load::Locked) | Err(_) => continue,
-                        };
-                        let _ = reports
-                            .send(Input::KeyringUnlocked { fleet, keys: load_accessory_keys() });
+                        let Ok(load) = keyring::load() else { continue };
+                        if matches!(load, Load::Locked) {
+                            continue;
+                        }
+                        let keys = (!matches!(load, Load::Invalid(_)))
+                            .then(load_accessory_keys)
+                            .flatten();
+                        let _ = reports.send(Input::KeyringLoaded { load, keys });
                     }
                 }
             }
@@ -749,7 +1124,7 @@ impl Radio {
                 }
             }
             self.report_profiles();
-            if self.live.bluez_back_pending {
+            if self.live.bluez == BluezService::Returning {
                 self.bluez_returned(self.bus.inventory().ok());
             }
             self.observe_foreign_pairing_devices(Instant::now());
@@ -809,7 +1184,7 @@ impl Radio {
         let mut timeout: Option<i32> = None;
         let mut cap = |ms: i32| timeout = Some(timeout.map_or(ms, |cur| cur.min(ms)));
         if !self.live.calls.is_empty()
-            || self.live.bluez_back_pending
+            || self.live.bluez == BluezService::Returning
             || self.live.link.connecting()
         {
             cap(1_000);
@@ -824,7 +1199,7 @@ impl Radio {
                 cap(1_000);
             }
         }
-        if self.live.adapter_path.is_some() && !self.live.has_adv_call() {
+        if self.live.adapter.is_some() && !self.live.has_adv_call() {
             if let Some(at) = self.live.air.advertisement_wake(now) {
                 cap(at.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32);
             }
@@ -1021,7 +1396,7 @@ impl Radio {
         build: impl FnOnce(dbus::Message) -> dbus::Message,
         kind: CallKind,
     ) -> Result<(), String> {
-        let path = self.live.adapter_path.as_deref().ok_or_else(|| "no adapter".to_string())?;
+        let path = self.live.adapter_path().ok_or_else(|| "no adapter".to_string())?;
         let msg = dbus::Message::new_method_call("org.bluez", path, iface, method)
             .map_err(|e| e.to_string())?;
         self.live.push_call(self.bus.submit(build(msg))?, kind);
@@ -1133,7 +1508,7 @@ impl Radio {
                 if self.live.accessory.and_then(|a| self.live.paths.get(&a)).map(String::as_str)
                     == Some(&path)
                 {
-                    self.live.restoring_bluez = false;
+                    self.live.clear_bluez_lost();
                 }
                 self.live.paths.retain(|_, known| known != &path);
                 self.live.devices.retain(|d| d.path != path);
@@ -1160,8 +1535,7 @@ impl Radio {
             Notice::Adapter { path, address } => {
                 self.live.adapters.insert(path.clone(), address);
                 if self.live.adapter.is_none() {
-                    (self.live.adapter, self.live.adapter_path) =
-                        (Some(address), Some(path.clone()));
+                    self.live.adapter = Some((address, path.clone()));
                     self.emit(Input::Controller(address));
                 }
                 for dev in &mut self.live.devices {
@@ -1172,7 +1546,8 @@ impl Radio {
                 self.sync();
             }
             Notice::Name { present } => {
-                (self.live.restoring_bluez, self.live.bluez_back_pending) = (!present, present);
+                self.live.bluez =
+                    if present { BluezService::Returning } else { BluezService::Lost };
                 self.reset_bluez_state();
                 if present {
                     self.bluez_returned(self.bus.inventory().ok());
@@ -1190,7 +1565,7 @@ impl Radio {
                 }
             }
             Notice::AdapterPower { path, up }
-                if self.live.adapter_path.as_deref() == Some(path.as_str()) =>
+                if self.live.adapter_path() == Some(path.as_str()) =>
             {
                 if !up {
                     self.live.air.scan_result(false, Instant::now());
@@ -1199,9 +1574,7 @@ impl Radio {
                 }
                 self.emit(Input::AdapterPower(up));
             }
-            Notice::DiscoveryStopped(path)
-                if self.live.adapter_path.as_deref() == Some(path.as_str()) =>
-            {
+            Notice::DiscoveryStopped(path) if self.live.adapter_path() == Some(path.as_str()) => {
                 self.live.air.scan_result(false, Instant::now());
             }
             Notice::AdapterPower { .. } | Notice::DiscoveryStopped(_) => {}
@@ -1277,10 +1650,10 @@ impl Radio {
         if let Some(inv) = inventory {
             self.remember_inventory(inv);
             self.sync();
-        } else if self.live.bluez_back_pending {
+        } else if self.live.bluez == BluezService::Returning {
             return;
         }
-        self.live.bluez_back_pending = false;
+        self.live.bluez = BluezService::Ready;
         self.emit(Input::BluezBack);
     }
     fn refresh_bluetooth_privacy(&mut self, log: bool) -> Option<String> {
@@ -1312,9 +1685,9 @@ impl Radio {
                     );
                 }
             }
-            self.live.adapter_path = Some(path);
-            if self.live.adapter != Some(address) {
-                self.live.adapter = Some(address);
+            let changed = self.live.adapter_address() != Some(address);
+            self.live.adapter = Some((address, path));
+            if changed {
                 self.emit(Input::Controller(address));
             }
         }
@@ -1364,10 +1737,10 @@ impl Radio {
     fn sync(&mut self) {
         self.observe_foreign_pairing_devices(Instant::now());
         if self.live.accessory.is_some_and(|a| self.live.devices.iter().any(|d| d.address == a)) {
-            self.live.restoring_bluez = false;
+            self.live.clear_bluez_lost();
         }
         let Some(device) = bluez::select(&self.live.devices, self.configured).cloned() else {
-            if !self.live.restoring_bluez {
+            if self.live.bluez != BluezService::Lost {
                 if let Some(address) = self.live.accessory.take() {
                     self.tear_down_socket(false);
                     self.live.name.clear();
@@ -1380,7 +1753,7 @@ impl Radio {
             self.note_connected(false);
             return;
         };
-        self.live.restoring_bluez = false;
+        self.live.clear_bluez_lost();
         self.note_device(&device);
         self.report_known_accessories(Some(device.address));
         if !device.connected {
@@ -1401,9 +1774,8 @@ impl Radio {
     fn note_device(&mut self, device: &Device) {
         self.live.paths.insert(device.address, device.path.clone());
         let Some(adapter) = device.adapter else { return };
-        if self.live.adapter != Some(adapter) {
-            (self.live.adapter, self.live.adapter_path) =
-                (Some(adapter), Some(device.adapter_path.clone()));
+        if self.live.adapter_address() != Some(adapter) {
+            self.live.adapter = Some((adapter, device.adapter_path.clone()));
             self.emit(Input::Controller(adapter));
         }
         if self.live.accessory != Some(device.address) || self.live.name != device.name {
@@ -1440,7 +1812,7 @@ impl Radio {
         if self.live.air.pairing_prepare_at.is_some_and(|at| now < at) {
             return;
         }
-        let Some(adapter) = self.live.adapter_path.as_deref() else { return };
+        let Some(adapter) = self.live.adapter_path() else { return };
         self.live.air.pairing_prepare_at = match self.bus.enable_pairing(adapter) {
             Ok(changed) => {
                 self.live.air.pairable_enabled |= changed;
@@ -1453,7 +1825,7 @@ impl Radio {
         if !std::mem::take(&mut self.live.air.pairable_enabled) {
             return;
         }
-        if let Some(adapter) = self.live.adapter_path.as_deref() {
+        if let Some(adapter) = self.live.adapter_path() {
             let _ = self.bus.disable_pairing(adapter);
         }
     }
@@ -1484,7 +1856,7 @@ impl Radio {
         }
     }
     fn service_advertisement(&mut self) {
-        if self.live.adapter_path.is_none() {
+        if self.live.adapter.is_none() {
             return;
         }
         let Some(action) =
@@ -1596,7 +1968,7 @@ impl Radio {
         }
     }
     fn set_scan_filter(&mut self, transport: Option<&'static str>) {
-        if self.live.adapter_path.is_none() {
+        if self.live.adapter.is_none() {
             return;
         }
         let mut filter = Props::new();
@@ -1626,10 +1998,13 @@ impl Radio {
         if !due || self.live.air.pairing_paused(now) || self.live.has_scan_call() {
             return;
         }
-        let Some(path) = self.live.adapter_path.as_deref() else { return };
+        if self.live.adapter.is_none() {
+            return;
+        }
         if let ScanPhase::Active { checked_at, .. } = &mut self.live.air.scan {
             *checked_at = now;
         }
+        let Some(path) = self.live.adapter_path() else { return };
         if matches!(self.bus.get_bool(path, "org.bluez.Adapter1", "Discovering"), Ok(false)) {
             self.stop_discovery();
         }
@@ -1644,7 +2019,7 @@ impl Radio {
         }
         if self.live.air.duty_resting(now)
             || self.live.has_scan_call()
-            || self.live.adapter_path.is_none()
+            || self.live.adapter.is_none()
         {
             return;
         }
@@ -1724,13 +2099,21 @@ impl Radio {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BluezService {
+    #[default]
+    Ready,
+    Lost,
+    Returning,
+}
+
 #[derive(Default)]
 struct Live {
     link: ControlLink,
     devices: Vec<Device>,
     adapters: HashMap<String, Address>,
     paths: HashMap<Address, String>,
-    adapter: Option<Address>,
+    adapter: Option<(Address, String)>,
     accessory: Option<Address>,
     bonded: Option<(Address, bool)>,
     name: String,
@@ -1739,16 +2122,25 @@ struct Live {
     generation: Generation,
     socket_for: Option<Generation>,
     calls: Vec<PendingCall>,
-    adapter_path: Option<String>,
     defer_attach: bool,
-    restoring_bluez: bool,
-    bluez_back_pending: bool,
+    bluez: BluezService,
     reported_profiles: Option<Profiles>,
     air: Air,
     known_reported: HashMap<Address, (String, bool)>,
 }
 
 impl Live {
+    fn adapter_address(&self) -> Option<Address> {
+        self.adapter.as_ref().map(|(a, _)| *a)
+    }
+    fn adapter_path(&self) -> Option<&str> {
+        self.adapter.as_ref().map(|(_, p)| p.as_str())
+    }
+    fn clear_bluez_lost(&mut self) {
+        if self.bluez == BluezService::Lost {
+            self.bluez = BluezService::Ready;
+        }
+    }
     fn has_call(&self, f: impl Fn(&CallKind) -> bool) -> bool {
         self.calls.iter().any(|c| f(&c.kind))
     }
@@ -1906,12 +2298,24 @@ pub enum ScanPhase {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum AdvSlot {
+    Idle { reg: AdvTask, dirty: bool },
+    Registered { pending_update: bool, settle_since: Option<Instant> },
+    Retiring { task: Task, pending_update: bool, settle_since: Option<Instant> },
+    Cleaning { task: Task, reg: AdvTask },
+}
+
+impl Default for AdvSlot {
+    fn default() -> Self {
+        Self::Idle { reg: AdvTask::default(), dirty: false }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Air {
     pub current: Vec<u8>,
-    pub registered: bool,
-    pub pending_update: bool,
-    pub updated_at: Option<Instant>,
+    slot: AdvSlot,
     pub tx_power_reported: bool,
     pub wanted: bool,
     pub adv_blocked: bool,
@@ -1921,8 +2325,6 @@ pub struct Air {
     pairing_prepare_at: Option<Instant>,
     pairable_enabled: bool,
     hold: RadioHold,
-    advertisement: AdvTask,
-    removal: Option<Task>,
     requests: Requests,
     clock_origin: MonoOrigin,
     scan_transport: Option<&'static str>,
@@ -1967,14 +2369,31 @@ impl Air {
     pub fn hold(&self) -> &RadioHold {
         &self.hold
     }
+    pub fn registered(&self) -> bool {
+        matches!(self.slot, AdvSlot::Registered { .. } | AdvSlot::Retiring { .. })
+    }
+    #[cfg(feature = "formal")]
+    pub fn force_update_at(&mut self, at: Instant) {
+        if let AdvSlot::Registered { pending_update, settle_since }
+        | AdvSlot::Retiring { pending_update, settle_since, .. } = &mut self.slot
+        {
+            *pending_update = false;
+            *settle_since = Some(at);
+        }
+    }
     pub fn instant(&self, now: MonoMs) -> Instant {
         self.clock_origin.instant(now)
     }
     pub fn budget(&self) -> u32 {
-        self.advertisement.0.budget().0
+        match &self.slot {
+            AdvSlot::Idle { reg, .. } | AdvSlot::Cleaning { reg, .. } => reg.0.budget().0,
+            AdvSlot::Registered { .. } | AdvSlot::Retiring { .. } => 0,
+        }
     }
     pub fn reset_advertisement(&mut self) {
-        self.advertisement.0.reset();
+        if let AdvSlot::Idle { reg, .. } | AdvSlot::Cleaning { reg, .. } = &mut self.slot {
+            reg.0.reset();
+        }
         self.tx_power_reported = false;
     }
     fn monotonic(&self, now: Instant) -> MonoMs {
@@ -1982,28 +2401,51 @@ impl Air {
     }
     pub fn request_advertisement(&mut self, bytes: Vec<u8>) {
         if !self.wanted {
-            self.advertisement.0.reset();
+            if let AdvSlot::Idle { reg, .. } | AdvSlot::Cleaning { reg, .. } = &mut self.slot {
+                reg.0.reset();
+            }
         }
-        if self.registered
-            && self.removal.as_ref().is_some_and(|t| matches!(t.state(), TaskState::Idle))
-        {
-            self.removal = None;
+        if let AdvSlot::Retiring { task, pending_update, settle_since } = &self.slot {
+            if matches!(task.state(), TaskState::Idle) {
+                self.slot = AdvSlot::Registered {
+                    pending_update: *pending_update,
+                    settle_since: *settle_since,
+                };
+            }
         }
         if self.current != bytes {
-            self.pending_update = true;
+            match &mut self.slot {
+                AdvSlot::Idle { dirty, .. } => *dirty = true,
+                AdvSlot::Registered { pending_update, .. }
+                | AdvSlot::Retiring { pending_update, .. } => *pending_update = true,
+                AdvSlot::Cleaning { .. } => {}
+            }
         }
         (self.current, self.wanted) = (bytes, true);
     }
     pub fn note_refresh_settled(&mut self) {
-        (self.tx_power_reported, self.updated_at) = (true, None);
+        self.tx_power_reported = true;
+        if let AdvSlot::Registered { settle_since, .. } | AdvSlot::Retiring { settle_since, .. } =
+            &mut self.slot
+        {
+            *settle_since = None;
+        }
     }
-    fn updates_settle_at(&self, now: Instant) -> Option<Instant> {
+    fn settle_at(&self, settle_since: Option<Instant>, now: Instant) -> Option<Instant> {
         let settle = if self.tx_power_reported { TX_POWER_SETTLE } else { UPDATE_SETTLE };
-        self.updated_at.map(|at| at + settle).filter(|u| now < *u)
+        settle_since.map(|at| at + settle).filter(|u| now < *u)
     }
     pub fn release_advertisement(&mut self) {
-        (self.wanted, self.pending_update) = (false, false);
-        self.advertisement.0.reset();
+        self.wanted = false;
+        match &mut self.slot {
+            AdvSlot::Idle { reg, dirty } => {
+                reg.0.reset();
+                *dirty = false;
+            }
+            AdvSlot::Registered { pending_update, .. }
+            | AdvSlot::Retiring { pending_update, .. } => *pending_update = false,
+            AdvSlot::Cleaning { reg, .. } => reg.0.reset(),
+        }
     }
     pub fn advance_advertisement(
         &mut self,
@@ -2013,64 +2455,100 @@ impl Air {
         if in_flight {
             return None;
         }
-        if (!self.wanted || self.adv_blocked || self.pairing_paused(now)) && self.registered {
+        let blocked = !self.wanted || self.adv_blocked || self.pairing_paused(now);
+        if blocked && matches!(self.slot, AdvSlot::Registered { .. }) {
             self.retire_advertisement();
         }
-        if self.removal.is_some() {
-            if self.updates_settle_at(now).is_some() {
-                return None;
-            }
-            let at = self.monotonic(now);
-            return self
-                .removal
-                .as_mut()?
-                .launch(&mut self.requests, Generation(0), at)
-                .map(AdvertisementAction::Unregister);
-        }
-        if !self.wanted || self.adv_blocked || self.pairing_paused(now) {
-            return None;
-        }
-        if self.registered {
-            if self.pending_update && self.updates_settle_at(now).is_none() {
-                self.pending_update = false;
-                self.updated_at = Some(now);
-                return Some(AdvertisementAction::Update);
-            }
-            return None;
-        }
         let at = self.monotonic(now);
-        self.advertisement.0.launch(&mut self.requests, Generation(0), at).map(|id| {
-            self.pending_update = false;
-            AdvertisementAction::Register(id)
-        })
+        let settle = if self.tx_power_reported { TX_POWER_SETTLE } else { UPDATE_SETTLE };
+        match &mut self.slot {
+            AdvSlot::Retiring { task, settle_since, .. } => {
+                if settle_since.is_some_and(|s| now < s + settle) {
+                    return None;
+                }
+                task.launch(&mut self.requests, Generation(0), at)
+                    .map(AdvertisementAction::Unregister)
+            }
+            AdvSlot::Cleaning { task, .. } => task
+                .launch(&mut self.requests, Generation(0), at)
+                .map(AdvertisementAction::Unregister),
+            AdvSlot::Registered { .. } | AdvSlot::Idle { .. } if blocked => None,
+            AdvSlot::Registered { pending_update, settle_since } => {
+                if *pending_update && !settle_since.is_some_and(|s| now < s + settle) {
+                    *pending_update = false;
+                    *settle_since = Some(now);
+                    return Some(AdvertisementAction::Update);
+                }
+                None
+            }
+            AdvSlot::Idle { reg, dirty } => {
+                reg.0.launch(&mut self.requests, Generation(0), at).map(|id| {
+                    *dirty = false;
+                    AdvertisementAction::Register(id)
+                })
+            }
+        }
     }
     pub fn advertisement_reply(&mut self, id: RequestId, accepted: bool, now: Instant) {
-        let current = self.advertisement.0.reply(id, accepted, self.monotonic(now));
+        let at = self.monotonic(now);
+        let AdvSlot::Idle { reg, dirty } = &mut self.slot else { return };
+        let current = reg.0.reply(id, accepted, at);
         if accepted {
-            self.registered = true;
-            if !current {
-                self.retire_advertisement();
-            }
+            let pending_update = *dirty;
+            self.slot = if current {
+                AdvSlot::Registered { pending_update, settle_since: None }
+            } else {
+                AdvSlot::Retiring {
+                    task: Task::new(ADVERTISEMENT_POLICY),
+                    pending_update,
+                    settle_since: None,
+                }
+            };
         }
     }
     pub fn retire_advertisement(&mut self) {
-        self.removal.get_or_insert_with(|| Task::new(ADVERTISEMENT_POLICY));
+        self.slot = match std::mem::take(&mut self.slot) {
+            AdvSlot::Registered { pending_update, settle_since } => AdvSlot::Retiring {
+                task: Task::new(ADVERTISEMENT_POLICY),
+                pending_update,
+                settle_since,
+            },
+            AdvSlot::Idle { reg, .. } => {
+                AdvSlot::Cleaning { task: Task::new(ADVERTISEMENT_POLICY), reg }
+            }
+            already @ (AdvSlot::Retiring { .. } | AdvSlot::Cleaning { .. }) => already,
+        };
     }
     pub fn advertisement_removal_reply(&mut self, id: RequestId, removed: bool, now: Instant) {
         let at = self.monotonic(now);
-        if self.removal.as_mut().is_some_and(|t| t.reply(id, removed, at)) && removed {
+        let matched = match &mut self.slot {
+            AdvSlot::Retiring { task, .. } | AdvSlot::Cleaning { task, .. } => {
+                task.reply(id, removed, at)
+            }
+            AdvSlot::Idle { .. } | AdvSlot::Registered { .. } => false,
+        };
+        if matched && removed {
             self.advertisement_removed();
         }
     }
     pub fn advertisement_removed(&mut self) {
-        (self.registered, self.pending_update, self.removal, self.updated_at) =
-            (false, false, None, None);
-        if matches!(
-            self.advertisement.0.state(),
-            TaskState::Succeeded { .. } | TaskState::Running { .. }
-        ) {
-            self.advertisement.0.reset();
-        }
+        self.slot = match std::mem::take(&mut self.slot) {
+            AdvSlot::Cleaning { mut reg, .. } => {
+                if matches!(reg.0.state(), TaskState::Succeeded { .. } | TaskState::Running { .. })
+                {
+                    reg.0.reset();
+                }
+                AdvSlot::Idle { reg, dirty: false }
+            }
+            AdvSlot::Idle { mut reg, .. } => {
+                if matches!(reg.0.state(), TaskState::Succeeded { .. } | TaskState::Running { .. })
+                {
+                    reg.0.reset();
+                }
+                AdvSlot::Idle { reg, dirty: false }
+            }
+            AdvSlot::Registered { .. } | AdvSlot::Retiring { .. } => AdvSlot::default(),
+        };
     }
     pub fn advertisement_wake(&self, now: Instant) -> Option<Instant> {
         let retry_due = |t: &Task| match t.state() {
@@ -2079,12 +2557,21 @@ impl Air {
             }
             _ => None,
         };
-        if let Some(removal) = &self.removal {
-            let due = match removal.state() {
-                TaskState::Idle => now,
-                _ => retry_due(removal)?,
-            };
-            return Some(self.updates_settle_at(now).map_or(due, |s| due.max(s)));
+        match &self.slot {
+            AdvSlot::Retiring { task, settle_since, .. } => {
+                let due = match task.state() {
+                    TaskState::Idle => now,
+                    _ => retry_due(task)?,
+                };
+                return Some(self.settle_at(*settle_since, now).map_or(due, |s| due.max(s)));
+            }
+            AdvSlot::Cleaning { task, .. } => {
+                return match task.state() {
+                    TaskState::Idle => Some(now),
+                    _ => retry_due(task),
+                };
+            }
+            AdvSlot::Idle { .. } | AdvSlot::Registered { .. } => {}
         }
         if !self.wanted || self.adv_blocked {
             return None;
@@ -2092,10 +2579,13 @@ impl Air {
         if let Some(until) = self.hold.ends_at(now) {
             return Some(until);
         }
-        if self.registered {
-            return self.pending_update.then(|| self.updates_settle_at(now)).flatten();
+        match &self.slot {
+            AdvSlot::Registered { pending_update, settle_since } => {
+                pending_update.then(|| self.settle_at(*settle_since, now)).flatten()
+            }
+            AdvSlot::Idle { reg, .. } => retry_due(&reg.0),
+            AdvSlot::Retiring { .. } | AdvSlot::Cleaning { .. } => unreachable!(),
         }
-        retry_due(&self.advertisement.0)
     }
     pub fn duty_stop_due(&self, now: Instant) -> bool {
         matches!(self.scan, ScanPhase::Active { duty_until: Some(u), .. } if now >= u)
@@ -2203,19 +2693,37 @@ fn store_configured_accessory(address: Option<Address>) {
 #[cfg(test)]
 mod fleet_reset_tests {
     use super::*;
-    use crate::fleet::members::{GroupKey, Member};
+    use crate::fleet::members::GroupKey;
     use crate::types::FleetId;
+    use std::collections::VecDeque;
+
+    fn test_device_key() -> DeviceKeypair {
+        DeviceKeypair::from_secret([5; 32])
+    }
 
     fn fleet() -> Fleet {
-        Fleet {
-            id: FleetId::new([1; 16]),
-            key: GroupKey::new([2; 32]),
-            members: vec![Member {
+        let dev = test_device_key();
+        let admin = AdminKeypair::from_secret([7; 32]);
+        let id = FleetId::new([1; 16]);
+        let keybox =
+            AdminKeybox::wrap("secret", id, &admin, crate::fleet::envelope::KDF_PROFILE_TEST_FAST)
+                .unwrap();
+        let body = RosterBody {
+            fleet_id: id,
+            epoch: 1,
+            prev_hash: [0; 32],
+            issued_at: UnixMs(100),
+            admin_pk: admin.public(),
+            admin_keybox: keybox,
+            admin_key_chain: vec![],
+            members: vec![RosterMember {
+                x25519_pk: dev.public(),
                 address: Address::parse("02:00:00:00:00:01").unwrap(),
                 label: "test-peer".into(),
             }],
-            removed: std::collections::BTreeSet::new(),
-        }
+        };
+        let raw = seal_envelope(&body, &GroupKey::new([2; 32]), &admin).unwrap();
+        Fleet::from_opened(open_envelope(raw.as_bytes(), &dev).unwrap(), VecDeque::new())
     }
 
     #[test]
@@ -2223,9 +2731,11 @@ mod fleet_reset_tests {
         let (_reports, inbox) = mpsc::channel();
         let (jobs, worker) = mpsc::channel();
         let mut daemon = Daemon::new("test-host");
-        daemon.restore_fleet(fleet());
+        daemon.set_device_key(test_device_key());
+        let saved = fleet();
+        daemon.restore_fleet(saved.clone());
         let mut s = Session::shell(daemon, inbox);
-        (s.secrets, s.keyring_retry_at) = (Some(jobs), Some(MonoMs(1)));
+        s.secrets = Some(jobs);
         let acc = Address::parse("02:00:00:00:00:09").unwrap();
         let keys = AccessoryKeys { irk: [3; 16], encryption: [4; 16] };
         s.daemon.membership.accessory_keys.insert(acc, keys.clone());
@@ -2239,7 +2749,7 @@ mod fleet_reset_tests {
             .command(Command::FleetReset, Clock::new(100, 100))
             .unwrap()
             .starts_with("error:"));
-        assert_eq!(s.daemon.saved_fleet(), Some(fleet()));
+        assert_eq!(s.daemon.saved_fleet(), Some(saved));
         assert!(s
             .command(Command::FleetReset, Clock::new(200, 200))
             .unwrap()
@@ -2247,6 +2757,37 @@ mod fleet_reset_tests {
         assert!(s.daemon.saved_fleet().is_none());
         assert_eq!(s.daemon.membership.accessory_keys.get(&acc), Some(&keys));
         t.join().unwrap();
+    }
+
+    #[test]
+    fn keyring_reload_backs_off_when_locked_and_stops_when_invalid() {
+        let (_reports, inbox) = mpsc::channel();
+        let (jobs, worker) = mpsc::channel();
+        let mut daemon = Daemon::new("test-host");
+        daemon.membership.mark_unavailable(false);
+        let mut s = Session::shell(daemon, inbox);
+        s.secrets = Some(jobs);
+
+        // Initial poll triggers Reload immediately, then backs off 5s -> 15s -> 60s.
+        s.poll(Clock::new(1_000, 1_000));
+        assert!(matches!(worker.try_recv(), Ok(SecretJob::Reload)));
+        s.poll(Clock::new(5_999, 5_999));
+        assert!(worker.try_recv().is_err());
+        s.poll(Clock::new(6_000, 6_000));
+        assert!(matches!(worker.try_recv(), Ok(SecretJob::Reload)));
+        s.poll(Clock::new(20_999, 20_999));
+        assert!(worker.try_recv().is_err());
+        s.poll(Clock::new(21_000, 21_000));
+        assert!(matches!(worker.try_recv(), Ok(SecretJob::Reload)));
+        s.poll(Clock::new(80_999, 80_999));
+        assert!(worker.try_recv().is_err());
+        s.poll(Clock::new(81_000, 81_000));
+        assert!(matches!(worker.try_recv(), Ok(SecretJob::Reload)));
+
+        // When marked invalid, poll never spams Reload at all.
+        s.daemon.membership.mark_unavailable(true);
+        s.poll(Clock::new(200_000, 200_000));
+        assert!(worker.try_recv().is_err());
     }
 
     fn sec(n: u64) -> Duration {

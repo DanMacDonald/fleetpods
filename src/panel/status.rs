@@ -3,7 +3,6 @@ use std::sync::atomic::Ordering;
 
 use crate::audio::seat::Holder;
 use crate::daemon::Daemon;
-use crate::fleet::members::Store;
 use crate::pods::link::Stage;
 use crate::pods::reports::{Accessory, Placement};
 use crate::types::{Address, Battery, Clock, LidState, MonoMs};
@@ -20,8 +19,11 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
     let mut control = json!({
         "stage": if d.apple_reconnect_rejoining() {
             "connecting"
-        } else if d.connection.stage() == Stage::Waiting && acc.connection_available(now.mono) {
-            "idle"
+        } else if d.connection.stage() == Stage::Idle
+            && d.config.accessory.is_some()
+            && !acc.connection_available(now.mono)
+        {
+            "waiting"
         } else {
             d.connection.stage().wire()
         },
@@ -98,8 +100,8 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         "handoff_result": "none",
         "remote_peer_count": peer_count,
         "connected_peers": connected_peers(d, connected, pod_list, roster),
-        "want_omarchy_seat": d.routing.want_seat,
-        "holding_omarchy_seat": d.routing.want_seat && !connected,
+        "want_omarchy_seat": d.routing.want_seat(),
+        "holding_omarchy_seat": d.routing.want_seat() && !connected,
         "fleet": fleet_value(d, roster, now),
         "microphone": {
             "phase": d.microphone.phase_wire(), "frames": d.microphone.frames,
@@ -328,16 +330,24 @@ fn fleet_value(
         "phase": e.phase().wire(),
         "id": cur.map(|x| x.id.hex()).unwrap_or_default(),
         "peer_address": peer_address, "peer_name": peer_name,
-        "initiator": cur.is_some_and(|x| x.initiator),
-        "expires_ms": cur.filter(|x| x.phase.active()).map_or(0, |x| now.unix_at(x.expiry).0),
-        "error": cur.map_or("", |x| x.error.as_str()),
-        "code_attempt": cur.map_or(0, |x| x.code_attempt),
-        "enrolled": matches!(d.membership.store, Store::Open(_)),
-        "waiting_for_keyring": matches!(d.membership.store, Store::Unavailable),
+        "initiator": cur.is_some_and(|x| x.initiator()),
+        "upgrading": cur.is_some_and(|x| x.upgrading()),
+        "peer_saved": cur.is_some_and(|x| x.peer_saved()),
+        "saving_grant": cur.is_some_and(|x| x.saving_grant()),
+        "expires_ms": cur.filter(|x| x.phase().active()).map_or(0, |x| now.unix_at(x.expiry).0),
+        "error": cur.map_or("", |x| x.error()),
+        "code_attempt": cur.map_or(0, |x| x.code_attempt()),
+        "enrolled": d.membership.fleet().is_some(),
+        "admin_unlocked": d.admin_unlocked(),
+        "admin_persisted": d.membership.admin_persisted(),
+        "epoch": d.membership.fleet().map_or(0, |f| f.epoch),
+        "legacy_upgrade": d.membership.legacy_v1().is_some(),
+        "legacy_members": d.membership.legacy_v1_members().iter().map(|a| a.display()).collect::<Vec<_>>(),
+        "waiting_for_keyring": d.membership.waiting_for_keyring(),
         "available": false,
         "routing": {
             "phase": d.routing.phase.wire(), "busy": d.routing.phase.busy(),
-            "admission": d.routing.admission, "error": d.routing.error,
+            "admission": d.routing.admission(), "error": d.routing.error,
             "peer": opt_addr(d.routing.peer), "retain": opt_addr(d.routing.retain),
         },
         "roster": roster_json,
@@ -345,17 +355,40 @@ fn fleet_value(
     if let Some(code) = e.displayed_code() {
         fleet["code"] = json!(code);
     }
+    if let Some((received, total)) =
+        cur.filter(|x| x.awaiting_grant()).and_then(|x| d.radio_inbox.progress_from(x.peer))
+    {
+        fleet["transfer_received"] = json!(received);
+        fleet["transfer_total"] = json!(total);
+    } else if let Some((sent, total)) = cur
+        .filter(|x| {
+            x.initiator()
+                && x.phase() == crate::fleet::enroll::Phase::WaitingDone
+                && !x.peer_saved()
+        })
+        .and_then(|_| d.outbound.outbound_progress())
+    {
+        fleet["transfer_sent"] = json!(sent);
+        fleet["transfer_total"] = json!(total);
+    }
     fleet
 }
 
 fn devices(d: &Daemon) -> Vec<Value> {
     let mut rows = std::collections::BTreeMap::new();
-    if let Store::Open(fleet) = &d.membership.store {
+    if let Some(fleet) = d.membership.fleet() {
         for member in &fleet.members {
             let presence = d.discovery.hosts().iter().find(|h| h.address == member.address);
             let unjoined = presence.is_some_and(|h| !h.authenticated && h.enrolled == Some(false));
+            let label = if Some(member.address) == d.local_address {
+                d.local_name.as_str()
+            } else if let Some(h) = presence.filter(|h| h.authenticated) {
+                h.name.as_str()
+            } else {
+                member.label.as_str()
+            };
             let mut row = json!({
-                "address": member.address.display(), "label": member.label, "kind": "omarchy",
+                "address": member.address.display(), "label": label, "kind": "omarchy",
                 "discovered": unjoined,
                 "nearby": unjoined || presence.is_some_and(|h| h.authenticated),
             });
@@ -416,7 +449,7 @@ fn lifecycle(p: &crate::pods::lifecycle::Progress<'_>) -> Value {
             Handsfree::Connecting { .. } => "connecting", Handsfree::Finished { ok: true } => "complete",
             Handsfree::Finished { ok: false } => "failed", Handsfree::Unsupported => "unsupported",
         },
-        "codec": match p.codec.state() {
+        "codec": match p.codec.map_or(State::Idle, crate::retry::Task::state) {
             State::Idle => "idle", State::Running { .. } => "selecting",
             State::Confirming { .. } => "awaiting_graph", State::Succeeded { .. } => "selected",
             State::Backoff { .. } | State::Deferred { .. } => "retry_wait",

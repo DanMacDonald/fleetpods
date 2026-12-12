@@ -7,7 +7,7 @@
 
 ![FleetPods showing AirPods Pro 3 connected to iPhone and omarchy-xps alongside Mac, MacBook Pro, omarchy-mbp, lg-gram, and AirPods Max 2](preview.png)
 
-**FleetPods is in beta.** It runs on both `x86_64` and `aarch64` (ARM64) Linux—including Apple Silicon Macs running Omarchy—is tested with AirPods Pro 3 and AirPods Max 2, and also works with AirPods Pro 2. Fleet roster management, the rest of the AirPods catalog, and a cleaner animation core are the goals for version 1.0.
+**FleetPods is in beta.** It runs on both `x86_64` and `aarch64` (ARM64) Linux—including Apple Silicon Macs running Omarchy—is tested with AirPods Pro 3 and AirPods Max 2, and also works with AirPods Pro 2. The rest of the AirPods catalog and a cleaner animation core are the goals for version 1.0.
 
 ## The Problem
 
@@ -23,12 +23,18 @@ FleetPods adds that request and yield coordination between Omarchy machines, alo
 
 ## What the Plugin Shows
 
-![FleetPods showing omarchy-mbp and omarchy-xps sharing the Omarchy seat, Reconnect in the Apple seat, one bud docked in the open case, and live battery levels](docs/images/fleetpods-omarchy-playback.png)
+![FleetPods showing omarchy-mbp playing alongside omarchy-xps in the Omarchy seat, Reconnect in the Apple seat, one bud docked in the open case, and live battery levels](docs/images/fleetpods-omarchy-playback.png)
 
 The Omarchy plugin shows the state of play: which devices currently hold the two AirPods connections, which fleet devices are nearby, when an Apple device can take over seamlessly, and when a manual connection is still required.
 
 > [!NOTE]
 > **Known issue on macOS:** macOS does not report media pauses to the AirPods right away. After you pause on a Mac, the plugin may keep showing the Mac as playing for 5–10 seconds before the pause clears. Pauses on an iPhone clear almost immediately. FleetPods displays the state as soon as the AirPods report it; the delay is in macOS's reporting, not in the plugin.
+
+## Fleet Management
+
+![FleetPods Fleet settings modal showing omarchy-xps, omarchy-mbp, and lg-gram with member removal, Change password, and Sign out controls](docs/images/fleetpods-fleet-settings.png)
+
+Fleet membership lives in an encrypted, signed roster protected by an admin password set when you start a fleet. Sign in on any member computer to add or remove devices or change the admin password. Removing a member rotates both the fleet encryption key and admin signing key so the removed machine can no longer decrypt fleet traffic, while remaining members catch up automatically when nearby.
 
 ## Supported AirPods
 
@@ -50,7 +56,7 @@ See [support and known limitations](docs/support.md) for the details of what was
 - **Automatic AirPods switching:** Press play on any machine in your fleet—including apps and browsers without media-player controls, detected through PipeWire peak monitoring—and the AirPods move there (routing 3+ node fleets cleanly through an idle seated peer when both slots are full). The machine giving them up mutes and pauses first, so nothing plays through the wrong speakers, and stem or Digital Crown pause/resume stays on the paused owner without speaker leaks.
 - **Activity takes an idle seat:** When two fleet machines are connected and nothing is playing, using one makes it the audio owner without dropping either connection. Unworn headsets and AirPods in a closed case are left alone.
 - **Works alongside Apple devices:** FleetPods does not pull the AirPods away from an iPhone or Mac that is playing—desktop activity, short system or notification sounds (`paplay`, `mako`, `swayosd`, etc.), and background microphone apps stay off the AirPods while an Apple device owns playback, unowned AirPods outputs are kept off PipeWire's default sink, and if an Apple device takes them back while this machine connects, the notification names it. **Reconnect** on the Apple seat releases the Omarchy connections, shows a live `apple device` placeholder while disconnected and connected elsewhere, waits until the Apple device starts playing over BLE before silently rejoining to refresh the live seat view (avoiding a second connection chime), and connects right away if you play audio or click the Omarchy seat.
-- **Encrypted multi-node fleet protocol:** Machines in your fleet find each other and coordinate over version-bound, authenticated BLE advertisements with monotonic replay protection. New machines join with a six-digit pairing code and automatically propagate across 3+ node fleets over sealed presence, with persisted removals. Enrolled devices stay invisible to strangers while the panel is closed and become discoverable for cross-fleet moves when the panel is open.
+- **Encrypted multi-node fleet protocol:** Machines in your fleet find each other and coordinate over version-bound, authenticated BLE advertisements with monotonic replay protection. New machines join with a six-digit pairing code and receive an admin-signed, per-member encrypted fleet roster. Removing a member rotates both the fleet and admin keys so removed devices are cryptographically locked out, while remaining members catch up automatically when nearby. Enrolled devices stay invisible to strangers while the panel is closed and become discoverable for cross-fleet moves when the panel is open.
 - **x86_64 and ARM64 (`aarch64`) support:** Builds and runs natively on both `x86_64` and `aarch64` Linux (tested in CI on both architectures), with opt-in fractional BLE scan duty-cycling (`FLEETPODS_SCAN_ON_SECS` / `FLEETPODS_SCAN_OFF_SECS`) for shared Wi-Fi/Bluetooth radios.
 - **Bluetooth health checks:** `./setup` and the panel detect missing Apple multi-host `DeviceID` settings and guard against Linux `CVE-2026-143309` BLE advertising crashes when `Privacy = device` is active on kernels prior to `6.12.120` / `6.18.66` / `7.3.7` / `7.4` (automatically retiring on patched kernels).
 - **Multiple pairs of AirPods:** Several pairs are tracked at once, with the pair you are wearing or playing on taking over.
@@ -65,7 +71,6 @@ See [support and known limitations](docs/support.md) for the details of what was
 
 Version 1.0 targets:
 
-- **Fleet roster management:** A clear view of fleet membership, with controls for adding and removing devices and leaving a fleet.
 - **Full AirPods hardware support:** Support the full Apple AirPods catalog, including AirPods, AirPods Pro, and AirPods Max, with each model tested on real hardware.
 - **Matching artwork:** Model-specific artwork for standard AirPods, which still show an outline icon.
 - **An explicit animation state machine:** Boil the plugin's accumulated animation rules down to a clear set of seat and connection states, with named actions for the transitions between them, replacing the transition logic that grew rule by rule.
@@ -153,7 +158,7 @@ fleetpods status
 
 To test joining a fleet again, run `fleetpods fleet reset` while the daemon is running. This resets only this machine’s fleet membership and keeps its AirPods pairing.
 
-To forget one member locally, run `fleetpods fleet remove <Bluetooth address>`. This keeps the other members and AirPods pairing. It does not reset the removed device or rotate the shared fleet key.
+To remove a member and rotate the fleet's encryption and admin keys (locking the removed device out cryptographically), open **Fleet settings** in the plugin panel or run `fleetpods fleet remove <Bluetooth address>` (which prompts for your fleet passphrase). Other members catch up automatically when nearby, and AirPods pairings stay intact.
 
 ## License
 

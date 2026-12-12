@@ -309,9 +309,7 @@ mod three_host {
                                 next.upgrade_broke_or_restarted_tx = true;
                             }
                         } else {
-                            if claim_seat {
-                                next.requester.want_seat = true;
-                            }
+                            let _ = claim_seat;
                             next.requester.claim_audio();
                             if next.requester.tx != before_tx
                                 || next.requester.intent != Intent::Claim

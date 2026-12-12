@@ -35,15 +35,11 @@ enum Release {
     AwaitAvailability,
 }
 
-pub(super) enum Rejoin {
-    Waiting(MonoMs, Vec<String>),
-    Opened(MonoMs, Vec<String>),
-}
-
 pub(crate) struct OutputRecovery {
     task: Task,
     requests: Requests,
     repair_requested: bool,
+    rebuild_pause_until: Option<MonoMs>,
     pub(crate) resets: u64,
     pub(crate) last_ok: Option<bool>,
 }
@@ -59,6 +55,7 @@ impl Default for OutputRecovery {
             }),
             requests: Requests::default(),
             repair_requested: false,
+            rebuild_pause_until: None,
             resets: 0,
             last_ok: None,
         }
@@ -72,6 +69,13 @@ impl OutputRecovery {
         }
         self.task.reset();
         self.repair_requested = false;
+        self.rebuild_pause_until = None;
+    }
+    pub(crate) fn note_restarted(&mut self, until: MonoMs) {
+        self.rebuild_pause_until = Some(until);
+    }
+    fn in_rebuild_pause(&self, now: MonoMs) -> bool {
+        self.rebuild_pause_until.is_some_and(|u| now.0 < u.0)
     }
     pub(crate) fn finish_start(&mut self, serial: u64, ok: bool, now: MonoMs) -> bool {
         if ok {
@@ -143,7 +147,8 @@ pub(super) enum PendingJoin {
     None,
     Background,
     DeferredClaim(MonoMs),
-    Rejoin(Rejoin),
+    RejoinWaiting(MonoMs, Vec<String>),
+    RejoinOpened(MonoMs, Vec<String>),
     AppleReconnect {
         dropped_at: MonoMs,
         apple_seen_at: Option<MonoMs>,
@@ -233,26 +238,90 @@ struct ConnectPause {
     until: MonoMs,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ClaimSettle {
+    #[default]
+    None,
+    Settling {
+        until: MonoMs,
+        yield_pending: bool,
+    },
+}
+
+impl ClaimSettle {
+    fn extend(&mut self, until: MonoMs) {
+        match self {
+            Self::None => *self = Self::Settling { until, yield_pending: false },
+            Self::Settling { until: prev, .. } => *prev = (*prev).max(until),
+        }
+    }
+    fn defer_yield(&mut self, now: MonoMs) -> bool {
+        if let Self::Settling { until, yield_pending } = self {
+            if now < *until {
+                *yield_pending = true;
+                return true;
+            }
+        }
+        false
+    }
+    fn take_due_yield(&mut self, now: MonoMs) -> bool {
+        if matches!(*self, Self::Settling { until, yield_pending: true } if now >= until) {
+            *self = Self::None;
+            return true;
+        }
+        false
+    }
+    fn yield_pending(self) -> bool {
+        matches!(self, Self::Settling { yield_pending: true, .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DeskState {
+    #[default]
+    Unknown,
+    Active(MonoMs),
+    Idle(MonoMs),
+}
+
+impl DeskState {
+    pub(crate) fn observe(&mut self, idle: bool, at: MonoMs) -> bool {
+        let seen = match *self {
+            Self::Unknown => None,
+            Self::Active(t) | Self::Idle(t) => Some(t),
+        };
+        if seen.is_some_and(|prev| at < prev) {
+            return false;
+        }
+        *self = if idle { Self::Idle(at) } else { Self::Active(at) };
+        true
+    }
+    fn is_idle_by(self, at: MonoMs) -> bool {
+        matches!(self, Self::Idle(since) if since <= at)
+    }
+    fn is_idle_for(self, now: MonoMs, min_ms: u64) -> bool {
+        matches!(self, Self::Idle(since) if now.saturating_since(since) >= min_ms)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Session {
     pub(super) pending_join: PendingJoin,
     rejoined_at: Option<MonoMs>,
     pub(super) speaker_return: SpeakerReturn,
-    claim_settle_until: Option<MonoMs>,
-    yield_pending: bool,
+    claim_settle: ClaimSettle,
     pub(super) handoff: HandoffGuard,
     last_input_at: Option<MonoMs>,
     link_ready_at: Option<MonoMs>,
     resume_output_on_grant: bool,
     rearm_after_loss: bool,
     pub(crate) output_recovery: OutputRecovery,
-    pub(crate) rebuild_pause_until: Option<MonoMs>,
     connect_pause: Option<ConnectPause>,
     no_pause_until: Option<MonoMs>,
     resume_players: Vec<String>,
     pub(crate) resumed_players: Vec<(String, MonoMs)>,
     release_output_until: Option<MonoMs>,
-    pub(super) desk: Option<(bool, MonoMs)>,
+    pub(super) desk: DeskState,
     idle_play: Option<(String, MonoMs, IdlePlayReason)>,
 }
 
@@ -277,18 +346,16 @@ impl Session {
     }
     pub(crate) fn retire_player_work(&mut self) {
         self.resume_players.clear();
-        self.rebuild_pause_until = None;
         self.output_recovery.cancel();
     }
     fn extend_claim_settle(&mut self, until: MonoMs) {
-        self.claim_settle_until =
-            Some(self.claim_settle_until.map_or(until, |prev| prev.max(until)));
+        self.claim_settle.extend(until);
     }
     fn prune_resumed(&mut self, now: MonoMs) {
         self.resumed_players.retain(|(_, at)| now.saturating_since(*at) <= RESUMED_ECHO_TTL_MS);
     }
     fn clear_playback_guards(&mut self, keep_yield_guard: bool) {
-        (self.claim_settle_until, self.yield_pending) = Default::default();
+        self.claim_settle = ClaimSettle::None;
         self.resumed_players.clear();
         self.idle_play = None;
         if !keep_yield_guard || !matches!(self.handoff, HandoffGuard::Yielded { .. }) {
@@ -333,13 +400,8 @@ impl Daemon {
         }
         self.advance_rejoin(now);
         self.reconnect_preferred(now);
-        if self.session.yield_pending
-            && self.session.claim_settle_until.is_none_or(|until| now.mono >= until)
-        {
-            self.session.yield_pending = false;
-            if !self.owns_airpods() {
-                self.yield_to_remote_report(now);
-            }
+        if self.session.claim_settle.take_due_yield(now.mono) && !self.owns_airpods() {
+            self.yield_to_remote_report(now);
         }
         self.introduce_peers();
         self.claim_idle_on_activity(now);
@@ -363,7 +425,7 @@ impl Daemon {
             };
             now.mono.saturating_since(*at) >= grace
         }) {
-            let still_idle = self.session.desk.is_some_and(|(idle, since)| idle && since <= at);
+            let still_idle = self.session.desk.is_idle_by(at);
             let still_blocked = match reason {
                 IdlePlayReason::Unworn => self.accessory.wearing() == Some(false),
                 IdlePlayReason::RemoteOwned => {
@@ -447,17 +509,15 @@ impl Daemon {
         effects
     }
     fn tick_session(&mut self, now: Clock) {
-        if let Some((gen, deadline)) = self.roster_probe {
-            if gen != self.connection.generation || !self.ready() {
-                self.roster_probe = None;
-            } else if now.mono >= deadline {
-                let was_busy = self.routing.phase.busy();
-                self.note_socket(false, gen, now.mono);
-                if !was_busy {
-                    self.step_back(now);
-                }
-                self.effects.drop_link = true;
+        if let Some(gen) =
+            self.roster_probe.tick_expired(self.connection.generation, self.ready(), now.mono)
+        {
+            let was_busy = self.routing.phase.busy();
+            self.note_socket(false, gen, now.mono);
+            if !was_busy {
+                self.step_back(now);
             }
+            self.effects.drop_link = true;
         }
         if self.config.accessory.is_none() && self.nearby_pods.refresh(now.mono) {
             self.refresh_nearby_accessory(now.mono);
@@ -487,9 +547,10 @@ impl Daemon {
             }
         }
         if let Some(p) = &self.route_air.pending_admission {
-            let failure = (p.release.is_none() && !self.ready())
-                .then_some(Answer::Unavailable)
-                .or_else(|| (now.mono.0 >= p.until.0).then_some(Answer::TimedOut));
+            let failure = (p.prereq == crate::daemon::AdmissionPrereq::PriorityAck
+                && !self.ready())
+            .then_some(Answer::Unavailable)
+            .or_else(|| (now.mono.0 >= p.until.0).then_some(Answer::TimedOut));
             if let Some(reason) = failure {
                 self.finish_admission(reason, now);
             }
@@ -543,7 +604,7 @@ impl Daemon {
                 self.seat.updated = Some(now.unix);
                 self.session.pending_join =
                     PendingJoin::AppleReconnect { dropped_at: now.mono, apple_seen_at: None };
-                self.hold.mark_displaced(Some(MonoMs(u64::MAX)));
+                self.hold.mark_displaced(crate::daemon::Displacement::BlockInputForever);
             }
             Advance::Fail(reason) => {
                 self.session.pending_join.clear_background();
@@ -578,7 +639,7 @@ impl Daemon {
             || self.pairing_elsewhere(now.mono)
             || self.disconnected()
             || self.connection.bluez == Some(true)
-            || !matches!(self.connection.stage(), Stage::Idle | Stage::Waiting | Stage::Interrupted)
+            || !matches!(self.connection.stage(), Stage::Idle | Stage::Interrupted)
             || self.config.accessory.is_none()
         {
             return;
@@ -620,9 +681,13 @@ impl Daemon {
                     && !self.routing.phase.busy()
                 {
                     let playing = self.peer_playback.get(&other).is_some_and(|p| p.playing);
-                    self.hold.mark_displaced(
-                        playing.then(|| now.saturating_add(OUTSIDE_PLAYING_HOLD_MS)),
-                    );
+                    self.hold.mark_displaced(if playing {
+                        crate::daemon::Displacement::BlockInputUntil(
+                            now.saturating_add(OUTSIDE_PLAYING_HOLD_MS),
+                        )
+                    } else {
+                        crate::daemon::Displacement::PassiveOnly
+                    });
                 }
             }
         }
@@ -634,16 +699,16 @@ impl Daemon {
     }
     fn advance_rejoin(&mut self, now: Clock) {
         match &self.session.pending_join {
-            PendingJoin::Rejoin(Rejoin::Waiting(at, _) | Rejoin::Opened(at, _))
+            PendingJoin::RejoinWaiting(at, _) | PendingJoin::RejoinOpened(at, _)
                 if now.mono.0 < at.0 =>
             {
                 return;
             }
-            PendingJoin::Rejoin(Rejoin::Opened(_, _)) => {
+            PendingJoin::RejoinOpened(_, _) => {
                 self.session.pending_join = PendingJoin::None;
                 return;
             }
-            PendingJoin::Rejoin(Rejoin::Waiting(_, _)) => {}
+            PendingJoin::RejoinWaiting(_, _) => {}
             _ => return,
         }
         if self.output.wants_output()
@@ -658,13 +723,11 @@ impl Daemon {
             self.session.pending_join = PendingJoin::None;
             return;
         }
-        if let PendingJoin::Rejoin(Rejoin::Waiting(_, players)) =
+        if let PendingJoin::RejoinWaiting(_, players) =
             std::mem::take(&mut self.session.pending_join)
         {
-            self.session.pending_join = PendingJoin::Rejoin(Rejoin::Opened(
-                now.mono.saturating_add(REJOIN_WINDOW_MS),
-                players,
-            ));
+            self.session.pending_join =
+                PendingJoin::RejoinOpened(now.mono.saturating_add(REJOIN_WINDOW_MS), players);
         }
         if self.ready() {
             self.claim_rejoin(now);
@@ -695,8 +758,8 @@ impl Daemon {
         if !available
             || self.disconnected()
             || self.radio_quiet()
-            || self.keyring_locked
-            || !matches!(self.connection.stage(), Stage::Idle | Stage::Waiting | Stage::Interrupted)
+            || self.membership.is_unavailable()
+            || !matches!(self.connection.stage(), Stage::Idle | Stage::Interrupted)
             || self.routing_busy()
             || self.outside_device_playing(now)
             || self.hold.passive_blocked(now.mono)
@@ -724,8 +787,7 @@ impl Daemon {
             return "ignored";
         }
         self.session.last_input_at = Some(input);
-        if self.session.desk.is_none_or(|(_, seen)| input >= seen) {
-            self.session.desk = Some((false, input));
+        if self.session.desk.observe(false, input) {
             self.promote_idle_remote_play(now);
         }
         if reported
@@ -741,7 +803,7 @@ impl Daemon {
                         if self.peer_recently_played(peer, now.mono)
                 ))
         {
-            self.activity_at = None;
+            self.idle_claim.pending = None;
             return "ignored";
         }
         if self.routing_busy() {
@@ -756,7 +818,7 @@ impl Daemon {
             return "ignored";
         }
         if self.ready() {
-            self.activity_at = Some(input);
+            self.idle_claim.pending = Some(input);
             return if self.claim_idle_on_activity(now) { "accepted" } else { "ignored" };
         }
         if self.outside_device_playing(now)
@@ -816,15 +878,7 @@ impl Daemon {
         }
     }
     pub(super) fn begin_direct_open(&mut self, now: Clock) {
-        if self.routing.phase == Phase::Failed {
-            (
-                self.routing.phase,
-                self.routing.error,
-                self.routing.peer,
-                self.routing.retain,
-                self.routing.admission,
-            ) = (Phase::Idle, "", None, None, "none");
-        }
+        self.routing.clear_failed();
         self.hold.clear_displacement();
         self.open_connection(now.mono);
     }
@@ -920,7 +974,7 @@ impl Daemon {
         }
         if self.hold.passive_blocked(now)
             || generation != self.connection.generation
-            || !matches!(self.connection.stage(), Stage::Idle | Stage::Waiting)
+            || self.connection.stage() != Stage::Idle
             || self.connection.bluez != Some(true)
             || self.routing.phase.busy()
             || self.radio_quiet()
@@ -952,7 +1006,7 @@ impl Daemon {
         self.step_back(now);
         self.effects.drop_link = true;
         self.hold.hold_slot(now.mono.saturating_add(SLOT_HOLD_MS));
-        self.hold.mark_displaced(Some(MonoMs(u64::MAX)));
+        self.hold.mark_displaced(crate::daemon::Displacement::BlockInputForever);
     }
     pub(super) fn claim_handoff(&mut self, now: Clock) -> &'static str {
         self.remember_activity(now);
@@ -1091,10 +1145,8 @@ impl Daemon {
             if evicted {
                 let players = self.effects.pause_players.clone();
                 self.session.rejoined_at = Some(now.mono);
-                self.session.pending_join = PendingJoin::Rejoin(Rejoin::Waiting(
-                    now.mono.saturating_add(REJOIN_DELAY_MS),
-                    players,
-                ));
+                self.session.pending_join =
+                    PendingJoin::RejoinWaiting(now.mono.saturating_add(REJOIN_DELAY_MS), players);
             }
         }
     }
@@ -1138,10 +1190,15 @@ impl Daemon {
         }
     }
     pub(crate) fn step_back(&mut self, now: Clock) {
-        if matches!(self.session.pending_join, PendingJoin::Background | PendingJoin::Rejoin(_)) {
+        if matches!(
+            self.session.pending_join,
+            PendingJoin::Background
+                | PendingJoin::RejoinWaiting(_, _)
+                | PendingJoin::RejoinOpened(_, _)
+        ) {
             self.session.pending_join = PendingJoin::None;
         }
-        (self.activity_at, self.idle_claimed) = (None, None);
+        self.idle_claim.clear();
         self.release_playback(Release::Handoff, now);
     }
     fn release_playback(&mut self, how: Release, now: Clock) {
@@ -1149,8 +1206,7 @@ impl Daemon {
         self.session.retire_player_work();
         self.session.resume_output_on_grant = false;
         self.session.release_output_until = Some(now.mono.saturating_add(RELEASE_OUTPUT_MS));
-        (self.routing.want_seat, self.routing.intent) =
-            (false, crate::fleet::route::Intent::Release);
+        self.routing.intent = crate::fleet::route::Intent::Release;
         let pause = matches!(how, Release::Handoff);
         if !matches!(how, Release::AwaitAvailability) {
             self.session.pending_join.clear_deferred();
@@ -1191,7 +1247,7 @@ impl Daemon {
         }
     }
     pub(super) fn release(&mut self, now: Clock) -> &'static str {
-        (self.activity_at, self.idle_claimed) = (None, None);
+        self.idle_claim.clear();
         if self.routing.phase.busy() {
             return "fleet_routing_busy";
         }
@@ -1219,7 +1275,7 @@ impl Daemon {
         if self.session.speaker_return.is_manual() {
             return;
         }
-        self.activity_at = None;
+        self.idle_claim.pending = None;
         let candidate = self
             .tracked
             .iter()
@@ -1229,7 +1285,7 @@ impl Daemon {
             .or_else(|| self.tracked.iter().find(|(_, r)| r.bluez_connected))
             .map(|(a, _)| *a);
         if let Some(candidate) = candidate {
-            self.try_promote(candidate, crate::daemon::Promotion::Playback, now);
+            self.try_promote(candidate, crate::daemon::Promotion::Active, now);
         }
         self.remember_activity(now);
         if self.pairing_elsewhere(now.mono) {
@@ -1266,7 +1322,7 @@ impl Daemon {
         if !busy_unlinked && self.acquire_audio_link(now) {
             self.session.resume_output_on_grant = true;
         }
-        self.seat.ownership_at_claim = self.accessory.ownership.at();
+        self.seat.note_ownership_at_claim(self.accessory.ownership.at());
         if self.ready() {
             self.request_playback_ownership(now);
         }
@@ -1296,12 +1352,10 @@ impl Daemon {
     pub(super) fn drop_reports(&mut self) {
         (
             self.roster_probe,
-            self.roster_probe_after,
             self.session.resume_output_on_grant,
             self.session.link_ready_at,
             self.selected.priority_until,
-            self.idle_claimed,
-            self.activity_at,
+            self.idle_claim,
             self.pod_peers_at,
         ) = Default::default();
         self.session.clear_playback_guards(false);
@@ -1326,7 +1380,7 @@ impl Daemon {
     }
     fn claim_rejoin(&mut self, now: Clock) {
         let players = match std::mem::take(&mut self.session.pending_join) {
-            PendingJoin::Rejoin(Rejoin::Opened(_, players)) => players,
+            PendingJoin::RejoinOpened(_, players) => players,
             other => {
                 self.session.pending_join = other;
                 return;
@@ -1406,7 +1460,7 @@ impl Daemon {
         self.output.extend_takeover(now.mono);
         self.claim_rejoin(now);
         if self.output.wants_output() {
-            self.seat.ownership_at_claim = self.accessory.ownership.at();
+            self.seat.note_ownership_at_claim(self.accessory.ownership.at());
         }
         if self.request_playback_ownership(now) {
             self.session.extend_claim_settle(now.mono.saturating_add(SETUP_CLAIM_SETTLE_MS));
@@ -1425,15 +1479,13 @@ impl Daemon {
                 self.selected.pair_audio_owner = Some(if local { local_addr } else { other });
             }
         }
-        if local && self.idle_claimed.is_some_and(|(_, req)| now.mono >= req) {
-            self.idle_claimed = None;
+        if local && self.idle_claim.cooldown.is_some_and(|(_, req)| now.mono >= req) {
+            self.idle_claim.cooldown = None;
             self.audio.clear_yield();
-            if self.seat.state == crate::audio::seat::SeatState::Yielded {
-                self.seat.state = crate::audio::seat::SeatState::Neutral;
-            }
+            self.seat.clear_yield();
         }
         if local {
-            (self.session.claim_settle_until, self.session.yield_pending) = (None, false);
+            self.session.claim_settle = ClaimSettle::None;
             if matches!(self.session.handoff, HandoffGuard::Yielded { .. }) {
                 self.session.handoff = HandoffGuard::None;
             }
@@ -1452,7 +1504,7 @@ impl Daemon {
         remote: Option<Address>,
         now: Clock,
     ) {
-        self.idle_claimed = None;
+        self.idle_claim.cooldown = None;
         self.accessory.note_source(local, kind, now.mono);
         if local {
             self.selected.peer_media_sent.clear();
@@ -1478,8 +1530,7 @@ impl Daemon {
         if self.seat.user_intent_fresh(now.mono) {
             return;
         }
-        if self.session.claim_settle_until.is_some_and(|until| now.mono < until) {
-            self.session.yield_pending = true;
+        if self.session.claim_settle.defer_yield(now.mono) {
             return;
         }
         if self.ready() && self.output.wants_output() {
@@ -1551,7 +1602,7 @@ impl Daemon {
             {
                 self.session.speaker_return = SpeakerReturn::Manual;
                 self.session.pending_join = PendingJoin::None;
-                (self.activity_at, self.idle_claimed) = (None, None);
+                self.idle_claim.clear();
                 self.release_playback(Release::Preference, now);
             }
         } else if let Some(addr) = default_tracked {
@@ -1589,7 +1640,7 @@ impl Daemon {
         let s = self.connection.stage();
         let defer = failure == "audio takeover timed out"
             && self.audio.local_playing
-            && (s.is_attempting() || s == Stage::Waiting);
+            && (s.is_attempting() || s == Stage::Idle);
         if defer {
             self.session.pending_join = PendingJoin::DeferredClaim(now.mono);
             self.seat.note_failure(failure, now);
@@ -1606,8 +1657,7 @@ impl Daemon {
         if playing == Some(false)
             && was_playing
             && self.output.wants_output()
-            && (self.output.recovering()
-                || self.session.rebuild_pause_until.is_some_and(|u| now.mono.0 < u.0))
+            && (self.output.recovering() || self.session.output_recovery.in_rebuild_pause(now.mono))
         {
             self.queue_resume(vec![service.clone()]);
         }
@@ -1624,8 +1674,7 @@ impl Daemon {
             if self.replay_after_yield(&service, now) {
                 return;
             }
-            let desk_idle =
-                self.session.desk.is_some_and(|(idle, since)| idle && since <= now.mono);
+            let desk_idle = self.session.desk.is_idle_by(now.mono);
             if self.ready()
                 && desk_idle
                 && self.accessory.wearing() != Some(false)
@@ -1699,10 +1748,7 @@ impl Daemon {
         if matches!(self.session.idle_play, Some((_, _, IdlePlayReason::RemoteOwned))) {
             return false;
         }
-        let idle = self
-            .session
-            .desk
-            .is_some_and(|(idle, since)| idle && now.mono.saturating_since(since) >= 3_000);
+        let idle = self.session.desk.is_idle_for(now.mono, 3_000);
         !(idle
             && (self.remote_is_playing(now)
                 || (self.ready() && self.accessory.ownership.as_fresh() == Some(&false))))
@@ -1711,7 +1757,7 @@ impl Daemon {
         let HandoffGuard::Yielded { at, ref paused, .. } = self.session.handoff else {
             return false;
         };
-        let desk_idle = self.session.desk.is_some_and(|(idle, since)| idle && since <= now.mono);
+        let desk_idle = self.session.desk.is_idle_by(now.mono);
         let input = (!desk_idle)
             .then_some(self.session.last_input_at)
             .flatten()
@@ -1924,7 +1970,7 @@ impl Daemon {
                 self.session.no_pause_until = Some(now.mono.saturating_add(PAUSE_RETRY_MS));
                 self.resume_now(players, now.mono, &mut after_setup);
             }
-        } else if !self.session.yield_pending && !self.output.recovering() {
+        } else if !self.session.claim_settle.yield_pending() && !self.output.recovering() {
             // The player may be what starts the transport. Wait for routing, not running audio.
             if granted && streams_ready {
                 let players = self.session.take_connect_pause();

@@ -21,7 +21,7 @@ function defaultStatus() {
     isProSeries: false, isHeadset: false, supportsNoiseOff: true, supportsNoiseControl: true, supportsAdaptive: false,
     noiseMode: NOISE_UNKNOWN, earDetectionBehavior: EAR_PAUSE_ONE_OUT, lidState: LID_UNKNOWN, bleConnectionState: 255, bleElsewhereConnected: null, bleElsewherePlaying: null,
     caseConfirmedDocked: false, waitingForPlayback: false, caseLidState: LID_UNKNOWN, lidUpdatedMs: 0,
-    devices: {}, accessories: [], fleetOutcome: null, fleetWaitingForKeyring: false,
+    devices: {}, accessories: [], fleetOutcome: null, fleetWaitingForKeyring: false, fleetLegacyUpgrade: false, fleetLegacyMembers: [],
     left: defaultPod(), right: defaultPod(), caseBattery: { level: LEVEL_UNKNOWN, charging: false },
     headset: { level: LEVEL_UNKNOWN, charging: false, worn: null }, pairingKeysReady: true, bluetoothPaired: true,
     bluetoothBonded: null, bluetoothConfig: { bleAdvertisingBlocked: false, privacyMode: "", appleVendorId: null },
@@ -206,6 +206,8 @@ function parseStatus(raw) {
     pairingMode: p.pairing_mode === true, pairingCandidates: intOr(p.pairing_candidates, 0),
     bluezConnected: p.bluez_connected === true, wantOmarchySeat: p.want_omarchy_seat === true, holdingOmarchySeat: p.holding_omarchy_seat === true,
     fleet: fleet, fleetWaitingForKeyring: fleet.waiting_for_keyring === true,
+    fleetLegacyUpgrade: fleet.legacy_upgrade === true,
+    fleetLegacyMembers: addressList(fleet.legacy_members),
     fleetOutcome: outcome && typeof outcome === "object" && outcome.at_ms > 0 && outcome.result
       ? { atMs: outcome.at_ms, result: String(outcome.result), peer: normalizeAddress(outcome.peer), retain: normalizeAddress(outcome.retain) } : null,
     devices: devicesMap(p.devices), accessories: accessoriesList(p.accessories),
@@ -323,8 +325,9 @@ function applePadDevices(peers, names, remoteAddr) {
   var d = peerInfo(addr, "", "", names); d.onAcl = peers.indexOf(addr) !== -1
   return [d]
 }
-function availableDevices(kind, peers, names, localAddr, remoteAddr, localOnAcl) {
+function availableDevices(kind, peers, names, localAddr, remoteAddr, localOnAcl, legacyMembers) {
   var seated = {}, local = normalizeAddress(localAddr), seen = {}, roster = []
+  var legacy = legacyMembers || []
   peers = peers || []
   if (local && (kind !== "omarchy" || localOnAcl !== false)) seated[local] = true
   if (kind === "omarchy") peers.forEach(function (a) { var p = peerInfo(a, local, "", names); if (p.kind === "omarchy" && !p.discovered) seated[p.address] = true })
@@ -336,6 +339,10 @@ function availableDevices(kind, peers, names, localAddr, remoteAddr, localOnAcl)
     var label = String(d.label || "").trim()
     return kind !== "apple" || (!!label && label !== "Apple device" && label !== "Unknown" && normalizeAddress(label) !== d.address)
   }).sort(function (a, b) {
+    if (kind === "omarchy" && legacy.length) {
+      var la = legacy.indexOf(a.address) >= 0 ? 1 : 0, lb = legacy.indexOf(b.address) >= 0 ? 1 : 0
+      if (lb !== la) return lb - la
+    }
     return (Number(!!b.discovered) - Number(!!a.discovered)) || (kind === "apple" ? Number(!!names[b.address].model) - Number(!!names[a.address].model) : 0)
   })
 }
@@ -609,7 +616,7 @@ function seatPresentation(s, taking, held, holdForRoster) {
   var names = Object.assign({}, s.devices || {})
   if (appleSeatUnknown) remApple.forEach(function (d) { if (!names[d.address]) names[d.address] = { label: d.label, kind: "apple" } })
   if (local) names[local] = { label: hostLabel(s.localName), kind: "omarchy", nearby: true }
-  var waiting = fleet ? fleet.availableOmarchy.slice() : availableDevices("omarchy", seated, names, local, s.remoteSourceAddress, localConn && !localWaiting)
+  var waiting = fleet ? fleet.availableOmarchy.slice() : availableDevices("omarchy", seated, names, local, s.remoteSourceAddress, localConn && !localWaiting, s.fleetLegacyMembers)
   if (!localConn && local && !waiting.some(function (d) { return d.address === local })) waiting.push(peerInfo(local, local, s.localName, names))
   var c = s.controlConnection || {}, localAttempt = taking || controlOpening(c) || routeRequesting(r) || !!holdForRoster
   var attemptKind = caseClosed ? "none" : c.peer_reconnect ? "waiting"
@@ -619,7 +626,7 @@ function seatPresentation(s, taking, held, holdForRoster) {
   var availApple = fleet ? fleet.availableApple : availableDevices("apple", seated, names, s.localAddress, s.remoteSourceAddress)
   var appleOnAcl = seats.apple.some(function (d) { return d.onAcl === true })
   var trayAvail = (appleOnAcl && (owner.apple || (!(owner.apple && owner.playing) && availApple.length > 0)))
-    || (localConn === true && !appleOnAcl && seats.omarchy.some(function (d) { return d.onAcl === true }) && availApple.length > 0)
+    || ((localConn === true || !!(fleet && !fleet.pending)) && !appleOnAcl && seats.omarchy.some(function (d) { return d.onAcl === true }) && availApple.length > 0)
   var fSub = fleet && !fleet.pending ? (!fleet.omarchyOwnsAudio && !fleet.appleOwnsAudio ? "Connected nearby"
     : (fleet.sourcePlaying ? playingLabel : function (m, fl) { return fleetLabel(fl, m) })(fleet.sourceLabel, fleet.omarchyOwnsAudio ? "Omarchy" : "Apple")) : ""
   return {
@@ -844,6 +851,18 @@ function statusLogPanel(s, pods, now) {
   else if (s.linuxHeld && !s.leaveAt) s.leaveAt = now + 3000
   if (s.leaveAt && now >= s.leaveAt) { if (!heldNow) s.linuxHeld = false; s.leaveAt = 0 }
   seen.heldNow = heldNow; s.taking = taking
+}
+
+function fleetMembersList(devices, localAddress, localName) {
+  var local = normalizeAddress(localAddress), out = [], map = devices || {}
+  for (var k in map) {
+    var d = map[k], addr = normalizeAddress((d && d.address) || k)
+    if (!d || !addr || d.kind !== "omarchy" || d.discovered === true) continue
+    var isLocal = !!local && addr === local
+    out.push({ address: addr, label: isLocal && localName ? hostLabel(localName) : hostLabel(d.label), isLocal: isLocal, nearby: d.nearby === true })
+  }
+  out.sort(function (a, b) { return (a.isLocal ? 0 : 1) - (b.isLocal ? 0 : 1) || a.label.localeCompare(b.label) })
+  return out
 }
 
 function logDeviceNames(devices, localName) {

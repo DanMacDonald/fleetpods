@@ -1,18 +1,16 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::types::{valid_name, Address, FleetId};
+use super::envelope::{
+    verify_transition, AdminKeybox, AdminRotationLink, AdminSession, EnvelopeError, OpenedEnvelope,
+    RosterBody, RosterMember, SealedEnvelope, OLD_KEY_RING_LIMIT,
+};
+use crate::types::{valid_name, Address, FleetId, UnixMs};
 
 pub const MEMBER_LIMIT: usize = 32;
-pub const REMOVED_LIMIT: usize = MEMBER_LIMIT * 2;
-
-pub fn cap_removed(removed: &mut BTreeSet<Address>) {
-    while removed.len() > REMOVED_LIMIT {
-        removed.pop_first();
-    }
-}
 
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct GroupKey([u8; 32]);
@@ -48,17 +46,74 @@ impl fmt::Debug for AccessoryKeys {
 pub struct Member {
     pub address: Address,
     pub label: String,
+    pub x25519_pk: [u8; 32],
 }
 
 pub type Proposal = Fleet;
 
+/// An active fleet admin session paired with whether it is persisted in the OS keyring.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnlockedAdmin {
+    pub session: AdminSession,
+    pub persisted: bool,
+}
+
+/// An enrolled fleet paired with its optional unlocked admin session.
+/// Invariant: if `admin` is `Some(a)`, then `a.session.keypair.public() == fleet.admin_pk`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnrolledFleet {
+    fleet: Fleet,
+    admin: Option<UnlockedAdmin>,
+}
+
+impl EnrolledFleet {
+    pub fn new(fleet: Fleet) -> Self {
+        Self { fleet, admin: None }
+    }
+    pub fn fleet(&self) -> &Fleet {
+        &self.fleet
+    }
+    pub fn admin(&self) -> Option<&UnlockedAdmin> {
+        self.admin.as_ref()
+    }
+    pub fn unlock_admin(&mut self, admin: UnlockedAdmin) -> bool {
+        if admin.session.keypair.public() != self.fleet.admin_pk {
+            return false;
+        }
+        self.admin = Some(admin);
+        true
+    }
+    pub fn lock_admin(&mut self) {
+        self.admin = None;
+    }
+    /// Replace the fleet with a verified successor and optionally install a matching replacement
+    /// admin session. Returns `true` iff a previously persisted admin session was invalidated and
+    /// must be cleared from the OS keyring.
+    pub fn replace(&mut self, next: Fleet, replacement: Option<UnlockedAdmin>) -> bool {
+        let next_admin_pk = next.admin_pk;
+        self.fleet = next;
+        if let Some(admin) = replacement.filter(|a| a.session.keypair.public() == next_admin_pk) {
+            self.admin = Some(admin);
+            return false;
+        }
+        if self.admin.as_ref().is_some_and(|a| a.session.keypair.public() != next_admin_pk) {
+            let was_persisted = self.admin.take().is_some_and(|a| a.persisted);
+            return was_persisted;
+        }
+        false
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Store {
     #[default]
-    Unloaded,
-    Unavailable,
-    None,
-    Open(Fleet),
+    Empty,
+    Legacy(LegacyV1),
+    Open(Box<EnrolledFleet>),
+    Unavailable {
+        invalid: bool,
+        cached: Option<Box<EnrolledFleet>>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,7 +121,63 @@ pub struct Fleet {
     pub id: FleetId,
     pub key: GroupKey,
     pub members: Vec<Member>,
-    pub removed: BTreeSet<Address>,
+    pub epoch: u32,
+    pub prev_hash: [u8; 32],
+    pub issued_at: UnixMs,
+    pub admin_pk: [u8; 32],
+    pub admin_keybox: AdminKeybox,
+    pub admin_key_chain: Vec<AdminRotationLink>,
+    pub raw_envelope: SealedEnvelope,
+    pub old_keys: VecDeque<GroupKey>,
+}
+
+impl Fleet {
+    pub fn from_opened(opened: OpenedEnvelope, old_keys: VecDeque<GroupKey>) -> Self {
+        let members = opened
+            .body
+            .members
+            .into_iter()
+            .map(|m| Member { address: m.address, label: m.label, x25519_pk: m.x25519_pk })
+            .collect();
+        Self {
+            id: opened.body.fleet_id,
+            key: opened.fleet_key,
+            members,
+            epoch: opened.body.epoch,
+            prev_hash: opened.body.prev_hash,
+            issued_at: opened.body.issued_at,
+            admin_pk: opened.body.admin_pk,
+            admin_keybox: opened.body.admin_keybox,
+            admin_key_chain: opened.body.admin_key_chain,
+            raw_envelope: opened.raw,
+            old_keys,
+        }
+    }
+
+    pub fn envelope_hash(&self) -> [u8; 32] {
+        self.raw_envelope.hash()
+    }
+
+    pub fn roster_body(&self) -> RosterBody {
+        RosterBody {
+            fleet_id: self.id,
+            epoch: self.epoch,
+            prev_hash: self.prev_hash,
+            issued_at: self.issued_at,
+            admin_pk: self.admin_pk,
+            admin_keybox: self.admin_keybox.clone(),
+            admin_key_chain: self.admin_key_chain.clone(),
+            members: self
+                .members
+                .iter()
+                .map(|m| RosterMember {
+                    x25519_pk: m.x25519_pk,
+                    address: m.address,
+                    label: m.label.clone(),
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,9 +185,31 @@ pub enum Reject {
     Unavailable,
     ForeignFleet,
     KeyMismatch,
+    StaleEpoch,
+    InvalidSignature,
     Empty,
     Oversized,
     InvalidMember,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegacyV1 {
+    pub id: FleetId,
+    pub key: GroupKey,
+    pub members: Vec<Address>,
+}
+
+impl LegacyV1 {
+    pub fn upgrade_secret(&self) -> Zeroizing<[u8; 32]> {
+        let mut h = Sha256::new();
+        h.update(b"fleetpods-v1-upgrade");
+        h.update(self.id.bytes());
+        h.update(self.key.as_bytes());
+        Zeroizing::new(h.finalize().into())
+    }
+    pub fn has_member(&self, addr: Address) -> bool {
+        self.members.contains(&addr)
+    }
 }
 
 #[derive(Default)]
@@ -86,21 +219,57 @@ pub struct Membership {
 }
 
 impl Membership {
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self.store, Store::Unavailable { .. })
+    }
+    pub fn waiting_for_keyring(&self) -> bool {
+        matches!(self.store, Store::Unavailable { cached: None, .. })
+    }
+    pub fn is_invalid(&self) -> bool {
+        matches!(self.store, Store::Unavailable { invalid: true, .. })
+    }
+    pub fn legacy_v1(&self) -> Option<&LegacyV1> {
+        match &self.store {
+            Store::Legacy(legacy) => Some(legacy),
+            _ => None,
+        }
+    }
+    pub fn set_legacy_v1(&mut self, legacy: LegacyV1) {
+        if matches!(self.store, Store::Empty | Store::Legacy(_)) {
+            self.store = Store::Legacy(legacy);
+        }
+    }
+    pub fn legacy_v1_members(&self) -> &[Address] {
+        self.legacy_v1().map_or(&[], |l| l.members.as_slice())
+    }
     pub fn fleet(&self) -> Option<&Fleet> {
         match &self.store {
-            Store::Open(fleet) => Some(fleet),
+            Store::Open(ef) | Store::Unavailable { cached: Some(ef), .. } => Some(ef.fleet()),
             _ => None,
+        }
+    }
+    pub fn admin(&self) -> Option<&UnlockedAdmin> {
+        match &self.store {
+            Store::Open(ef) => ef.admin(),
+            _ => None,
+        }
+    }
+    pub fn admin_persisted(&self) -> bool {
+        self.admin().is_some_and(|a| a.persisted)
+    }
+    pub fn unlock_admin(&mut self, admin: UnlockedAdmin) -> bool {
+        match &mut self.store {
+            Store::Open(ef) => ef.unlock_admin(admin),
+            _ => false,
+        }
+    }
+    pub fn lock_admin(&mut self) {
+        if let Store::Open(ef) | Store::Unavailable { cached: Some(ef), .. } = &mut self.store {
+            ef.lock_admin();
         }
     }
     pub fn contains(&self, address: Address) -> bool {
         self.fleet().is_some_and(|f| f.members.iter().any(|m| m.address == address))
-    }
-    pub(crate) fn remove(&mut self, address: Address) {
-        if let Store::Open(fleet) = &mut self.store {
-            fleet.members.retain(|m| m.address != address);
-            fleet.removed.insert(address);
-            cap_removed(&mut fleet.removed);
-        }
     }
     pub fn accessory_for_advertiser(
         &self,
@@ -109,117 +278,236 @@ impl Membership {
     ) -> Option<Address> {
         self.accessory_keys.iter().find(|(_, k)| resolves(&k.irk, advertiser)).map(|(a, _)| *a)
     }
+    pub fn mark_unavailable(&mut self, invalid: bool) {
+        let prev = std::mem::take(&mut self.store);
+        self.store = match prev {
+            Store::Open(ef) => Store::Unavailable { invalid, cached: Some(ef) },
+            Store::Unavailable { cached, invalid: was_invalid } => {
+                Store::Unavailable { invalid: invalid || was_invalid, cached }
+            }
+            Store::Empty | Store::Legacy(_) => Store::Unavailable { invalid, cached: None },
+        };
+    }
     pub fn mark_unlocked(&mut self) {
-        if matches!(self.store, Store::Unavailable) {
-            self.store = Store::Unloaded;
+        if matches!(self.store, Store::Unavailable { .. }) {
+            let Store::Unavailable { cached, .. } = std::mem::take(&mut self.store) else {
+                unreachable!();
+            };
+            self.store = match cached {
+                Some(ef) => Store::Open(ef),
+                None => Store::Empty,
+            };
         }
     }
-    pub fn mark_confirmed_empty(&mut self) -> bool {
-        if matches!(self.store, Store::Unavailable) {
-            return false;
+    pub fn set_locked(&mut self, locked: bool) {
+        if locked {
+            self.mark_unavailable(false);
+        } else {
+            self.mark_unlocked();
         }
-        self.store = Store::None;
-        true
+    }
+    pub fn clear_to_empty(&mut self) {
+        self.store = Store::Empty;
     }
     pub fn prepare(&self, proposal: Proposal) -> Result<Fleet, Reject> {
-        if proposal.members.is_empty() {
-            return Err(Reject::Empty);
-        }
-        if proposal.members.len() > MEMBER_LIMIT {
-            return Err(Reject::Oversized);
-        }
-        if proposal.members.iter().any(|m| !valid_name(&m.label)) {
+        validate_members(&proposal.members)?;
+        if proposal.epoch == 0 || proposal.raw_envelope.is_empty() {
             return Err(Reject::InvalidMember);
         }
-        let mut base = match &self.store {
-            Store::Unavailable => return Err(Reject::Unavailable),
-            Store::Unloaded | Store::None => Fleet {
-                id: proposal.id,
-                key: proposal.key,
-                members: Vec::new(),
-                removed: proposal.removed,
-            },
-            Store::Open(c) if c.id != proposal.id => return Err(Reject::ForeignFleet),
-            Store::Open(c) if c.key != proposal.key => return Err(Reject::KeyMismatch),
-            Store::Open(c) => {
-                let mut merged = c.clone();
-                merged.removed.extend(proposal.removed);
-                merged.members.retain(|m| !merged.removed.contains(&m.address));
-                merged
+        match &self.store {
+            Store::Unavailable { .. } => Err(Reject::Unavailable),
+            Store::Empty | Store::Legacy(_) => {
+                let mut next = proposal;
+                next.old_keys.truncate(OLD_KEY_RING_LIMIT);
+                Ok(next)
             }
-        };
-        for member in proposal.members {
-            base.removed.remove(&member.address);
-            upsert(&mut base.members, member)?;
+            Store::Open(cur_ef) => {
+                let cur = cur_ef.fleet();
+                let cur_hash = cur.envelope_hash();
+                let next_hash = proposal.envelope_hash();
+                if cur.id == proposal.id && next_hash == cur_hash && proposal.key == cur.key {
+                    return Ok(cur.clone());
+                }
+                let incoming = OpenedEnvelope {
+                    fleet_key: proposal.key.clone(),
+                    body: proposal.roster_body(),
+                    raw: proposal.raw_envelope.clone(),
+                    hash: next_hash,
+                };
+                verify_transition(
+                    cur.id,
+                    cur.epoch,
+                    cur.issued_at,
+                    cur_hash,
+                    cur.admin_pk,
+                    &incoming,
+                )
+                .map_err(|e| match e {
+                    EnvelopeError::ForeignFleet => Reject::ForeignFleet,
+                    EnvelopeError::StaleEpoch => Reject::StaleEpoch,
+                    _ => Reject::InvalidSignature,
+                })?;
+                let mut next = proposal;
+                let mut ring = cur.old_keys.clone();
+                if next.key != cur.key && !ring.iter().any(|k| k == &cur.key) {
+                    ring.push_front(cur.key.clone());
+                }
+                for k in next.old_keys.drain(..) {
+                    if k != next.key && !ring.iter().any(|existing| existing == &k) {
+                        ring.push_back(k);
+                    }
+                }
+                ring.truncate(OLD_KEY_RING_LIMIT);
+                next.old_keys = ring;
+                Ok(next)
+            }
         }
-        cap_removed(&mut base.removed);
-        Ok(base)
     }
-    pub fn apply(&mut self, proposal: Proposal) -> Result<&Fleet, Reject> {
-        self.store = Store::Open(self.prepare(proposal)?);
-        Ok(self.fleet().expect("just stored"))
+    /// Apply a verified fleet transition and optionally install a matching replacement admin
+    /// session. Returns `Ok(true)` iff a previously persisted admin session was invalidated and
+    /// needs `Effect::ClearAdminKey`.
+    pub fn apply(
+        &mut self,
+        proposal: Proposal,
+        replacement_admin: Option<UnlockedAdmin>,
+    ) -> Result<bool, Reject> {
+        let prepared = self.prepare(proposal)?;
+        match &mut self.store {
+            Store::Open(ef) => Ok(ef.replace(prepared, replacement_admin)),
+            _ => {
+                let mut ef = EnrolledFleet::new(prepared);
+                if let Some(admin) = replacement_admin {
+                    let _ = ef.unlock_admin(admin);
+                }
+                self.store = Store::Open(Box::new(ef));
+                Ok(false)
+            }
+        }
     }
 }
 
-fn upsert(members: &mut Vec<Member>, member: Member) -> Result<(), Reject> {
-    if let Some(existing) = members.iter_mut().find(|i| i.address == member.address) {
-        existing.label = member.label;
-        return Ok(());
+fn validate_members(members: &[Member]) -> Result<(), Reject> {
+    if members.is_empty() {
+        return Err(Reject::Empty);
     }
-    if members.len() >= MEMBER_LIMIT {
+    if members.len() > MEMBER_LIMIT {
         return Err(Reject::Oversized);
     }
-    members.push(member);
+    let mut addrs = BTreeSet::new();
+    let mut pks = BTreeSet::new();
+    for m in members {
+        if !valid_name(&m.label) || m.x25519_pk == [0u8; 32] {
+            return Err(Reject::InvalidMember);
+        }
+        if !addrs.insert(m.address) || !pks.insert(m.x25519_pk) {
+            return Err(Reject::InvalidMember);
+        }
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::envelope::{
+        open_envelope, seal_envelope, AdminKeybox, AdminKeypair, AdminRotationLink, DeviceKeypair,
+        RosterBody, RosterMember, KDF_PROFILE_TEST_FAST,
+    };
 
     fn addr(n: u8) -> Address {
         Address::new([n, 1, 2, 3, 4, 5]).unwrap()
     }
-    fn member(n: u8, label: &str) -> Member {
-        Member { address: addr(n), label: label.into() }
-    }
-    fn proposal(id: u8, key: u8, members: Vec<Member>) -> Proposal {
-        Proposal {
-            id: FleetId::new([id; 16]),
-            key: GroupKey::new([key; 32]),
-            members,
-            removed: BTreeSet::new(),
-        }
+
+    fn signed_fleet(
+        id: u8,
+        key: u8,
+        epoch: u32,
+        issued_at: u64,
+        admin: &AdminKeypair,
+        chain: Vec<AdminRotationLink>,
+        devs: &[(u8, &str, &DeviceKeypair)],
+    ) -> Fleet {
+        let fleet_id = FleetId::new([id; 16]);
+        let keybox = AdminKeybox::wrap("secret", fleet_id, admin, KDF_PROFILE_TEST_FAST).unwrap();
+        let body = RosterBody {
+            fleet_id,
+            epoch,
+            prev_hash: [0; 32],
+            issued_at: UnixMs(issued_at),
+            admin_pk: admin.public(),
+            admin_keybox: keybox,
+            admin_key_chain: chain,
+            members: devs
+                .iter()
+                .map(|(n, label, d)| RosterMember {
+                    x25519_pk: d.public(),
+                    address: addr(*n),
+                    label: (*label).into(),
+                })
+                .collect(),
+        };
+        let raw = seal_envelope(&body, &GroupKey::new([key; 32]), admin).unwrap();
+        let opened = open_envelope(raw.as_bytes(), devs[0].2).unwrap();
+        Fleet::from_opened(opened, VecDeque::new())
     }
 
     #[test]
-    fn fleet_isolation_key_check_member_cap_and_redaction() {
-        let mut m = Membership { store: Store::Unavailable, ..Default::default() };
-        assert_eq!(
-            m.apply(proposal(1, 9, vec![member(1, "gram")])).err(),
-            Some(Reject::Unavailable)
-        );
-        assert!(!m.mark_confirmed_empty() && matches!(m.store, Store::Unavailable));
+    fn fleet_isolation_rotation_continuity_and_redaction() {
+        let d1 = DeviceKeypair::from_secret([1; 32]);
+        let d2 = DeviceKeypair::from_secret([2; 32]);
+        let d3 = DeviceKeypair::from_secret([3; 32]);
+        let admin1 = AdminKeypair::from_secret([10; 32]);
+        let admin2 = AdminKeypair::from_secret([20; 32]);
+        let rogue = AdminKeypair::from_secret([99; 32]);
+
+        let f1 = signed_fleet(1, 9, 1, 100, &admin1, vec![], &[(1, "gram", &d1), (2, "xps", &d2)]);
+        let mut locked = Membership::default();
+        locked.mark_unavailable(false);
+        assert_eq!(locked.apply(f1.clone(), None).err(), Some(Reject::Unavailable));
+        assert!(locked.is_unavailable());
 
         let mut open = Membership::default();
-        let pair = vec![member(1, "gram"), member(2, "xps")];
-        open.apply(proposal(1, 9, pair.clone())).unwrap();
-        open.apply(proposal(1, 9, pair)).unwrap();
+        assert!(!open.apply(f1.clone(), None).unwrap());
+        // Idempotent re-apply succeeds
+        assert!(!open.apply(f1.clone(), None).unwrap());
         assert_eq!(open.fleet().unwrap().members.len(), 2);
-        assert_eq!(
-            open.apply(proposal(2, 9, vec![member(3, "other")])).err(),
-            Some(Reject::ForeignFleet)
-        );
-        assert_eq!(
-            open.apply(proposal(1, 8, vec![member(2, "xps")])).err(),
-            Some(Reject::KeyMismatch)
-        );
 
-        let too_many = (1..=33).map(|n| member(n, &format!("m{n}"))).collect();
-        assert_eq!(
-            Membership::default().apply(proposal(1, 1, too_many)).err(),
-            Some(Reject::Oversized)
+        // Session-only admin unlock does not request keyring ClearAdminKey on rotation.
+        let wrap1 = crate::fleet::envelope::AdminWrapKey::from_parts(
+            [1; 32],
+            [2; 16],
+            KDF_PROFILE_TEST_FAST,
         );
+        assert!(open.unlock_admin(UnlockedAdmin {
+            session: AdminSession { keypair: admin1.clone(), wrap_key: wrap1.clone() },
+            persisted: false,
+        }));
+
+        // Foreign fleet rejected
+        let foreign =
+            signed_fleet(2, 9, 1, 100, &admin1, vec![], &[(1, "gram", &d1), (3, "other", &d3)]);
+        assert_eq!(open.apply(foreign, None).err(), Some(Reject::ForeignFleet));
+
+        // Rogue admin rejected
+        let forged =
+            signed_fleet(1, 8, 2, 200, &rogue, vec![], &[(1, "gram", &d1), (3, "other", &d3)]);
+        assert_eq!(open.apply(forged, None).err(), Some(Reject::InvalidSignature));
+
+        // Authorized rotation via admin_key_chain succeeds, keeps old key in ring, and drops
+        // session-only admin WITHOUT requesting ClearAdminKey.
+        let link = AdminRotationLink::sign(FleetId::new([1; 16]), &admin1, admin2.public());
+        let f2 =
+            signed_fleet(1, 8, 2, 200, &admin2, vec![link], &[(1, "gram", &d1), (3, "mbp", &d3)]);
+        assert!(!open.apply(f2, None).unwrap());
+        assert!(open.admin().is_none());
+        let updated = open.fleet().unwrap();
+        assert_eq!(updated.epoch, 2);
+        assert_eq!(updated.admin_pk, admin2.public());
+        assert_eq!(updated.old_keys.len(), 1);
+        assert_eq!(updated.old_keys[0], GroupKey::new([9; 32]));
+
+        // Stale epoch rejected
+        assert_eq!(open.apply(f1, None).err(), Some(Reject::StaleEpoch));
         assert!(!format!("{:?}", GroupKey::new([0xab; 32])).contains("ab"));
     }
 
@@ -242,27 +530,5 @@ mod tests {
             m.accessory_keys.contains_key(&addr(2)) && !m.accessory_keys.contains_key(&addr(3))
         );
         assert_eq!(m.accessory_for_advertiser(addr(7), |irk, _| *irk == [3; 16]), Some(addr(2)));
-    }
-
-    #[test]
-    fn removed_set_is_capped_and_pruned_on_merge() {
-        let mut m = Membership::default();
-        m.apply(proposal(1, 9, vec![member(1, "xps"), member(2, "gram")])).unwrap();
-        let mut removed = BTreeSet::new();
-        for n in 10u8..90 {
-            removed.insert(addr(n));
-        }
-        removed.insert(addr(2));
-        let updated = m
-            .apply(Proposal {
-                id: FleetId::new([1; 16]),
-                key: GroupKey::new([9; 32]),
-                members: vec![member(1, "xps")],
-                removed,
-            })
-            .unwrap();
-        assert!(updated.removed.len() <= REMOVED_LIMIT);
-        assert!(updated.members.iter().all(|m| m.address != addr(2)));
-        assert!(updated.members.iter().all(|m| !updated.removed.contains(&m.address)));
     }
 }

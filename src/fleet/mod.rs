@@ -2,6 +2,7 @@ pub mod activity;
 pub mod cppmsg;
 pub mod crypto;
 pub mod enroll;
+pub mod envelope;
 pub mod members;
 pub mod pod_state;
 pub mod presence;

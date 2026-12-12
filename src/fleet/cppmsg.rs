@@ -1,219 +1,404 @@
-use std::collections::BTreeSet;
+use super::crypto::{Pake, Reader, RosterAckProof};
+use super::envelope::{RevocationNotice, SealedEnvelope};
+use crate::types::{valid_name, Address, InvitationId};
 
-use serde_json::{json, Value};
+pub const WIRE_V2: u8 = 2;
 
-use super::crypto::Pake;
-use super::members::{Fleet, GroupKey, Member, Proposal, MEMBER_LIMIT, REMOVED_LIMIT};
-use crate::types::{Address, FleetId, InvitationId};
+const TAG_JOIN_REQUEST: u8 = 1;
+const TAG_HELLO: u8 = 2;
+const TAG_ACK: u8 = 3;
+const TAG_OFFER: u8 = 4;
+const TAG_RESPONSE: u8 = 5;
+const TAG_GRANT: u8 = 6;
+const TAG_SAVED: u8 = 7;
+const TAG_COMMIT: u8 = 8;
+const TAG_DONE: u8 = 9;
+const TAG_DISMISS: u8 = 10;
+const TAG_CANCEL: u8 = 11;
+const TAG_REJECTED: u8 = 12;
+const TAG_ROSTER_SYNC: u8 = 13;
+const TAG_ROSTER_ACK: u8 = 14;
+const TAG_UPGRADE_HELLO: u8 = 15;
+const TAG_REVOKED: u8 = 16;
+
+const MAX_NAME: usize = 64;
 
 #[derive(Debug)]
 pub enum Letter {
-    JoinRequest { id: InvitationId, name: String },
-    Hello { id: InvitationId, name: String },
-    Ack { id: InvitationId },
-    Offer { id: InvitationId, attempt: u8, public: Vec<u8> },
-    Response { id: InvitationId, attempt: u8, public: Vec<u8>, confirm: [u8; 32] },
-    Grant { id: InvitationId, confirm: [u8; 32], proposal: Proposal },
-    Saved { id: InvitationId, members: Vec<Member> },
-    Commit { id: InvitationId },
-    Done { id: InvitationId },
-    Dismiss { id: InvitationId, proof: [u8; 32], sealed_done: Option<Vec<u8>> },
-    Cancel { id: InvitationId },
-    Rejected { id: InvitationId, attempt: u8 },
+    JoinRequest {
+        id: InvitationId,
+        name: String,
+    },
+    Hello {
+        id: InvitationId,
+        name: String,
+    },
+    UpgradeHello {
+        id: InvitationId,
+        name: String,
+        mac: [u8; 16],
+    },
+    Ack {
+        id: InvitationId,
+    },
+    Offer {
+        id: InvitationId,
+        attempt: u8,
+        public: Vec<u8>,
+    },
+    Response {
+        id: InvitationId,
+        attempt: u8,
+        public: Vec<u8>,
+        confirm: [u8; 16],
+        x25519_pk: [u8; 32],
+    },
+    Grant {
+        id: InvitationId,
+        confirm: [u8; 16],
+        envelope: SealedEnvelope,
+    },
+    Saved {
+        id: InvitationId,
+    },
+    Commit {
+        id: InvitationId,
+    },
+    Done {
+        id: InvitationId,
+    },
+    Dismiss {
+        id: InvitationId,
+        proof: [u8; 32],
+        sealed_done: Option<Vec<u8>>,
+    },
+    Cancel {
+        id: InvitationId,
+        sealed: Option<Vec<u8>>,
+    },
+    Rejected {
+        id: InvitationId,
+        attempt: u8,
+    },
+    RosterSync {
+        envelope: SealedEnvelope,
+    },
+    RosterAck(RosterAckProof),
+    Revoked(RevocationNotice),
 }
 
 impl Letter {
-    pub fn id(&self) -> InvitationId {
+    pub fn id(&self) -> Option<InvitationId> {
         match *self {
             Self::JoinRequest { id, .. }
             | Self::Hello { id, .. }
+            | Self::UpgradeHello { id, .. }
             | Self::Ack { id }
             | Self::Offer { id, .. }
             | Self::Response { id, .. }
             | Self::Grant { id, .. }
-            | Self::Saved { id, .. }
+            | Self::Saved { id }
             | Self::Commit { id }
             | Self::Done { id }
             | Self::Dismiss { id, .. }
-            | Self::Cancel { id }
-            | Self::Rejected { id, .. } => id,
+            | Self::Cancel { id, .. }
+            | Self::Rejected { id, .. } => Some(id),
+            Self::RosterSync { .. } | Self::RosterAck(_) | Self::Revoked(_) => None,
         }
     }
 }
 
 pub fn encode(
-    from: Address,
-    to: Address,
+    _from: Address,
+    _to: Address,
     local_name: &str,
     letter: &Letter,
     pake: Option<&Pake>,
 ) -> Option<Vec<u8>> {
-    let value = match letter {
+    let mut out = Vec::with_capacity(64);
+    out.push(WIRE_V2);
+    match letter {
         Letter::JoinRequest { id, name } => {
-            json!({"type": "join_request", "id": id.hex(), "name": name})
+            out.push(TAG_JOIN_REQUEST);
+            out.extend_from_slice(&id.bytes());
+            push_name(&mut out, name)?;
         }
         Letter::Hello { id, name } => {
-            json!({"address": from.display(), "id": id.hex(), "name": name, "target": to.display(), "type": "invite", "version": 1})
+            out.push(TAG_HELLO);
+            out.extend_from_slice(&id.bytes());
+            push_name(&mut out, name)?;
         }
-        Letter::Ack { id } => json!({"id": id.hex(), "name": local_name, "type": "ready"}),
+        Letter::UpgradeHello { id, name, mac } => {
+            out.push(TAG_UPGRADE_HELLO);
+            out.extend_from_slice(&id.bytes());
+            push_name(&mut out, name)?;
+            out.extend_from_slice(mac);
+        }
+        Letter::Ack { id } => {
+            out.push(TAG_ACK);
+            out.extend_from_slice(&id.bytes());
+            push_name(&mut out, local_name)?;
+        }
         Letter::Offer { id, attempt, public } => {
-            json!({"attempt": attempt, "id": id.hex(), "public": b64(public), "type": "offer"})
+            out.push(TAG_OFFER);
+            out.extend_from_slice(&id.bytes());
+            out.push(*attempt);
+            push_bytes_u8(&mut out, public)?;
         }
-        Letter::Response { id, attempt, public, confirm } => {
-            json!({"attempt": attempt, "confirm": b64(confirm), "id": id.hex(), "public": b64(public), "type": "response"})
+        Letter::Response { id, attempt, public, confirm, x25519_pk } => {
+            out.push(TAG_RESPONSE);
+            out.extend_from_slice(&id.bytes());
+            out.push(*attempt);
+            push_bytes_u8(&mut out, public)?;
+            out.extend_from_slice(confirm);
+            out.extend_from_slice(x25519_pk);
         }
-        Letter::Grant { id, confirm, proposal } => {
-            let sealed = pake?.seal(&encode_fleet(proposal))?;
-            json!({"confirm": b64(confirm), "id": id.hex(), "sealed": b64(&sealed), "type": "grant"})
+        Letter::Grant { id, confirm, envelope } => {
+            let bytes = envelope.as_bytes();
+            if bytes.is_empty() || bytes.len() > u16::MAX as usize {
+                return None;
+            }
+            out.push(TAG_GRANT);
+            out.extend_from_slice(&id.bytes());
+            out.extend_from_slice(confirm);
+            out.extend_from_slice(bytes);
         }
-        Letter::Saved { id, members } => {
-            let pake = pake?;
-            let stored = pake.seal(b"stored")?;
-            let listed = pake.seal(&serde_json::to_vec(&member_json(members)).ok()?)?;
-            json!({"id": id.hex(), "members_sealed": b64(&listed), "sealed": b64(&stored), "type": "saved"})
+        Letter::Saved { id } => {
+            let sealed = pake?.seal(b"stored")?;
+            out.push(TAG_SAVED);
+            out.extend_from_slice(&id.bytes());
+            push_bytes_u8(&mut out, &sealed)?;
         }
         Letter::Commit { id } => {
-            json!({"id": id.hex(), "sealed": b64(&pake?.seal(b"commit")?), "type": "commit"})
+            let sealed = pake?.seal(b"commit")?;
+            out.push(TAG_COMMIT);
+            out.extend_from_slice(&id.bytes());
+            push_bytes_u8(&mut out, &sealed)?;
         }
         Letter::Done { id } => {
-            json!({"id": id.hex(), "sealed": b64(&pake?.seal(b"done")?), "type": "done"})
+            let sealed = pake?.seal(b"done")?;
+            out.push(TAG_DONE);
+            out.extend_from_slice(&id.bytes());
+            push_bytes_u8(&mut out, &sealed)?;
         }
-        // A new terminal transmission replaces the previous one's repeats. Keep the
-        // joiner's final acknowledgement readable even by an older inviter.
-        Letter::Dismiss { id, proof, sealed_done: Some(done) } => {
-            json!({"id": id.hex(), "type": "done", "sealed": b64(done), "tag": b64(proof)})
+        Letter::Dismiss { id, proof, sealed_done } => {
+            out.push(TAG_DISMISS);
+            out.extend_from_slice(&id.bytes());
+            out.extend_from_slice(proof);
+            match sealed_done {
+                Some(done) => push_bytes_u8(&mut out, done)?,
+                None => out.push(0),
+            }
         }
-        Letter::Dismiss { id, proof, sealed_done: None } => {
-            json!({"id": id.hex(), "type": "dismiss", "tag": b64(proof)})
+        Letter::Cancel { id, sealed } => {
+            out.push(TAG_CANCEL);
+            out.extend_from_slice(&id.bytes());
+            if let Some(bytes) = sealed {
+                push_bytes_u8(&mut out, bytes)?;
+            } else if let Some(bytes) = pake.and_then(|p| p.seal(b"cancel")) {
+                push_bytes_u8(&mut out, &bytes)?;
+            } else {
+                out.push(0);
+            }
         }
-        Letter::Cancel { id } => match pake.and_then(|p| p.seal(b"cancel")) {
-            Some(sealed) => json!({"id": id.hex(), "sealed": b64(&sealed), "type": "cancel"}),
-            None => json!({"id": id.hex(), "type": "cancel"}),
-        },
         Letter::Rejected { id, attempt } => {
-            json!({"attempt": attempt, "id": id.hex(), "type": "code_rejected"})
+            out.push(TAG_REJECTED);
+            out.extend_from_slice(&id.bytes());
+            out.push(*attempt);
         }
-    };
-    serde_json::to_vec(&value).ok()
+        Letter::RosterSync { envelope } => {
+            let bytes = envelope.as_bytes();
+            if bytes.is_empty() || bytes.len() > u16::MAX as usize {
+                return None;
+            }
+            out.push(TAG_ROSTER_SYNC);
+            out.extend_from_slice(bytes);
+        }
+        Letter::RosterAck(ack) => {
+            out.push(TAG_ROSTER_ACK);
+            out.extend_from_slice(&ack.epoch.to_be_bytes());
+            out.extend_from_slice(&ack.hash_prefix);
+            out.extend_from_slice(&ack.mac);
+        }
+        Letter::Revoked(notice) => {
+            out.push(TAG_REVOKED);
+            notice.encode(&mut out)?;
+        }
+    }
+    Some(out)
 }
 
 pub fn decode(payload: &[u8], pake: Option<&Pake>) -> Option<(Letter, Option<String>)> {
-    let v: Value = serde_json::from_slice(payload).ok()?;
-    let id = InvitationId::parse_hex(v.get("id")?.as_str()?)?;
-    let field_b64 = |k| unb64(v.get(k)?.as_str()?);
-    let open = |k| pake?.open(&field_b64(k)?);
-    let sender_name = v
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|n| crate::types::valid_name(n))
-        .map(str::to_string);
-    let letter = match v.get("type")?.as_str()? {
-        "join_request" => Letter::JoinRequest { id, name: sender_name.clone()? },
-        "invite" if v.get("version")?.as_i64()? == 1 => {
-            Letter::Hello { id, name: sender_name.clone()? }
+    let mut r = Reader::new(payload);
+    if r.u8()? != WIRE_V2 {
+        return None;
+    }
+    let tag = r.u8()?;
+    match tag {
+        TAG_ROSTER_SYNC => {
+            let envelope = SealedEnvelope::from_wire(r.rest().to_vec())?;
+            Some((Letter::RosterSync { envelope }, None))
         }
-        "ready" => Letter::Ack { id },
-        "offer" => Letter::Offer { id, attempt: attempt(&v), public: field_b64("public")? },
-        "response" => Letter::Response {
-            id,
-            attempt: attempt(&v),
-            public: field_b64("public")?,
-            confirm: field_b64("confirm")?.try_into().ok()?,
-        },
-        "grant" => Letter::Grant {
-            id,
-            confirm: field_b64("confirm")?.try_into().ok()?,
-            proposal: decode_fleet(&open("sealed")?)?,
-        },
-        "saved" => {
-            if open("sealed")? != b"stored" {
+        TAG_ROSTER_ACK => {
+            let epoch = u32::from_be_bytes(r.take::<4>()?);
+            let hash_prefix = r.take::<8>()?;
+            let mac = r.take::<8>()?;
+            r.rest()
+                .is_empty()
+                .then_some((Letter::RosterAck(RosterAckProof { epoch, hash_prefix, mac }), None))
+        }
+        TAG_REVOKED => {
+            let notice = RevocationNotice::decode(&mut r)?;
+            r.rest().is_empty().then_some((Letter::Revoked(notice), None))
+        }
+        _ => decode_invitation(tag, r, pake),
+    }
+}
+
+fn decode_invitation(
+    tag: u8,
+    mut r: Reader<'_>,
+    pake: Option<&Pake>,
+) -> Option<(Letter, Option<String>)> {
+    let id = InvitationId::new(r.take::<16>()?);
+    let mut sender_name = None;
+    let letter = match tag {
+        TAG_JOIN_REQUEST => {
+            let name = read_name(&mut r)?;
+            sender_name = Some(name.clone());
+            Letter::JoinRequest { id, name }
+        }
+        TAG_HELLO => {
+            let name = read_name(&mut r)?;
+            sender_name = Some(name.clone());
+            Letter::Hello { id, name }
+        }
+        TAG_UPGRADE_HELLO => {
+            let name = read_name(&mut r)?;
+            let mac = r.take::<16>()?;
+            sender_name = Some(name.clone());
+            Letter::UpgradeHello { id, name, mac }
+        }
+        TAG_ACK => {
+            sender_name = Some(read_name(&mut r)?);
+            Letter::Ack { id }
+        }
+        TAG_OFFER => {
+            let attempt = r.u8()?;
+            let public = read_bytes_u8(&mut r)?;
+            Letter::Offer { id, attempt, public }
+        }
+        TAG_RESPONSE => {
+            let attempt = r.u8()?;
+            let public = read_bytes_u8(&mut r)?;
+            let confirm = r.take::<16>()?;
+            let x25519_pk = r.take::<32>()?;
+            Letter::Response { id, attempt, public, confirm, x25519_pk }
+        }
+        TAG_GRANT => {
+            let confirm = r.take::<16>()?;
+            let envelope = SealedEnvelope::from_wire(r.rest().to_vec())?;
+            return Some((Letter::Grant { id, confirm, envelope }, None));
+        }
+        TAG_SAVED => {
+            let sealed = read_bytes_u8(&mut r)?;
+            if pake?.open(&sealed)? != b"stored" {
                 return None;
             }
-            let members = open("members_sealed")
-                .and_then(|clear| parse_members(&serde_json::from_slice(&clear).ok()?))
-                .unwrap_or_default();
-            Letter::Saved { id, members }
+            Letter::Saved { id }
         }
-        "commit" if open("sealed")? == b"commit" => Letter::Commit { id },
-        "done" if pake.is_some() => {
-            let sealed = field_b64("sealed")?;
+        TAG_COMMIT => {
+            let sealed = read_bytes_u8(&mut r)?;
+            if pake?.open(&sealed)? != b"commit" {
+                return None;
+            }
+            Letter::Commit { id }
+        }
+        TAG_DONE => {
+            let sealed = read_bytes_u8(&mut r)?;
             if pake?.open(&sealed)? != b"done" {
                 return None;
             }
-            match field_b64("tag").and_then(|bytes| bytes.try_into().ok()) {
-                Some(proof) => Letter::Dismiss { id, proof, sealed_done: Some(sealed) },
-                None => Letter::Done { id },
+            Letter::Done { id }
+        }
+        TAG_DISMISS => {
+            let proof = r.take::<32>()?;
+            let len = r.u8()? as usize;
+            let sealed_done = if len == 0 {
+                None
+            } else {
+                let bytes = take_slice(&mut r, len)?;
+                if let Some(p) = pake {
+                    if p.open(&bytes).as_deref() != Some(b"done") {
+                        return None;
+                    }
+                    Some(bytes)
+                } else {
+                    None
+                }
+            };
+            Letter::Dismiss { id, proof, sealed_done }
+        }
+        TAG_CANCEL => {
+            let len = r.u8()? as usize;
+            let sealed = if len == 0 { None } else { Some(take_slice(&mut r, len)?) };
+            if pake.is_some_and(Pake::is_ready) {
+                let bytes = sealed.as_ref()?;
+                if pake?.open(bytes).as_deref() != Some(b"cancel") {
+                    return None;
+                }
             }
+            Letter::Cancel { id, sealed }
         }
-        "done" | "dismiss" if pake.is_none() => {
-            Letter::Dismiss { id, proof: field_b64("tag")?.try_into().ok()?, sealed_done: None }
-        }
-        "cancel" => {
-            if pake.is_some_and(Pake::is_ready) && open("sealed").as_deref() != Some(b"cancel") {
-                return None;
-            }
-            Letter::Cancel { id }
-        }
-        "code_rejected" => Letter::Rejected { id, attempt: attempt(&v) },
+        TAG_REJECTED => Letter::Rejected { id, attempt: r.u8()? },
         _ => return None,
     };
+    if !r.rest().is_empty() {
+        return None;
+    }
     Some((letter, sender_name))
 }
 
-fn attempt(v: &Value) -> u8 {
-    v.get("attempt").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()).unwrap_or(0)
-}
-
-pub fn encode_fleet(f: &Fleet) -> Vec<u8> {
-    let mut obj =
-        json!({"id": f.id.hex(), "key": b64(f.key.as_bytes()), "members": member_json(&f.members)});
-    if !f.removed.is_empty() {
-        let removed: Vec<Value> = f.removed.iter().map(|a| json!(a.display())).collect();
-        obj["removed"] = Value::Array(removed);
-    }
-    serde_json::to_vec(&obj).unwrap_or_default()
-}
-
-fn member_json(members: &[Member]) -> Vec<Value> {
-    members.iter().map(|m| json!({"address": m.address.display(), "label": m.label})).collect()
-}
-
-pub fn decode_fleet(bytes: &[u8]) -> Option<Fleet> {
-    let v: Value = serde_json::from_slice(bytes).ok()?;
-    let members = parse_members(v.get("members")?)?;
-    let removed = match v.get("removed") {
-        None => BTreeSet::new(),
-        Some(raw) => {
-            let list = raw.as_array()?;
-            if list.len() > REMOVED_LIMIT {
-                return None;
-            }
-            list.iter()
-                .map(|item| Address::parse(item.as_str()?))
-                .collect::<Option<BTreeSet<_>>>()?
-        }
-    };
-    if members.iter().any(|m| removed.contains(&m.address)) {
+fn push_name(out: &mut Vec<u8>, name: &str) -> Option<()> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_NAME {
         return None;
     }
-    (members.len() <= MEMBER_LIMIT).then_some(Fleet {
-        id: FleetId::parse_hex(v.get("id")?.as_str()?)?,
-        key: GroupKey::new(unb64(v.get("key")?.as_str()?)?.try_into().ok()?),
-        members,
-        removed,
-    })
+    out.push(bytes.len() as u8);
+    out.extend_from_slice(bytes);
+    Some(())
 }
 
-fn parse_members(v: &Value) -> Option<Vec<Member>> {
-    v.as_array()?
-        .iter()
-        .map(|i| {
-            Some(Member {
-                address: Address::parse(i.get("address")?.as_str()?)?,
-                label: i.get("label")?.as_str()?.to_string(),
-            })
-        })
-        .collect()
+fn read_name(r: &mut Reader<'_>) -> Option<String> {
+    let len = r.u8()? as usize;
+    if len == 0 || len > MAX_NAME {
+        return None;
+    }
+    let bytes = take_slice(r, len)?;
+    let name = std::str::from_utf8(&bytes).ok()?;
+    valid_name(name).then(|| name.to_string())
+}
+
+fn push_bytes_u8(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
+    let len = u8::try_from(bytes.len()).ok()?;
+    if len == 0 {
+        return None;
+    }
+    out.push(len);
+    out.extend_from_slice(bytes);
+    Some(())
+}
+
+fn read_bytes_u8(r: &mut Reader<'_>) -> Option<Vec<u8>> {
+    let len = r.u8()? as usize;
+    if len == 0 {
+        return None;
+    }
+    take_slice(r, len)
+}
+
+fn take_slice(r: &mut Reader<'_>, len: usize) -> Option<Vec<u8>> {
+    Some(r.take_slice(len)?.to_vec())
 }
 
 pub(crate) fn b64(bytes: &[u8]) -> String {
@@ -263,13 +448,14 @@ pub(crate) fn unb64(text: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::fleet::crypto::{enrollment_context, Pake};
+    use crate::fleet::radio::CHUNK;
 
     fn addr(b: u8) -> Address {
         Address::new([b, 1, 2, 3, 4, 5]).unwrap()
     }
 
     #[test]
-    fn invite_requires_valid_name_cancel_requires_seal_post_pake_and_fleet_disjoint() {
+    fn binary_control_letters_fit_single_ble_fragment_and_cancel_requires_seal() {
         let id = InvitationId::new([7; 16]);
         let bad_invite = encode(
             addr(1),
@@ -285,21 +471,83 @@ mod tests {
         let (mut inv, offer) = Pake::start(true, b"123456", &ctx);
         let (mut join, resp) = Pake::start(false, b"123456", &ctx);
         assert!(join.finish(&offer) && inv.finish(&resp));
-        let plain_cancel = encode(addr(1), addr(2), "xps", &Letter::Cancel { id }, None).unwrap();
+
+        let offer_wire =
+            encode(addr(1), addr(2), "xps", &Letter::Offer { id, attempt: 0, public: offer }, None)
+                .unwrap();
+        assert!(offer_wire.len() <= CHUNK, "Offer was {} bytes (> {CHUNK})", offer_wire.len());
+
+        let resp_wire = encode(
+            addr(2),
+            addr(1),
+            "gram",
+            &Letter::Response {
+                id,
+                attempt: 0,
+                public: resp,
+                confirm: join.confirm_response(&[0x42; 32]).unwrap(),
+                x25519_pk: [0x42; 32],
+            },
+            None,
+        )
+        .unwrap();
+        assert!(resp_wire.len() <= CHUNK, "Response was {} bytes (> {CHUNK})", resp_wire.len());
+        assert!(matches!(
+            decode(&resp_wire, None),
+            Some((Letter::Response { x25519_pk, .. }, None)) if x25519_pk == [0x42; 32]
+        ));
+
+        let plain_cancel =
+            encode(addr(1), addr(2), "xps", &Letter::Cancel { id, sealed: None }, None).unwrap();
+        assert!(plain_cancel.len() <= CHUNK);
         assert!(decode(&plain_cancel, None).is_some());
         assert!(decode(&plain_cancel, Some(&join)).is_none());
-        let sealed_cancel =
-            encode(addr(1), addr(2), "xps", &Letter::Cancel { id }, Some(&inv)).unwrap();
+        let sealed_cancel = encode(
+            addr(1),
+            addr(2),
+            "xps",
+            &Letter::Cancel { id, sealed: inv.seal(b"cancel") },
+            None,
+        )
+        .unwrap();
+        assert!(sealed_cancel.len() <= CHUNK);
         assert!(matches!(decode(&sealed_cancel, Some(&join)), Some((Letter::Cancel { .. }, _))));
 
-        let mut overlap = Fleet {
-            id: FleetId::new([1; 16]),
-            key: GroupKey::new([2; 32]),
-            members: vec![Member { address: addr(1), label: "xps".into() }],
-            removed: BTreeSet::from([addr(1)]),
-        };
-        assert!(decode_fleet(&encode_fleet(&overlap)).is_none());
-        overlap.removed.clear();
-        assert!(decode_fleet(&encode_fleet(&overlap)).is_some());
+        let saved_wire =
+            encode(addr(2), addr(1), "gram", &Letter::Saved { id }, Some(&join)).unwrap();
+        let commit_wire =
+            encode(addr(1), addr(2), "xps", &Letter::Commit { id }, Some(&inv)).unwrap();
+        let done_wire =
+            encode(addr(2), addr(1), "gram", &Letter::Done { id }, Some(&join)).unwrap();
+        let ack_wire = encode(
+            addr(2),
+            addr(1),
+            "gram",
+            &Letter::RosterAck(RosterAckProof { epoch: 4, hash_prefix: [9; 8], mac: [5; 8] }),
+            None,
+        )
+        .unwrap();
+        let rev_wire = encode(
+            addr(1),
+            addr(2),
+            "xps",
+            &Letter::Revoked(RevocationNotice {
+                epoch: 5,
+                admin_pk: [3; 32],
+                admin_key_chain: vec![],
+                signature: [7; 64],
+            }),
+            None,
+        )
+        .unwrap();
+        for (label, w) in [
+            ("Saved", saved_wire),
+            ("Commit", commit_wire),
+            ("Done", done_wire),
+            ("RosterAck", ack_wire),
+            ("Revoked", rev_wire),
+        ] {
+            assert!(w.len() <= CHUNK, "{label} was {} bytes (> {CHUNK})", w.len());
+        }
     }
 }

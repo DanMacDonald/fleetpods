@@ -3,14 +3,20 @@ use std::collections::{BTreeMap, HashMap};
 use crate::audio::play::{AudibleStream, PlayerSeen, Profile, StreamSnap};
 use crate::audio::route::{Graph, Move, Output, StreamTarget};
 use crate::daemon::Daemon;
+use crate::fleet::crypto::SecretBytes;
+use crate::fleet::envelope::AdminSession;
 use crate::fleet::members::{AccessoryKeys, Fleet};
 use crate::fleet::radio::{Duty, Item};
+use crate::linux::keyring::Load as KeyringLoad;
 use crate::panel::ipc::Command;
 use crate::pods::lifecycle::{Profiles, RequestId};
 use crate::pods::link::{InterruptReason, Stage};
 use crate::pods::reports::Pod;
 use crate::pods::setup::{self, Bud, Observation, Place};
 use crate::types::{Address, Battery, Clock, Evidence, Generation};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WriteId(pub u64);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BluetoothConfig {
@@ -30,11 +36,8 @@ pub enum Input {
     LinkFailed { generation: Generation, busy: bool },
     LinkReleased { accessory: Address, generation: Generation, ok: bool },
     Accessory { generation: Generation, packet: Vec<u8> },
-    KeyringStored,
-    KeyringFailed,
-    FleetSynced,
-    FleetSyncFailed,
-    KeyringUnlocked { fleet: Option<Fleet>, keys: Option<BTreeMap<Address, AccessoryKeys>> },
+    KeyringWriteResult { id: WriteId, ok: bool, admin_persisted: bool },
+    KeyringLoaded { load: KeyringLoad, keys: Option<BTreeMap<Address, AccessoryKeys>> },
     Controller(Address),
     BluetoothConfig(BluetoothConfig),
     KnownAccessory { address: Address, name: String, connected: bool },
@@ -91,8 +94,9 @@ pub enum Effect {
     StoreActivity(Vec<u8>),
     StoreDevices(HashMap<Address, String>),
     Restore(Vec<StreamSnap>),
-    WriteKeyring(Fleet),
-    SyncFleet(Fleet),
+    WriteKeyring { id: WriteId, fleet: Box<Fleet>, admin: Option<Box<AdminSession>> },
+    ClearAdminKey,
+    ClearFleet,
     WriteControl { accessory: Address, generation: Generation, bytes: Vec<u8> },
     SelectProfile { id: RequestId, card: String, profile: String },
     ConnectTransport { accessory: Address, id: RequestId },
@@ -107,7 +111,7 @@ pub enum Effect {
     HideMicrophone,
     RemoveDevice { accessory: Address },
     Disconnect { accessory: Address },
-    WriteSecret { name: String, bytes: Vec<u8> },
+    WriteSecret { name: String, bytes: SecretBytes },
     MuteStreams(Vec<StreamTarget>),
     SetDefaultSink { name: String },
     MoveStreams(Move),
@@ -153,7 +157,7 @@ impl Daemon {
             Input::Transport { .. } | Input::Volume { .. } | Input::Command(_) | Input::Tick => {}
             Input::OutputRestarted { id, ok } if self.output.finish_recovery(id, ok) => {
                 if ok {
-                    self.session.rebuild_pause_until = Some(now.mono.saturating_add(500));
+                    self.session.output_recovery.note_restarted(now.mono.saturating_add(500));
                 } else {
                     self.output_recovery_failed("audio sink restart failed", now);
                 }
@@ -220,7 +224,8 @@ impl Daemon {
             Input::Bonded { .. } => {}
             Input::LinkReleased { accessory, generation, ok } => {
                 if self.route_air.pending_admission.as_ref().is_some_and(|p| {
-                    p.release == Some(generation) && p.request.accessory == accessory
+                    p.prereq == crate::daemon::AdmissionPrereq::DropLink(generation)
+                        && p.request.accessory == accessory
                 }) {
                     use crate::fleet::route::Answer;
                     self.finish_admission(
@@ -249,7 +254,7 @@ impl Daemon {
             }
             Input::Accessory { generation, packet } if generation == self.connection.generation => {
                 if self.hear_microphone(&packet, now.mono) {
-                    self.roster_probe.take_if(|(g, _)| *g == generation);
+                    self.roster_probe.clear_for(generation);
                     return;
                 }
                 let (follow, observations) =
@@ -265,37 +270,12 @@ impl Daemon {
                 }
             }
             Input::Accessory { .. } => {}
-            Input::KeyringStored => {
-                let Some((to, id, initiator, confirm, proposal)) =
-                    self.enrollment.current.as_ref().and_then(|e| {
-                        Some((e.peer, e.id, e.initiator, e.confirm, e.proposal.clone()?))
-                    })
-                else {
-                    return;
-                };
-                if let Err(reject) = self.persist_enrollment(id) {
-                    self.reject_enrollment(id, reject);
-                    return;
-                }
-                use crate::fleet::cppmsg::Letter;
-                if initiator {
-                    if let Some(confirm) = confirm {
-                        self.send(to, Letter::Grant { id, confirm, proposal });
-                    }
-                } else {
-                    self.send(to, Letter::Saved { id, members: proposal.members });
-                }
+            Input::KeyringWriteResult { id, ok, admin_persisted } => {
+                self.finish_keyring_write(id, ok, admin_persisted);
             }
-            Input::KeyringUnlocked { fleet, keys } => self.keyring_unlocked(fleet, keys),
-            Input::KeyringFailed => {
-                if let Some(id) =
-                    self.enrollment.current.as_ref().filter(|e| e.proposal.is_some()).map(|e| e.id)
-                {
-                    let _ = self.enrollment.fail(id, "keyring write failed");
-                }
+            Input::KeyringLoaded { load, keys } => {
+                self.keyring_loaded(load, keys);
             }
-            Input::FleetSynced => self.finish_fleet_sync(true),
-            Input::FleetSyncFailed => self.finish_fleet_sync(false),
             Input::Observation(obs) => self.apply_observation(obs, self.connection.generation, now),
             Input::Profiles(profiles) => self.audio.offers = profiles,
             Input::ActivateAudio => {
@@ -308,7 +288,7 @@ impl Daemon {
                 self.refresh_nearby_accessory(now.mono);
             }
             Input::Advertisement(bytes) => self.apply_advertisement(&bytes, now),
-            Input::KeyringLocked(locked) => self.keyring_locked = locked,
+            Input::KeyringLocked(locked) => self.membership.set_locked(locked),
             Input::Microphone { streaming, muted } => {
                 if self.ready() {
                     self.microphone.set_control_ready(true);
@@ -352,7 +332,7 @@ impl Daemon {
                 self.audio.clear_audible_streams(true);
             }
             Input::ProfileResult { id, ok } => {
-                if self.lifecycle.codec.0.reply(id, ok, now.mono)
+                if self.lifecycle.note_codec(id, ok, now.mono)
                     && !ok
                     && self.seat.failure.is_empty()
                 {
@@ -382,34 +362,12 @@ impl Daemon {
         }
     }
     fn apply_advertisement(&mut self, bytes: &[u8], now: Clock) {
-        if bytes.first() == Some(&1) && bytes.len() >= 13 {
-            if let Some(source) = bytes[1..7].try_into().ok().and_then(Address::new) {
-                self.note_letter_peer(source, None, true, now);
-            }
-        }
         if let Some((source, frame)) = self.radio_inbox.accept(bytes, self.local_address, now.mono)
         {
             if let Some((letter, name)) =
                 crate::fleet::cppmsg::decode(&frame, self.enrollment.pake())
             {
-                if matches!(letter, crate::fleet::cppmsg::Letter::JoinRequest { .. })
-                    && !self.accepts_join_request(now.mono)
-                {
-                    return;
-                }
-                if matches!(letter, crate::fleet::cppmsg::Letter::Hello { .. })
-                    && !self.accepts_unsolicited_invite(now.mono)
-                    && !self.enrollment.current.as_ref().is_some_and(|e| {
-                        !e.initiator
-                            && e.id == letter.id()
-                            && e.peer == source
-                            && e.phase == crate::fleet::enroll::Phase::WaitingOffer
-                    })
-                {
-                    return;
-                }
-                self.note_letter_peer(source, name, false, now);
-                self.deliver(source, letter, now);
+                self.deliver_wire(source, letter, name, now);
             }
         } else if let Some(sight) = crate::fleet::presence::observe(
             bytes,
@@ -417,19 +375,21 @@ impl Daemon {
             now.unix,
             self.fleet_keys().as_ref(),
         ) {
+            if sight.authenticated {
+                self.peer_current_epoch_seen.insert(sight.address, now.mono);
+            }
             if sight.authenticated
                 || sight.enrolled == Some(false)
                 || !self.membership.contains(sight.address)
             {
-                let (authenticated, address, name) =
-                    (sight.authenticated, sight.address, sight.name.clone());
-                if self.discovery.observe_presence(sight) && authenticated {
-                    self.sync_authenticated_member(address, &name);
-                }
+                self.discovery.observe_presence(sight);
             }
+        } else if self.check_stale_epoch_presence(bytes, now) {
         } else if let Some(keys) = self.fleet_keys() {
             let local = self.local_address;
-            if bytes.first() == Some(&crate::fleet::pod_state::VERSION) && !self.keyring_locked {
+            if bytes.first() == Some(&crate::fleet::pod_state::VERSION)
+                && !self.membership.is_unavailable()
+            {
                 if let (Some(f), Some(a)) = (self.membership.fleet(), self.config.accessory) {
                     let discovery = &self.discovery;
                     self.pod_state.hear(
@@ -442,7 +402,7 @@ impl Daemon {
                     );
                 }
             } else if bytes.first() == Some(&crate::fleet::activity::VERSION)
-                && !self.keyring_locked
+                && !self.membership.is_unavailable()
             {
                 if let Some(f) = self.membership.fleet() {
                     let selected = self.config.accessory;
@@ -469,7 +429,7 @@ impl Daemon {
         }
     }
     fn apply_observation(&mut self, obs: Observation, generation: Generation, now: Clock) {
-        self.roster_probe.take_if(|(g, _)| *g == generation);
+        self.roster_probe.clear_for(generation);
         match obs {
             Observation::Bud { bud, level, charging, place } => {
                 let Some(battery) = Battery::new(level, charging) else { return };
@@ -543,7 +503,12 @@ impl Daemon {
             }
             Observation::PriorityAcknowledged => {
                 self.selected.priority_until = None;
-                if self.route_air.pending_admission.as_ref().is_some_and(|p| p.release.is_none()) {
+                if self
+                    .route_air
+                    .pending_admission
+                    .as_ref()
+                    .is_some_and(|p| p.prereq == crate::daemon::AdmissionPrereq::PriorityAck)
+                {
                     self.finish_admission(crate::fleet::route::Answer::Ok, now);
                 }
             }
@@ -566,14 +531,22 @@ impl Daemon {
                     &body,
                     self.enrollment.pake(),
                 ) {
-                    self.outbound.push(to, bytes.clone(), !active);
+                    let repeat = if matches!(body, crate::fleet::cppmsg::Letter::RosterSync { .. })
+                    {
+                        crate::fleet::radio::RepeatKind::RosterSync
+                    } else if active {
+                        crate::fleet::radio::RepeatKind::Enrollment
+                    } else {
+                        crate::fleet::radio::RepeatKind::Terminal
+                    };
+                    self.outbound.push(to, bytes.clone(), repeat);
                     effects.push(Effect::Send { to, bytes });
                 }
             }
         }
         if !active {
             self.enrollment.clear_pake();
-            self.outbound.stop_non_terminal_repeat();
+            self.outbound.stop_enrollment_repeat();
         } else {
             self.outbox.clear();
         }
@@ -613,7 +586,7 @@ impl Daemon {
                     effects.push(Effect::Advertise(b));
                 }
                 Duty::Publish(Item::Roster(b)) => {
-                    self.roster_air.aired = Some(now.mono);
+                    self.roster_air.stamp.aired = Some(now.mono);
                     effects.push(Effect::Advertise(b));
                 }
                 Duty::Publish(
@@ -628,11 +601,6 @@ impl Daemon {
         }
         if std::mem::take(&mut self.roster_dirty) {
             effects.push(Effect::StoreWatermark(self.peers.export_air()));
-        }
-        if std::mem::take(&mut self.effects.keyring_dirty) {
-            if let Some(fleet) = self.enrollment.pending_fleet() {
-                effects.push(Effect::WriteKeyring(fleet));
-            }
         }
         effects.append(&mut self.effects.queued);
         effects

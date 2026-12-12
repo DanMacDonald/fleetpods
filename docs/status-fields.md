@@ -59,10 +59,11 @@ Legacy sentinels exist only in this projection. `None` for BlueZ becomes JSON `f
 | `want_omarchy_seat` | Routing seat intent |
 | `holding_omarchy_seat` | Seat is wanted and the control socket is not up |
 | `devices` | Open fleet members (`discovered: false`, `nearby` when a sealed sighting is fresh), nearby hosts available for enrollment (`discovered: true`), and all saved Apple devices (`kind: apple`, `nearby: false`). A saved member advertising that it is unjoined appears as discovered while that hint is fresh, unless fresh authenticated presence takes precedence. This does not erase saved membership. A saved entry does not imply a connection; `connected_peers` supplies that evidence. Omitted when empty |
-| `fleet.phase`, `.id`, `.peer_address`, `.peer_name`, `.initiator`, `.expires_ms`, `.error`, `.code_attempt` | `fleet::enroll` |
+| `fleet.phase`, `.id`, `.peer_address`, `.peer_name`, `.initiator`, `.upgrading`, `.peer_saved`, `.saving_grant`, `.transfer_received`, `.transfer_total`, `.expires_ms`, `.error`, `.code_attempt` | `fleet::enroll` (plus live multi-fragment key transfer progress on the joiner) |
 | `fleet.code` | Inviter only, and only while the code is on screen |
 | `fleet_preference` | `null` until a valid preferred connector is known; otherwise `device` (Bluetooth address), `activity_ms` (remembered Unix milliseconds), and `local` (whether this host is preferred). Independent of playback ownership and discovery freshness |
-| `fleet.enrolled` | Membership holds an open fleet |
+| `fleet.enrolled` | Membership holds an open signed fleet roster (`fleet-v2`) |
+| `fleet.admin_unlocked`, `.admin_persisted`, `.epoch`, `.legacy_upgrade`, `.legacy_members` | Admin sign-in state (Ed25519 admin key unlocked in memory / persisted in keyring), current roster epoch number, and whether an older `fleet-v1` keyring entry (and its member addresses) is awaiting a one-time `v0.7.0` upgrade |
 | `fleet.waiting_for_keyring` | Saved membership cannot be read because the keyring is locked or unavailable. The daemon retries every five seconds; the panel shows “Waiting for keyring” and hides enrollment actions until a read succeeds. `enrolled: false` during this wait does not mean the saved fleet is absent |
 | `devices[].fleet_enrolled` | Optional public discovery hint: `true` means the peer advertises an existing fleet, `false` means unjoined, and `null` means unknown. This unauthenticated hint selects setup wording and never authorizes membership or key replacement |
 | `fleet.available` | `false` until routing advertisements are interpreted. A presence sighting is a discovered device for 30 s from its own timestamp |

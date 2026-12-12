@@ -112,7 +112,7 @@ pub struct Progress<'a> {
     pub waiting_for: &'static str,
     pub audio: &'a Task,
     pub handsfree: &'a Handsfree,
-    pub codec: &'a Task,
+    pub codec: Option<&'a Task>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -123,26 +123,30 @@ impl Default for AudioTask {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Scope {
+    accessory: Address,
+    generation: Generation,
+    link_requested: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct CodecTask(pub(crate) Task);
-impl Default for CodecTask {
-    fn default() -> Self {
-        Self(Task::new(CODEC_POLICY))
-    }
+struct CodecSelection {
+    card: String,
+    profile: String,
+    task: Task,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Lifecycle {
-    scope: Option<(Address, Generation)>,
+    scope: Option<Scope>,
     requests: Requests,
-    link_requested: Option<Generation>,
     state: State,
     waiting_for: &'static str,
     audio: AudioTask,
     audio_early: bool,
     handsfree: Handsfree,
-    pub(crate) codec: CodecTask,
-    codec_target: Option<(String, String)>,
+    codec: Option<CodecSelection>,
     profiles: Option<Profiles>,
 }
 
@@ -153,18 +157,18 @@ impl Lifecycle {
             waiting_for: self.waiting_for,
             audio: &self.audio.0,
             handsfree: &self.handsfree,
-            codec: &self.codec.0,
+            codec: self.codec.as_ref().map(|c| &c.task),
         }
     }
     pub fn link_requested(&self, generation: Generation) -> bool {
-        self.link_requested == Some(generation)
+        self.scope.is_some_and(|s| s.generation == generation && s.link_requested)
     }
     pub fn reset_audio(&mut self) {
         (self.audio, self.audio_early, self.handsfree) = Default::default();
         self.audio_lost();
     }
     pub fn audio_lost(&mut self) {
-        (self.codec, self.codec_target) = Default::default();
+        self.codec = None;
     }
     pub fn note_profiles(&mut self, profiles: Profiles) {
         self.profiles = Some(profiles);
@@ -172,18 +176,28 @@ impl Lifecycle {
     pub fn note_audio(&mut self, id: RequestId, reply: TransportReply, now: MonoMs) -> bool {
         self.audio.0.reply(id, reply == TransportReply::Connected, now)
     }
+    pub fn note_codec(&mut self, id: RequestId, ok: bool, now: MonoMs) -> bool {
+        self.codec.as_mut().is_some_and(|c| c.task.reply(id, ok, now))
+    }
     pub fn note_handsfree(&mut self, id: RequestId, ok: bool) {
         if matches!(self.handsfree, Handsfree::Connecting { id: cur } if cur == id) {
             self.handsfree = Handsfree::Finished { ok };
         }
     }
     pub fn advance(&mut self, f: &Facts<'_>, now: MonoMs) -> Vec<Action> {
-        let scope = f.accessory.map(|a| (a, f.generation));
-        if self.scope != scope {
+        let same_scope = match (self.scope, f.accessory) {
+            (Some(s), Some(a)) => s.accessory == a && s.generation == f.generation,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_scope {
             self.reset_audio();
-            self.link_requested = None;
             self.state = State::Availability;
-            self.scope = scope;
+            self.scope = f.accessory.map(|accessory| Scope {
+                accessory,
+                generation: f.generation,
+                link_requested: false,
+            });
         }
         let mut actions = Vec::new();
         self.waiting_for = "";
@@ -194,7 +208,7 @@ impl Lifecycle {
             self.reset_audio();
         }
         match f.control {
-            Stage::Idle | Stage::Waiting | Stage::Retrying | Stage::Failed | Stage::Interrupted => {
+            Stage::Idle | Stage::Retrying | Stage::Failed | Stage::Interrupted => {
                 self.reset_audio();
                 self.state = match f.control {
                     Stage::Retrying => State::Retrying,
@@ -227,7 +241,9 @@ impl Lifecycle {
 
         self.state = State::Linking;
         if f.may_open && !self.link_requested(f.generation) {
-            self.link_requested = Some(f.generation);
+            if let Some(scope) = self.scope.as_mut() {
+                scope.link_requested = true;
+            }
             actions.push(Action::OpenLink(f.generation));
         }
         if !ready && !self.link_requested(f.generation) {
@@ -324,7 +340,9 @@ impl Lifecycle {
         now: MonoMs,
         actions: &mut Vec<Action>,
     ) {
-        self.codec.0.tick(now);
+        if let Some(c) = self.codec.as_mut() {
+            c.task.tick(now);
+        }
         // BlueZ may already have connected the transport while the sound server's
         // card remains off. In that case choose an advertised playback profile;
         // never replace an active profile merely to pick a default codec.
@@ -339,29 +357,32 @@ impl Lifecycle {
             self.audio_lost();
             return;
         };
-        if self.codec_target.as_ref().is_some_and(|(_, p)| p != profile) {
+        if self.codec.as_ref().is_some_and(|c| c.profile != profile) {
             self.audio_lost();
         }
         if f.control != Stage::Ready || f.recovering {
             return;
         }
         let Some(card) = card else { return };
-        let target = (card.name.clone(), profile.to_string());
-        if self.codec_target.as_ref() != Some(&target) {
-            self.codec_target = Some(target);
-            self.codec.0.reset();
+        if self.codec.as_ref().is_none_or(|c| c.card != card.name || c.profile != profile) {
+            self.codec = Some(CodecSelection {
+                card: card.name.clone(),
+                profile: profile.to_string(),
+                task: Task::new(CODEC_POLICY),
+            });
         }
+        let task = &mut self.codec.as_mut().unwrap().task;
         if card.active.as_deref() == Some(profile) {
-            self.codec.0.observed_success();
+            task.observed_success();
             return;
         }
         if !card.profiles.iter().any(|p| p == profile) {
             return;
         }
-        if matches!(self.codec.0.state(), TaskState::Succeeded { .. }) {
-            self.codec.0.reset();
+        if matches!(task.state(), TaskState::Succeeded { .. }) {
+            task.reset();
         }
-        if let Some(id) = self.codec.0.launch(&mut self.requests, f.generation, now) {
+        if let Some(id) = task.launch(&mut self.requests, f.generation, now) {
             eprintln!("fleetpodsd: selecting audio profile {profile} on {}", card.name);
             actions.push(Action::SelectCodec {
                 id,
@@ -440,7 +461,7 @@ mod tests {
             })
             .unwrap();
         assert!(lifecycle.note_audio(audio, TransportReply::Connected, MonoMs(1)));
-        assert!(lifecycle.codec.0.reply(id, true, MonoMs(1)));
+        assert!(lifecycle.note_codec(id, true, MonoMs(1)));
         assert!(selected_codec(&lifecycle.advance(&facts(&off), MonoMs(2))).is_none());
         let ready = graph(Some("a2dp-sink-aac"), &["a2dp-sink-aac"], true);
         assert!(selected_codec(&lifecycle.advance(&facts(&ready), MonoMs(3))).is_none());
@@ -480,7 +501,7 @@ mod tests {
         let g = graph(Some("off"), &["a2dp-sink"], false);
         let mut lifecycle = Lifecycle::default();
         let (id, _) = selected_codec(&lifecycle.advance(&facts(&g), MonoMs(0))).unwrap();
-        assert!(lifecycle.codec.0.reply(id, false, MonoMs(0)));
+        assert!(lifecycle.note_codec(id, false, MonoMs(0)));
         assert!(selected_codec(&lifecycle.advance(&facts(&g), MonoMs(999))).is_none());
         assert!(selected_codec(&lifecycle.advance(&facts(&g), MonoMs(1000))).is_some());
     }

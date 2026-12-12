@@ -127,7 +127,7 @@ impl Model for AppleReconnectModel {
                 next.b_conn.wait_for_request();
                 next.b_hold.hold_slot(next.now.saturating_add(SLOT_HOLD_MS));
                 if self.0 != Bug::FreeSlotDropsDisplacement {
-                    next.b_hold.mark_displaced(Some(MonoMs(u64::MAX)));
+                    next.b_hold.mark_displaced(fleetpods::daemon::Displacement::BlockInputForever);
                 }
                 next.unix = UnixMs(next.unix.0 + 50);
                 next.b_pref.note_local(FLEET, acc, host_b, next.unix);
@@ -139,7 +139,8 @@ impl Model for AppleReconnectModel {
                     next.a_conn.note_socket(false, gen);
                     next.a_conn.bluez = Some(false);
                     if next.a_conn.advance_reconnect(next.now, true, peers_left) == Advance::Done {
-                        next.a_hold.mark_displaced(Some(MonoMs(u64::MAX)));
+                        next.a_hold
+                            .mark_displaced(fleetpods::daemon::Displacement::BlockInputForever);
                         next.a_pending_rejoin = Some((next.now, None));
                     }
                 }

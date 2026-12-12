@@ -1,6 +1,7 @@
 import QtQuick
 import QtTest
 import ".." as Pods
+import "../Model.js" as Model
 
 TestCase {
   name: "ReconnectSeat"
@@ -110,5 +111,31 @@ TestCase {
     verify(!appleSeat.arriving)
     tryCompare(appleSeat, "unknownMorphing", false, 800)
     compare(appleSeat.occupantLabel, "iPhone")
+  }
+
+  function test_unseatedObserverKeepsAppleTrayWhenPeersHoldBothSeats() {
+    var gram = "D0:C6:37:2F:D0:9F", xps = "A8:72:4D:0C:7C:EE", mbp = "70:13:84:E6:89:84"
+    var iphone = "28:02:2E:BF:7F:7D", mac = "F0:2F:4B:14:DE:29"
+    var state = {
+      daemonReachable: true, connected: false, bluezConnected: false, localAddress: gram, localName: "lg-gram",
+      connectedPeers: [], caseLidState: "open",
+      devices: {
+        "28:02:2E:BF:7F:7D": { label: "iPhone", kind: "apple" },
+        "F0:2F:4B:14:DE:29": { label: "MacBook Pro", kind: "apple" },
+        "A8:72:4D:0C:7C:EE": { label: "omarchy-xps", kind: "omarchy", nearby: true },
+        "70:13:84:E6:89:84": { label: "omarchy-mbp", kind: "omarchy", nearby: true },
+        "D0:C6:37:2F:D0:9F": { label: "lg-gram", kind: "omarchy" }
+      },
+      fleet: { roster: { reporter: xps, peers: [mbp, xps], audio_source: mbp, pending: false, audio_idle: false } },
+      audioOwner: { holder: "remote", playing: true }
+    }
+    var pres = Model.seatPresentation(state, false, false, false)
+    compare(pres.seats.apple.length, 0)
+    compare(pres.seats.omarchy.length, 2)
+    verify(pres.appleTrayAvailable)
+    var apple = Model.appleSeat(pres.seats.apple, pres.availableApple, pres.audioDeviceAddress,
+      { busy: false, connected: false, enabled: false }, pres.appleTrayAvailable, pres.appleTrayRemembered)
+    compare(apple.waiting.length, 2)
+    verify(apple.showWaiting)
   }
 }

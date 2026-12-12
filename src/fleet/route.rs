@@ -225,9 +225,8 @@ pub struct Routing {
     pub peer: Option<Address>,
     pub retain: Option<Address>,
     pub error: &'static str,
-    pub admission: &'static str,
+    admitted: bool,
     pub intent: Intent,
-    pub want_seat: bool,
     pub outcome: Option<Outcome>,
     helper: bool,
 }
@@ -241,9 +240,8 @@ impl Default for Routing {
             peer: None,
             retain: None,
             error: "",
-            admission: "none",
+            admitted: false,
             intent: Intent::None,
-            want_seat: false,
             outcome: None,
             helper: false,
         }
@@ -252,8 +250,24 @@ impl Default for Routing {
 
 impl Routing {
     fn begin(&mut self, peer: Address, tx: u64, phase: Phase, helper: bool) {
-        (self.tx, self.peer, self.retain, self.phase, self.error, self.admission, self.helper) =
-            (tx, Some(peer), None, phase, "", "none", helper);
+        (self.tx, self.peer, self.retain, self.phase, self.error, self.admitted, self.helper) =
+            (tx, Some(peer), None, phase, "", false, helper);
+    }
+    pub fn want_seat(&self) -> bool {
+        self.intent == Intent::Claim
+    }
+    pub fn admission(&self) -> &'static str {
+        if self.admitted {
+            "ok"
+        } else {
+            "none"
+        }
+    }
+    pub fn clear_failed(&mut self) {
+        if self.phase == Phase::Failed {
+            (self.phase, self.error, self.peer, self.retain, self.admitted) =
+                (Phase::Idle, "", None, None, false);
+        }
     }
     pub fn restart(&mut self) {
         self.tx = self.tx.wrapping_add(1);
@@ -282,7 +296,7 @@ impl Routing {
         if tx != self.tx || self.phase != Phase::Admitting {
             return false;
         }
-        (self.retain, self.phase, self.admission) = (retain, Phase::WaitingConnection, "ok");
+        (self.retain, self.phase, self.admitted) = (retain, Phase::WaitingConnection, true);
         true
     }
     pub fn peer_busy(&mut self, tx: u64) -> bool {
@@ -296,7 +310,7 @@ impl Routing {
         if tx != self.tx || self.phase != Phase::WaitingAdmission {
             return false;
         }
-        (self.retain, self.admission, self.phase) = (retain, "ok", Phase::Connecting);
+        (self.retain, self.admitted, self.phase) = (retain, true, Phase::Connecting);
         true
     }
     pub fn note_connecting(&mut self, tx: u64) -> bool {
@@ -321,10 +335,9 @@ impl Routing {
         true
     }
     pub fn fail(&mut self, tx: u64, reason: &'static str, at: UnixMs) -> bool {
-        let (true, Some(peer)) = (
-            tx == self.tx && self.phase.busy() && (self.helper || self.admission != "ok"),
-            self.peer,
-        ) else {
+        let (true, Some(peer)) =
+            (tx == self.tx && self.phase.busy() && (self.helper || !self.admitted), self.peer)
+        else {
             return false;
         };
         (self.phase, self.error) = (Phase::Failed, reason);
@@ -332,7 +345,7 @@ impl Routing {
         true
     }
     pub fn claim_audio(&mut self) {
-        (self.want_seat, self.intent) = (true, Intent::Claim);
+        self.intent = Intent::Claim;
     }
 }
 
