@@ -246,6 +246,8 @@ Build an Omarchy bar plugin using Quickshell and QML. It reads daemon status and
 
 **UI-9. Settings and enrollment.** Expose supported listening controls with pending/confirmed feedback. Nearby unenrolled hosts must offer an invitation action even without an accessory link. The invitation dialog shows the host, six-digit code, expiry, and cancellation. The recipient dialog has six boxes, supports paste and leading zeroes, submits once per complete attempt, and clears/rearms after a wrong-code response. Show recoverable errors inline; do not show completion before durable enrollment confirmation.
 
+On success, focus Done. Activating it closes the local dialog immediately and asks the peer to close the same confirmed invitation over Bluetooth. Other fleet members update in the background as they come within range. Their availability never delays Done.
+
 **UI-10. Process and input behavior.** Opening the panel, initial player snapshots, startup timers, and background polling are not new play intent. Genuine desktop input may request background preparation through the daemon. Handle daemon absence, malformed status, and unsupported schema versions visibly without inventing connected state. Installation must not inject browser code or restart a browser; an optional browser observer requires explicit user setup.
 
 ## 10. Local interfaces
@@ -272,7 +274,7 @@ The `fleetpodsd` daemon publishes status and accepts local commands. The `fleetp
 | `ca:on`, `ca:off` | Set conversation awareness |
 | `onebud:on`, `onebud:off` | Set single-bud noise cancellation |
 | `ear:one`, `ear:both`, `ear:off` | Set ear-detection behavior |
-| CLI `fleet`, with a JSON line on standard input | Dispatch `invite` with address/name, `submit` with invitation ID/code, or `cancel` with invitation ID |
+| CLI `fleet`, with a JSON line on standard input | Dispatch `invite` with address/name, `submit` with invitation ID/code, or `cancel` or `dismiss` with invitation ID. Dismiss applies to finished invitations only. |
 | CLI `fleet reset`, socket `fleet-reset` | Clear this machine's saved and in-memory fleet, preserving AirPods pairing and preferences |
 | Socket `playback:` followed by a JSON line | Consume the browser playback observer's events |
 

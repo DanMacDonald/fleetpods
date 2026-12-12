@@ -22,7 +22,7 @@ TestCase {
   }
 
   function test_peerNameIsPlainText() {
-    var item = createTemporaryObject(choice, this, { peerName: "<img src='bad'>", stage: "invite" })
+    var item = createTemporaryObject(choice, this, { peerName: "<img src='bad'>" })
     compare(findChild(item, "fleetChoiceMessage").textFormat, Text.PlainText)
     verify(findChild(item, "fleetChoiceMessage").text.indexOf("<img") >= 0)
   }
@@ -32,13 +32,17 @@ TestCase {
     item.leaveAndJoin.connect(function() { ev.push("leave") })
     item.inviteInstead.connect(function() { ev.push("invite") })
     item.dismiss.connect(function() { ev.push("dismiss") })
+    compare(findChild(item, "fleetChoiceNo").text, "Invite instead")
+    compare(findChild(item, "fleetChoiceYes").text, "Leave & join")
     mouseClick(findChild(item, "fleetChoiceNo"))
-    mouseClick(findChild(item, "fleetChoiceYes"))
     compare(ev, ["invite"])
+    mouseClick(findChild(item, "fleetChoiceYes"))
+    compare(ev, ["invite", "leave"])
     item.busy = true
     verify(!findChild(item, "fleetChoiceYes").enabled && !findChild(item, "fleetChoiceNo").enabled)
     var inc = createTemporaryObject(choice, this, { incoming: true }), dismissed = 0
     inc.dismiss.connect(function() { dismissed++ })
+    compare(findChild(inc, "fleetChoiceNo").text, "Decline")
     mouseClick(findChild(inc, "fleetChoiceNo")); compare(dismissed, 1)
   }
 

@@ -233,6 +233,9 @@ impl Schedule {
         }
         self.waiting.push_back((to, frame, terminal));
     }
+    pub fn has_repeat(&self) -> bool {
+        self.repeat.is_some()
+    }
     pub fn stop_repeat(&mut self) {
         self.repeat = None;
     }

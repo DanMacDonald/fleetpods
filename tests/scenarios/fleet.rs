@@ -36,6 +36,76 @@ fn a02_enrollment_without_pods_lists_both_members() {
 }
 
 #[test]
+fn either_done_button_closes_both_success_dialogs() {
+    for (sender, peer) in [("gram", "xps"), ("xps", "gram")] {
+        let mut w = closed_pair();
+        w.enroll("gram", "xps");
+        assert_eq!(w.phase(sender), "success");
+        assert_eq!(w.phase(peer), "success");
+        w.dismiss(sender);
+        assert_eq!(w.phase(sender), "idle");
+        w.run_for(3_000);
+        assert_eq!(w.phase(peer), "idle");
+        assert!(both_hold_each_other(&w));
+    }
+}
+
+#[test]
+fn joiner_done_preserves_the_final_confirmation_if_the_first_copy_was_lost() {
+    let mut w = closed_pair();
+    w.drop_letter("xps", "done");
+    w.enroll("gram", "xps");
+    assert_eq!(w.phase("gram"), "waiting_done");
+    assert_eq!(w.phase("xps"), "success");
+    w.allow_letter("xps", "done");
+    w.dismiss("xps");
+    w.run_for(3_000);
+    assert_eq!(w.phase("gram"), "idle");
+    assert_eq!(w.phase("xps"), "idle");
+    assert!(both_hold_each_other(&w));
+}
+
+#[test]
+fn stale_done_cannot_close_a_new_pairing_between_the_same_hosts() {
+    let mut w = closed_pair();
+    w.enroll("gram", "xps");
+    let old = w.fleet_str("gram", "id").unwrap();
+    w.dismiss("gram");
+    w.run_for(3_000);
+    w.command("xps", "panel:open");
+    w.enroll("gram", "xps");
+    assert_ne!(w.fleet_str("gram", "id").unwrap(), old);
+    w.command("gram", &format!(r#"fleet:{{"action":"dismiss","id":"{old}"}}"#));
+    w.replay_letter("gram", "dismiss");
+    w.run_for(1_000);
+    assert_eq!(w.phase("gram"), "success");
+    assert_eq!(w.phase("xps"), "success");
+}
+
+#[test]
+fn done_does_not_wait_for_or_interrupt_another_members_update() {
+    use fleetpods::step::Input;
+
+    let mut w = World::trio();
+    w.set_case(false);
+    w.enroll("gram", "xps");
+    w.defer_input("gram", Input::KeyringLocked(true));
+    w.enroll("xps", "mbp");
+    assert_eq!(w.phase("mbp"), "success");
+    assert_eq!(w.saved_fleet("mbp").unwrap().members.len(), 3);
+    w.dismiss("mbp");
+    w.run_for(3_000);
+    assert_eq!(w.phase("mbp"), "idle");
+    assert_eq!(w.phase("xps"), "idle");
+    assert_eq!(w.phase("gram"), "success");
+    assert_eq!(w.saved_fleet("gram").unwrap().members.len(), 2);
+    w.defer_input("gram", Input::KeyringLocked(false));
+    w.run_for(12_000);
+    assert!(w.has_device("gram", "mbp", false));
+    assert_eq!(w.saved_fleet("gram").unwrap().members.len(), 3);
+}
+
+#[test]
 fn a03_cancel_then_invite_again_can_finish() {
     let mut w = closed_pair();
     w.invite("gram", "xps");

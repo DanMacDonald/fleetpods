@@ -392,7 +392,9 @@ impl Daemon {
             if let Some((letter, name)) =
                 crate::fleet::cppmsg::decode(&frame, self.enrollment.pake())
             {
-                if matches!(letter, crate::fleet::cppmsg::Letter::JoinRequest { .. }) {
+                if matches!(letter, crate::fleet::cppmsg::Letter::JoinRequest { .. })
+                    && !self.accepts_join_request(now.mono)
+                {
                     return;
                 }
                 if matches!(letter, crate::fleet::cppmsg::Letter::Hello { .. })
@@ -593,7 +595,7 @@ impl Daemon {
                 && self.connection.may_open(now.mono)
                 && self.connection.bluez != Some(true)
                 && self.connection.socket != Some(true);
-            self.outbound.defer_routine = connecting;
+            self.outbound.defer_routine = connecting || (active && self.outbound.has_repeat());
             self.offer_presence(now);
             self.offer_roster(now);
             self.offer_activity(now);

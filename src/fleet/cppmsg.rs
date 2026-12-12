@@ -17,6 +17,7 @@ pub enum Letter {
     Saved { id: InvitationId, members: Vec<Member> },
     Commit { id: InvitationId },
     Done { id: InvitationId },
+    Dismiss { id: InvitationId, proof: [u8; 32], sealed_done: Option<Vec<u8>> },
     Cancel { id: InvitationId },
     Rejected { id: InvitationId, attempt: u8 },
 }
@@ -33,6 +34,7 @@ impl Letter {
             | Self::Saved { id, .. }
             | Self::Commit { id }
             | Self::Done { id }
+            | Self::Dismiss { id, .. }
             | Self::Cancel { id }
             | Self::Rejected { id, .. } => id,
         }
@@ -75,6 +77,14 @@ pub fn encode(
         }
         Letter::Done { id } => {
             json!({"id": id.hex(), "sealed": b64(&pake?.seal(b"done")?), "type": "done"})
+        }
+        // A new terminal transmission replaces the previous one's repeats. Keep the
+        // joiner's final acknowledgement readable even by an older inviter.
+        Letter::Dismiss { id, proof, sealed_done: Some(done) } => {
+            json!({"id": id.hex(), "type": "done", "sealed": b64(done), "tag": b64(proof)})
+        }
+        Letter::Dismiss { id, proof, sealed_done: None } => {
+            json!({"id": id.hex(), "type": "dismiss", "tag": b64(proof)})
         }
         Letter::Cancel { id } => match pake.and_then(|p| p.seal(b"cancel")) {
             Some(sealed) => json!({"id": id.hex(), "sealed": b64(&sealed), "type": "cancel"}),
@@ -125,7 +135,19 @@ pub fn decode(payload: &[u8], pake: Option<&Pake>) -> Option<(Letter, Option<Str
             Letter::Saved { id, members }
         }
         "commit" if open("sealed")? == b"commit" => Letter::Commit { id },
-        "done" if open("sealed")? == b"done" => Letter::Done { id },
+        "done" if pake.is_some() => {
+            let sealed = field_b64("sealed")?;
+            if pake?.open(&sealed)? != b"done" {
+                return None;
+            }
+            match field_b64("tag").and_then(|bytes| bytes.try_into().ok()) {
+                Some(proof) => Letter::Dismiss { id, proof, sealed_done: Some(sealed) },
+                None => Letter::Done { id },
+            }
+        }
+        "done" | "dismiss" if pake.is_none() => {
+            Letter::Dismiss { id, proof: field_b64("tag")?.try_into().ok()?, sealed_done: None }
+        }
         "cancel" => {
             if pake.is_some_and(Pake::is_ready) && open("sealed").as_deref() != Some(b"cancel") {
                 return None;

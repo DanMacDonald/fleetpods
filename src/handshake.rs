@@ -9,6 +9,16 @@ use crate::daemon::Daemon;
 
 impl Daemon {
     pub(crate) fn deliver(&mut self, from: Address, letter: Letter, now: Clock) {
+        if let Letter::JoinRequest { id, name } = letter {
+            if self.accepts_join_request(now.mono) {
+                if let Ok(code) = crate::types::Code::from_os() {
+                    if self.invite(from, &name, code, id, now) {
+                        self.send_offer();
+                    }
+                }
+            }
+            return;
+        }
         if let Letter::Hello { id, name } = letter {
             let requested = self.enrollment.current.as_ref().is_some_and(|e| {
                 !e.initiator && e.id == id && e.peer == from && e.phase == Phase::WaitingOffer
@@ -34,15 +44,28 @@ impl Daemon {
         match letter {
             Letter::Ack { .. } => {
                 if self.enrollment.mark_delivered(id) {
-                    self.send_offer();
+                    if self.enrollment.pake().is_none() {
+                        self.send_offer();
+                    } else {
+                        self.outbound.stop_repeat();
+                    }
                 }
             }
             Letter::Offer { attempt, public, .. } => {
                 if self.enrollment.offer(id, attempt) {
-                    if let Some(e) = self.enrollment.current.as_mut() {
-                        e.offer = Some(public);
-                    }
+                    let ack_offer = self
+                        .enrollment
+                        .current
+                        .as_mut()
+                        .map(|e| {
+                            e.offer = Some(public);
+                            attempt == 0 && e.requested_join
+                        })
+                        .unwrap_or(false);
                     self.outbound.stop_repeat();
+                    if ack_offer {
+                        self.send(from, Letter::Ack { id });
+                    }
                 }
             }
             Letter::Response { attempt, public, confirm, .. } => {
@@ -72,8 +95,14 @@ impl Daemon {
                     self.enrollment.note_confirmed(id);
                 }
             }
-            Letter::Done { .. } => {
+            Letter::Done { .. } if self.enrollment.phase() == Phase::WaitingDone => {
                 self.enrollment.note_confirmed(id);
+            }
+            Letter::Dismiss { proof, sealed_done, .. } => {
+                if sealed_done.is_some() && self.enrollment.phase() == Phase::WaitingDone {
+                    self.enrollment.note_confirmed(id);
+                }
+                self.enrollment.peer_dismissed(id, proof);
             }
             Letter::Cancel { .. } if self.enrollment.phase().active() => {
                 if matches!(
@@ -299,6 +328,35 @@ mod tests {
     }
 
     #[test]
+    fn dismiss_requires_the_confirmed_peer_and_its_session_proof() {
+        let (mut inviter, mut joiner, now) = authenticated_pair(None);
+        let id = InvitationId::new([5; 16]);
+        joiner.persist_enrollment(id).unwrap();
+        joiner.effects.keyring_dirty = false;
+        let forged = Letter::Dismiss { id, proof: [0; 32], sealed_done: Some(vec![0; 32]) };
+        feed_parts(&mut inviter, &wire_parts(2, 1, "gram", &forged, 1), now);
+        assert_eq!(inviter.enrollment.phase(), Phase::WaitingDone);
+
+        joiner.deliver(address(1), Letter::Commit { id }, now);
+        transfer(&mut joiner, &mut inviter, now);
+        for host in [&mut inviter, &mut joiner] {
+            host.step(Input::Tick, now);
+            assert_eq!(host.enrollment.phase(), Phase::Success);
+            assert!(host.enrollment.pake().is_none());
+        }
+        let (_, dismissal) = inviter.enrollment.dismiss(id).unwrap();
+        let close = Letter::Dismiss { id, proof: dismissal.local, sealed_done: None };
+        feed_parts(&mut joiner, &wire_parts(3, 2, "other", &close, 2), now);
+        feed_parts(&mut joiner, &wire_parts(1, 2, "xps", &forged, 3), now);
+        assert_eq!(joiner.enrollment.phase(), Phase::Success);
+        let parts = wire_parts(1, 2, "xps", &close, 4);
+        assert_eq!(parts.len(), 1);
+        let effects = feed_parts(&mut joiner, &parts, now);
+        assert_eq!(joiner.enrollment.phase(), Phase::Idle);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Send { .. })));
+    }
+
+    #[test]
     fn a_response_for_another_attempt_leaves_the_live_pake_alone() {
         let now = Clock::new(1000, 1000);
         let mut inviter = host("xps", 1, None, false);
@@ -379,11 +437,13 @@ mod tests {
     }
 
     #[test]
-    fn unsolicited_join_request_is_silently_ignored_regardless_of_enrollment() {
+    fn join_request_is_ignored_unless_enrolled_host_has_panel_open() {
         let now = Clock::new(1000, 1000);
-        let letter = Letter::JoinRequest { id: InvitationId::new([9; 16]), name: "probe".into() };
+        let id = InvitationId::new([9; 16]);
+        let letter = Letter::JoinRequest { id, name: "probe".into() };
         let parts = wire_parts(3, 1, "probe", &letter, 1);
 
+        // Panel closed: ignored regardless of enrollment or keyring state.
         for (enrolled, locked) in [(true, false), (false, false), (false, true)] {
             let mut d = host("xps", 1, enrolled.then(|| fleet(1, 1)), locked);
             let effects = feed_parts(&mut d, &parts, now);
@@ -391,6 +451,48 @@ mod tests {
             assert_eq!(d.enrollment.phase(), Phase::Idle);
             assert!(d.outbox.is_empty() && d.discovery.hosts().is_empty());
         }
+
+        // Panel open on unenrolled host: still silently ignored (no oracle / no Cancel).
+        let mut unenrolled = host("gram", 1, None, false);
+        unenrolled.step(Input::Command(crate::panel::ipc::Command::PanelOpen), now);
+        let effects = feed_parts(&mut unenrolled, &parts, now);
+        assert!(effects.iter().all(|e| !matches!(e, Effect::Send { .. })));
+        assert_eq!(unenrolled.enrollment.phase(), Phase::Idle);
+
+        // Panel open on enrolled host: sends Offer directly while staying Connecting until joiner Acks.
+        let mut enrolled = host("xps", 1, Some(fleet(1, 1)), false);
+        enrolled.step(Input::Command(crate::panel::ipc::Command::PanelOpen), now);
+        let effects = feed_parts(&mut enrolled, &parts, now);
+        assert_eq!(enrolled.enrollment.phase(), Phase::Connecting);
+        assert!(enrolled.enrollment.pake().is_some());
+        let offer_bytes = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Send { to, bytes } if *to == address(3) => Some(bytes.clone()),
+                _ => None,
+            })
+            .expect("Offer sent directly on JoinRequest");
+        let (offer_letter, _) = crate::fleet::cppmsg::decode(&offer_bytes, None).unwrap();
+        assert!(matches!(offer_letter, Letter::Offer { attempt: 0, .. }));
+
+        // Joiner receiving Offer enters Incoming (shows code input) and sends Ack; inviter then reveals code.
+        let mut joiner = host("mbp", 3, None, false);
+        assert!(joiner.enrollment.receive_invite(address(3), address(1), "xps", id, now.mono));
+        joiner.enrollment.current.as_mut().unwrap().requested_join = true;
+        joiner.deliver(address(1), offer_letter, now);
+        assert_eq!(joiner.enrollment.phase(), Phase::Incoming);
+        assert!(
+            matches!(joiner.outbox.last(), Some((to, Letter::Ack { id: aid })) if *to == address(1) && *aid == id)
+        );
+        transfer(&mut joiner, &mut enrolled, now);
+        assert_eq!(enrolled.enrollment.phase(), Phase::Inviting);
+        assert!(enrolled.enrollment.displayed_code().is_some());
+
+        // Second JoinRequest from another host while busy cannot displace the active invite.
+        let other = Letter::JoinRequest { id: InvitationId::new([10; 16]), name: "other".into() };
+        let busy = feed_parts(&mut enrolled, &wire_parts(4, 1, "other", &other, 2), now);
+        assert!(busy.iter().all(|e| !matches!(e, Effect::Send { .. })));
+        assert_eq!(enrolled.enrollment.peer().map(|(a, _)| a), Some(address(3)));
     }
 
     #[test]

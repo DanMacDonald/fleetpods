@@ -266,6 +266,10 @@ impl World {
         let id = self.fleet_str(host, "id").unwrap_or_default();
         self.command(host, &format!(r#"fleet:{{"action":"cancel","id":"{id}"}}"#))
     }
+    pub fn dismiss(&mut self, host: &str) -> String {
+        let id = self.fleet_str(host, "id").unwrap();
+        self.command(host, &format!(r#"fleet:{{"action":"dismiss","id":"{id}"}}"#))
+    }
     pub fn play(&mut self, host: &str) -> String {
         let now = self.unix;
         self.plays += 1;
@@ -394,6 +398,9 @@ impl World {
     }
     pub fn drop_letter(&mut self, host: &str, kind: &str) {
         self.dropped_letters.insert((host.into(), kind.into()));
+    }
+    pub fn allow_letter(&mut self, host: &str, kind: &str) {
+        self.dropped_letters.remove(&(host.into(), kind.into()));
     }
     pub fn dropped_fragments(&self) -> usize {
         self.dropped_fragments

@@ -40,11 +40,11 @@ Panel {
   }
 
   property string shownFleetId: ""; property string dismissedFleetId: "-"; property var fleetChoicePeer: null
-  readonly property bool incomingInvitePending: pods.view.fleet.phase === "incoming" && String(pods.view.fleet.id || "") !== dismissedFleetId
-  readonly property bool fleetVisible: fleetChoicePeer !== null || (pods.view.fleet.phase !== "idle" && !!pods.view.fleet.phase && String(pods.view.fleet.id || "") !== dismissedFleetId)
+  readonly property bool incomingInvitePending: fleetPane.incoming && fleetPane.invitationId !== dismissedFleetId
+  readonly property bool fleetVisible: fleetChoicePeer !== null || (fleetPane.phase !== "idle" && fleetPane.invitationId !== dismissedFleetId && !fleetPane.hiddenWhilePairing)
   function chooseFleet(address, name, peerEnrolled) {
     if (pods.fleetBusy || pods.view.fleetWaitingForKeyring) return
-    if (peerEnrolled && pods.view.fleet.enrolled === true) { fleetChoice.stage = "leave"; fleetChoice.error = ""; fleetChoicePeer = { address: address, name: name } }
+    if (peerEnrolled && pods.view.fleet.enrolled === true) { fleetChoice.error = ""; fleetChoicePeer = { address: address, name: name } }
     else { dismissedFleetId = "-"; pods.fleetCommand({ action: peerEnrolled ? "join" : "invite", address: address, name: name }) }
   }
   function dismissFleetChoice() {
@@ -60,19 +60,23 @@ Panel {
   }
   Connections {
     target: pods
-    function onFleetRequestFinished(ok, error) { if (!root.fleetChoicePeer) return; if (ok) { root.fleetChoicePeer = null; root.dismissedFleetId = "-" } else fleetChoice.error = error }
+    function onFleetRequestFinished(ok, error) {
+      if (!ok && fleetPane.submittingCode) fleetPane.resetCode(error)
+      if (!root.fleetChoicePeer) return
+      if (ok) { root.fleetChoicePeer = null; root.dismissedFleetId = "-" }
+      else fleetChoice.error = error
+    }
   }
   function syncFleet() {
     var st = pods.view.fleet
+    if (fleetChoicePeer && fleetChoicePeer.invitationId && (st.phase !== "incoming" || st.id !== fleetChoicePeer.invitationId)) fleetChoicePeer = null
     if ((st.phase === "incoming" || st.phase === "inviting") && st.id !== shownFleetId) {
       shownFleetId = st.id; dismissedFleetId = "-"
       var addr = Model.normalizeAddress(st.peer_address), known = pods.view.devices[addr]
       if (st.phase === "incoming" && st.enrolled === true && !(known && known.discovered !== true)) {
-        fleetChoice.stage = "leave"; fleetChoice.error = ""; root.fleetChoicePeer = { address: addr, name: st.peer_name, invitationId: st.id }
+        fleetChoice.error = ""; root.fleetChoicePeer = { address: addr, name: st.peer_name, invitationId: st.id }
       }
-      if (opened) Qt.callLater(function() { if (!root.fleetChoicePeer) fleetPane.codeInput.forceActiveFocus() })
     }
-    if (st.phase === "cancelled" || st.phase === "expired") dismissedFleetId = String(st.id || "")
   }
 
   property int cursor: -1
@@ -128,13 +132,9 @@ Panel {
     if (opened) pods.setPanelOpen(true)
     else if (!anySibling("opened", false)) pods.setPanelOpen(false)
     if (!opened) return
-    statusConsole.expanded = false; cursor = -1; pods.refresh()
+    statusConsole.expanded = false; cursor = -1; fleetPane.hiddenWhilePairing = false; pods.refresh()
     if (!fleetVisible) pods.requestActivity("panel-opened", Date.now())
-    Qt.callLater(function () {
-      if (fleetVisible && pods.view.fleet.phase === "incoming") fleetPane.codeInput.forceActiveFocus()
-      else if (fleetVisible) fleetOverlay.forceActiveFocus()
-      else keyCatcher.forceActiveFocus()
-    })
+    Qt.callLater(function () { if (root.opened) panel.focusTarget.forceActiveFocus() })
   }
 
   Service { id: pods; settings: root.settings; onViewChanged: root.syncFleet() }
@@ -242,7 +242,7 @@ Panel {
 
   KeyboardPanel {
     id: panel; anchorItem: button; owner: root; bar: root.bar; open: root.opened
-    focusTarget: root.fleetVisible ? (fleetPane.incoming ? fleetPane.codeInput : fleetOverlay) : keyCatcher
+    focusTarget: root.fleetVisible ? (root.fleetChoicePeer ? fleetOverlay : fleetPane.focusTarget) : keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(440))
     contentHeight: panel.fittedContentHeight(Math.max(column.implicitHeight + statusConsole.height + (statusConsole.visible ? Style.space(12) : 0), root.fleetVisible ? fleetPane.implicitHeight + Style.space(64) : 0))
 
@@ -324,7 +324,7 @@ Panel {
 
       FocusScope {
         id: fleetOverlay; anchors.fill: parent; visible: root.fleetVisible; z: 10
-        onVisibleChanged: { if (visible) { if (!root.fleetChoicePeer && fleetPane.incoming) fleetPane.codeInput.forceActiveFocus(); else forceActiveFocus() } else if (root.opened) keyCatcher.forceActiveFocus() }
+        onVisibleChanged: if (root.opened) Qt.callLater(function() { panel.focusTarget.forceActiveFocus() })
         Keys.onEscapePressed: if (root.fleetChoicePeer) root.dismissFleetChoice(); else fleetPane.closeDialog()
         Rectangle { anchors { fill: parent; margins: -panel.padding } color: "#88000000"; MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onWheel: function(e) { e.accepted = true } } }
         Rectangle {
@@ -340,7 +340,8 @@ Panel {
               onLeaveAndJoin: root.sendFleetChoice(true); onInviteInstead: root.sendFleetChoice(false); onDismiss: root.dismissFleetChoice()
             }
             FleetPairing {
-              id: fleetPane; visible: root.fleetChoicePeer === null; width: parent.width; pairing: pods.view.fleet
+              id: fleetPane; visible: root.fleetChoicePeer === null && panel.visible; width: parent.width; pairing: pods.view.fleet
+              hasOtherMembers: phase === "success" && Object.values(pods.view.devices).filter(d => d.kind === "omarchy" && !d.discovered).length > 2
               foreground: root.foreground; background: Commons.Color.popups.background; accent: Commons.Color.accent; urgent: root.urgent; fontFamily: root.fontFamily; codeFontFamily: root.fontFamily; busy: pods.fleetBusy
               onSubmit: function(code) { pods.fleetCommand({ action: "submit", id: pods.view.fleet.id, code: code }) }
               onCancel: pods.fleetCommand({ action: "cancel", id: pods.view.fleet.id })

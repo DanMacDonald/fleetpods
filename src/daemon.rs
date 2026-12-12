@@ -639,6 +639,13 @@ impl Daemon {
             && !matches!(self.membership.store, crate::fleet::members::Store::Unavailable)
             && (self.membership.fleet().is_none() || self.panel_open(now))
     }
+    pub(crate) fn accepts_join_request(&self, now: MonoMs) -> bool {
+        !self.keyring_locked
+            && !matches!(self.membership.store, crate::fleet::members::Store::Unavailable)
+            && self.membership.fleet().is_some()
+            && self.panel_open(now)
+            && !self.enrollment.phase().active()
+    }
     pub(crate) fn offer_presence(&mut self, now: Clock) {
         let Some(address) = self.local_address else {
             self.outbound.presence = None;
@@ -2072,9 +2079,15 @@ impl Daemon {
                 ok
             }
             FleetCommand::Dismiss { id } => {
-                if self.enrollment.current.as_ref().is_some_and(|e| e.id == id && !e.phase.active())
-                {
-                    self.enrollment.current = None;
+                if let Some((peer, dismissal)) = self.enrollment.dismiss(id) {
+                    self.send(
+                        peer,
+                        Letter::Dismiss {
+                            id,
+                            proof: dismissal.local,
+                            sealed_done: dismissal.sealed_done,
+                        },
+                    );
                 }
                 true
             }
@@ -2099,6 +2112,9 @@ impl Daemon {
         };
         if !self.enrollment.receive_invite(local, peer, name, id, now.mono) {
             return false;
+        }
+        if let Some(e) = self.enrollment.current.as_mut() {
+            e.requested_join = true;
         }
         self.send(peer, Letter::JoinRequest { id, name: self.local_name.clone() });
         true

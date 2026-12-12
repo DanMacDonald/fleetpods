@@ -1,119 +1,259 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import qs.Commons
+import "Motion.js" as Motion
 
 ColumnLayout {
   id: root
-  property var pairing: ({ phase: "idle" }); property color foreground: "#e6e6e6"; property color background: "#1a1a1e"
-  property color accent: foreground; property color urgent: "#f7768e"; property real nowMs: Date.now()
-  property string fontFamily: "sans-serif"; property string codeFontFamily: "monospace"; property bool busy: false; property bool submittingCode: false
-  property alias codeInput: codeInput
+  property var pairing: ({ phase: "idle" })
+  property color foreground: "#e6e6e6"
+  property color background: "#1a1a1e"
+  property color accent: foreground
+  property color urgent: "#f7768e"
+  property string fontFamily: "sans-serif"
+  property string codeFontFamily: "monospace"
+  property bool busy: false
+  property bool hasOtherMembers: false
+  property string requestError: ""
+  property bool submittingCode: false
+  property bool hiddenWhilePairing: false
+  property alias codeInput: field
+  property real nowMs: Date.now()
+  property real waitStartedMs: Date.now()
+
+  signal submit(string code)
+  signal cancel()
+  signal dismiss()
+
+  readonly property string invitationId: String(pairing.id || "")
+  readonly property int codeAttempt: Number(pairing.code_attempt || 0)
+  readonly property string peer: pairing.peer_name || "the other laptop"
+  readonly property string phase: submittingCode && pairing.phase === "incoming" ? "exchanging" : pairing.phase || "idle"
+  readonly property bool incoming: phase === "incoming"
+  readonly property bool entering: incoming || phase === "inviting"
+  readonly property bool handshaking: ["exchanging", "waiting_ack", "waiting_commit", "waiting_done"].includes(phase)
+  readonly property bool preparing: phase === "connecting" || phase === "waiting_offer"
+  readonly property bool active: preparing || entering || handshaking
+  readonly property int step: preparing ? 0 : entering || phase === "exchanging" ? 1 : handshaking ? 2 : 3
+  readonly property bool slow: nowMs - waitStartedMs >= (preparing ? 6000 : 12000)
   readonly property int remainingSeconds: Math.max(0, Math.ceil((Number(pairing.expires_ms || 0) - nowMs) / 1000))
   readonly property string expiryText: "EXPIRES IN " + String(Math.floor(remainingSeconds / 60)).padStart(2, "0") + ":" + String(remainingSeconds % 60).padStart(2, "0")
-  readonly property int codeAttempt: Number(pairing.code_attempt || 0)
-  readonly property string phase: String(pairing.phase || "idle"); readonly property bool incoming: phase === "incoming"
-  readonly property bool handshaking: ["exchanging", "waiting_ack", "waiting_commit", "waiting_done"].indexOf(phase) >= 0
-  readonly property bool active: handshaking || ["connecting", "inviting", "incoming", "waiting_offer"].indexOf(phase) >= 0
-  readonly property bool cancellable: active && !handshaking && !submittingCode
-  function closeDialog() { if (cancellable) cancel(); else dismiss() }
-  function submitCode() { if (incoming && !busy && !submittingCode && codeInput.text.length === 6) { submittingCode = true; submit(codeInput.text) } }
-  function focusCode() { Qt.callLater(function() { if (root.visible && root.incoming) codeInput.forceActiveFocus() }) }
-  Keys.onEscapePressed: closeDialog(); signal submit(string code); signal cancel(); signal dismiss(); spacing: 16
-  onPhaseChanged: { codeInput.text = ""; if (incoming) { submittingCode = false; focusCode() } }
-  onBusyChanged: if (!busy) submitCode()
-  onCodeAttemptChanged: { codeInput.text = ""; submittingCode = false; focusCode() }
-  onVisibleChanged: { nowMs = Date.now(); if (!visible) codeInput.text = "" }
-  onPairingChanged: nowMs = Date.now()
+  readonly property Item focusTarget: incoming ? field : active ? root : done
+
+  function closeDialog() {
+    if (handshaking) hiddenWhilePairing = true
+    else if (active) cancel()
+    else dismiss()
+  }
+  function submitCode() {
+    if (!incoming || busy || field.text.length !== 6) return
+    const code = field.text
+    submittingCode = true
+    field.clear()
+    submit(code)
+  }
+  function resetCode(error) {
+    submittingCode = false
+    requestError = error || ""
+    field.clear()
+    Qt.callLater(focusDialog)
+  }
+  function focusDialog() {
+    if (visible && phase !== "idle") focusTarget.forceActiveFocus()
+  }
+
+  Keys.onEscapePressed: closeDialog()
+  onInvitationIdChanged: { hiddenWhilePairing = false; waitStartedMs = Date.now(); resetCode() }
+  onCodeAttemptChanged: resetCode()
+  onPhaseChanged: { requestError = ""; field.clear(); Qt.callLater(focusDialog) }
+  onHandshakingChanged: { hiddenWhilePairing = false; waitStartedMs = Date.now() }
+  onPreparingChanged: if (preparing) waitStartedMs = Date.now()
+  onBusyChanged: if (!busy && incoming) { submitCode(); Qt.callLater(focusDialog) }
+  onVisibleChanged: {
+    if (visible) { nowMs = Date.now(); Qt.callLater(focusDialog) }
+    else field.clear()
+  }
+  onPairingChanged: {
+    nowMs = Date.now()
+    if (pairing.phase !== "incoming") submittingCode = false
+  }
   Timer { interval: 250; repeat: true; running: root.visible && root.active; onTriggered: root.nowMs = Date.now() }
 
+  component DialogButton: Button {
+    onClicked: root.closeDialog()
+    Keys.onReturnPressed: click()
+    Keys.onEnterPressed: click()
+    hoverEnabled: true; HoverHandler { cursorShape: Qt.PointingHandCursor }
+  }
+
+  spacing: 10
   RowLayout {
-    Layout.fillWidth: true; spacing: 10
-    FleetIcon { visible: root.phase === "success" || root.handshaking; Layout.preferredWidth: 24; Layout.preferredHeight: 24; ink: root.foreground; paired: root.phase === "success" }
+    Layout.fillWidth: true; spacing: 8
+    FleetIcon { visible: root.phase === "success"; ink: root.foreground; paired: true }
     Text {
-      objectName: "fleetHeading"; Layout.fillWidth: true; textFormat: Text.PlainText; color: root.foreground; wrapMode: Text.WordWrap
-      text: root.incoming || root.phase === "waiting_offer" ? "Join " + root.pairing.peer_name + "'s fleet"
-        : { success: "Fleet joined", error: "Could not join fleet", expired: "Invitation expired", cancelled: "Invitation cancelled" }[root.phase]
-        || (root.pairing.initiator ? "Add to fleet" : "Joining fleet…")
-      font { family: root.incoming || root.phase === "waiting_offer" ? root.codeFontFamily : root.fontFamily; bold: root.incoming || root.phase === "waiting_offer"; pixelSize: 15 }
+      objectName: "fleetHeading"; Layout.fillWidth: true; textFormat: Text.PlainText; color: root.foreground; wrapMode: Text.Wrap
+      text: ({ success: "Fleet joined", error: "Could not join fleet", expired: "Invitation expired", cancelled: "Invitation cancelled" })[root.phase]
+        || (root.pairing.initiator ? "Add to fleet" : "Join fleet")
+      font { family: root.fontFamily; bold: true; pixelSize: 15 }
     }
-    Button {
-      objectName: "fleetClose"; Layout.preferredWidth: 28; Layout.preferredHeight: 28; Accessible.name: "Close fleet invitation"
-      hoverEnabled: true; HoverHandler { cursorShape: Qt.PointingHandCursor } onClicked: root.closeDialog()
-      contentItem: Text { text: "×"; color: root.foreground; opacity: 0.7; font.pixelSize: 18; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
-      background: Rectangle { color: parent.hovered ? Qt.alpha(root.foreground, 0.08) : "transparent" }
-    }
-  }
-  Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Qt.alpha(root.foreground, root.incoming ? 0.5 : 0.2) }
-  Text {
-    objectName: "fleetMessage"; Layout.fillWidth: true; textFormat: Text.PlainText; color: root.foreground; opacity: 0.85; wrapMode: Text.WordWrap
-    text: root.incoming ? root.pairing.peer_name + " is inviting this device to join its fleet.\nEnter the six-digit code shown on " + root.pairing.peer_name + "."
-      : root.phase === "success" ? "This device and " + root.pairing.peer_name + " now share a fleet."
-      : root.phase === "error" ? root.pairing.error || "Please start a new invitation."
-      : root.phase === "connecting" ? "Contacting " + root.pairing.peer_name + "…"
-      : root.phase === "waiting_offer" ? "Receiving the invitation from " + root.pairing.peer_name + "…"
-      : root.phase === "inviting" ? "Enter this code on " + root.pairing.peer_name + " to authorize the device."
-      : root.active ? "Finishing fleet setup…" : "Start a new invitation to try again."
-    font { family: root.incoming ? root.codeFontFamily : root.fontFamily; pixelSize: root.incoming ? 11 : 12 }
-  }
-  Rectangle {
-    objectName: "fleetCodeCard"; Layout.fillWidth: true; implicitHeight: 110; visible: root.phase === "inviting" && !!root.pairing.code
-    color: "transparent"; border.color: Qt.alpha(root.foreground, 0.25)
-    Column {
-      anchors.centerIn: parent; spacing: 12
-      Text { anchors.horizontalCenter: parent.horizontalCenter; text: "PAIRING CODE"; color: Qt.alpha(root.foreground, 0.6); font { family: root.fontFamily; pixelSize: 10 } }
-      Text { objectName: "fleetDisplayCode"; anchors.horizontalCenter: parent.horizontalCenter; text: String(root.pairing.code || "").slice(0, 3) + " " + String(root.pairing.code || "").slice(3); textFormat: Text.PlainText; color: root.foreground; font { family: root.fontFamily; pixelSize: 24; letterSpacing: 1 } }
-      Text { objectName: "fleetCodeExpiry"; anchors.horizontalCenter: parent.horizontalCenter; visible: Number(root.pairing.expires_ms || 0) > 0; text: root.expiryText; color: Qt.alpha(root.foreground, 0.7); font { family: root.fontFamily; pixelSize: 10 } }
+    DialogButton {
+      id: closeButton; objectName: "fleetClose"; text: "×"
+      Layout.preferredWidth: 28; Layout.preferredHeight: 28
+      Accessible.name: root.handshaking ? "Hide pairing" : root.active ? "Cancel invitation" : "Close pairing dialog"
+      contentItem: Text {
+        text: closeButton.text; textFormat: Text.PlainText; color: root.foreground; opacity: 0.7; font.pixelSize: 18
+        horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+      }
+      background: Rectangle {
+        border.width: 0
+        color: closeButton.hovered || closeButton.visualFocus ? Qt.alpha(root.foreground, 0.08) : "transparent"
+      }
     }
   }
   RowLayout {
-    Layout.fillWidth: true; visible: root.phase === "inviting" || root.handshaking; spacing: 10
-    Text { text: "↻"; color: root.accent; font.pixelSize: 16; RotationAnimator on rotation { from: 0; to: 360; duration: 1400; loops: Animation.Infinite; running: root.visible && (root.phase === "inviting" || root.handshaking) } }
-    Text {
-      objectName: "fleetWaiting"; Layout.fillWidth: true; textFormat: Text.PlainText; color: Qt.alpha(root.foreground, 0.8); wrapMode: Text.WordWrap; font { family: root.fontFamily; pixelSize: 12 }
-      text: ({ exchanging: "Performing fleet handshake…", waiting_ack: "Sharing fleet membership with " + root.pairing.peer_name + "…",
-        waiting_commit: "Waiting for " + root.pairing.peer_name + " to confirm the fleet…", waiting_done: "Waiting for final confirmation from " + root.pairing.peer_name + "…" })[root.phase] || "Waiting for " + root.pairing.peer_name + "…"
-    }
-  }
-  TextField {
-    id: codeInput; objectName: "fleetCodeInput"; Layout.fillWidth: true; visible: root.incoming; enabled: root.incoming && !root.busy && !root.submittingCode
-    readonly property int digitGap: 12; readonly property real digitSize: Math.min(40, (width - 5 * digitGap) / 6)
-    implicitHeight: digitSize; padding: 0; Accessible.name: "Six-digit fleet code"; maximumLength: 6
-    validator: RegularExpressionValidator { regularExpression: /[0-9]{0,6}/ }
-    inputMethodHints: Qt.ImhDigitsOnly | Qt.ImhNoPredictiveText; font { family: root.codeFontFamily; pixelSize: 24 }
-    color: "transparent"; selectionColor: "transparent"; selectedTextColor: "transparent"; cursorDelegate: Item {} background: null
-    Row {
-      anchors.centerIn: parent; spacing: codeInput.digitGap; z: 1
-      Repeater {
-        model: 6
-        delegate: Rectangle {
-          required property int index; objectName: "fleetCodeDigit" + index
-          readonly property string digit: codeInput.text.charAt(index)
-          readonly property bool selected: index >= codeInput.selectionStart && index < codeInput.selectionEnd
-          readonly property bool current: codeInput.activeFocus && (codeInput.selectionStart !== codeInput.selectionEnd ? selected : index === Math.min(codeInput.cursorPosition, 5))
-          width: codeInput.digitSize; height: width; opacity: codeInput.enabled ? 1 : 0.4
-          color: selected ? Qt.alpha(root.foreground, 0.12) : root.background; border { color: current ? root.accent : Qt.alpha(root.foreground, 0.4); width: current ? 2 : 1 }
-          Text { anchors.centerIn: parent; text: parent.digit; color: root.foreground; font { family: root.codeFontFamily; pixelSize: 24 } }
-          Rectangle {
-            anchors.centerIn: parent; width: 1; height: 22; color: root.foreground; visible: parent.current && parent.digit === "" && codeInput.selectionStart === codeInput.selectionEnd
-            SequentialAnimation on opacity { running: parent.visible; loops: Animation.Infinite; NumberAnimation { to: 1; duration: 0 } PauseAnimation { duration: 500 } NumberAnimation { to: 0; duration: 0 } PauseAnimation { duration: 500 } }
-          }
-          MouseArea { anchors.fill: parent; cursorShape: Qt.IBeamCursor; onClicked: { codeInput.forceActiveFocus(); if (index < codeInput.text.length) codeInput.select(index, index + 1); else codeInput.cursorPosition = codeInput.text.length } }
+    Layout.fillWidth: true; spacing: 4
+    Repeater {
+      model: root.active ? 3 : 1
+      delegate: Rectangle {
+        id: rail
+        required property int index
+        objectName: "fleetStep" + index
+        readonly property bool current: root.active && root.step === index
+        Layout.fillWidth: true; implicitHeight: 1
+        color: current ? root.accent : Qt.alpha(root.foreground, root.active && index < root.step ? 0.65 : 0.22)
+        Behavior on color { ColorAnimation { duration: Motion.duration(Style, 150) } }
+        SequentialAnimation on opacity {
+          running: rail.visible && rail.current && !root.entering && Motion.duration(Style, 950) > 0
+          loops: Animation.Infinite
+          NumberAnimation { from: 1; to: 0.4; duration: 950; easing.type: Easing.InOutSine }
+          NumberAnimation { to: 1; duration: 950; easing.type: Easing.InOutSine }
+          onStopped: rail.opacity = 1
         }
       }
     }
-    onTextEdited: root.submitCode(); onAccepted: root.submitCode(); Keys.onEscapePressed: root.closeDialog()
   }
-  Text { objectName: "fleetCodeError"; Layout.fillWidth: true; visible: root.incoming && !!root.pairing.error; text: root.pairing.error || ""; textFormat: Text.PlainText; color: root.urgent; font { family: root.fontFamily; pixelSize: 12 } wrapMode: Text.WordWrap }
-  Text { Layout.fillWidth: true; visible: root.incoming; text: Number(root.pairing.expires_ms || 0) > 0 ? root.expiryText : "The code expires after two minutes."; color: root.foreground; opacity: 0.6; font { family: root.codeFontFamily; pixelSize: 12 } }
-  RowLayout {
-    Layout.fillWidth: true; visible: !root.active || (root.cancellable && root.phase !== "inviting"); spacing: 12
-    Item { Layout.fillWidth: true }
-    Button {
-      id: control; objectName: "fleetCancel"; text: root.active ? "Cancel" : "Done"; onClicked: root.closeDialog()
-      hoverEnabled: true; HoverHandler { cursorShape: Qt.PointingHandCursor }
-      implicitWidth: Math.max(72, label.implicitWidth + 24); implicitHeight: 32
-      contentItem: Text { id: label; text: control.text; color: root.foreground; opacity: control.enabled ? 1 : 0.4; font { family: root.incoming ? root.codeFontFamily : root.fontFamily; pixelSize: 12 } horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
-      background: Rectangle { color: control.down ? Qt.lighter(root.background, 1.6) : root.background; border.color: root.foreground; opacity: control.enabled ? 1 : 0.4 }
+
+  Item {
+    Layout.fillWidth: true; implicitHeight: Math.max(96, body.implicitHeight)
+    ColumnLayout {
+      id: body; width: parent.width; anchors.verticalCenter: parent.verticalCenter; spacing: 8
+      Text {
+        objectName: "fleetMessage"; Layout.fillWidth: true; Layout.minimumHeight: 22
+        textFormat: Text.PlainText; wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+        color: root.phase === "error" ? root.urgent : root.foreground
+        font { family: root.fontFamily; pixelSize: 13 }
+        text: ({
+          connecting: "Reaching " + root.peer + "…",
+          waiting_offer: "Receiving invitation from " + root.peer + "…",
+          inviting: "Enter this code on " + root.peer + ".",
+          incoming: "Enter the code from " + root.peer + ".",
+          exchanging: "Checking code with " + root.peer + "…",
+          waiting_ack: "Adding " + root.peer + " to your fleet…",
+          waiting_commit: "Confirming with " + root.peer + "…",
+          waiting_done: "Confirming with " + root.peer + "…",
+          success: root.pairing.initiator ? root.peer + " joined your fleet." : "You joined " + root.peer + "’s fleet.",
+          error: root.pairing.error || "Start a new invitation to try again.",
+          cancelled: "Start a new invitation to try again.",
+          expired: "Start a new invitation to try again."
+        })[root.phase] || ""
+      }
+      Item {
+        Layout.fillWidth: true; implicitHeight: 40
+        visible: root.entering || root.phase === "exchanging"
+        Text {
+          objectName: "fleetDisplayCode"; anchors.centerIn: parent; visible: root.phase === "inviting" && !!root.pairing.code
+          text: visible ? root.pairing.code.slice(0, 3) + " " + root.pairing.code.slice(3) : ""
+          textFormat: Text.PlainText; color: root.foreground
+          font { family: root.codeFontFamily; pixelSize: 26; letterSpacing: 1 }
+        }
+        TextField {
+          id: field; objectName: "fleetCodeInput"; anchors.centerIn: parent; width: parent.width; height: digitSize
+          visible: root.incoming || root.phase === "exchanging"; enabled: root.incoming && !root.busy
+          readonly property int digitGap: 8
+          readonly property int digitSize: Math.max(0, Math.min(40, Math.floor((width - 5 * digitGap - 12) / 6)))
+          padding: 0; Accessible.name: "Six-digit fleet code"; maximumLength: 6
+          validator: RegularExpressionValidator { regularExpression: /[0-9]{0,6}/ }
+          inputMethodHints: Qt.ImhDigitsOnly | Qt.ImhNoPredictiveText; font { family: root.codeFontFamily; pixelSize: 24 }
+          color: "transparent"; selectionColor: "transparent"; selectedTextColor: "transparent"; cursorDelegate: Item {} background: null
+          Row {
+            anchors.centerIn: parent; spacing: field.digitGap; z: 1
+            Repeater {
+              model: 6
+              delegate: Rectangle {
+                id: cell
+                required property int index; objectName: "fleetCodeDigit" + index
+                readonly property string digit: root.phase === "exchanging" ? "•" : field.text.charAt(index)
+                readonly property bool selected: index >= field.selectionStart && index < field.selectionEnd
+                readonly property bool current: field.enabled && field.activeFocus && (field.selectionStart !== field.selectionEnd ? selected : index === Math.min(field.cursorPosition, 5))
+                width: field.digitSize; height: width; transform: Translate { x: cell.index < 3 ? -6 : 6 }
+                color: selected ? Qt.alpha(root.foreground, 0.12) : root.background
+                border.color: current ? root.accent : Qt.alpha(root.foreground, root.incoming ? 0.45 : 0.2)
+                Behavior on border.color { ColorAnimation { duration: Motion.duration(Style, 150) } }
+                Text { anchors.centerIn: parent; text: parent.digit; color: root.incoming ? root.foreground : root.accent; font { family: root.codeFontFamily; pixelSize: 24 } }
+                Rectangle {
+                  id: caret; anchors.centerIn: parent; width: 1; height: 22; color: root.foreground
+                  visible: cell.current && cell.digit === "" && field.selectionStart === field.selectionEnd
+                  SequentialAnimation on opacity {
+                    running: caret.visible && Motion.duration(Style, 500) > 0; loops: Animation.Infinite
+                    NumberAnimation { to: 1; duration: 0 }
+                    PauseAnimation { duration: 500 }
+                    NumberAnimation { to: 0; duration: 0 }
+                    PauseAnimation { duration: 500 }
+                    onStopped: caret.opacity = 1
+                  }
+                }
+                MouseArea {
+                  anchors.fill: parent; cursorShape: Qt.IBeamCursor
+                  onClicked: {
+                    field.forceActiveFocus()
+                    if (cell.index < field.text.length) field.select(cell.index, cell.index + 1)
+                    else field.cursorPosition = field.text.length
+                  }
+                }
+              }
+            }
+          }
+          onTextEdited: root.submitCode()
+          onAccepted: root.submitCode()
+        }
+      }
+      Text {
+        objectName: "fleetCaption"; Layout.fillWidth: true; Layout.minimumHeight: 18
+        readonly property bool failed: root.incoming && !field.length && !!(root.requestError || root.pairing.error)
+        readonly property int triesLeft: 5 - root.codeAttempt
+        visible: root.entering || root.handshaking || (root.preparing && root.slow) || (root.phase === "success" && root.hasOtherMembers)
+        text: {
+          if (root.phase === "success") return "Other laptops update when nearby."
+          if (failed) {
+            if (root.requestError || !root.codeAttempt) return root.requestError || root.pairing.error
+            return "Code didn’t match. " + triesLeft + (triesLeft === 1 ? " try left." : " tries left.")
+          }
+          if (root.entering) return root.pairing.expires_ms ? root.expiryText : "The code expires after two minutes."
+          if (root.slow && root.preparing) return "Still trying. Keep both laptops nearby."
+          if (root.slow && root.handshaking) return root.pairing.initiator ? "Still working. Keep both laptops nearby." : "Still working…"
+          return root.step === 2 ? "✓ Code matched" : ""
+        }
+        color: failed ? root.urgent : Qt.alpha(root.foreground, 0.7)
+        font { family: root.codeFontFamily; pixelSize: root.entering && !failed ? 11 : 12 }
+        textFormat: Text.PlainText; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter; wrapMode: Text.Wrap
+      }
+      DialogButton {
+        id: done; objectName: "fleetDone"; visible: !root.active && root.phase !== "idle"
+        Layout.alignment: Qt.AlignHCenter; Layout.topMargin: 6
+        text: "Done"
+        implicitWidth: Math.max(72, label.implicitWidth + 24); implicitHeight: 32
+        contentItem: Text {
+          id: label; text: done.text; textFormat: Text.PlainText; color: root.foreground
+          font { family: root.fontFamily; pixelSize: 12 }
+          horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+        }
+        background: Rectangle {
+          color: done.down ? Qt.lighter(root.background, 1.6) : done.visualFocus ? Qt.alpha(root.foreground, 0.1) : root.background
+          border.color: root.foreground
+        }
+      }
     }
   }
 }

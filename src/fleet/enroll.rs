@@ -1,6 +1,6 @@
 use crate::types::{valid_name, Address, Code, InvitationId, MonoMs};
 
-use super::crypto::Pake;
+use super::crypto::{Dismissal, Pake};
 use super::members::{Fleet, Proposal};
 
 pub const ATTEMPT_LIMIT: u8 = 5;
@@ -61,6 +61,8 @@ pub struct Exchange {
     pub pake: Option<Pake>,
     pub offer: Option<Vec<u8>>,
     pub confirm: Option<[u8; 32]>,
+    pub requested_join: bool,
+    dismissal: Option<Dismissal>,
 }
 
 #[derive(Default)]
@@ -128,6 +130,8 @@ impl Enrollment {
             pake: None,
             offer: None,
             confirm: None,
+            requested_join: false,
+            dismissal: None,
         });
     }
     pub fn begin_invite(
@@ -278,8 +282,20 @@ impl Enrollment {
         }) else {
             return false;
         };
+        e.dismissal = e.pake.as_ref().and_then(Pake::dismissal);
         e.finish(Phase::Success);
         true
+    }
+    pub(crate) fn dismiss(&mut self, id: InvitationId) -> Option<(Address, Dismissal)> {
+        let e = self.current.take_if(|e| e.id == id && !e.phase.active())?;
+        Some((e.peer, e.dismissal?))
+    }
+    pub(crate) fn peer_dismissed(&mut self, id: InvitationId, proof: [u8; 32]) {
+        self.current.take_if(|e| {
+            e.id == id
+                && e.phase == Phase::Success
+                && e.dismissal.as_ref().is_some_and(|d| d.accepts(proof))
+        });
     }
     pub fn cancel(&mut self, id: InvitationId) -> bool {
         let Some(e) = self.current_mut(id).filter(|e| e.phase.active()) else { return false };

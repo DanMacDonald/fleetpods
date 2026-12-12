@@ -1,7 +1,7 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hmac::{digest::CtOutput, Hmac, Mac};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -59,6 +59,19 @@ pub struct Pake {
     initiator: bool,
 }
 
+// Only these single-purpose proofs outlive the pairing session key.
+pub(crate) struct Dismissal {
+    pub local: [u8; 32],
+    peer: CtOutput<Hmac<Sha256>>,
+    pub sealed_done: Option<Vec<u8>>,
+}
+
+impl Dismissal {
+    pub fn accepts(&self, proof: [u8; 32]) -> bool {
+        self.peer == CtOutput::new(proof.into())
+    }
+}
+
 impl Pake {
     pub fn start(initiator: bool, code: &[u8], context: &[u8]) -> (Self, Vec<u8>) {
         let id = |r: &[u8]| [ENROLLMENT_CONTEXT.as_bytes(), b"/", r, b"/", context].concat();
@@ -101,6 +114,18 @@ impl Pake {
     }
     pub fn verify(&self, tag: &[u8]) -> bool {
         self.mac(!self.initiator).is_some_and(|mac| mac.verify_slice(tag).is_ok())
+    }
+    pub(super) fn dismissal(&self) -> Option<Dismissal> {
+        let proof = |initiator| {
+            let mut mac = self.mac(initiator)?;
+            mac.update(b"/dismiss");
+            Some(mac.finalize())
+        };
+        Some(Dismissal {
+            local: proof(self.initiator)?.into_bytes().into(),
+            peer: proof(!self.initiator)?,
+            sealed_done: if self.initiator { None } else { Some(self.seal(b"done")?) },
+        })
     }
     fn mac(&self, initiator: bool) -> Option<Hmac<Sha256>> {
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.key()?).ok()?;
