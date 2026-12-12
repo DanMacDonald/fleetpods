@@ -147,11 +147,16 @@ fn apply(
             let Some(state) = changed.get("PlaybackStatus").and_then(|v| v.0.as_str()) else {
                 return;
             };
-            let playing = state == "Playing";
-            if *was != playing {
-                *was = playing;
-                let _ = reports
-                    .send(Input::Player { service: service.clone(), playing: Some(playing) });
+            let playing = match state {
+                "Playing" => Some(true),
+                "Paused" => Some(false),
+                // A stopped item is gone, even if the player is still on the bus.
+                "Stopped" => None,
+                _ => return,
+            };
+            if playing != Some(*was) {
+                *was = playing == Some(true);
+                let _ = reports.send(Input::Player { service: service.clone(), playing });
             }
         }
         _ => {}

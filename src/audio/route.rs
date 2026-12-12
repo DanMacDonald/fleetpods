@@ -138,7 +138,7 @@ const HANDOFF_MUTE_MS: u64 = 1_000;
 const _: () = assert!(HANDOFF_MUTE_MS > HANDOFF_DRAIN_MS);
 const RETRY_MS: u64 = 1_000;
 pub(crate) const ASKED_SINK_TTL_MS: u64 = 5_000;
-const TAKEOVER_HOLD_MS: u64 = 12_000;
+pub(crate) const TAKEOVER_HOLD_MS: u64 = 12_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sink {
@@ -209,6 +209,7 @@ pub enum Work {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
     pub routed: bool,
+    pub streams_ready: bool,
     pub failure: Option<&'static str>,
 }
 
@@ -734,7 +735,7 @@ impl Router {
             }
             other => other,
         };
-        Outcome { routed: true, failure: None }
+        Outcome { routed: true, streams_ready: complete, failure: None }
     }
     fn release_route(
         &mut self,
@@ -773,7 +774,7 @@ impl Router {
         };
         if !on_accessory && !had_restore && returning.is_empty() {
             self.state = RouteState::default();
-            return Outcome { routed: false, failure };
+            return Outcome { failure, ..Outcome::default() };
         }
         if let Some(sink) = speakers
             .clone()
@@ -788,7 +789,7 @@ impl Router {
         } else {
             (self.state.from, self.state.asked_default) = (None, None);
         }
-        Outcome { routed: false, failure }
+        Outcome { failure, ..Outcome::default() }
     }
     pub fn take_work(&mut self, now: MonoMs, playing: bool) -> Vec<Work> {
         if let Some(h) = &mut self.handoff {

@@ -100,14 +100,30 @@ when the pods directly confirm local ownership and playback has not been yielded
 The same owner handles newly observed streams. Explicit Play and insertion retain
 their existing claim paths; snapshots cannot reclaim a released or remote seat.
 
+When playback needs a connection or local audio ownership, the session asks
+currently playing MPRIS players to pause. It keeps the ownership request alive
+while they are paused. Playback resumes when the link is ready, the AirPods
+confirm local ownership, and the router has switched outputs and cleared its
+temporary mutes. A paused player may be what starts the transport, so resuming
+does not require a running stream. A new Play, a subsequent pause, player exit,
+or a handoff cancels the pending automatic resume for the affected player.
+
+The wait is bounded at 12 seconds. On timeout the session falls back to speakers
+and suppresses automatic connection pauses for a minute. The router still
+protects eligible speaker streams, including apps without MPRIS. Those apps can
+be audible before detection and continue playing while muted. Michael Roberts
+(@mrobs11) contributed the original pause logic in
+[PR #2](https://github.com/DanMacDonald/fleetpods/pull/2).
+
 Non-MPRIS playback is observed by the Linux PipeWire worker (`StreamMeters` in
 `src/linux/pipewire.rs`) using passive 25 Hz `PA_STREAM_PEAK_DETECT` monitor
 streams on eligible uncorked, unmuted playback streams (excluding event,
 notification, pinned, speaker-tuning, and one-shot chime nodes such as `paplay`).
 Because apps such as Ladybird can leave idle uncorked streams open sending zeros
-and short effects briefly uncork, a stream must sustain non-zero peaks
-(`>= 0.001`) for 750 ms before reporting audible, and holds through brief silent
-pauses for 2 s while dropping immediately on cork, mute or removal. Raw uncork
+and short effects briefly uncork, a new stream must sustain peaks of at least
+0.005 for 1.5 s before reporting audible. A recheck after an MPRIS pause needs
+only 120 ms. The meter holds through brief silent pauses for 2 s and drops
+immediately on cork, mute or removal. Raw uncork
 edges without observed playback do not open A2DP when no AirPods sink exists,
 and releasing FleetPods's own temporary `softMute` is never treated as a new
 playback start. FleetPods's own temporary `softMute` freezes the silence

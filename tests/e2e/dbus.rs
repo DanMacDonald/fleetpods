@@ -145,6 +145,10 @@ fn players_discovers_tracks_and_controls_mock_mpris_over_real_dbus() {
     wait_msg(
         |i| matches!(i, Input::Player { service, playing: Some(false) } if service == "org.mpris.MediaPlayer2.fleetpodstest"),
     );
+    cmd_tx.send("Stopped").unwrap();
+    wait_msg(
+        |i| matches!(i, Input::Player { service, playing: None } if service == "org.mpris.MediaPlayer2.fleetpodstest"),
+    );
 
     handle.send(("Pause", vec![svc.into()]));
     handle.send(("Play", vec![svc.into()]));

@@ -314,6 +314,10 @@ impl Session {
             a.stop();
         }
         if let Some(p) = &mut self.players {
+            let waiting = self.daemon.session.take_connect_pause();
+            if !waiting.is_empty() {
+                p.send(("Play", waiting));
+            }
             p.stop();
         }
         if let Some(s) = self.secrets.take() {

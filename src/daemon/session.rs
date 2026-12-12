@@ -1,5 +1,5 @@
 use super::*;
-use crate::audio::route::SinkState;
+use crate::audio::route::{SinkState, TAKEOVER_HOLD_MS};
 use crate::pods::lifecycle::{Action as LifecycleAction, Facts, Intent as LifecycleIntent};
 use crate::pods::link::{Advance, Claim, FailReason, InterruptReason};
 use crate::pods::setup;
@@ -20,6 +20,7 @@ const APPLE_RECONNECT_WAIT_MS: u64 = 300_000;
 const UNWORN_PLAY_GRACE_MS: u64 = 800;
 const IDLE_REMOTE_PLAY_GRACE_MS: u64 = 120;
 const RESUMED_ECHO_TTL_MS: u64 = 5_000;
+const PAUSE_RETRY_MS: u64 = 60_000;
 
 enum ConnectionHold {
     Pairing,
@@ -227,6 +228,11 @@ pub(super) enum IdlePlayReason {
     RemoteOwned,
 }
 
+struct ConnectPause {
+    players: Vec<String>,
+    until: MonoMs,
+}
+
 #[derive(Default)]
 pub(crate) struct Session {
     pub(super) pending_join: PendingJoin,
@@ -241,6 +247,8 @@ pub(crate) struct Session {
     rearm_after_loss: bool,
     pub(crate) output_recovery: OutputRecovery,
     pub(crate) rebuild_pause_until: Option<MonoMs>,
+    connect_pause: Option<ConnectPause>,
+    no_pause_until: Option<MonoMs>,
     resume_players: Vec<String>,
     pub(crate) resumed_players: Vec<(String, MonoMs)>,
     release_output_until: Option<MonoMs>,
@@ -249,6 +257,24 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    pub(crate) fn take_connect_pause(&mut self) -> Vec<String> {
+        self.connect_pause.take().map_or_else(Vec::new, |pause| pause.players)
+    }
+    fn connect_pause_echo(&mut self, name: &str, playing: Option<bool>, was_playing: bool) -> bool {
+        let Some(pause) = &mut self.connect_pause else { return false };
+        let Some(i) = pause.players.iter().position(|p| p == name) else { return false };
+        if playing == Some(false) && was_playing {
+            return true;
+        }
+        pause.players.swap_remove(i);
+        if playing == Some(true) {
+            self.no_pause_until = Some(pause.until);
+        }
+        if pause.players.is_empty() {
+            self.connect_pause = None;
+        }
+        false
+    }
     pub(crate) fn retire_player_work(&mut self) {
         self.resume_players.clear();
         self.rebuild_pause_until = None;
@@ -271,7 +297,8 @@ impl Session {
     }
     pub(super) fn reset_accessory(&mut self) {
         let (last_input_at, desk) = (self.last_input_at, self.desk);
-        *self = Self { last_input_at, desk, ..Self::default() };
+        let connect_pause = self.connect_pause.take();
+        *self = Self { last_input_at, desk, connect_pause, ..Self::default() };
     }
 }
 
@@ -1131,6 +1158,7 @@ impl Daemon {
         }
         match how {
             Release::Handoff => {
+                self.session.connect_pause = None;
                 self.output.handoff(self.config.accessory, self.last_graph.as_ref(), now.mono);
             }
             Release::Speakers | Release::AwaitAvailability => self.output.return_to_speakers(),
@@ -1242,6 +1270,28 @@ impl Daemon {
         if self.ready() {
             self.request_playback_ownership(now);
         }
+        self.pause_until_connected(now.mono);
+    }
+    fn pause_until_connected(&mut self, now: MonoMs) {
+        if (self.ready() && self.owns_airpods())
+            || self.session.no_pause_until.is_some_and(|until| now < until)
+        {
+            return;
+        }
+        let players = self.audio.playing_players();
+        if players.is_empty() {
+            return;
+        }
+        let pause = self.session.connect_pause.get_or_insert_with(|| ConnectPause {
+            players: Vec::new(),
+            until: now.saturating_add(TAKEOVER_HOLD_MS),
+        });
+        for name in players {
+            if !pause.players.contains(&name) {
+                pause.players.push(name.clone());
+                self.effects.pause_players.push(name);
+            }
+        }
     }
     pub(super) fn drop_reports(&mut self) {
         (
@@ -1332,7 +1382,9 @@ impl Daemon {
     fn request_playback_ownership(&mut self, now: Clock) -> bool {
         if !self.seat.wants_local_confirm(
             self.output.wants_output(),
-            self.audio.local_playing || !self.session.resume_players.is_empty(),
+            self.audio.local_playing
+                || self.session.connect_pause.is_some()
+                || !self.session.resume_players.is_empty(),
             self.audio.yielded,
             &self.accessory.ownership,
             now.mono,
@@ -1547,6 +1599,10 @@ impl Daemon {
     }
     pub(crate) fn player_changed(&mut self, service: String, playing: Option<bool>, now: Clock) {
         let was_playing = self.audio.player_playing(&service);
+        if self.session.connect_pause_echo(&service, playing, was_playing) {
+            self.audio.update_player(&service, playing);
+            return;
+        }
         if playing == Some(false)
             && was_playing
             && self.output.wants_output()
@@ -1711,6 +1767,11 @@ impl Daemon {
         effects: &mut Vec<Effect>,
     ) {
         let accessory = self.config.accessory;
+        // A stream can appear after Play. End its mute with the player wait, even if
+        // the router's own takeover timer started later.
+        if self.session.connect_pause.as_ref().is_some_and(|p| now.mono >= p.until) {
+            self.release_playback(Release::Speakers, now);
+        }
         let players = std::mem::take(&mut self.effects.pause_players);
         if !players.is_empty() {
             self.session.resume_players.clear();
@@ -1786,6 +1847,7 @@ impl Daemon {
                 }
             }
         }
+        let mut streams_ready = false;
         if !self.radio_quiet() {
             if let Some(graph) = self.last_graph.clone() {
                 if !self.output.wants_output()
@@ -1804,6 +1866,7 @@ impl Daemon {
                     self.output_recovery_failed(failure, now);
                 }
                 self.audio.routed = outcome.routed;
+                streams_ready = outcome.streams_ready;
             }
         }
         let (mut after_setup, before_link): (Vec<_>, Vec<_>) =
@@ -1856,7 +1919,17 @@ impl Daemon {
         }
         if !self.output.wants_output() {
             self.session.retire_player_work();
+            let players = self.session.take_connect_pause();
+            if !players.is_empty() {
+                self.session.no_pause_until = Some(now.mono.saturating_add(PAUSE_RETRY_MS));
+                self.resume_now(players, now.mono, &mut after_setup);
+            }
         } else if !self.session.yield_pending && !self.output.recovering() {
+            // The player may be what starts the transport. Wait for routing, not running audio.
+            if granted && streams_ready {
+                let players = self.session.take_connect_pause();
+                self.queue_resume(players);
+            }
             let players = std::mem::take(&mut self.session.resume_players);
             self.resume_now(players, now.mono, &mut after_setup);
         }
