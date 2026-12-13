@@ -499,3 +499,69 @@ fn last_remaining_member_can_invite_into_the_same_fleet_after_restart() {
     assert_eq!(w.saved_fleet("mbp").unwrap().id, solo.id);
     assert!(!w.enrolled("xps"));
 }
+
+#[test]
+fn removal_between_confirmations_cannot_keep_the_old_roster_active() {
+    let mut w = World::joined_trio();
+    let before = w.sent_letter_count("xps", "mbp", "roster_confirmation");
+    w.drop_letter("gram", "roster_confirmation");
+    w.restart("mbp");
+    w.run_for(7_000);
+    assert!(w.sent_letter_count("xps", "mbp", "roster_confirmation") > before);
+    assert!(!w.enrolled("mbp"));
+
+    w.drop_letter("xps", "revoked");
+    w.drop_letter("xps", "roster_sync");
+    assert!(w.remove_member_revoking("xps", "mbp", "secret", None));
+    let after = w.sent_letter_count("gram", "mbp", "roster_confirmation");
+    w.restart("gram");
+    w.allow_letter("gram", "roster_confirmation");
+    w.run_for(30_000);
+    assert!(w.sent_letter_count("gram", "mbp", "roster_confirmation") > after);
+    assert!(w.saved_fleet("mbp").is_some() && w.revocations("mbp").is_empty());
+    assert_eq!(
+        w.saved_fleet("mbp").unwrap().envelope_hash(),
+        w.saved_fleet("gram").unwrap().envelope_hash()
+    );
+    for _ in 0..300 {
+        assert!(!w.enrolled("mbp") && !w.has_device("mbp", "gram", false));
+        w.step_ms(100);
+    }
+
+    w.allow_letter("xps", "revoked");
+    w.allow_letter("xps", "roster_sync");
+    w.run_for(90_000);
+    assert!(w.saved_fleet("mbp").is_none() && !w.enrolled("mbp"));
+    assert!(both_hold_each_other(&w));
+}
+
+#[test]
+fn continuous_confirmation_survives_lost_renewal_and_recovers_after_absence() {
+    let mut w = World::joined_trio();
+    let saved = w.saved_fleet("mbp").unwrap().envelope_hash();
+    let before = w.sent_letter_count("gram", "mbp", "roster_confirmation");
+    w.drop_letter("gram", "roster_confirmation");
+    for _ in 0..100 {
+        w.step_ms(100);
+        assert!(w.enrolled("mbp"));
+        if w.sent_letter_count("gram", "mbp", "roster_confirmation") > before {
+            break;
+        }
+    }
+    assert!(w.sent_letter_count("gram", "mbp", "roster_confirmation") > before);
+    w.allow_letter("gram", "roster_confirmation");
+    for _ in 0..900 {
+        w.step_ms(100);
+        for host in ["xps", "gram", "mbp"] {
+            assert!(w.enrolled(host), "{host} lost a healthy lease");
+        }
+    }
+    w.drop_letter("gram", "roster_confirmation");
+    w.run_for(30_000);
+    assert!(!w.enrolled("mbp"));
+    assert_eq!(w.status("mbp")["fleet"]["revalidating"], true);
+    assert_eq!(w.saved_fleet("mbp").unwrap().envelope_hash(), saved);
+    w.allow_letter("gram", "roster_confirmation");
+    w.run_for(15_000);
+    assert!(w.enrolled("mbp") && both_hold_each_other(&w));
+}

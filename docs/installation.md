@@ -76,9 +76,9 @@ For calls or recording, choose your AirPods as the input device in the applicati
 
 ## Upgrade
 
-Update the fleet laptops together. After a restart, FleetPods waits for the other members of the saved roster to confirm it over Bluetooth (or for a newer signed roster to commit). Updated laptops can confirm each other even if they all just restarted. If this laptop is the only member left, FleetPods resumes on its own once it recognizes your Bluetooth adapter. Versions through 0.7.3 cannot answer these requests.
+Update all fleet laptops together. Each laptop checks in with every other member over Bluetooth. If a member is out of range for 30 seconds, fleet switching and fleet administration pause. Local AirPods playback and your saved pairing stay available. Wake all the laptops and keep them nearby with Bluetooth on to resume automatically. A one-member fleet only needs its own matching device key and Bluetooth adapter.
 
-If the panel is waiting for confirmation, wake the other updated fleet laptops and keep Bluetooth on. Your saved pairing stays in place.
+Removing a member rotates the encryption keys immediately. A laptop that misses the removal notice can still use the old roster for up to 30 seconds. This limit requires the updated daemon on every laptop. Versions through 0.7.5 do not enforce it. Remove a laptop before taking it permanently offline. If a missing laptop cannot return and confirmation has expired, the remaining laptops can each reset their local fleet and pair again.
 
 From a checkout that follows `master`, run:
 

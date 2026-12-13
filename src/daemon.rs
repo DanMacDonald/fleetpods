@@ -22,7 +22,7 @@ use crate::fleet::members::{AccessoryKeys, Fleet, Membership, Reject, UnlockedAd
 use crate::fleet::pod_state::{Identity as PodStateId, Packet as PodStatePacket, Sharing};
 use crate::fleet::presence::{self, Discovery, FleetKeys};
 use crate::fleet::radio::{
-    Inbox, PresenceAir, PresenceMark, RosterAir, RosterKind, RosterMark, Schedule,
+    Inbox, PresenceAir, PresenceMark, RepeatKind, RosterAir, RosterKind, RosterMark, Schedule,
 };
 use crate::fleet::revalidation::{Check, RosterChannel, SealedCheck};
 use crate::fleet::roster::{
@@ -487,6 +487,34 @@ impl Daemon {
             crate::linux::keyring::upsert_revocation(&mut self.local_revocations, entry);
         }
     }
+    pub(crate) fn expire_fleet(&mut self, now: MonoMs) {
+        if self.membership.expire_confirmations(now) {
+            self.pause_fleet();
+        }
+    }
+    pub(crate) fn pause_fleet(&mut self) {
+        if self.enrollment.phase().active() {
+            if let Some(cur) = &self.enrollment.current {
+                self.enrollment.fail(
+                    cur.id,
+                    "Fleet confirmation expired. Bring the other laptops nearby and retry.",
+                );
+            }
+        }
+        self.retire_fleet_traffic();
+    }
+    fn retire_fleet_traffic(&mut self) {
+        self.abort_routing();
+        self.peers.invalidate();
+        self.selected.held_peers.clear();
+        self.selected.held_reporter = None;
+        self.session.handoff = session::HandoffGuard::None;
+        self.outbox.clear();
+        if self.outbound.retire_all() {
+            self.effects.queued.push(crate::step::Effect::ReleaseAir);
+        }
+        self.presence_air = Default::default();
+    }
     pub(crate) fn fleet_active(&self) -> bool {
         !self.revocation_pending() && self.membership.active_fleet().is_some()
     }
@@ -576,10 +604,8 @@ impl Daemon {
     }
     pub(crate) fn is_fleet_peer(&self, address: Address) -> bool {
         Some(address) != self.local_address
-            && self
-                .membership
-                .active_fleet()
-                .is_some_and(|f| f.members.iter().any(|m| m.address == address))
+            && self.fleet_active()
+            && self.membership.contains(address)
     }
     pub(crate) fn fresh_roster(&self, now: Clock) -> Option<&RosterReport> {
         self.config.accessory.and_then(|a| self.peers.fresh(now, a))
@@ -627,9 +653,12 @@ impl Daemon {
         !self.revocation_pending() && self.membership.admin().is_some()
     }
     pub fn set_local_address(&mut self, address: Option<Address>) {
+        if self.local_address != address && self.fleet_active() {
+            self.pause_fleet();
+        }
         self.local_address = address;
         // BlueZ may report the controller after the saved roster is loaded.
-        self.membership.confirm_sole_member(address, self.device_key.public());
+        self.membership.identify_local(address, self.device_key.public());
         if let Some(source) = address {
             self.outbound.note_source(source, os::random_array);
         }
@@ -788,7 +817,11 @@ impl Daemon {
         let addresses: Vec<Address> = fleet.members.iter().map(|m| m.address).collect();
         let key_changed = old_key.as_ref() != Some(&fleet.key);
         let clear_admin = self.membership.apply(fleet, replacement_admin)?;
+        self.membership.identify_local(self.local_address, self.device_key.public());
         if key_changed {
+            if old_key.is_some() {
+                self.retire_fleet_traffic();
+            }
             self.peer_current_epoch_seen.clear();
         }
         if clear_admin {
@@ -910,20 +943,21 @@ impl Daemon {
             .push(crate::step::Effect::PersistRevocation { id, entry: Box::new(entry) });
     }
     fn roster_channel(&self, peer: Address) -> Option<RosterChannel<'_>> {
-        if self.membership.is_unavailable()
-            || self.pending_write.is_some()
-            || self.enrollment.phase().active()
-        {
+        if self.membership.is_unavailable() || self.pending_write.is_some() {
             return None;
         }
         RosterChannel::new(self.membership.fleet()?, &self.device_key, self.local_address?, peer)
     }
+    pub(crate) fn renew_due_peers(&mut self, now: MonoMs) {
+        for peer in self.membership.renewal_due_peers(now) {
+            self.challenge_roster_peer(peer, now);
+        }
+    }
     pub(crate) fn challenge_roster_peer(&mut self, peer: Address, now: MonoMs) {
-        let Some(local) = self.local_address else { return };
-        if self.roster_channel(peer).is_none() {
+        if self.pending_write.is_some() {
             return;
         }
-        let Some(nonce) = self.membership.challenge_peer(local, peer, now) else { return };
+        let Some(nonce) = self.membership.challenge_peer(peer, now) else { return };
         let kind = Check::Challenge;
         if let Some(sealed) = self.roster_channel(peer).and_then(|ch| ch.seal(kind, &nonce)) {
             self.send(peer, Letter::RosterCheck { kind, sealed });
@@ -936,7 +970,6 @@ impl Daemon {
         sealed: SealedCheck,
         now: MonoMs,
     ) -> bool {
-        let Some(local) = self.local_address else { return false };
         let Some(channel) = self.roster_channel(from) else { return false };
         let Some(nonce) = channel.open(kind, &sealed) else { return false };
         match kind {
@@ -948,20 +981,13 @@ impl Daemon {
                 self.send(from, Letter::RosterCheck { kind, sealed });
             }
             Check::Confirmation => {
-                if !self.membership.confirm_peer(local, from, nonce, now) {
+                let waiting = self.membership.needs_revalidation();
+                if !self.membership.confirm_peer(from, nonce, now) {
                     return false;
                 }
-                self.outbound.stop_repeat_for(from);
-                if self.fleet_active() {
-                    for peer in self
-                        .membership
-                        .active_fleet()
-                        .into_iter()
-                        .flat_map(|f| f.members.iter().map(|m| m.address))
-                        .filter(|&a| a != local)
-                    {
-                        self.peer_current_epoch_seen.insert(peer, now);
-                    }
+                self.outbound.stop_repeat_for(from, RepeatKind::Check);
+                self.peer_current_epoch_seen.insert(from, now);
+                if waiting && self.fleet_active() {
                     self.presence_air.aired = None;
                 }
             }
@@ -1074,7 +1100,7 @@ impl Daemon {
             self.peer_current_epoch_seen.insert(from, now.mono);
             self.roster_sync_sent.remove(&from);
             if !self.enrollment.phase().active() {
-                self.outbound.stop_repeat_for(from);
+                self.outbound.stop_repeat_for(from, RepeatKind::RosterSync);
             }
             return true;
         }
@@ -1159,11 +1185,7 @@ impl Daemon {
             in_flight: Some((id, req_id, epoch)),
         });
         self.enrollment = Default::default();
-        self.abort_routing();
-        self.outbox.clear();
-        if self.outbound.retire_all() {
-            self.effects.queued.push(crate::step::Effect::ReleaseAir);
-        }
+        self.retire_fleet_traffic();
         self.effects
             .queued
             .push(crate::step::Effect::PersistRevocation { id, entry: Box::new(entry) });
@@ -1450,20 +1472,22 @@ impl Daemon {
                 presence::advertise_setup(address, &self.local_name, now.unix, Some(false))
             }
         };
-        self.outbound.presence = frame.map(|f| (f, mark.handoff));
+        self.outbound.presence = frame.map(|f| (f, mark.urgent));
     }
     pub(crate) fn presence_plan(&mut self, address: Address, now: MonoMs) -> PresenceMark {
         let fleet = self.membership.fleet().map(|f| f.id);
         let session = fleet.map(|id| self.routing_session(Some(id)));
-        let handoff = self.routing.phase.busy()
+        // Leave airtime for lease renewal even while enrollment repeats a lost Commit.
+        let urgent = self.routing.phase.busy()
+            || (fleet.is_some() && self.enrollment.phase().active())
             || self.outbound.route.as_ref().is_some_and(|r| now <= r.until);
-        let public_setup = fleet.is_some() && !handoff && self.panel_open(now);
+        let public_setup = fleet.is_some() && !urgent && self.panel_open(now);
         PresenceMark {
             address,
             name: self.local_name.clone(),
             fleet,
             session,
-            handoff,
+            urgent,
             public_setup,
         }
     }
@@ -1548,9 +1572,8 @@ impl Daemon {
             || (peer_owns && !local_owns && !self.output.wants_output())
     }
     pub(crate) fn hear_roster(&mut self, s: RosterSnapshot, now: Clock) {
-        if Some(s.reporter) == self.local_address
-            || !roster_air::fresh(s.sent, now.unix)
-            || !self.membership.contains(s.reporter)
+        if !roster_air::fresh(s.sent, now.unix)
+            || !self.is_fleet_peer(s.reporter)
             || !self.discovery.refresh_session(s.reporter, s.session, s.sent)
         {
             return;
@@ -1671,7 +1694,7 @@ impl Daemon {
             let (source, target, accessory) =
                 (self.local_address?, self.routing.peer?, self.config.accessory?);
             if (note && retain.is_none())
-                || (kind == RouteKind::Request && !self.membership.contains(target))
+                || (kind == RouteKind::Request && !self.is_fleet_peer(target))
             {
                 return None;
             }
@@ -1814,11 +1837,7 @@ impl Daemon {
             prev.and_then(|old| old.last_played_at)
         };
         self.peer_playback.insert(peer, PeerPlayback { playing, at: now.mono, last_played_at });
-        if playing
-            && self.membership.contains(peer)
-            && self.owns_airpods()
-            && !self.audio.local_playing
-        {
+        if playing && self.is_fleet_peer(peer) && self.owns_airpods() && !self.audio.local_playing {
             if let session::HandoffGuard::StemPause { phase, .. } = &mut self.session.handoff {
                 if matches!(
                     *phase,
@@ -1933,7 +1952,7 @@ impl Daemon {
         }
         let Some(fleet) = self.membership.fleet().map(|f| f.id) else { return };
         if msg.target_session != self.routing_session(Some(fleet))
-            || !self.membership.contains(msg.source)
+            || !self.is_fleet_peer(msg.source)
             || !self.discovery.refresh_session(msg.source, msg.source_session, msg.sent)
         {
             return;
@@ -2319,7 +2338,7 @@ impl Daemon {
         }
         let Some(fleet) = self.membership.active_fleet() else {
             return Err(if self.membership.needs_revalidation() {
-                "waiting to confirm fleet membership with a nearby peer"
+                "waiting for all other fleet computers to confirm membership"
             } else {
                 "this computer is not in a fleet"
             });
@@ -2378,7 +2397,7 @@ impl Daemon {
         }
         let Some(fleet) = self.membership.active_fleet().cloned() else {
             return Err(if self.membership.needs_revalidation() {
-                "waiting to confirm fleet membership with a nearby peer"
+                "waiting for all other fleet computers to confirm membership"
             } else {
                 "this computer is not in a fleet"
             });
@@ -2391,7 +2410,7 @@ impl Daemon {
             if self.local_address == Some(peer) {
                 return Err("use fleet reset to remove this machine from its fleet");
             }
-            if !self.membership.contains(peer) {
+            if !self.is_fleet_peer(peer) {
                 return Err("device is not a member of this fleet");
             }
             if fleet.members.iter().filter(|m| m.address != peer).count() == 0 {
@@ -2548,8 +2567,7 @@ impl Daemon {
     pub fn restore_saved_fleet(&mut self, fleet: Fleet, admin: Option<AdminSession>) {
         let replacement = admin.map(|session| UnlockedAdmin { session, persisted: true });
         if self.apply_fleet_with_admin(fleet, replacement).is_ok() {
-            self.membership.mark_needs_revalidation();
-            self.membership.confirm_sole_member(self.local_address, self.device_key.public());
+            self.membership.reset_confirmations();
         }
     }
     pub fn restore_accessory_keys(
@@ -2896,10 +2914,7 @@ impl Daemon {
         }
     }
     pub(crate) fn fleet_pod_state(&self, now: Clock) -> Option<&PodStatePacket> {
-        let (fleet, accessory) = (
-            (!self.membership.is_unavailable()).then(|| self.membership.fleet()).flatten()?,
-            self.config.accessory?,
-        );
+        let (fleet, accessory) = (self.membership.active_fleet()?, self.config.accessory?);
         let Holder::Remote { address: Some(address), .. } = self.resolved(now).holder else {
             return None;
         };
@@ -2954,8 +2969,7 @@ impl Daemon {
             let local = self.local_address?;
             let r = self.fresh_active_roster(now)?;
             let p = r.reporter_address;
-            (p != local
-                && self.membership.contains(p)
+            (self.is_fleet_peer(p)
                 && r.audio_source == Some(p)
                 && r.flag.is_audio_idle()
                 && self.pod_peers.len() == 2
@@ -2966,7 +2980,7 @@ impl Daemon {
             .then_some(p)
         });
         let Some(peer) = peer else { return false };
-        if !self.membership.contains(peer) {
+        if !self.is_fleet_peer(peer) {
             self.idle_claim.pending = None;
             return false;
         }
@@ -3009,8 +3023,7 @@ impl Daemon {
     fn activity_target(&self, now: Clock) -> ActivityTarget {
         let local_available = self.accessory.connection_available(now.mono);
         let reachable = |addr: Address| {
-            Some(addr) != self.local_address
-                && self.membership.contains(addr)
+            self.is_fleet_peer(addr)
                 && self
                     .discovery
                     .hosts()
@@ -3083,7 +3096,7 @@ impl Daemon {
             FleetCommand::Invite { address, name } => {
                 if !self.fleet_active() {
                     return if self.membership.needs_revalidation() {
-                        "error: waiting to confirm fleet membership with a nearby peer"
+                        "error: waiting for all other fleet computers to confirm membership"
                     } else {
                         "error: start a fleet with a passphrase first"
                     };
@@ -3536,8 +3549,19 @@ mod tests {
         .unwrap()
     }
     impl Daemon {
+        pub(crate) fn confirm_roster(&mut self, now: MonoMs) {
+            for member in self.saved_fleet().unwrap().members {
+                let peer = member.address;
+                if Some(peer) != self.local_address {
+                    let nonce = self.membership.challenge_peer(peer, now).unwrap();
+                    assert!(self.membership.confirm_peer(peer, nonce, now));
+                }
+            }
+            assert!(self.fleet_active());
+        }
         fn restore_fleet(&mut self, fleet: Fleet) {
-            let _ = self.apply_fleet(fleet);
+            self.apply_fleet(fleet).unwrap();
+            self.confirm_roster(MonoMs(T0_MONO));
         }
     }
 
@@ -4305,6 +4329,7 @@ mod tests {
         xps.step(Input::Lid { open: false }, t0);
         let t1 = Clock::new(t0.mono.0 + 300_000, t0.unix.0 + 300_000);
         xps.step(Input::Tick, t1);
+        xps.confirm_roster(t1.mono);
         assert_eq!(xps.accessory.lid.last_known, Some(crate::types::LidState::Closed));
         assert!(!xps.accessory.connection_available(t1.mono));
 
@@ -4680,7 +4705,9 @@ mod tests {
             crate::linux::keyring::KeyringStoredFleet::for_test(),
             at(3_000),
         );
-        // apply_rotated_fleet must keep the newly rotated admin session without emitting ClearAdminKey!
+        // The rotated session is retained but unavailable until the new roster is confirmed.
+        assert!(!xps.admin_unlocked());
+        xps.confirm_roster(at(3_000).mono);
         assert!(xps.admin_unlocked());
         assert!(!xps.effects.queued.iter().any(|e| matches!(e, Effect::ClearAdminKey { .. })));
         assert!(!xps.membership.contains(mbp));
@@ -4960,6 +4987,7 @@ mod tests {
         );
         daemon.step(brave(true), at(0));
         daemon.step(Input::Tick, at(35_000));
+        daemon.confirm_roster(at(35_000).mono);
         see_xps(&mut daemon, at(35_000));
         let busy = roster_ad(
             xps,
@@ -5700,7 +5728,8 @@ mod tests {
         assert!(d.outbox.is_empty());
 
         // If gram's confirmation expires before xps confirms, confirming xps alone still stays suspended.
-        let after_window = MonoMs(200 + crate::fleet::members::CONFIRMATION_WINDOW_MS + 1);
+        let after_window = MonoMs(200 + crate::fleet::members::CONFIRMATION_LEASE_MS + 1);
+        d.expire_fleet(after_window);
         d.challenge_roster_peer(xps, after_window);
         let (_, Letter::RosterCheck { kind, sealed }) = d.outbox.pop().unwrap() else { panic!() };
         let xps_ch = RosterChannel::new(&saved, &dev_key_for(xps), xps, mbp).unwrap();
@@ -5726,7 +5755,51 @@ mod tests {
     }
 
     #[test]
-    fn startup_successor_activates_only_after_successful_keyring_commit() {
+    fn confirmation_deadline_is_measured_from_request_even_with_a_late_reply() {
+        let mut d = make_daemon("xps", 1, None, Some(addr(9)));
+        let saved = fleet(5, 6);
+        d.restore_saved_fleet(saved.clone(), None);
+        let peer = addr(2);
+        let peer_key = dev_key_for(peer);
+        let channel = RosterChannel::new(&saved, &peer_key, peer, addr(1)).unwrap();
+        d.challenge_roster_peer(peer, at(0).mono);
+        let (_, Letter::RosterCheck { kind, sealed }) = d.outbox.pop().unwrap() else { panic!() };
+        let nonce = channel.open(kind, &sealed).unwrap();
+        let reply = channel.seal(Check::Confirmation, &nonce).unwrap();
+        assert!(d.on_roster_check(peer, Check::Confirmation, reply, at(5_900).mono));
+        assert!(d.is_fleet_peer(peer));
+        assert!(d.admin_unlock_target(at(5_900)).is_ok());
+        connect_ready(&mut d, Model::AirPodsMax2, at(28_000));
+        assert!(d.ready());
+        d.step(Input::Tick, at(29_999));
+        assert!(d.fleet_keys().is_some());
+        let out = d.step(Input::Command(Command::Status), at(30_000));
+        assert!(d.fleet_keys().is_none() && !d.is_fleet_peer(peer));
+        assert!(d.admin_unlock_target(at(30_000)).is_err());
+        assert_eq!(d.status_value(at(30_000))["fleet"]["revalidating"], true);
+        assert!(d.ready());
+        assert!(!out
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::Disconnect { .. } | Effect::PausePlayers(_))));
+        assert!(d.saved_fleet().is_some());
+    }
+
+    #[test]
+    fn suspend_discards_membership_confirmations_and_outstanding_challenges() {
+        let mut d = make_daemon("xps", 1, Some((5, 6)), None);
+        let peer = addr(2);
+        let nonce = d.membership.challenge_peer(peer, at(15_000).mono).unwrap();
+        d.step(Input::Suspend, at(15_010));
+        d.step(Input::Resume, at(15_020));
+        assert!(!d.fleet_active());
+        assert!(!d.membership.confirm_peer(peer, nonce, at(15_030).mono));
+        d.confirm_roster(at(15_040).mono);
+        assert!(d.fleet_active());
+    }
+
+    #[test]
+    fn startup_successor_requires_commit_and_its_own_confirmation() {
         let mut d = make_daemon("gram", 2, None, None);
         let saved = fleet(5, 6);
         d.restore_saved_fleet(saved.clone(), None);
@@ -5741,9 +5814,11 @@ mod tests {
             let id = d.pending_write.as_ref().unwrap().write_id().unwrap();
             assert!(d.fleet_keys().is_none());
             d.finish_keyring_write(id, ok, false, false);
-            assert_eq!(d.fleet_active(), ok);
-            assert_eq!(d.fleet_keys().is_some(), ok);
+            assert!(!d.fleet_active());
+            assert!(d.fleet_keys().is_none());
             assert_eq!(d.saved_fleet().unwrap().epoch, if ok { 2 } else { 1 });
         }
+        d.confirm_roster(at(1_500).mono);
+        assert!(d.fleet_active());
     }
 }

@@ -60,44 +60,55 @@ pub struct UnlockedAdmin {
     pub persisted: bool,
 }
 
-// Retry on a later presence announcement if neither of the next two refreshes produced a reply.
+// Retry after two presence refreshes (6s) if a challenge/confirmation exchange did not finish.
 const CHALLENGE_LIFETIME_MS: u64 = 2 * super::presence::REFRESH_MS;
-// Every other member of the saved roster must confirm within one bounded freshness window so a
-// confirmation from before an out-of-range removal cannot combine with a lagging peer later.
-pub(crate) const CONFIRMATION_WINDOW_MS: u64 = 30_000;
+// Bounded revocation guarantee: every peer confirmation expires 30s after challenge issuance.
+pub(crate) const CONFIRMATION_LEASE_MS: u64 = 30_000;
+// Start proactive renewal 18s before expiry (12s into the 30s lease), allowing 3 retries on BLE.
+const RENEW_BEFORE_EXPIRY_MS: u64 = 18_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Challenge {
     nonce: [u8; 16],
-    expires: MonoMs,
+    sent: MonoMs,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct StartupCheck {
-    pending: BTreeMap<Address, Challenge>,
-    confirmed: BTreeMap<Address, MonoMs>,
+struct PeerCheck {
+    pending: Option<Challenge>,
+    valid_until: Option<MonoMs>,
+}
+
+impl PeerCheck {
+    fn due(&self, now: MonoMs) -> bool {
+        self.valid_until.is_none_or(|end| end <= now.saturating_add(RENEW_BEFORE_EXPIRY_MS))
+            && self
+                .pending
+                .as_ref()
+                .is_none_or(|c| now >= c.sent.saturating_add(CHALLENGE_LIFETIME_MS))
+    }
 }
 
 /// An enrolled fleet paired with its optional unlocked admin session.
 /// Invariant: if `admin` is `Some(a)`, then `a.session.keypair.public() == fleet.admin_pk`.
-/// Multi-member restores wait for all peers or a committed successor. A sole member
-/// must match the signed roster's device key and local adapter address.
+/// Checks are scoped to one signed roster. None means local identity is unverified.
+/// An empty peer map is valid only for a matching one-member roster.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnrolledFleet {
     fleet: Fleet,
     admin: Option<UnlockedAdmin>,
-    startup: Option<StartupCheck>,
+    checks: Option<BTreeMap<Address, PeerCheck>>,
 }
 
 impl EnrolledFleet {
     pub fn new(fleet: Fleet) -> Self {
-        Self { fleet, admin: None, startup: None }
+        Self { fleet, admin: None, checks: None }
     }
     pub fn fleet(&self) -> &Fleet {
         &self.fleet
     }
     pub fn is_revalidated(&self) -> bool {
-        self.startup.is_none()
+        self.checks.as_ref().is_some_and(|peers| peers.values().all(|p| p.valid_until.is_some()))
     }
     pub fn admin(&self) -> Option<&UnlockedAdmin> {
         self.is_revalidated().then_some(self.admin.as_ref()).flatten()
@@ -118,7 +129,7 @@ impl EnrolledFleet {
     pub fn replace(&mut self, next: Fleet, replacement: Option<UnlockedAdmin>) -> bool {
         let next_admin_pk = next.admin_pk;
         if next.epoch > self.fleet.epoch {
-            self.startup = None;
+            self.checks = None;
         }
         self.fleet = next;
         if let Some(admin) = replacement.filter(|a| a.session.keypair.public() == next_admin_pk) {
@@ -310,69 +321,70 @@ impl Membership {
     pub fn needs_revalidation(&self) -> bool {
         matches!(&self.store, Store::Open(ef) if !ef.is_revalidated())
     }
-    pub fn mark_needs_revalidation(&mut self) {
-        if let Store::Open(ef) = &mut self.store {
-            ef.startup = Some(StartupCheck::default());
-        }
-    }
-    pub(crate) fn confirm_sole_member(&mut self, local: Option<Address>, device_pk: [u8; 32]) {
+    pub(crate) fn identify_local(&mut self, local: Option<Address>, device_pk: [u8; 32]) {
         let Store::Open(ef) = &mut self.store else { return };
-        let [member] = ef.fleet.members.as_slice() else { return };
-        if Some(member.address) == local && member.x25519_pk == device_pk {
-            ef.startup = None;
+        if !ef.fleet.members.iter().any(|m| Some(m.address) == local && m.x25519_pk == device_pk) {
+            ef.checks = None;
+        } else if ef.checks.is_none() {
+            ef.checks = Some(
+                ef.fleet
+                    .members
+                    .iter()
+                    .filter(|m| Some(m.address) != local)
+                    .map(|m| (m.address, PeerCheck::default()))
+                    .collect(),
+            );
         }
     }
-    pub(crate) fn challenge_peer(
-        &mut self,
-        local: Address,
-        peer: Address,
-        now: MonoMs,
-    ) -> Option<[u8; 16]> {
+    pub(crate) fn expire_confirmations(&mut self, now: MonoMs) -> bool {
+        let Store::Open(ef) = &mut self.store else { return false };
+        let was_active = ef.is_revalidated();
+        if let Some(peers) = &mut ef.checks {
+            for check in peers.values_mut() {
+                check.valid_until.take_if(|end| now >= *end);
+            }
+        }
+        was_active && !ef.is_revalidated()
+    }
+    pub(crate) fn reset_confirmations(&mut self) {
+        if let Store::Open(ef) = &mut self.store {
+            if let Some(peers) = &mut ef.checks {
+                for check in peers.values_mut() {
+                    *check = PeerCheck::default();
+                }
+            }
+        }
+    }
+    pub(crate) fn renewal_due_peers(&self, now: MonoMs) -> Vec<Address> {
+        let Store::Open(ef) = &self.store else { return Vec::new() };
+        ef.checks
+            .as_ref()
+            .into_iter()
+            .flat_map(|peers| peers.iter())
+            .filter(|(_, check)| check.valid_until.is_some() && check.due(now))
+            .map(|(&peer, _)| peer)
+            .collect()
+    }
+    pub(crate) fn challenge_peer(&mut self, peer: Address, now: MonoMs) -> Option<[u8; 16]> {
         let Store::Open(ef) = &mut self.store else { return None };
-        let startup = ef.startup.as_mut()?;
-        startup.confirmed.retain(|_, &mut until| now < until);
-        if peer == local
-            || !ef.fleet.members.iter().any(|m| m.address == peer)
-            || startup.confirmed.contains_key(&peer)
-            || startup.pending.get(&peer).is_some_and(|c| now < c.expires)
-        {
+        let check = ef.checks.as_mut()?.get_mut(&peer)?;
+        if !check.due(now) {
             return None;
         }
         let mut nonce = [0; 16];
         rand::rngs::OsRng.try_fill_bytes(&mut nonce).ok()?;
-        startup
-            .pending
-            .insert(peer, Challenge { nonce, expires: now.saturating_add(CHALLENGE_LIFETIME_MS) });
+        check.pending = Some(Challenge { nonce, sent: now });
         Some(nonce)
     }
-    pub(crate) fn confirm_peer(
-        &mut self,
-        local: Address,
-        peer: Address,
-        nonce: [u8; 16],
-        now: MonoMs,
-    ) -> bool {
+    pub(crate) fn confirm_peer(&mut self, peer: Address, nonce: [u8; 16], now: MonoMs) -> bool {
         let Store::Open(ef) = &mut self.store else { return false };
-        let Some(startup) = ef.startup.as_mut() else { return false };
-        if peer == local
-            || !startup.pending.get(&peer).is_some_and(|c| now < c.expires && c.nonce == nonce)
-        {
+        let Some(check) = ef.checks.as_mut().and_then(|p| p.get_mut(&peer)) else { return false };
+        let Some(challenge) = check.pending.take_if(|c| c.nonce == nonce) else { return false };
+        if now >= challenge.sent.saturating_add(CHALLENGE_LIFETIME_MS) {
             return false;
         }
-        startup.pending.remove(&peer);
-        startup.confirmed.retain(|_, &mut until| now < until);
-        startup.confirmed.insert(peer, now.saturating_add(CONFIRMATION_WINDOW_MS));
-        let others_exist = ef.fleet.members.iter().any(|m| m.address != local);
-        let all_confirmed = others_exist
-            && ef
-                .fleet
-                .members
-                .iter()
-                .filter(|m| m.address != local)
-                .all(|m| startup.confirmed.contains_key(&m.address));
-        if all_confirmed {
-            ef.startup = None;
-        }
+        // Time in transit consumes the lease. A delayed response cannot extend it.
+        check.valid_until = Some(challenge.sent.saturating_add(CONFIRMATION_LEASE_MS));
         true
     }
     pub fn admin(&self) -> Option<&UnlockedAdmin> {
@@ -406,6 +418,7 @@ impl Membership {
         self.accessory_keys.iter().find(|(_, k)| resolves(&k.irk, advertiser)).map(|(a, _)| *a)
     }
     pub fn mark_unavailable(&mut self, invalid: bool) {
+        self.reset_confirmations();
         let prev = std::mem::take(&mut self.store);
         self.store = match prev {
             Store::Open(ef) => Store::Unavailable { invalid, cached: Some(ef) },

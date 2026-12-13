@@ -211,6 +211,7 @@ pub struct StepOutcome {
 
 impl Daemon {
     pub fn step(&mut self, input: Input, now: Clock) -> StepOutcome {
+        self.expire_fleet(now.mono);
         let tick = matches!(input, Input::Tick);
         let reply = match input {
             Input::Command(command) => self.handle(command, now),
@@ -383,7 +384,12 @@ impl Daemon {
                 self.refresh_nearby_accessory(now.mono);
             }
             Input::Advertisement(bytes) => self.apply_advertisement(&bytes, now),
-            Input::KeyringLocked(locked) => self.membership.set_locked(locked),
+            Input::KeyringLocked(locked) => {
+                if locked && self.fleet_active() {
+                    self.pause_fleet();
+                }
+                self.membership.set_locked(locked);
+            }
             Input::Microphone { streaming, muted } => {
                 if self.ready() {
                     self.microphone.set_control_ready(true);
@@ -397,6 +403,10 @@ impl Daemon {
             }
             Input::Suspend => {
                 self.suspending = true;
+                self.membership.reset_confirmations();
+                if self.membership.needs_revalidation() {
+                    self.pause_fleet();
+                }
                 self.interrupt(InterruptReason::Suspend, now);
             }
             Input::Resume => {
@@ -475,9 +485,8 @@ impl Daemon {
                 let new_session = sight
                     .session
                     .is_some_and(|s| !self.discovery.has_authenticated_session(sight.address, s));
-                if self.membership.needs_revalidation() {
-                    self.challenge_roster_peer(sight.address, now.mono);
-                } else {
+                self.challenge_roster_peer(sight.address, now.mono);
+                if self.fleet_active() {
                     self.peer_current_epoch_seen.insert(sight.address, now.mono);
                 }
                 if new_session {
@@ -622,7 +631,8 @@ impl Daemon {
         }
     }
     pub(crate) fn collect_background_effects(&mut self, now: Clock) -> Vec<Effect> {
-        let mut effects = Vec::new();
+        // Release the previous roster's air slot before scheduling its replacement.
+        let mut effects = std::mem::take(&mut self.effects.queued);
         self.retry_pending_revocation(now.mono);
         self.retry_pending_admin_clear(now.mono);
         self.retry_pending_legacy_v1_clear(now.mono);
@@ -637,6 +647,7 @@ impl Daemon {
             effects.append(&mut self.effects.queued);
             return effects;
         }
+        self.renew_due_peers(now.mono);
         let active = self.enrollment.phase().active();
         if let Some(from) = self.local_address {
             for (to, body) in std::mem::take(&mut self.outbox) {

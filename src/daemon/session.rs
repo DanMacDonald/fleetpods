@@ -451,7 +451,7 @@ impl Daemon {
         let mut effects = self.collect_background_effects(now);
         let peer_playing = self.remote_is_playing(now)
             || self.peer_playback.keys().any(|peer| {
-                self.membership.contains(*peer)
+                self.is_fleet_peer(*peer)
                     && self.remote_playback(*peer, now).is_some_and(|(p, _)| p)
             });
         match &mut self.session.handoff {
@@ -672,7 +672,7 @@ impl Daemon {
                 self.hold.hold_slot(now.saturating_add(DISPLACEMENT_HOLD_MS));
             }
             if let Some(other) = self.pod_pair_other() {
-                if self.membership.contains(other) {
+                if self.is_fleet_peer(other) {
                     if self.selected.pair_audio_owner == Some(other) {
                         self.hold.wait_for_owner();
                     }
@@ -997,10 +997,7 @@ impl Daemon {
         self.connection.claim_with_budget(now, not_before, crate::pods::link::RETRY_LIMIT);
     }
     pub(crate) fn free_slot(&mut self, peer: Address, now: Clock) {
-        if self.local_address == Some(peer)
-            || self.connection.apple_reconnect()
-            || !self.membership.contains(peer)
-        {
+        if self.connection.apple_reconnect() || !self.is_fleet_peer(peer) {
             return;
         }
         self.step_back(now);
@@ -1117,10 +1114,7 @@ impl Daemon {
         }
         let was_ready = self.ready();
         let released_audio = !self.output.wants_output() && self.audio.yielded;
-        let fleet_laptop = self
-            .pod_peers
-            .iter()
-            .any(|p| Some(*p) != self.local_address && self.membership.contains(*p));
+        let fleet_laptop = self.pod_peers.iter().any(|p| self.is_fleet_peer(*p));
         let evicted = !up
             && was_ready
             && self.output.wants_output()
@@ -1475,7 +1469,7 @@ impl Daemon {
         }
         self.accessory.note_ownership(local, now.mono);
         if let (Some(local_addr), Some(other)) = (self.local_address, self.pod_pair_other()) {
-            if self.membership.contains(other) {
+            if self.is_fleet_peer(other) {
                 self.selected.pair_audio_owner = Some(if local { local_addr } else { other });
             }
         }

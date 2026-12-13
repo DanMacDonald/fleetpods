@@ -276,6 +276,7 @@ impl Session {
         out.reply
     }
     pub fn command(&mut self, command: Command, now: Clock) -> Option<String> {
+        self.daemon.expire_fleet(now.mono);
         match command {
             Command::ScanPause | Command::ScanResume => {
                 self.radio(Job::ScanPause(matches!(command, Command::ScanPause)));
@@ -537,7 +538,8 @@ impl Session {
             self.step_and_perform(Input::Microphone { streaming: pic.0, muted: pic.1 }, now);
         }
     }
-    pub fn status(&self, now: Clock) -> String {
+    pub fn status(&mut self, now: Clock) -> String {
+        self.daemon.expire_fleet(now.mono);
         self.daemon.status_line(now)
     }
     pub fn shutdown(&mut self) {

@@ -5,7 +5,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fleetpods::linux::os;
 use fleetpods::linux::paths::{self, SessionPaths};
@@ -81,14 +81,23 @@ fn main() {
     let _ = fs::remove_file(&paths.socket);
 }
 
-struct Boot(Instant, std::cell::Cell<Option<i64>>);
+struct Boot(i64, std::cell::Cell<Option<i64>>);
 
 impl Boot {
+    // Include time asleep so an outstanding membership lease cannot survive a
+    // long sleep, even if the login manager's suspend signal was missed.
+    fn boot_us() -> i64 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
+            panic!("cannot read Linux boot clock: {}", io::Error::last_os_error());
+        }
+        ts.tv_sec * 1_000_000 + ts.tv_nsec / 1_000
+    }
     fn now() -> Self {
-        Self(Instant::now(), std::cell::Cell::new(None))
+        Self(Self::boot_us(), std::cell::Cell::new(None))
     }
     fn clock(&self) -> Clock {
-        let mono_us = self.0.elapsed().as_micros() as i64;
+        let mono_us = Self::boot_us() - self.0;
         let unix_us =
             SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0);
         let mono = mono_us / 1_000;

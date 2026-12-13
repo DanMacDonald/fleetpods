@@ -540,7 +540,8 @@ mod tests {
         d.set_device_key(dev_key(n));
         d.set_local_address(Some(address(n)));
         if let Some(f) = f {
-            d.membership.apply(f, None).unwrap();
+            d.restore_saved_fleet(f, None);
+            d.confirm_roster(crate::types::MonoMs(0));
         }
         d.set_admin_session(admin, false);
         d.membership.set_locked(locked);

@@ -12,7 +12,7 @@ pub struct PresenceMark {
     pub name: String,
     pub fleet: Option<FleetId>,
     pub session: Option<[u8; 16]>,
-    pub handoff: bool,
+    pub urgent: bool,
     pub public_setup: bool,
 }
 
@@ -80,12 +80,7 @@ pub enum RepeatKind {
 impl RepeatKind {
     fn repeat_ms(self, current: Option<&RepeatSlot>) -> Option<u64> {
         match self {
-            Self::Check
-                if current
-                    .is_some_and(|r| matches!(r.kind, Self::RosterSync | Self::Enrollment)) =>
-            {
-                None
-            }
+            Self::Check if current.is_some_and(|r| r.kind != Self::Check) => None,
             Self::Check => Some(CHECK_REPEAT_MS),
             Self::Terminal if current.is_some_and(|r| r.kind == Self::RosterSync) => None,
             Self::Enrollment => Some(REPEAT_MS),
@@ -310,8 +305,8 @@ impl Schedule {
     pub fn stop_repeat(&mut self) {
         self.repeat = None;
     }
-    pub fn stop_repeat_for(&mut self, peer: Address) {
-        self.repeat.take_if(|r| r.to == peer);
+    pub fn stop_repeat_for(&mut self, peer: Address, kind: RepeatKind) {
+        self.repeat.take_if(|r| r.to == peer && r.kind == kind);
     }
     pub fn stop_enrollment_repeat(&mut self) {
         self.repeat.take_if(|r| r.kind == RepeatKind::Enrollment);

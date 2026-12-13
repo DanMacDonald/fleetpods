@@ -45,7 +45,7 @@ Enrollment letters are bytes from the moment they leave the daemon (`pf1` plus o
 
 The acceptance world is a clock, a mailbox, and a log of those effects. Each scenario has its own world. The world answers `OpenLink` with `LinkOpened` or `LinkFailed` and forwards bytes. It does not finish a link on the daemon's behalf.
 
-## Confirming a saved fleet
+## Fleet confirmation and bounded revocation
 
 Loading a saved roster suspends fleet operations and starts with no outstanding requests. If the signed roster lists a single member, the daemon resumes only when its device key and Bluetooth controller address match that member. The controller can arrive before or after the keyring loads.
 
@@ -53,11 +53,13 @@ In a larger fleet, a sealed presence from a listed peer can trigger a challenge.
 
 Wire v2 tags 17 and 18 carry a challenge and its confirmation. Each carries one random 16-byte challenge encrypted with ChaCha20-Poly1305. HKDF-SHA256 uses the two device keys' X25519 shared secret and the current fleet key as salt. The derivation context and authenticated data include the protocol label, message tag, fleet ID, epoch, full signed envelope hash and ordered Bluetooth addresses. Each device checks both endpoints against its own signed roster.
 
-The requester keeps one challenge per peer in memory for two presence refresh intervals. A later sighting can retry a lost exchange. Each check repeats briefly (2 s) on air without disturbing an active roster sync or enrollment repeat. Activation on the same saved roster requires a fresh confirmation from every other member listed in that roster within a 30 s window, so a lagging surviving peer alone cannot reactivate a revoked roster after an offline removal. Once all other members confirm, all outstanding challenges are cleared. Two or more restarting peers can answer for their identical saved roster, and each activates once every other listed member confirms its own fresh challenge.
+A laptop needs a live confirmation from every other member of the exact signed roster to use a multi-member fleet. Each confirmation lasts **30 seconds from local challenge issuance**. The requester allows 6 seconds for the response and starts renewing on the first sealed presence after 15 seconds. A later sighting can retry a lost exchange. Each check repeats briefly (2 s) on air without displacing an enrollment, terminal message or roster sync. Answering a challenge never extends the responder's own access. Two suspended peers can confirm each other.
 
-If two surviving laptops restart with different rosters, the one with the newer roster can still relay its saved, signed and encrypted envelope to a listed peer advertising with a previous fleet key. A removed peer can receive only its revocation notice. Sending the roster or receiving a delivery receipt leaves the sender suspended until it gets fresh confirmations.
+**The bound applies to use of the old roster.** Once the removing laptop commits a rotation, it no longer answers challenges for the previous roster. A reply sent before the rotation may still combine with another peer's later reply. Even then, the first reply expires at most 30 seconds after that commit. Late delivery, a lagging peer, and a delivery receipt cannot extend it. The signed removal notice suspends access immediately on receipt. A removed device cannot decrypt the new roster or traffic encrypted with its new key. The bound assumes the rotating member keeps its committed state and all machines run the enforcing version. It does not erase keys from an offline device.
 
-The returning laptop can activate a verified successor with a higher epoch once its keyring write succeeds. A failed write leaves the previous roster suspended.
+The daemon checks expiry before processing inputs, including commands and status publication. Its Linux clock counts time asleep. Suspend and keyring lock also discard in-memory confirmations. At expiry the daemon stops fleet routing and administrative actions, retires queued fleet traffic and keeps the saved roster for recovery. Local AirPods audio stays independent. A later confirmation can restore access when every member is current again.
+
+A laptop on a newer roster can relay the saved, signed and encrypted envelope to a listed peer advertising with a previous fleet key even while both are suspended. A removed peer can receive only its revocation notice. The returning laptop must verify and commit the new roster before using it for confirmation. A failed write leaves the previous roster in place. Every roster change invalidates existing confirmations, so a delayed successor cannot give a laptop a new period of access on its own.
 
 ## Remembered connector
 

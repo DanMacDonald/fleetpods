@@ -142,6 +142,8 @@ Timing must accommodate accessory service discovery and notification setup. Use 
 
 Persistence cannot be atomic across two machines. A peer may have saved verified membership when the final acknowledgement is lost. Preserve and reconcile that authenticated membership on a retry or restart; do not erase a real fleet as if it were an abandoned invitation. Matching-fleet retries must be safe and idempotent. A foreign fleet must not overwrite an established fleet silently.
 
+After a removal commits, an updated laptop must stop using the previous roster within 30 seconds, even if the notice never arrives. Apply a received revocation immediately. Keep multi-member fleet use conditional on unexpired confirmations from every other member of the same signed roster. Preserve local audio and saved membership during a temporary loss of confirmation. Resume automatically once all current members can confirm again.
+
 **FLT-8. Bound and protect enrollment.** Limit fleets to 32 members and reject oversized or malformed grants. Merge membership only from authenticated evidence. Opposing or duplicate invitations must not confuse roles, reuse authentication state, replace an established key, or authenticate a peer without code verification.
 
 **FLT-9. Keep secrets out of ordinary state.** Use the user's Secret Service keyring for long-term credentials. If it is unavailable or locked, report a useful error rather than falling back to plaintext or pretending a write succeeded. The invitation code is permitted in owner-readable live status while it is being displayed; fleet keys and accessory pairing secrets are not.
