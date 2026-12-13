@@ -1,5 +1,6 @@
 use super::crypto::{Pake, Reader, SealedRosterAck};
 use super::envelope::{SealedEnvelope, SealedRevocation, MAX_ENVELOPE_BYTES};
+use super::revalidation::{Check, SealedCheck};
 use crate::types::{valid_name, Address, InvitationId, UnixMs};
 
 pub const WIRE_V2: u8 = 2;
@@ -40,6 +41,7 @@ pub enum Letter {
     Rejected { id: InvitationId, attempt: u8, mac: Option<[u8; 16]> },
     RosterSync { envelope: SealedEnvelope },
     RosterAck(SealedRosterAck),
+    RosterCheck { kind: Check, sealed: SealedCheck },
     Revoked(SealedRevocation),
 }
 
@@ -59,7 +61,10 @@ impl Letter {
             | Self::Dismiss { id, .. }
             | Self::Cancel { id, .. }
             | Self::Rejected { id, .. } => Some(id),
-            Self::RosterSync { .. } | Self::RosterAck(_) | Self::Revoked(_) => None,
+            Self::RosterSync { .. }
+            | Self::RosterAck(_)
+            | Self::RosterCheck { .. }
+            | Self::Revoked(_) => None,
         }
     }
 }
@@ -180,6 +185,10 @@ pub fn encode(
             out.push(TAG_ROSTER_ACK);
             out.extend_from_slice(sealed.as_bytes());
         }
+        Letter::RosterCheck { kind, sealed } => {
+            out.push(*kind as u8);
+            out.extend_from_slice(sealed);
+        }
         Letter::Revoked(sealed) => {
             out.push(TAG_REVOKED);
             out.extend_from_slice(sealed.as_bytes());
@@ -202,6 +211,11 @@ pub fn decode(payload: &[u8], pake: Option<&Pake>) -> Option<(Letter, Option<Str
         TAG_ROSTER_ACK => {
             let sealed = SealedRosterAck::from_wire(r.rest().to_vec())?;
             Some((Letter::RosterAck(sealed), None))
+        }
+        t if t == Check::Challenge as u8 || t == Check::Confirmation as u8 => {
+            let kind =
+                if t == Check::Challenge as u8 { Check::Challenge } else { Check::Confirmation };
+            Some((Letter::RosterCheck { kind, sealed: r.rest().try_into().ok()? }, None))
         }
         TAG_REVOKED => {
             let sealed = SealedRevocation::from_wire(r.rest().to_vec())?;

@@ -995,6 +995,8 @@ fn letter_kind(bytes: &[u8]) -> Option<&'static str> {
         13 => "roster_sync",
         14 => "roster_ack",
         16 => "revoked",
+        17 => "roster_challenge",
+        18 => "roster_confirmation",
         _ => return None,
     })
 }

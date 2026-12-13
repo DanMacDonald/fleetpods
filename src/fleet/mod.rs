@@ -7,5 +7,6 @@ pub mod members;
 pub mod pod_state;
 pub mod presence;
 pub mod radio;
+pub mod revalidation;
 pub mod roster;
 pub mod route;

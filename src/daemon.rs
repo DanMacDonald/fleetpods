@@ -24,6 +24,7 @@ use crate::fleet::presence::{self, Discovery, FleetKeys};
 use crate::fleet::radio::{
     Inbox, PresenceAir, PresenceMark, RosterAir, RosterKind, RosterMark, Schedule,
 };
+use crate::fleet::revalidation::{Check, RosterChannel, SealedCheck};
 use crate::fleet::roster::{
     self as roster_air, Ingest, Peers, RosterFlag, RosterReport, Snapshot as RosterSnapshot,
 };
@@ -906,6 +907,53 @@ impl Daemon {
             .queued
             .push(crate::step::Effect::PersistRevocation { id, entry: Box::new(entry) });
     }
+    fn roster_channel(&self, peer: Address) -> Option<RosterChannel<'_>> {
+        if self.membership.is_unavailable()
+            || self.pending_write.is_some()
+            || self.enrollment.phase().active()
+        {
+            return None;
+        }
+        RosterChannel::new(self.membership.fleet()?, &self.device_key, self.local_address?, peer)
+    }
+    pub(crate) fn challenge_roster_peer(&mut self, peer: Address, now: MonoMs) {
+        if self.roster_channel(peer).is_none() {
+            return;
+        }
+        let Some(nonce) = self.membership.challenge_peer(peer, now) else { return };
+        let kind = Check::Challenge;
+        if let Some(sealed) = self.roster_channel(peer).and_then(|ch| ch.seal(kind, &nonce)) {
+            self.send(peer, Letter::RosterCheck { kind, sealed });
+        }
+    }
+    pub(crate) fn on_roster_check(
+        &mut self,
+        from: Address,
+        kind: Check,
+        sealed: SealedCheck,
+        now: MonoMs,
+    ) -> bool {
+        let Some(channel) = self.roster_channel(from) else { return false };
+        let Some(nonce) = channel.open(kind, &sealed) else { return false };
+        match kind {
+            Check::Challenge => {
+                // Two restarting peers may attest to the same signed roster. Answering
+                // never activates this host. Each side needs its own fresh response.
+                let kind = Check::Confirmation;
+                let Some(sealed) = channel.seal(kind, &nonce) else { return false };
+                self.send(from, Letter::RosterCheck { kind, sealed });
+            }
+            Check::Confirmation => {
+                if !self.membership.confirm_peer(from, nonce, now) {
+                    return false;
+                }
+                self.peer_current_epoch_seen.insert(from, now);
+                self.outbound.stop_repeat_for(from);
+                self.presence_air.aired = None;
+            }
+        }
+        true
+    }
     fn sign_sealed_roster_ack(
         &self,
         fleet_id: FleetId,
@@ -963,6 +1011,9 @@ impl Daemon {
             }
             return true;
         }
+        if self.membership.needs_revalidation() && opened.body.epoch <= current.epoch {
+            return false;
+        }
         let Some(ack) = self.sign_sealed_roster_ack(
             opened.body.fleet_id,
             opened.fleet_key.as_bytes(),
@@ -985,7 +1036,7 @@ impl Daemon {
         sealed: SealedRosterAck,
         now: Clock,
     ) -> bool {
-        if self.membership.is_unavailable() {
+        if !self.fleet_active() {
             return false;
         }
         let Some(local) = self.local_address else { return false };
@@ -1006,7 +1057,6 @@ impl Daemon {
             local,
             &dh,
         ) {
-            self.membership.mark_revalidated();
             self.peer_current_epoch_seen.insert(from, now.mono);
             self.roster_sync_sent.remove(&from);
             if !self.enrollment.phase().active() {
@@ -5492,13 +5542,106 @@ mod tests {
         assert!(d.apply_roster_sync(xps, envelope, at(1_200)));
         assert!(d.outbox.is_empty(), "un-revalidated host must not send same-epoch RosterAck");
 
-        // Fresh authenticated current-epoch presence from another fleet member activates the fleet.
         let peer_presence =
             presence::advertise_sealed(xps, "xps", at(1_500).unix, &keys, Some([9; 16])).unwrap();
-        d.step(Input::Advertisement(peer_presence), at(1_500));
-        assert!(!d.membership.needs_revalidation());
-        assert!(d.fleet_active());
+        let out = d.step(Input::Advertisement(peer_presence), at(1_500));
+        assert!(d.membership.needs_revalidation());
+        assert!(d.fleet_keys().is_none());
+        assert!(!d.peer_current_epoch_seen.contains_key(&xps));
+        let challenge = out
+            .effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Send { to, bytes } if *to == xps => {
+                    crate::fleet::cppmsg::decode(bytes, None)
+                }
+                _ => None,
+            })
+            .unwrap()
+            .0;
+        let mut peer = make_daemon("xps", 1, None, None);
+        let saved = d.saved_fleet().unwrap();
+        peer.restore_saved_fleet(saved.clone(), None);
+        let receipt = peer
+            .sign_sealed_roster_ack(
+                saved.id,
+                saved.key.as_bytes(),
+                saved.epoch,
+                &saved.envelope_hash(),
+                mbp,
+                d.device_key.public(),
+            )
+            .unwrap();
+        assert!(!d.on_roster_ack(xps, receipt, at(1_550)));
+        assert!(d.fleet_keys().is_none());
+        assert!(peer.deliver_wire(mbp, challenge, None, at(1_600)));
+        assert!(peer.fleet_keys().is_none(), "answering cannot activate the responder");
+        let (to, response) = peer.outbox.pop().unwrap();
+        assert_eq!(to, mbp);
+        let Letter::RosterCheck { kind: Check::Confirmation, sealed } = response else { panic!() };
+        assert!(!d.on_roster_check(xps, Check::Challenge, sealed, MonoMs(1_700)));
+        assert!(d.on_roster_check(xps, Check::Confirmation, sealed, MonoMs(1_700)));
         assert!(d.fleet_keys().is_some());
-        assert_eq!(d.status_value(at(1_500))["fleet"]["enrolled"], true);
+        assert_eq!(d.status_value(at(1_700))["fleet"]["enrolled"], true);
+        assert!(!d.on_roster_check(xps, Check::Confirmation, sealed, MonoMs(1_701)));
+
+        d.restore_saved_fleet(saved, None);
+        d.challenge_roster_peer(xps, MonoMs(1_800));
+        assert!(!d.on_roster_check(xps, Check::Confirmation, sealed, MonoMs(1_900)));
+        assert!(d.fleet_keys().is_none(), "a prior startup response was accepted");
+    }
+
+    #[test]
+    fn startup_confirmation_requires_the_challenged_peer_exact_roster_and_live_request() {
+        let mut d = make_daemon("gram", 2, None, None);
+        let (peer, local, other) = (addr(1), addr(2), addr(3));
+        let members = &[(peer, "xps"), (local, "gram"), (other, "mbp")];
+        let saved = fleet_with(5, 6, members);
+        d.restore_saved_fleet(saved.clone(), None);
+        d.challenge_roster_peer(peer, MonoMs(100));
+        d.challenge_roster_peer(peer, MonoMs(101));
+        assert_eq!(d.outbox.len(), 1);
+        let (_, Letter::RosterCheck { kind, sealed }) = d.outbox.pop().unwrap() else { panic!() };
+        let channel = RosterChannel::new(&saved, &dev_key_for(peer), peer, local).unwrap();
+        let nonce = channel.open(kind, &sealed).unwrap();
+        let reply = Check::Confirmation;
+        let wrong_peer = RosterChannel::new(&saved, &dev_key_for(other), other, local)
+            .unwrap()
+            .seal(reply, &nonce)
+            .unwrap();
+        assert!(!d.on_roster_check(other, reply, wrong_peer, MonoMs(200)));
+        assert!(!d.on_roster_check(peer, reply, wrong_peer, MonoMs(200)));
+        let different = fleet_with(5, 6, members);
+        assert_ne!(different.envelope_hash(), saved.envelope_hash());
+        let different_peer =
+            RosterChannel::new(&different, &dev_key_for(peer), peer, local).unwrap();
+        assert!(different_peer.open(kind, &sealed).is_none());
+        let wrong_roster = different_peer.seal(reply, &nonce).unwrap();
+        assert!(!d.on_roster_check(peer, reply, wrong_roster, MonoMs(300)));
+        let correct = channel.seal(reply, &nonce).unwrap();
+        assert!(!d.on_roster_check(peer, reply, correct, MonoMs(60_000)));
+        assert!(d.fleet_keys().is_none());
+    }
+
+    #[test]
+    fn startup_successor_activates_only_after_successful_keyring_commit() {
+        let mut d = make_daemon("gram", 2, None, None);
+        let saved = fleet(5, 6);
+        d.restore_saved_fleet(saved.clone(), None);
+        d.apply_fleet(saved).unwrap();
+        assert!(d.fleet_keys().is_none(), "reapplying the same roster must stay suspended");
+        let members = &[(addr(1), "xps"), (addr(2), "gram")];
+        let same_epoch = fleet_with_epoch(5, 6, 1, 500, &admin_for(5), vec![], members);
+        assert!(!d.apply_roster_sync(addr(1), same_epoch.raw_envelope, at(500)));
+        let next = fleet_with_epoch(5, 7, 2, 900, &admin_for(5), vec![], members);
+        for ok in [false, true] {
+            assert!(d.apply_roster_sync(addr(1), next.raw_envelope.clone(), at(1_000)));
+            let id = d.pending_write.as_ref().unwrap().write_id().unwrap();
+            assert!(d.fleet_keys().is_none());
+            d.finish_keyring_write(id, ok, false, false);
+            assert_eq!(d.fleet_active(), ok);
+            assert_eq!(d.fleet_keys().is_some(), ok);
+            assert_eq!(d.saved_fleet().unwrap().epoch, if ok { 2 } else { 1 });
+        }
     }
 }

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -8,7 +9,7 @@ use super::envelope::{
     verify_transition, AdminKeybox, AdminRotationLink, AdminSession, EnvelopeError, OpenedEnvelope,
     RosterBody, RosterMember, SealedEnvelope, SealedRevocation, OLD_KEY_RING_LIMIT,
 };
-use crate::types::{valid_name, Address, FleetId, UnixMs};
+use crate::types::{valid_name, Address, FleetId, MonoMs, UnixMs};
 
 pub const MEMBER_LIMIT: usize = 32;
 pub const REVOKED_PROOF_LIMIT: usize = 16;
@@ -59,35 +60,38 @@ pub struct UnlockedAdmin {
     pub persisted: bool,
 }
 
+// Retry on a later presence announcement if neither of the next two refreshes produced a reply.
+const CHALLENGE_LIFETIME_MS: u64 = 2 * super::presence::REFRESH_MS;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Challenge {
+    nonce: [u8; 16],
+    expires: MonoMs,
+}
+
 /// An enrolled fleet paired with its optional unlocked admin session.
 /// Invariant: if `admin` is `Some(a)`, then `a.session.keypair.public() == fleet.admin_pk`.
-/// `revalidated` is `false` when restored from persisted storage on startup/reload until fresh
-/// membership is confirmed by a current-epoch peer or a verified successor roster.
+/// Restoring a roster starts with an empty set of pending challenges. Only a matching
+/// peer response or a committed successor can end that suspension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnrolledFleet {
     fleet: Fleet,
     admin: Option<UnlockedAdmin>,
-    revalidated: bool,
+    startup: Option<BTreeMap<Address, Challenge>>,
 }
 
 impl EnrolledFleet {
     pub fn new(fleet: Fleet) -> Self {
-        Self { fleet, admin: None, revalidated: true }
+        Self { fleet, admin: None, startup: None }
     }
     pub fn fleet(&self) -> &Fleet {
         &self.fleet
     }
     pub fn is_revalidated(&self) -> bool {
-        self.revalidated
-    }
-    pub fn mark_needs_revalidation(&mut self) {
-        self.revalidated = false;
-    }
-    pub fn mark_revalidated(&mut self) {
-        self.revalidated = true;
+        self.startup.is_none()
     }
     pub fn admin(&self) -> Option<&UnlockedAdmin> {
-        self.revalidated.then_some(self.admin.as_ref()).flatten()
+        self.is_revalidated().then_some(self.admin.as_ref()).flatten()
     }
     pub fn unlock_admin(&mut self, admin: UnlockedAdmin) -> bool {
         if admin.session.keypair.public() != self.fleet.admin_pk {
@@ -104,8 +108,10 @@ impl EnrolledFleet {
     /// must be cleared from the OS keyring.
     pub fn replace(&mut self, next: Fleet, replacement: Option<UnlockedAdmin>) -> bool {
         let next_admin_pk = next.admin_pk;
+        if next.epoch > self.fleet.epoch {
+            self.startup = None;
+        }
         self.fleet = next;
-        self.revalidated = true;
         if let Some(admin) = replacement.filter(|a| a.session.keypair.public() == next_admin_pk) {
             self.admin = Some(admin);
             return false;
@@ -297,13 +303,35 @@ impl Membership {
     }
     pub fn mark_needs_revalidation(&mut self) {
         if let Store::Open(ef) = &mut self.store {
-            ef.mark_needs_revalidation();
+            ef.startup = Some(BTreeMap::new());
         }
     }
-    pub fn mark_revalidated(&mut self) {
-        if let Store::Open(ef) = &mut self.store {
-            ef.mark_revalidated();
+    pub(crate) fn challenge_peer(&mut self, peer: Address, now: MonoMs) -> Option<[u8; 16]> {
+        let Store::Open(ef) = &mut self.store else { return None };
+        let pending = ef.startup.as_mut()?;
+        if !ef.fleet.members.iter().any(|m| m.address == peer)
+            || pending.get(&peer).is_some_and(|c| now < c.expires)
+        {
+            return None;
         }
+        let mut nonce = [0; 16];
+        rand::rngs::OsRng.try_fill_bytes(&mut nonce).ok()?;
+        pending
+            .insert(peer, Challenge { nonce, expires: now.saturating_add(CHALLENGE_LIFETIME_MS) });
+        Some(nonce)
+    }
+    pub(crate) fn confirm_peer(&mut self, peer: Address, nonce: [u8; 16], now: MonoMs) -> bool {
+        let Store::Open(ef) = &mut self.store else { return false };
+        if !ef
+            .startup
+            .as_ref()
+            .and_then(|p| p.get(&peer))
+            .is_some_and(|c| now < c.expires && c.nonce == nonce)
+        {
+            return false;
+        }
+        ef.startup = None;
+        true
     }
     pub fn admin(&self) -> Option<&UnlockedAdmin> {
         match &self.store {

@@ -3,10 +3,11 @@ use std::collections::{BTreeMap, HashMap};
 use crate::audio::play::{AudibleStream, PlayerSeen, Profile, StreamSnap};
 use crate::audio::route::{Graph, Move, Output, StreamTarget};
 use crate::daemon::Daemon;
+use crate::fleet::cppmsg::Letter;
 use crate::fleet::crypto::SecretBytes;
 use crate::fleet::envelope::AdminSession;
 use crate::fleet::members::{AccessoryKeys, Fleet};
-use crate::fleet::radio::{Duty, Item};
+use crate::fleet::radio::{Duty, Item, RepeatKind};
 use crate::linux::keyring::Load as KeyringLoad;
 use crate::panel::ipc::Command;
 use crate::pods::lifecycle::{Profiles, RequestId};
@@ -474,8 +475,11 @@ impl Daemon {
                 let new_session = sight
                     .session
                     .is_some_and(|s| !self.discovery.has_authenticated_session(sight.address, s));
-                self.membership.mark_revalidated();
-                self.peer_current_epoch_seen.insert(sight.address, now.mono);
+                if self.membership.needs_revalidation() {
+                    self.challenge_roster_peer(sight.address, now.mono);
+                } else {
+                    self.peer_current_epoch_seen.insert(sight.address, now.mono);
+                }
                 if new_session {
                     self.presence_air.aired = None;
                 }
@@ -643,16 +647,12 @@ impl Daemon {
                     &body,
                     self.enrollment.pake(),
                 ) {
-                    let repeat = if matches!(
-                        body,
-                        crate::fleet::cppmsg::Letter::RosterSync { .. }
-                            | crate::fleet::cppmsg::Letter::Revoked(_)
-                    ) {
-                        crate::fleet::radio::RepeatKind::RosterSync
-                    } else if active {
-                        crate::fleet::radio::RepeatKind::Enrollment
-                    } else {
-                        crate::fleet::radio::RepeatKind::Terminal
+                    let repeat = match body {
+                        // A later presence triggers a new challenge if the exchange is lost.
+                        Letter::RosterCheck { .. } => RepeatKind::Check,
+                        Letter::RosterSync { .. } | Letter::Revoked(_) => RepeatKind::RosterSync,
+                        _ if active => RepeatKind::Enrollment,
+                        _ => RepeatKind::Terminal,
                     };
                     self.outbound.push(to, bytes.clone(), repeat);
                     effects.push(Effect::Send { to, bytes });

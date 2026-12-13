@@ -452,7 +452,7 @@ pub fn fresh_within(sent: UnixMs, now: UnixMs, skew_ms: u64, ttl_ms: u64, inclus
         }
 }
 
-fn hkdf_aead(
+pub(super) fn hkdf_aead(
     salt: Option<&[u8]>,
     ikm: &[u8],
     info: &[u8],

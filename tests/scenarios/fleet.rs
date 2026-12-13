@@ -379,3 +379,25 @@ fn revocation_before_any_write_or_delete_does_not_reactivate_on_restart() {
     assert!(!w.enrolled("mbp"));
     assert!(w.saved_fleet("mbp").is_none());
 }
+
+#[test]
+fn startup_retries_a_lost_confirmation_and_ignores_an_earlier_reply() {
+    let mut w = World::joined_pair();
+    w.restart("xps");
+    w.run_for(10_000);
+    assert!(w.enrolled("xps"));
+
+    w.drop_letter("gram", "roster_confirmation");
+    w.restart("xps");
+    w.run_for(5_000);
+    assert!(w.dropped_fragments() > 0);
+    assert!(!w.enrolled("xps"));
+    w.replay_letter("gram", "roster_confirmation");
+    w.run_for(1_000);
+    assert!(!w.enrolled("xps"));
+    assert_eq!(w.status("xps")["fleet"]["revalidating"], true);
+
+    w.allow_letter("gram", "roster_confirmation");
+    w.run_for(12_000);
+    assert!(both_hold_each_other(&w));
+}

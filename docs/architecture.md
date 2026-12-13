@@ -17,6 +17,7 @@ The Quickshell panel lives in `plugin/` at the repository root, next to `src/`. 
 | `pods::prefs` | Selected accessory and saved preferences | Accessory-confirmed settings |
 | `fleet::nearby` | Nearby hosts and their expiry | Membership |
 | `fleet::roster` | Authenticated roster reports, bound to reporter, accessory, session, and sequence | Direct accessory reports |
+| `fleet::revalidation` | Pairwise proof that two devices share the exact signed membership roster | Activation, storage, and retry timing |
 | `fleet::members` | Fleet records and accessory keys | The invitation in progress |
 | `fleet::enroll` | One invitation: role, attempt, phase, expiry, tentative keys | A durable fleet |
 | `fleet::activity` | The durable preferred connector, authenticated activity gossip, and one wake request per availability cycle | Playback ownership, Bluetooth retries, or a fallback election |
@@ -43,6 +44,16 @@ The acceptance world answers an open link the same way the BlueZ thread does: Bl
 Enrollment letters are bytes from the moment they leave the daemon (`pf1` plus one JSON object, encoded in `fleet::postcard`). The platform never sees the in-memory `Letter` enum. That frame is not the C++ advertisement; A30 still needs captured fixtures. SPAKE2 itself lives in `fleet::crypto`, and the conversation that uses it lives in `handshake`.
 
 The acceptance world is a clock, a mailbox, and a log of those effects. Each scenario has its own world. The world answers `OpenLink` with `LinkOpened` or `LinkFailed` and forwards bytes. It does not finish a link on the daemon's behalf.
+
+## Confirming a saved fleet
+
+Loading a saved roster suspends fleet operations and starts with no outstanding requests. A sealed presence from a listed peer can trigger a challenge. A roster delivery receipt can only acknowledge a sync once the fleet is active.
+
+Wire v2 tags 17 and 18 carry a challenge and its confirmation. Each carries one random 16-byte challenge encrypted with ChaCha20-Poly1305. HKDF-SHA256 uses the two device keys' X25519 shared secret and the current fleet key as salt. The derivation context and authenticated data include the protocol label, message tag, fleet ID, epoch, full signed envelope hash and ordered Bluetooth addresses. Each device checks both endpoints against its own signed roster.
+
+The requester keeps one challenge per peer in memory for two presence refresh intervals. A later sighting can retry a lost exchange. Each check repeats briefly (2 s) on air without disturbing an active roster sync or enrollment repeat. A matching reply consumes all outstanding challenges. Two restarting peers can answer for their identical saved roster, but each must receive a reply to its own challenge. This proves agreement between those peers. It cannot establish whether an offline third laptop has a newer roster.
+
+A verified successor with a higher epoch can also activate membership once the keyring write succeeds. A failed write leaves the previous roster suspended.
 
 ## Remembered connector
 

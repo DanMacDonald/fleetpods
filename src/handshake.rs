@@ -29,6 +29,9 @@ impl Daemon {
         match letter {
             Letter::RosterSync { envelope } => self.apply_roster_sync(from, envelope, now),
             Letter::RosterAck(ack) => self.on_roster_ack(from, ack, now),
+            Letter::RosterCheck { kind, sealed } => {
+                self.on_roster_check(from, kind, sealed, now.mono)
+            }
             Letter::Revoked(notice) => self.apply_revoked(notice, now.mono),
             Letter::JoinRequest { id, name } => {
                 if !self.accepts_join_request(now.mono) || self.enrollment.has_seen_id(id) {
@@ -537,8 +540,7 @@ mod tests {
         d.set_device_key(dev_key(n));
         d.set_local_address(Some(address(n)));
         if let Some(f) = f {
-            d.restore_saved_fleet(f, None);
-            d.membership.mark_revalidated();
+            d.membership.apply(f, None).unwrap();
         }
         d.set_admin_session(admin, false);
         d.membership.set_locked(locked);

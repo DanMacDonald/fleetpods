@@ -2925,8 +2925,7 @@ mod fleet_reset_tests {
         let mut daemon = Daemon::new("test-host");
         daemon.set_device_key(test_device_key());
         let saved = fleet();
-        daemon.restore_saved_fleet(saved.clone(), None);
-        daemon.membership.mark_revalidated();
+        daemon.membership.apply(saved.clone(), None).unwrap();
         let mut s = Session::shell(daemon, inbox);
         s.secrets = Some(jobs);
         let acc = Address::parse("02:00:00:00:00:09").unwrap();

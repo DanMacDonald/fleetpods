@@ -64,23 +64,33 @@ const EXPIRE_MS: u64 = 15_000;
 
 const AIR_MS: u64 = 500;
 const MAX_LETTERS: usize = 32;
+const CHECK_REPEAT_MS: u64 = 2_000;
 const REPEAT_MS: u64 = 120_000;
 const TERMINAL_REPEAT_MS: u64 = 10_000;
 const ROSTER_SYNC_REPEAT_MS: u64 = 18_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepeatKind {
+    Check,
     Enrollment,
     Terminal,
     RosterSync,
 }
 
 impl RepeatKind {
-    fn ttl_ms(self) -> u64 {
+    fn repeat_ms(self, current: Option<&RepeatSlot>) -> Option<u64> {
         match self {
-            Self::Enrollment => REPEAT_MS,
-            Self::Terminal => TERMINAL_REPEAT_MS,
-            Self::RosterSync => ROSTER_SYNC_REPEAT_MS,
+            Self::Check
+                if current
+                    .is_some_and(|r| matches!(r.kind, Self::RosterSync | Self::Enrollment)) =>
+            {
+                None
+            }
+            Self::Check => Some(CHECK_REPEAT_MS),
+            Self::Terminal if current.is_some_and(|r| r.kind == Self::RosterSync) => None,
+            Self::Enrollment => Some(REPEAT_MS),
+            Self::Terminal => Some(TERMINAL_REPEAT_MS),
+            Self::RosterSync => Some(ROSTER_SYNC_REPEAT_MS),
         }
     }
 }
@@ -329,9 +339,7 @@ impl Schedule {
             };
             let parts = fragments(&frame, source, to, id);
             if !parts.is_empty() {
-                if !(kind == RepeatKind::Terminal
-                    && self.repeat.as_ref().is_some_and(|r| r.kind == RepeatKind::RosterSync))
-                {
+                if kind.repeat_ms(self.repeat.as_ref()).is_some() {
                     self.repeat = None;
                 }
                 self.parts.push_back(QueuedLetter { to, parts, next: 0, kind });
@@ -368,14 +376,12 @@ impl Schedule {
         front.next += 1;
         if front.next >= front.parts.len() {
             let letter = self.parts.pop_front()?;
-            let preserve_sync = letter.kind == RepeatKind::Terminal
-                && self.repeat.as_ref().is_some_and(|r| r.kind == RepeatKind::RosterSync);
-            if !preserve_sync {
+            if let Some(ttl) = letter.kind.repeat_ms(self.repeat.as_ref()) {
                 self.repeat = Some(RepeatSlot {
                     to: letter.to,
                     parts: letter.parts,
                     next: 0,
-                    until: now.saturating_add(letter.kind.ttl_ms()),
+                    until: now.saturating_add(ttl),
                     kind: letter.kind,
                 });
             }
@@ -515,6 +521,24 @@ mod tests {
         parts[0][23] ^= 0xff;
         assert!(Inbox::default().accept(&parts[0], Some(addr(2)), MonoMs(0)).is_none());
         assert!(fragments(&vec![1u8; MAX_FRAME + 1], addr(1), addr(2), [0; 8]).is_empty());
+    }
+
+    #[test]
+    fn check_repeats_briefly_and_leaves_roster_sync_alone() {
+        let mut sched = Schedule::default();
+        sched.push(addr(2), vec![1], RepeatKind::Check);
+        sched.note_source(addr(1), || Some([1; 8]));
+        let check = sched.due(MonoMs(0));
+        assert!(matches!(check, Duty::Publish(Item::Letter(_))));
+        assert_eq!(sched.due(MonoMs(AIR_MS)), check);
+        assert_eq!(sched.due(MonoMs(CHECK_REPEAT_MS + AIR_MS)), Duty::Release);
+        sched.push(addr(2), vec![2], RepeatKind::RosterSync);
+        sched.note_source(addr(1), || Some([2; 8]));
+        let sync = sched.due(MonoMs(CHECK_REPEAT_MS + 2 * AIR_MS));
+        sched.push(addr(3), vec![3], RepeatKind::Check);
+        sched.note_source(addr(1), || Some([3; 8]));
+        assert_ne!(sched.due(MonoMs(CHECK_REPEAT_MS + 3 * AIR_MS)), sync);
+        assert_eq!(sched.due(MonoMs(CHECK_REPEAT_MS + 4 * AIR_MS)), sync);
     }
 
     #[test]
