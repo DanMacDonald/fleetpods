@@ -808,6 +808,7 @@ impl Daemon {
         {
             return Err(Reject::StaleEpoch);
         }
+        let old_hash = self.membership.fleet().map(Fleet::envelope_hash);
         let old_key = self.membership.fleet().map(|f| f.key.clone());
         let old_addresses: Vec<Address> = self
             .membership
@@ -815,11 +816,12 @@ impl Daemon {
             .map(|f| f.members.iter().map(|m| m.address).collect())
             .unwrap_or_default();
         let addresses: Vec<Address> = fleet.members.iter().map(|m| m.address).collect();
+        let roster_changed = old_hash != Some(fleet.envelope_hash());
         let key_changed = old_key.as_ref() != Some(&fleet.key);
         let clear_admin = self.membership.apply(fleet, replacement_admin)?;
         self.membership.identify_local(self.local_address, self.device_key.public());
-        if key_changed {
-            if old_key.is_some() {
+        if roster_changed || key_changed {
+            if old_hash.is_some() {
                 self.retire_fleet_traffic();
             }
             self.peer_current_epoch_seen.clear();
@@ -5820,5 +5822,75 @@ mod tests {
         }
         d.confirm_roster(at(1_500).mono);
         assert!(d.fleet_active());
+    }
+
+    #[test]
+    fn same_epoch_roster_swap_rebuilds_confirmations_and_retires_old_traffic() {
+        let mut d = make_daemon("xps", 1, None, None);
+        let (xps, gram, mbp) = (addr(1), addr(2), addr(3));
+        let admin = admin_for(5);
+        let pair = &[(xps, "xps"), (gram, "gram")];
+        let trio = &[(xps, "xps"), (gram, "gram"), (mbp, "mbp")];
+        let initial = fleet_with_epoch(5, 6, 2, 1_000, &admin, vec![], pair);
+        let winning = fleet_with_epoch(5, 6, 2, 2_000, &admin, vec![], trio);
+        assert_eq!(initial.epoch, winning.epoch);
+        assert_eq!(initial.key, winning.key);
+        assert_ne!(initial.envelope_hash(), winning.envelope_hash());
+
+        // Start active on the initial epoch-2 roster with unlocked admin, active lease, and queued air slot.
+        d.apply_fleet_with_admin(
+            initial.clone(),
+            Some(UnlockedAdmin {
+                session: AdminSession {
+                    keypair: admin.clone(),
+                    wrap_key: crate::fleet::envelope::AdminWrapKey::from_parts(
+                        [215; 32],
+                        [5; 16],
+                        crate::fleet::envelope::KDF_PROFILE_TEST_FAST,
+                    ),
+                },
+                persisted: false,
+            }),
+        )
+        .unwrap();
+        d.confirm_roster(at(1_000).mono);
+        d.peer_current_epoch_seen.insert(gram, at(1_000).mono);
+        d.outbound.push(gram, b"stale".to_vec(), crate::fleet::radio::RepeatKind::Terminal);
+        d.outbound.note_source(xps, || Some([7; 8]));
+        assert!(matches!(d.outbound.due(at(1_000).mono), crate::fleet::radio::Duty::Publish(_)));
+        assert!(d.fleet_active() && d.admin_unlocked());
+
+        // Accept and commit the winning same-epoch roster with the same group key but a new hash.
+        assert!(d.apply_roster_sync(gram, winning.raw_envelope.clone(), at(2_000)));
+        let id = d.pending_write.as_ref().unwrap().write_id().unwrap();
+        d.effects.queued.clear();
+        d.finish_keyring_write(id, true, false, false);
+
+        assert_eq!(d.saved_fleet().unwrap().envelope_hash(), winning.envelope_hash());
+        assert!(!d.fleet_active(), "same-epoch swap must rebuild confirmations");
+        assert!(d.fleet_keys().is_none());
+        assert!(!d.admin_unlocked(), "admin actions must pause until new roster confirms");
+        assert!(d.peer_current_epoch_seen.is_empty());
+        assert!(d.effects.queued.iter().any(|e| matches!(e, Effect::ReleaseAir)));
+        assert_eq!(d.status_value(at(2_000))["fleet"]["enrolled"], false);
+        assert_eq!(d.status_value(at(2_000))["fleet"]["revalidating"], true);
+
+        // Confirming only gram on the new roster hash must leave xps suspended (mbp missing).
+        d.challenge_roster_peer(gram, at(2_100).mono);
+        let (_, Letter::RosterCheck { kind, sealed }) = d.outbox.pop().unwrap() else { panic!() };
+        let gram_ch = RosterChannel::new(&winning, &dev_key_for(gram), gram, xps).unwrap();
+        let gram_nonce = gram_ch.open(kind, &sealed).unwrap();
+        let gram_reply = gram_ch.seal(Check::Confirmation, &gram_nonce).unwrap();
+        assert!(d.on_roster_check(gram, Check::Confirmation, gram_reply, at(2_200).mono));
+        assert!(!d.fleet_active() && d.fleet_keys().is_none() && !d.admin_unlocked());
+
+        // Confirming mbp on the new roster hash too activates fleet and admin.
+        d.challenge_roster_peer(mbp, at(2_300).mono);
+        let (_, Letter::RosterCheck { kind, sealed }) = d.outbox.pop().unwrap() else { panic!() };
+        let mbp_ch = RosterChannel::new(&winning, &dev_key_for(mbp), mbp, xps).unwrap();
+        let mbp_nonce = mbp_ch.open(kind, &sealed).unwrap();
+        let mbp_reply = mbp_ch.seal(Check::Confirmation, &mbp_nonce).unwrap();
+        assert!(d.on_roster_check(mbp, Check::Confirmation, mbp_reply, at(2_400).mono));
+        assert!(d.fleet_active() && d.fleet_keys().is_some() && d.admin_unlocked());
     }
 }

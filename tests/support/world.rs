@@ -67,6 +67,7 @@ pub struct World {
     mono: u64,
     unix: u64,
     hosts: BTreeMap<String, Host>,
+    offline: BTreeMap<String, Host>,
     pending: Vec<Op>,
     mic_pending: Vec<Op>,
     pods: Option<Address>,
@@ -200,7 +201,7 @@ impl World {
         self.step_host(host, Input::Lid { open: true });
     }
 
-    fn add_host(&mut self, name: &str, mark: u8) {
+    pub fn add_host(&mut self, name: &str, mark: u8) {
         let addr = Address::new([mark, 0, 0, 0, 0, 0x01]).unwrap();
         self.hosts.insert(name.into(), Host::new(name, addr, self.pods.unwrap()));
     }
@@ -552,6 +553,15 @@ impl World {
         });
     }
 
+    pub fn set_offline(&mut self, host: &str, offline: bool) {
+        if offline {
+            if let Some(h) = self.hosts.remove(host) {
+                self.offline.insert(host.into(), h);
+            }
+        } else if let Some(h) = self.offline.remove(host) {
+            self.hosts.insert(host.into(), h);
+        }
+    }
     pub fn restart(&mut self, host: &str) {
         let h = host.to_string();
         self.defer(move |w| w.restart_host(&h));
@@ -617,6 +627,48 @@ impl World {
         for frame in
             fleetpods::fleet::radio::fragments(bytes, self.hosts[host].addr(), *to, [0xfe; 8])
         {
+            self.inject(&frame);
+        }
+    }
+
+    pub fn build_same_epoch_roster(&self, signer: &str, member_names: &[&str]) -> Fleet {
+        use fleetpods::fleet::envelope::{open_envelope, seal_envelope, RosterMember};
+        use fleetpods::types::UnixMs;
+        let current = self.saved_fleet(signer).expect("signer has saved fleet");
+        let admin = self.saved_admin.get(signer).expect("signer has saved admin");
+        let mut body = current.roster_body();
+        body.issued_at = UnixMs(current.issued_at.0 + 1_000);
+        body.members = member_names
+            .iter()
+            .map(|name| {
+                let h = self.hosts.get(*name).or_else(|| self.offline.get(*name)).expect("host");
+                RosterMember {
+                    address: h.addr(),
+                    label: h.name.clone(),
+                    x25519_pk: Host::dev_key(h.addr()).public(),
+                }
+            })
+            .collect();
+        let raw = seal_envelope(&body, &current.key, &admin.keypair).expect("seal same-epoch");
+        let signer_addr = self.hosts[signer].addr();
+        let opened =
+            open_envelope(raw.as_bytes(), &Host::dev_key(signer_addr)).expect("open same-epoch");
+        Fleet::from_opened(opened, current.old_keys.clone())
+    }
+
+    pub fn deliver_roster_sync(&mut self, from: &str, to: &str, fleet: &Fleet, msg_id: [u8; 8]) {
+        use fleetpods::fleet::cppmsg::{self, Letter};
+        let sender = self.hosts[from].addr();
+        let target = self.host_address(to);
+        let bytes = cppmsg::encode(
+            sender,
+            target,
+            from,
+            &Letter::RosterSync { envelope: fleet.raw_envelope.clone() },
+            None,
+        )
+        .expect("encode roster_sync");
+        for frame in fleetpods::fleet::radio::fragments(&bytes, sender, target, msg_id) {
             self.inject(&frame);
         }
     }

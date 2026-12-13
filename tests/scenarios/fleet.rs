@@ -565,3 +565,45 @@ fn continuous_confirmation_survives_lost_renewal_and_recovers_after_absence() {
     w.run_for(15_000);
     assert!(w.enrolled("mbp") && both_hold_each_other(&w));
 }
+
+#[test]
+fn same_epoch_roster_convergence_rebuilds_confirmations_and_recovers() {
+    let mut w = World::joined_trio();
+    let initial = w.saved_fleet("xps").unwrap();
+    assert!(w.enrolled("xps") && w.enrolled("gram") && w.enrolled("mbp"));
+    w.set_offline("mbp", true);
+
+    // While xps and gram are active on epoch 2, deliver a winning same-epoch roster (same epoch,
+    // same fleet.key, higher issued_at, different envelope hash) to both while mbp is offline.
+    // Both must immediately rebuild confirmations and stay suspended until mbp confirms too.
+    let winning = w.build_same_epoch_roster("xps", &["xps", "gram", "mbp"]);
+    assert_eq!(winning.epoch, initial.epoch);
+    assert_eq!(winning.key, initial.key);
+    assert_ne!(winning.envelope_hash(), initial.envelope_hash());
+    w.deliver_roster_sync("gram", "xps", &winning, [0xf1; 8]);
+    w.deliver_roster_sync("xps", "gram", &winning, [0xf2; 8]);
+    w.run_for(12_000);
+
+    for host in ["xps", "gram"] {
+        assert_eq!(
+            w.saved_fleet(host).unwrap().envelope_hash(),
+            winning.envelope_hash(),
+            "{host} should commit the winning same-epoch signed roster"
+        );
+        assert!(
+            !w.enrolled(host),
+            "same-epoch swap on {host} must rebuild confirmations and stay suspended while mbp is offline"
+        );
+        assert_eq!(w.status(host)["fleet"]["revalidating"], true);
+    }
+
+    // Once mbp returns and commits the winning same-epoch roster, all three confirm on the new
+    // signed roster hash and activate.
+    w.set_offline("mbp", false);
+    w.deliver_roster_sync("xps", "mbp", &winning, [0xf3; 8]);
+    w.run_for(15_000);
+    for host in ["xps", "gram", "mbp"] {
+        assert!(w.enrolled(host), "{host} should activate once every member confirms new roster");
+        assert_eq!(w.saved_fleet(host).unwrap().envelope_hash(), winning.envelope_hash());
+    }
+}

@@ -128,7 +128,7 @@ impl EnrolledFleet {
     /// must be cleared from the OS keyring.
     pub fn replace(&mut self, next: Fleet, replacement: Option<UnlockedAdmin>) -> bool {
         let next_admin_pk = next.admin_pk;
-        if next.epoch > self.fleet.epoch {
+        if next.envelope_hash() != self.fleet.envelope_hash() {
             self.checks = None;
         }
         self.fleet = next;

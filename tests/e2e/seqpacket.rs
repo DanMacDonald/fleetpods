@@ -31,7 +31,20 @@ fn control_link_preserves_seqpacket_boundaries_handles_eagain_and_closes_on_eof(
     assert_eq!(left.read_packets().unwrap(), vec![vec![4, 0, 4, 0, 1], vec![4, 0, 4, 0, 2, 3]]);
 
     right.close();
-    assert_eq!(left.read_packets().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    // Another parallel e2e test may briefly hold a pre-execve copy of fds[1] across fork(),
+    // so retry on empty WouldBlock reads until EOF propagates.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let err = loop {
+        match left.read_packets() {
+            Err(err) => break err,
+            Ok(pkts) => {
+                assert!(pkts.is_empty(), "unexpected packet after peer close: {pkts:?}");
+                assert!(std::time::Instant::now() < deadline, "peer close never produced EOF");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    };
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     assert!(!left.is_open() && left.identity().is_none() && Some(initial_id) != left.identity());
     assert_eq!(left.send(&[1, 2, 3]).unwrap_err().kind(), io::ErrorKind::NotConnected);
 }
