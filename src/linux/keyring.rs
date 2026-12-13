@@ -1,4 +1,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs;
+use std::io;
+use std::path::{Path as FsPath, PathBuf};
 use std::time::Duration;
 
 use dbus::arg::{RefArg, Variant};
@@ -8,15 +11,21 @@ use serde_json::{json, Value};
 
 use crate::fleet::cppmsg::{b64, unb64};
 use crate::fleet::crypto::{Reader, SecretBytes, KEYRING_APP, KEYRING_SCHEMA};
-use crate::fleet::envelope::{open_envelope, AdminSession, DeviceKeypair, OLD_KEY_RING_LIMIT};
+use crate::fleet::envelope::{
+    open_envelope, AdminSession, DeviceKeypair, RevocationNotice, OLD_KEY_RING_LIMIT,
+};
 use crate::fleet::members::{AccessoryKeys, Fleet, GroupKey, LegacyV1};
 use crate::linux::bluez::Props;
+use crate::linux::{os, paths};
 use crate::types::{Address, FleetId};
 
 pub const FLEET_V1_ITEM: &str = "fleet-v1";
 pub const FLEET_ITEM: &str = "fleet-v2";
 pub const DEVICE_KEY_ITEM: &str = "device-key-v1";
 pub const ADMIN_KEY_ITEM: &str = "fleet-admin-v1";
+pub const REVOCATIONS_FILE: &str = "revocations.bin";
+const REVOCATIONS_MAGIC: &[u8; 5] = b"FPRV1";
+const MAX_REVOCATIONS: usize = 32;
 const SERVICE: &str = "org.freedesktop.secrets";
 const TIMEOUT: Duration = Duration::from_secs(5);
 pub const IRK_ITEM: &str = "magic-acc-irk";
@@ -30,6 +39,137 @@ pub enum Load {
     Open { device_key: DeviceKeypair, fleet: Box<Fleet>, admin_session: Option<AdminSession> },
     Locked,
     Invalid(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredRevocation {
+    pub fleet_id: FleetId,
+    pub device_pk: [u8; 32],
+    pub address: Address,
+    pub notice: RevocationNotice,
+}
+
+pub fn revocations_path() -> Option<PathBuf> {
+    os::xdg_dir("XDG_STATE_HOME", ".local/state")
+        .map(|dir| dir.join(paths::STATUS_DIR).join(REVOCATIONS_FILE))
+}
+
+pub fn encode_revocations(entries: &[StoredRevocation]) -> Option<Vec<u8>> {
+    if entries.len() > MAX_REVOCATIONS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(6 + entries.len() * 160);
+    out.extend_from_slice(REVOCATIONS_MAGIC);
+    out.push(entries.len() as u8);
+    for entry in entries {
+        out.extend_from_slice(&entry.fleet_id.bytes());
+        out.extend_from_slice(&entry.device_pk);
+        out.extend_from_slice(&entry.address.bytes());
+        entry.notice.encode(&mut out)?;
+    }
+    Some(out)
+}
+
+pub fn decode_revocations(bytes: &[u8]) -> Option<Vec<StoredRevocation>> {
+    let mut r = Reader::new(bytes);
+    if &r.take::<5>()? != REVOCATIONS_MAGIC {
+        return None;
+    }
+    let count = usize::from(r.u8()?);
+    if count > MAX_REVOCATIONS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let fleet_id = FleetId::new(r.take::<16>()?);
+        let device_pk = r.take::<32>()?;
+        let address = Address::new(r.take::<6>()?)?;
+        let notice = RevocationNotice::decode(&mut r)?;
+        out.push(StoredRevocation { fleet_id, device_pk, address, notice });
+    }
+    r.rest().is_empty().then_some(out)
+}
+
+pub fn upsert_revocation(entries: &mut Vec<StoredRevocation>, entry: StoredRevocation) {
+    if let Some(pos) = entries.iter().position(|e| {
+        e.fleet_id == entry.fleet_id && e.device_pk == entry.device_pk && e.address == entry.address
+    }) {
+        if entry.notice.epoch >= entries[pos].notice.epoch {
+            entries.remove(pos);
+            entries.push(entry);
+        }
+        return;
+    }
+    entries.push(entry);
+    if entries.len() > MAX_REVOCATIONS {
+        let excess = entries.len() - MAX_REVOCATIONS;
+        entries.drain(..excess);
+    }
+}
+
+pub fn load_revocations_at(path: &FsPath) -> Result<Vec<StoredRevocation>, String> {
+    match fs::read(path) {
+        Ok(bytes) => decode_revocations(&bytes)
+            .ok_or_else(|| "revocations state file is corrupt".to_string()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(format!("could not read revocations state file: {err}")),
+    }
+}
+
+pub fn load_revocations() -> Result<Vec<StoredRevocation>, String> {
+    let path = revocations_path().ok_or_else(|| "state directory is not set".to_string())?;
+    load_revocations_at(&path)
+}
+
+pub fn persist_revocation_at(path: &FsPath, entry: StoredRevocation) -> Result<(), String> {
+    let mut entries = match load_revocations_at(path) {
+        Ok(existing) => existing,
+        Err(err) => {
+            eprintln!("fleetpodsd: resetting unreadable revocations state file: {err}");
+            Vec::new()
+        }
+    };
+    upsert_revocation(&mut entries, entry);
+    let encoded = encode_revocations(&entries)
+        .ok_or_else(|| "could not encode revocation record".to_string())?;
+    os::write_private_atomic(path, &encoded, "rev.tmp", true)
+        .map_err(|err| format!("could not write revocations state file: {err}"))
+}
+
+pub(super) fn persist_revocation(entry: StoredRevocation) -> Result<(), String> {
+    let path = revocations_path().ok_or_else(|| "state directory is not set".to_string())?;
+    persist_revocation_at(&path, entry)
+}
+
+pub fn fleet_is_revoked(
+    fleet: &Fleet,
+    device_key: &DeviceKeypair,
+    revocations: &[StoredRevocation],
+) -> bool {
+    let device_pk = device_key.public();
+    let Some(member) = fleet.members.iter().find(|m| m.x25519_pk == device_pk) else {
+        return false;
+    };
+    revocations.iter().any(|r| {
+        r.fleet_id == fleet.id
+            && r.device_pk == device_pk
+            && r.address == member.address
+            && r.notice.verify(fleet.id, fleet.epoch, fleet.admin_pk, member.address, device_pk)
+    })
+}
+
+pub fn resolve_loaded_fleet(
+    secret: &[u8],
+    device_key: &DeviceKeypair,
+    revocations: &[StoredRevocation],
+) -> Result<Option<Fleet>, &'static str> {
+    let Some(fleet) = decode(secret, device_key) else {
+        return Err("fleet keyring item is invalid");
+    };
+    if fleet_is_revoked(&fleet, device_key, revocations) {
+        return Ok(None);
+    }
+    Ok(Some(fleet))
 }
 
 fn decode_v1_legacy(bytes: &[u8]) -> Option<LegacyV1> {
@@ -250,8 +390,17 @@ pub fn load() -> Result<Load, String> {
     match load_item_on(&bus, &mut session, FLEET_ITEM)? {
         SecretLoad::Locked => Ok(Load::Locked),
         SecretLoad::Found(secret) => {
-            let Some(fleet) = decode(&secret, &device_key) else {
-                return Ok(Load::Invalid("fleet keyring item is invalid".to_string()));
+            let revocations = load_revocations()?;
+            let fleet = match resolve_loaded_fleet(&secret, &device_key, &revocations) {
+                Ok(Some(fleet)) => fleet,
+                Ok(None) => {
+                    let _ = delete_item_on(&bus, FLEET_ITEM);
+                    let _ = delete_item_on(&bus, ADMIN_KEY_ITEM);
+                    let _ = delete_item_on(&bus, FLEET_V1_ITEM);
+                    eprintln!("fleetpodsd: rejected revoked saved fleet roster; cleared keyring");
+                    return Ok(Load::Missing { device_key });
+                }
+                Err(msg) => return Ok(Load::Invalid(msg.to_string())),
             };
             let admin_session = load_admin_session_on(&bus, &mut session, fleet.admin_pk);
             Ok(Load::Open { device_key, fleet: Box::new(fleet), admin_session })
@@ -473,5 +622,101 @@ mod tests {
         assert_eq!(decoded.old_keys[0], GroupKey::new([0x09; 32]));
         assert!(decode(&bytes, &stranger).is_none());
         assert!(decode(b"bad", &dev1).is_none());
+    }
+
+    #[test]
+    fn persisted_revocation_rejects_retained_roster_and_allows_reenrollment() {
+        let dev1 = DeviceKeypair::from_secret([1; 32]);
+        let dev2 = DeviceKeypair::from_secret([2; 32]);
+        let admin1 = AdminKeypair::from_secret([7; 32]);
+        let admin2 = AdminKeypair::from_secret([8; 32]);
+        let fleet_id = FleetId::new([0xcd; 16]);
+        let addr1 = Address::parse("10:00:00:00:00:01").unwrap();
+        let addr2 = Address::parse("10:00:00:00:00:02").unwrap();
+        let make_fleet = |epoch: u32, admin: &AdminKeypair, chain| {
+            let keybox =
+                AdminKeybox::wrap("secret", fleet_id, admin, KDF_PROFILE_TEST_FAST).unwrap();
+            let body = RosterBody {
+                fleet_id,
+                epoch,
+                prev_hash: [epoch as u8; 32],
+                issued_at: UnixMs(5_000 + u64::from(epoch)),
+                admin_pk: admin.public(),
+                admin_keybox: keybox,
+                admin_key_chain: chain,
+                members: vec![
+                    RosterMember { x25519_pk: dev1.public(), address: addr1, label: "gram".into() },
+                    RosterMember { x25519_pk: dev2.public(), address: addr2, label: "xps".into() },
+                ],
+            };
+            let raw = seal_envelope(&body, &GroupKey::new([0x11; 32]), admin).unwrap();
+            let opened = open_envelope(raw.as_bytes(), &dev1).unwrap();
+            Fleet::from_opened(opened, VecDeque::new())
+        };
+
+        let epoch2 = make_fleet(2, &admin1, vec![]);
+        let encoded_epoch2 = encode(&epoch2);
+        let dir =
+            std::env::temp_dir().join(format!("fleetpods-revocations-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let rev_path = dir.join(REVOCATIONS_FILE);
+
+        // Missing file loads empty and allows active fleet.
+        let empty = load_revocations_at(&rev_path).unwrap();
+        assert!(empty.is_empty());
+        assert!(resolve_loaded_fleet(&encoded_epoch2, &dev1, &empty).unwrap().is_some());
+
+        // Forged revocation (bad signature / missing continuity chain / stale epoch) cannot reject.
+        let mut forged = RevocationNotice::sign(fleet_id, 3, addr1, dev1.public(), &admin2, vec![]);
+        let forged_entry = StoredRevocation {
+            fleet_id,
+            device_pk: dev1.public(),
+            address: addr1,
+            notice: forged.clone(),
+        };
+        assert!(resolve_loaded_fleet(&encoded_epoch2, &dev1, &[forged_entry]).unwrap().is_some());
+        forged.epoch = 2;
+        let stale_entry = StoredRevocation {
+            fleet_id,
+            device_pk: dev1.public(),
+            address: addr1,
+            notice: RevocationNotice::sign(fleet_id, 2, addr1, dev1.public(), &admin1, vec![]),
+        };
+        assert!(resolve_loaded_fleet(&encoded_epoch2, &dev1, &[stale_entry]).unwrap().is_some());
+
+        // Authenticated revocation across rotated admin key persists durably and rejects epoch 2.
+        let link =
+            crate::fleet::envelope::AdminRotationLink::sign(fleet_id, &admin1, admin2.public());
+        let valid_notice =
+            RevocationNotice::sign(fleet_id, 3, addr1, dev1.public(), &admin2, vec![link.clone()]);
+        let valid_entry = StoredRevocation {
+            fleet_id,
+            device_pk: dev1.public(),
+            address: addr1,
+            notice: valid_notice,
+        };
+        persist_revocation_at(&rev_path, valid_entry.clone()).unwrap();
+        let loaded = load_revocations_at(&rev_path).unwrap();
+        assert_eq!(loaded, vec![valid_entry]);
+        assert!(resolve_loaded_fleet(&encoded_epoch2, &dev1, &loaded).unwrap().is_none());
+
+        // Legitimate re-enrollment at epoch 4 (> revoked epoch 3) is accepted.
+        let epoch4 = make_fleet(4, &admin2, vec![link]);
+        let encoded_epoch4 = encode(&epoch4);
+        assert!(resolve_loaded_fleet(&encoded_epoch4, &dev1, &loaded).unwrap().is_some());
+
+        // Corrupt state file fails closed on load, and a new persist recovers cleanly.
+        fs::write(&rev_path, b"corrupt").unwrap();
+        assert!(load_revocations_at(&rev_path).is_err());
+        let newer_entry = StoredRevocation {
+            fleet_id,
+            device_pk: dev1.public(),
+            address: addr1,
+            notice: RevocationNotice::sign(fleet_id, 5, addr1, dev1.public(), &admin2, vec![]),
+        };
+        persist_revocation_at(&rev_path, newer_entry.clone()).unwrap();
+        assert_eq!(load_revocations_at(&rev_path).unwrap(), vec![newer_entry]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

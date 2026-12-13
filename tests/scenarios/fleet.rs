@@ -309,3 +309,17 @@ fn a10_populated_inaccessible_and_empty_keyrings_differ() {
     empty.enroll("gram", "xps");
     assert!(both_hold_each_other(&empty));
 }
+
+#[test]
+fn revocation_persists_across_restart_even_when_keyring_delete_fails() {
+    let mut w = World::joined_trio();
+    w.fail_keyring_clear("mbp");
+    assert!(w.remove_member_revoking("xps", "mbp", "secret", None));
+    w.run_for(8_000);
+    assert!(!w.enrolled("mbp"));
+    assert!(w.saved_fleet("mbp").is_some(), "simulated keyring kept pre-revocation roster");
+
+    w.restart("mbp");
+    w.run_for(4_000);
+    assert!(!w.enrolled("mbp"), "restarted host must reject retained pre-revocation roster");
+}

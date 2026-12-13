@@ -75,6 +75,8 @@ pub struct World {
     faults: BTreeSet<String>,
     saved: BTreeMap<String, Fleet>,
     saved_admin: BTreeMap<String, AdminSession>,
+    revocations: BTreeMap<String, Vec<fleetpods::linux::keyring::StoredRevocation>>,
+    fail_keyring_clear: BTreeSet<String>,
     locked: BTreeSet<String>,
     plays: u64,
     dropped_letters: BTreeSet<(String, String)>,
@@ -302,12 +304,34 @@ impl World {
         self.step_host(host, Input::Tick);
         true
     }
+    pub fn fail_keyring_clear(&mut self, host: &str) {
+        self.fail_keyring_clear.insert(host.into());
+    }
     pub fn remove_member(
         &mut self,
         admin_host: &str,
         target_host: &str,
         passphrase: &str,
         new_passphrase: Option<&str>,
+    ) -> bool {
+        self.remove_member_inner(admin_host, target_host, passphrase, new_passphrase, false)
+    }
+    pub fn remove_member_revoking(
+        &mut self,
+        admin_host: &str,
+        target_host: &str,
+        passphrase: &str,
+        new_passphrase: Option<&str>,
+    ) -> bool {
+        self.remove_member_inner(admin_host, target_host, passphrase, new_passphrase, true)
+    }
+    fn remove_member_inner(
+        &mut self,
+        admin_host: &str,
+        target_host: &str,
+        passphrase: &str,
+        new_passphrase: Option<&str>,
+        send_revocation: bool,
     ) -> bool {
         let clock = Clock::new(self.mono, self.unix);
         let target_addr = self.hosts[target_host].addr();
@@ -339,6 +363,22 @@ impl World {
             format!("rot:{}:{}", current.epoch, self.mono).as_bytes(),
         ));
         let fresh_key = GroupKey::new(key_bytes);
+        let removed_pk =
+            current.members.iter().find(|m| m.address == target_addr).map(|m| m.x25519_pk);
+        let revocation = if send_revocation {
+            let Some(pk) = removed_pk else { return false };
+            let notice = fleetpods::fleet::envelope::RevocationNotice::sign(
+                current.id,
+                current.epoch + 1,
+                target_addr,
+                pk,
+                &new_admin,
+                chain.clone(),
+            );
+            notice.seal_for(pk).ok()
+        } else {
+            None
+        };
         let members: Vec<RosterMember> = current
             .members
             .iter()
@@ -370,7 +410,7 @@ impl World {
         self.hosts.get_mut(admin_host).unwrap().daemon.apply_rotated_for_test(
             next_fleet,
             new_session,
-            Some(target_addr),
+            Some((target_addr, revocation)),
             clock,
         );
         self.step_host(admin_host, Input::Tick);
@@ -707,9 +747,16 @@ impl World {
             Effect::ClearAdminKey => {
                 self.saved_admin.remove(name);
             }
-            Effect::ClearFleet => {
-                self.saved.remove(name);
-                self.saved_admin.remove(name);
+            Effect::PersistRevocation { id, ref entry } => {
+                fleetpods::linux::keyring::upsert_revocation(
+                    self.revocations.entry(name.into()).or_default(),
+                    (**entry).clone(),
+                );
+                if !self.locked.contains(name) && !self.fail_keyring_clear.contains(name) {
+                    self.saved.remove(name);
+                    self.saved_admin.remove(name);
+                }
+                self.step_host(name, Input::RevocationPersisted { id, ok: true });
             }
             Effect::WriteKeyring { id, ref fleet, ref admin } => {
                 let input = if self.locked.contains(name) {
@@ -835,13 +882,23 @@ impl World {
     fn restart_host(&mut self, name: &str) {
         let Some(prev) = self.hosts.remove(name) else { return };
         let mut next = Host::new(&prev.name, prev.addr(), self.pods.unwrap());
+        let revocations = self.revocations.get(name).cloned().unwrap_or_default();
+        next.daemon.restore_revocations(revocations.clone());
         if let Some(fleet) = self.saved.get(name).cloned() {
-            let pk = fleet.admin_pk;
-            next.daemon.restore_fleet(fleet);
-            if let Some(admin) =
-                self.saved_admin.get(name).filter(|s| s.keypair.public() == pk).cloned()
-            {
-                next.daemon.set_admin_session(Some(admin), true);
+            let dev_key = Host::dev_key(prev.addr());
+            if fleetpods::linux::keyring::fleet_is_revoked(&fleet, &dev_key, &revocations) {
+                if !self.locked.contains(name) {
+                    self.saved.remove(name);
+                    self.saved_admin.remove(name);
+                }
+            } else {
+                let pk = fleet.admin_pk;
+                next.daemon.restore_fleet(fleet);
+                if let Some(admin) =
+                    self.saved_admin.get(name).filter(|s| s.keypair.public() == pk).cloned()
+                {
+                    next.daemon.set_admin_session(Some(admin), true);
+                }
             }
         }
         if let Some(w) = &prev.watermark {

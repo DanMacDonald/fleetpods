@@ -175,12 +175,18 @@ pub(crate) enum PendingWrite {
         from: Address,
         ack: SealedRosterAck,
     },
+    Revocation {
+        id: crate::step::WriteId,
+        entry: crate::linux::keyring::StoredRevocation,
+    },
 }
 
 impl PendingWrite {
     fn write_id(&self) -> crate::step::WriteId {
         match *self {
-            Self::Enrollment { id, .. } | Self::RosterSync { id, .. } => id,
+            Self::Enrollment { id, .. }
+            | Self::RosterSync { id, .. }
+            | Self::Revocation { id, .. } => id,
         }
     }
 }
@@ -417,6 +423,7 @@ pub struct Daemon {
     pub(crate) peer_current_epoch_seen: BTreeMap<Address, MonoMs>,
     stale_presence_seen: BTreeMap<Address, UnixMs>,
     revoked_proofs: BTreeMap<Address, SealedRevocation>,
+    local_revocations: Vec<crate::linux::keyring::StoredRevocation>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -445,8 +452,19 @@ impl Daemon {
             ..Self::default()
         }
     }
+    pub(crate) fn revocation_pending(&self) -> bool {
+        matches!(self.pending_write, Some(PendingWrite::Revocation { .. }))
+    }
+    pub fn restore_revocations(
+        &mut self,
+        revocations: Vec<crate::linux::keyring::StoredRevocation>,
+    ) {
+        for entry in revocations {
+            crate::linux::keyring::upsert_revocation(&mut self.local_revocations, entry);
+        }
+    }
     pub(crate) fn fleet_keys(&self) -> Option<FleetKeys> {
-        if self.membership.is_unavailable() {
+        if self.membership.is_unavailable() || self.revocation_pending() {
             return None;
         }
         self.membership.fleet().map(|f| FleetKeys { id: f.id.bytes(), key: *f.key.as_bytes() })
@@ -580,6 +598,9 @@ impl Daemon {
         crate::step::WriteId(self.next_write_seq)
     }
     pub(crate) fn queue_keyring_write(&mut self, pending: PendingWrite) {
+        if self.revocation_pending() {
+            return;
+        }
         let (id, fleet, admin) = match &pending {
             PendingWrite::Enrollment { id, fleet, admin, .. } => (
                 *id,
@@ -587,6 +608,7 @@ impl Daemon {
                 admin.as_ref().filter(|a| a.persisted).map(|a| a.session.clone()),
             ),
             PendingWrite::RosterSync { id, fleet, .. } => (*id, fleet.clone(), None),
+            PendingWrite::Revocation { .. } => return,
         };
         self.pending_write = Some(pending);
         self.effects.queued.push(crate::step::Effect::WriteKeyring {
@@ -603,6 +625,15 @@ impl Daemon {
         fleet: Fleet,
         replacement_admin: Option<UnlockedAdmin>,
     ) -> Result<(), Reject> {
+        if self.revocation_pending()
+            || crate::linux::keyring::fleet_is_revoked(
+                &fleet,
+                &self.device_key,
+                &self.local_revocations,
+            )
+        {
+            return Err(Reject::StaleEpoch);
+        }
         let old_key = self.membership.fleet().map(|f| f.key.clone());
         let old_addresses: Vec<Address> = self
             .membership
@@ -636,7 +667,9 @@ impl Daemon {
         ok: bool,
         admin_persisted: bool,
     ) {
-        if self.pending_write.as_ref().is_none_or(|w| w.write_id() != id) {
+        if self.revocation_pending()
+            || self.pending_write.as_ref().is_none_or(|w| w.write_id() != id)
+        {
             return;
         }
         let Some(pending) = self.pending_write.take() else { return };
@@ -670,7 +703,28 @@ impl Daemon {
                     self.send(from, Letter::RosterAck(ack));
                 }
             }
+            PendingWrite::Revocation { .. } => {}
         }
+    }
+    pub(crate) fn finish_revocation(&mut self, id: crate::step::WriteId, ok: bool) {
+        if !matches!(self.pending_write, Some(PendingWrite::Revocation { id: cur, .. }) if cur == id)
+        {
+            return;
+        }
+        let Some(PendingWrite::Revocation { entry, .. }) = self.pending_write.take() else {
+            return;
+        };
+        if !ok {
+            eprintln!(
+                "fleetpodsd: could not persist fleet revocation at epoch {}; keeping revocation incomplete",
+                entry.notice.epoch
+            );
+            return;
+        }
+        let epoch = entry.notice.epoch;
+        crate::linux::keyring::upsert_revocation(&mut self.local_revocations, entry);
+        self.clear_local_fleet_state();
+        eprintln!("fleetpodsd: removed from fleet by admin at epoch {epoch}; cleared local fleet");
     }
     fn sign_sealed_roster_ack(
         &self,
@@ -834,7 +888,7 @@ impl Daemon {
         self.send(peer, Letter::RosterSync { envelope });
     }
     pub(crate) fn apply_revoked(&mut self, sealed: SealedRevocation) -> bool {
-        if self.membership.is_unavailable() {
+        if self.membership.is_unavailable() || self.revocation_pending() {
             return false;
         }
         let Some(local) = self.local_address else { return false };
@@ -843,14 +897,26 @@ impl Daemon {
         if !notice.verify(fleet.id, fleet.epoch, fleet.admin_pk, local, self.device_key.public()) {
             return false;
         }
-        let epoch = notice.epoch;
-        self.clear_local_fleet_state();
-        self.effects.queued.push(crate::step::Effect::ClearFleet);
-        eprintln!("fleetpodsd: removed from fleet by admin at epoch {epoch}; cleared local fleet");
+        let entry = crate::linux::keyring::StoredRevocation {
+            fleet_id: fleet.id,
+            device_pk: self.device_key.public(),
+            address: local,
+            notice,
+        };
+        let id = self.next_write_id();
+        self.pending_write = Some(PendingWrite::Revocation { id, entry: entry.clone() });
+        self.outbound.presence = None;
+        self.outbound.roster = None;
+        self.outbound.pod_state = None;
+        self.outbound.route = None;
+        self.effects
+            .queued
+            .push(crate::step::Effect::PersistRevocation { id, entry: Box::new(entry) });
         true
     }
     pub(crate) fn check_stale_epoch_presence(&mut self, bytes: &[u8], now: Clock) -> bool {
         if self.membership.is_unavailable()
+            || self.revocation_pending()
             || !matches!(bytes.first(), Some(&presence::SEALED | &presence::SEALED_SESSION))
         {
             return false;
@@ -1075,10 +1141,12 @@ impl Daemon {
     }
     pub(crate) fn accepts_unsolicited_invite(&self, now: MonoMs) -> bool {
         !self.membership.is_unavailable()
+            && !self.revocation_pending()
             && (self.membership.fleet().is_none() || self.panel_open(now))
     }
     pub(crate) fn accepts_join_request(&self, now: MonoMs) -> bool {
         !self.membership.is_unavailable()
+            && !self.revocation_pending()
             && self.membership.fleet().is_some()
             && self.panel_open(now)
             && !self.enrollment.phase().active()
@@ -1088,7 +1156,7 @@ impl Daemon {
             self.outbound.presence = None;
             return;
         };
-        if self.membership.is_unavailable() {
+        if self.membership.is_unavailable() || self.revocation_pending() {
             self.outbound.presence = None;
             self.presence_air = Default::default();
             return;
@@ -1859,6 +1927,14 @@ impl Daemon {
                 }
                 self.device_key = device_key;
                 self.membership.mark_unlocked();
+                if crate::linux::keyring::fleet_is_revoked(
+                    &fleet,
+                    &self.device_key,
+                    &self.local_revocations,
+                ) {
+                    self.clear_local_fleet_state();
+                    return;
+                }
                 let replacement =
                     admin_session.map(|session| UnlockedAdmin { session, persisted: true });
                 let _ = self.apply_fleet_with_admin(*fleet, replacement);
@@ -2045,7 +2121,7 @@ impl Daemon {
         &mut self,
         next: Fleet,
         new_admin: AdminSession,
-        removed: Option<Address>,
+        removed: Option<(Address, Option<SealedRevocation>)>,
         now: Clock,
     ) {
         self.pending_write = None;
@@ -2053,8 +2129,13 @@ impl Daemon {
         let persisted = self.membership.admin_persisted();
         let _ = self
             .apply_fleet_with_admin(next, Some(UnlockedAdmin { session: new_admin, persisted }));
-        if let Some(peer) = removed {
+        if let Some((peer, notice)) = removed {
             self.forget_removed_peer(peer);
+            if let Some(notice) = notice {
+                self.revoked_proofs.insert(peer, notice.clone());
+                self.roster_sync_sent.insert(peer, (now.mono, 0));
+                self.send(peer, Letter::Revoked(notice));
+            }
             self.queue_roster_sync_others(peer, now);
         } else if let Some(local) = self.local_address {
             self.queue_roster_sync_others(local, now);
@@ -4338,10 +4419,41 @@ mod tests {
         );
         assert!(!mbp_daemon.apply_revoked(rev_admin2.seal_for(dev_key_for(mbp).public()).unwrap())); // missing chain
         rev_admin2.admin_key_chain = vec![link];
-        assert!(mbp_daemon.apply_revoked(rev_admin2.seal_for(dev_key_for(mbp).public()).unwrap()));
+        let valid_sealed = rev_admin2.seal_for(dev_key_for(mbp).public()).unwrap();
+        assert!(mbp_daemon.apply_revoked(valid_sealed.clone()));
+        // While revocation persistence is in flight, fleet keys are suspended but membership is
+        // not yet cleared until durable persistence succeeds.
+        assert!(mbp_daemon.membership.fleet().is_some());
+        assert!(mbp_daemon.fleet_keys().is_none());
+        let pending_out = mbp_daemon.step(Input::Tick, at(10_000));
+        let fail_rev_id = pending_out
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::PersistRevocation { id, entry } if entry.notice.epoch == 4 => Some(*id),
+                _ => None,
+            })
+            .expect("PersistRevocation queued");
+        // Failed persistence must NOT treat revocation as complete.
+        mbp_daemon.step(Input::RevocationPersisted { id: fail_rev_id, ok: false }, at(10_100));
+        assert!(mbp_daemon.membership.fleet().is_some());
+        assert!(mbp_daemon.fleet_keys().is_some());
+
+        // Retried revocation succeeds once persisted durably, clears local fleet, and blocks
+        // re-applying the revoked epoch-2 roster.
+        assert!(mbp_daemon.apply_revoked(valid_sealed));
+        let retry_out = mbp_daemon.step(Input::Tick, at(10_200));
+        let ok_rev_id = retry_out
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::PersistRevocation { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("retried PersistRevocation queued");
+        mbp_daemon.step(Input::RevocationPersisted { id: ok_rev_id, ok: true }, at(10_300));
         assert!(mbp_daemon.membership.fleet().is_none());
-        let clear_out = mbp_daemon.step(Input::Tick, at(10_000));
-        assert!(clear_out.effects.iter().any(|e| matches!(e, Effect::ClearFleet)));
+        assert!(mbp_daemon.apply_fleet(epoch2.clone()).is_err());
 
         // Live local/peer hostname updates show in status without mutating the signed roster.
         let mut renamed = make_daemon("omarchy-mbp", 1, None, None);

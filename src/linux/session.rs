@@ -110,7 +110,10 @@ enum SecretJob {
         reply: Sender<RotateResult>,
     },
     ClearAdminKey(Option<Sender<Result<(), String>>>),
-    ClearFleetAsync,
+    PersistRevocation {
+        id: WriteId,
+        entry: Box<keyring::StoredRevocation>,
+    },
     WriteKeyring {
         id: WriteId,
         fleet: Fleet,
@@ -183,6 +186,9 @@ impl Session {
         let (secrets, secret_thread) = spawn_secrets(reports_tx);
         let mut daemon = Daemon::new(name);
         daemon.apple_labels = crate::devices::load();
+        if let Ok(revocations) = keyring::load_revocations() {
+            daemon.restore_revocations(revocations);
+        }
         match keyring::load() {
             Ok(Load::Open { device_key, fleet, admin_session }) => {
                 daemon.set_device_key(device_key);
@@ -626,7 +632,12 @@ impl Session {
                             });
                         }
                         Effect::ClearAdminKey => self.secret(SecretJob::ClearAdminKey(None)),
-                        Effect::ClearFleet => self.secret(SecretJob::ClearFleetAsync),
+                        Effect::PersistRevocation { id, entry } => {
+                            self.secret(SecretJob::PersistRevocation {
+                                id: *id,
+                                entry: entry.clone(),
+                            });
+                        }
                         Effect::Advertise(bytes) => self.radio(Job::Air(Some(bytes.clone()))),
                         Effect::ReleaseAir => self.radio(Job::Air(None)),
                         Effect::Listen => self.radio(Job::Scan(true)),
@@ -946,10 +957,22 @@ fn spawn_secrets(reports: Sender<Input>) -> (Option<Sender<SecretJob>>, Option<J
                             eprintln!("fleetpodsd: could not clear fleet admin key: {err}");
                         }
                     }
-                    SecretJob::ClearFleetAsync => {
-                        if let Err(err) = keyring::clear_fleet() {
-                            eprintln!("fleetpodsd: could not clear revoked fleet: {err}");
-                        }
+                    SecretJob::PersistRevocation { id, entry } => {
+                        let ok = match keyring::persist_revocation(*entry) {
+                            Ok(()) => {
+                                if let Err(err) = keyring::clear_fleet() {
+                                    eprintln!(
+                                        "fleetpodsd: persisted fleet revocation, but could not clear keyring item yet: {err}"
+                                    );
+                                }
+                                true
+                            }
+                            Err(err) => {
+                                eprintln!("fleetpodsd: could not persist fleet revocation: {err}");
+                                false
+                            }
+                        };
+                        let _ = reports.send(Input::RevocationPersisted { id, ok });
                     }
                     SecretJob::WriteKeyring { id, fleet, admin } => {
                         let (ok, admin_persisted) = match keyring::store(&fleet) {

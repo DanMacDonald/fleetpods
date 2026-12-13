@@ -37,6 +37,7 @@ pub enum Input {
     LinkReleased { accessory: Address, generation: Generation, ok: bool },
     Accessory { generation: Generation, packet: Vec<u8> },
     KeyringWriteResult { id: WriteId, ok: bool, admin_persisted: bool },
+    RevocationPersisted { id: WriteId, ok: bool },
     KeyringLoaded { load: KeyringLoad, keys: Option<BTreeMap<Address, AccessoryKeys>> },
     Controller(Address),
     BluetoothConfig(BluetoothConfig),
@@ -96,7 +97,7 @@ pub enum Effect {
     Restore(Vec<StreamSnap>),
     WriteKeyring { id: WriteId, fleet: Box<Fleet>, admin: Option<Box<AdminSession>> },
     ClearAdminKey,
-    ClearFleet,
+    PersistRevocation { id: WriteId, entry: Box<crate::linux::keyring::StoredRevocation> },
     WriteControl { accessory: Address, generation: Generation, bytes: Vec<u8> },
     SelectProfile { id: RequestId, card: String, profile: String },
     ConnectTransport { accessory: Address, id: RequestId },
@@ -272,6 +273,9 @@ impl Daemon {
             Input::Accessory { .. } => {}
             Input::KeyringWriteResult { id, ok, admin_persisted } => {
                 self.finish_keyring_write(id, ok, admin_persisted);
+            }
+            Input::RevocationPersisted { id, ok } => {
+                self.finish_revocation(id, ok);
             }
             Input::KeyringLoaded { load, keys } => {
                 self.keyring_loaded(load, keys);
