@@ -76,7 +76,9 @@ For calls or recording, choose your AirPods as the input device in the applicati
 
 ## Upgrade
 
-Update the fleet laptops together. After a restart, FleetPods waits for another nearby member to confirm the saved roster over Bluetooth. Two updated laptops can confirm each other even if both just restarted. Versions through 0.7.3 cannot answer these requests. If the panel is waiting for confirmation, wake an updated member and keep Bluetooth on. Your saved pairing stays in place.
+Update the fleet laptops together. After a restart, FleetPods waits for the other members of the saved roster to confirm it over Bluetooth (or for a newer signed roster to commit). Updated laptops can confirm each other even if they all just restarted. If this laptop is the only member left, FleetPods resumes on its own once it recognizes your Bluetooth adapter. Versions through 0.7.3 cannot answer these requests.
+
+If the panel is waiting for confirmation, wake the other updated fleet laptops and keep Bluetooth on. Your saved pairing stays in place.
 
 From a checkout that follows `master`, run:
 

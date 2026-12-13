@@ -401,3 +401,101 @@ fn startup_retries_a_lost_confirmation_and_ignores_an_earlier_reply() {
     w.run_for(12_000);
     assert!(both_hold_each_other(&w));
 }
+
+#[test]
+fn revocation_with_lagging_surviving_peer_does_not_reactivate_on_restart() {
+    let mut w = World::joined_trio();
+    let old_epoch = w.saved_fleet("xps").unwrap().epoch;
+    // Keep surviving peer gram on the pre-rotation roster (modeling an offline member during
+    // removal) and fail every revocation marker write and keyring deletion on mbp.
+    w.drop_letter("xps", "roster_sync");
+    w.fail_keyring_clear("mbp");
+    w.fail_revocation_persist("mbp", 20);
+    assert!(w.remove_member_revoking("xps", "mbp", "secret", None));
+    w.run_for(4_000);
+    assert_eq!(w.saved_fleet("xps").unwrap().epoch, old_epoch + 1);
+    assert_eq!(w.saved_fleet("gram").unwrap().epoch, old_epoch);
+    assert!(w.saved_fleet("mbp").is_some());
+    assert!(w.revocations("mbp").is_empty());
+
+    // Suppress revocation redelivery and restart mbp while lagging gram is online on old_epoch.
+    w.drop_letter("xps", "revoked");
+    w.restart("mbp");
+    w.run_for(12_000);
+    assert!(
+        w.sent_letter_count("gram", "mbp", "roster_confirmation") > 0,
+        "lagging peer gram should have answered mbp's challenge on the pre-rotation roster"
+    );
+    assert!(
+        !w.enrolled("mbp"),
+        "revoked member must stay suspended when only a lagging surviving peer confirms old_epoch"
+    );
+    assert_eq!(w.status("mbp")["fleet"]["revalidating"], true);
+    assert!(!w.has_device("mbp", "gram", false));
+    assert!(!w.has_device("mbp", "xps", false));
+
+    // Also restart lagging surviving peer gram while mbp is revoked, then restore xps delivery
+    // and mbp storage: gram must recover via xps's higher-epoch RosterSync and mbp must clear.
+    w.restart("gram");
+    w.clear_keyring_clear_failure("mbp");
+    w.clear_revocation_persist_failure("mbp");
+    w.allow_letter("xps", "roster_sync");
+    w.allow_letter("xps", "revoked");
+    w.run_for(20_000);
+    assert!(w.enrolled("gram"), "surviving lagging peer must activate via higher-epoch RosterSync");
+    assert_eq!(w.saved_fleet("gram").unwrap().epoch, old_epoch + 1);
+    assert!(!w.enrolled("mbp"));
+    assert!(w.saved_fleet("mbp").is_none());
+}
+
+#[test]
+fn surviving_members_recover_after_both_restart_with_different_rosters() {
+    let mut w = World::joined_trio();
+    w.drop_letter("xps", "roster_sync");
+    assert!(w.remove_member_revoking("xps", "mbp", "secret", None));
+    w.run_for(15_000);
+    let latest = w.saved_fleet("xps").unwrap();
+    assert!(w.saved_fleet("gram").unwrap().epoch < latest.epoch);
+    assert!(w.saved_fleet("mbp").is_none());
+    let sent = w.sent_letter_count("xps", "gram", "roster_sync");
+    w.restart("xps");
+    w.restart("gram");
+    w.run_for(10_000);
+    assert!(!w.enrolled("gram") && !w.enrolled("xps"));
+
+    // Losing the first catch-up must not activate either member or preclude a retry.
+    let receipts = w.sent_letter_count("gram", "xps", "roster_ack");
+    w.drop_letter("gram", "roster_confirmation");
+    w.allow_letter("xps", "roster_sync");
+    w.run_for(30_000);
+    assert!(w.sent_letter_count("xps", "gram", "roster_sync") > sent);
+    assert_eq!(w.saved_fleet("gram").unwrap().envelope_hash(), latest.envelope_hash());
+    assert!(w.enrolled("gram"));
+    assert!(w.sent_letter_count("gram", "xps", "roster_ack") > receipts);
+    assert!(!w.enrolled("xps"), "a sync receipt cannot confirm the sender's membership");
+
+    w.allow_letter("gram", "roster_confirmation");
+    w.run_for(15_000);
+    assert!(both_hold_each_other(&w));
+    assert!(!w.enrolled("mbp") && w.saved_fleet("mbp").is_none());
+}
+
+#[test]
+fn last_remaining_member_can_invite_into_the_same_fleet_after_restart() {
+    let mut w = World::trio();
+    w.set_case(false);
+    w.enroll("gram", "xps");
+    assert!(w.remove_member_revoking("gram", "xps", "secret", None));
+    w.run_for(15_000);
+    let solo = w.saved_fleet("gram").unwrap();
+    assert_eq!(solo.members.len(), 1);
+    assert!(w.saved_fleet("xps").is_none());
+    w.restart("gram");
+    w.run_for(2_000);
+    assert!(w.enrolled("gram"));
+    assert_eq!(w.status("gram")["fleet"]["revalidating"], false);
+    w.enroll("gram", "mbp");
+    assert!(w.enrolled("mbp"));
+    assert_eq!(w.saved_fleet("mbp").unwrap().id, solo.id);
+    assert!(!w.enrolled("xps"));
+}

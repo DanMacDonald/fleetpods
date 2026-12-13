@@ -598,6 +598,15 @@ impl World {
     pub fn revocations(&self, host: &str) -> Vec<fleetpods::linux::keyring::StoredRevocation> {
         self.revocations.get(host).cloned().unwrap_or_default()
     }
+    pub fn sent_letter_count(&self, from: &str, to: &str, kind: &str) -> usize {
+        let target = self.host_address(to);
+        self.letters
+            .iter()
+            .filter(|(src, dst, bytes)| {
+                src == from && *dst == target && letter_kind(bytes) == Some(kind)
+            })
+            .count()
+    }
 
     pub fn replay_letter(&mut self, host: &str, kind: &str) {
         let (_, to, bytes) = self

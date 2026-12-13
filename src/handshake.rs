@@ -1018,6 +1018,14 @@ mod tests {
         let now = Clock::new(1000, 1_700_000_001_000);
         let fleet = signed_fleet(1, 1, 1, &[(1, "xps"), (2, "gram")]);
         let mut xps = host("xps", 1, Some(fleet), Some(admin_session(1)), false);
+        let stale = crate::fleet::presence::advertise_sealed(
+            address(2),
+            "gram",
+            now.unix,
+            &xps.fleet_keys().unwrap(),
+            Some([9; 16]),
+        )
+        .unwrap();
         let mut mbp = host("mbp", 3, None, None, false);
         let id = InvitationId::new([0x42; 16]);
         let code = Code::parse("654321").unwrap();
@@ -1062,7 +1070,7 @@ mod tests {
         assert_eq!(targets, vec![address(3)], "Grant must not be preempted by RosterSync");
 
         // Stale-epoch presence from gram during WaitingDone must not preempt Grant either.
-        xps.queue_roster_sync_peer(address(2), now);
+        assert!(xps.check_stale_epoch_presence(&stale, now));
         assert!(xps.outbox.is_empty());
 
         // Once mbp finishes (Done), xps immediately sends RosterSync to gram.

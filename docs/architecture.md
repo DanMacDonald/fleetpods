@@ -47,13 +47,17 @@ The acceptance world is a clock, a mailbox, and a log of those effects. Each sce
 
 ## Confirming a saved fleet
 
-Loading a saved roster suspends fleet operations and starts with no outstanding requests. A sealed presence from a listed peer can trigger a challenge. A roster delivery receipt can only acknowledge a sync once the fleet is active.
+Loading a saved roster suspends fleet operations and starts with no outstanding requests. If the signed roster lists a single member, the daemon resumes only when its device key and Bluetooth controller address match that member. The controller can arrive before or after the keyring loads.
+
+In a larger fleet, a sealed presence from a listed peer can trigger a challenge. A roster delivery receipt can only acknowledge a sync once the fleet is active.
 
 Wire v2 tags 17 and 18 carry a challenge and its confirmation. Each carries one random 16-byte challenge encrypted with ChaCha20-Poly1305. HKDF-SHA256 uses the two device keys' X25519 shared secret and the current fleet key as salt. The derivation context and authenticated data include the protocol label, message tag, fleet ID, epoch, full signed envelope hash and ordered Bluetooth addresses. Each device checks both endpoints against its own signed roster.
 
-The requester keeps one challenge per peer in memory for two presence refresh intervals. A later sighting can retry a lost exchange. Each check repeats briefly (2 s) on air without disturbing an active roster sync or enrollment repeat. A matching reply consumes all outstanding challenges. Two restarting peers can answer for their identical saved roster, but each must receive a reply to its own challenge. This proves agreement between those peers. It cannot establish whether an offline third laptop has a newer roster.
+The requester keeps one challenge per peer in memory for two presence refresh intervals. A later sighting can retry a lost exchange. Each check repeats briefly (2 s) on air without disturbing an active roster sync or enrollment repeat. Activation on the same saved roster requires a fresh confirmation from every other member listed in that roster within a 30 s window, so a lagging surviving peer alone cannot reactivate a revoked roster after an offline removal. Once all other members confirm, all outstanding challenges are cleared. Two or more restarting peers can answer for their identical saved roster, and each activates once every other listed member confirms its own fresh challenge.
 
-A verified successor with a higher epoch can also activate membership once the keyring write succeeds. A failed write leaves the previous roster suspended.
+If two surviving laptops restart with different rosters, the one with the newer roster can still relay its saved, signed and encrypted envelope to a listed peer advertising with a previous fleet key. A removed peer can receive only its revocation notice. Sending the roster or receiving a delivery receipt leaves the sender suspended until it gets fresh confirmations.
+
+The returning laptop can activate a verified successor with a higher epoch once its keyring write succeeds. A failed write leaves the previous roster suspended.
 
 ## Remembered connector
 
