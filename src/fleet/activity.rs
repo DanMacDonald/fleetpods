@@ -214,6 +214,9 @@ impl Preference {
             false
         }
     }
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
     pub fn take_save(&mut self) -> Option<Vec<u8>> {
         if !std::mem::take(&mut self.dirty) {
             return None;
@@ -236,11 +239,11 @@ impl Preference {
         }
         Some(bytes)
     }
-    pub fn restore(&mut self, bytes: &[u8]) {
+    pub fn restore(&mut self, bytes: &[u8]) -> bool {
         if let Some(rest) = bytes.strip_prefix(MAGIC_V2) {
             let mut r = Reader::new(rest);
             let Some(rec_count) = r.u8().map(usize::from).filter(|&n| n <= MAX_RECORDS) else {
-                return;
+                return false;
             };
             let mut parsed = BTreeMap::new();
             let mut floors = BTreeMap::new();
@@ -248,7 +251,7 @@ impl Preference {
                 let (Some(fleet), Some(accessory), Some(owner), Some(at)) =
                     (r.take::<16>(), r.addr(), r.addr(), r.unix())
                 else {
-                    return;
+                    return false;
                 };
                 if at.0 != 0 && accessory != owner {
                     parsed.insert(accessory, Record { fleet, accessory, owner, at });
@@ -256,12 +259,12 @@ impl Preference {
                 }
             }
             let Some(floor_count) = r.u8().map(usize::from).filter(|&n| n <= MAX_FLOORS) else {
-                return;
+                return false;
             };
             for _ in 0..floor_count {
                 let (Some(fleet), Some(accessory), Some(at)) = (r.take::<16>(), r.addr(), r.unix())
                 else {
-                    return;
+                    return false;
                 };
                 if at.0 != 0 {
                     floors
@@ -271,20 +274,20 @@ impl Preference {
                 }
             }
             if !r.rest().is_empty() {
-                return;
+                return false;
             }
             self.records = parsed;
             self.floors = floors;
-            return;
+            return true;
         }
-        let Some(rest) = bytes.strip_prefix(MAGIC_V1) else { return };
+        let Some(rest) = bytes.strip_prefix(MAGIC_V1) else { return false };
         if rest.is_empty() {
             *self = Self::default();
-            return;
+            return true;
         }
         let (chunks, rem) = rest.as_chunks::<36>();
         if !rem.is_empty() || chunks.len() > MAX_RECORDS {
-            return;
+            return false;
         }
         let mut parsed = BTreeMap::new();
         let mut floors = BTreeMap::new();
@@ -293,7 +296,7 @@ impl Preference {
             let (Some(fleet), Some(accessory), Some(owner), Some(at)) =
                 (r.take::<16>(), r.addr(), r.addr(), r.unix())
             else {
-                return;
+                return false;
             };
             if at.0 != 0 && accessory != owner {
                 parsed.insert(accessory, Record { fleet, accessory, owner, at });
@@ -302,6 +305,7 @@ impl Preference {
         }
         self.records = parsed;
         self.floors = floors;
+        true
     }
 }
 

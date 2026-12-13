@@ -59,28 +59,48 @@ pub fn write_private_atomic(
     tmp_ext: &str,
     sync: bool,
 ) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        let perms = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        if sync {
+            perms?;
+        }
     }
     let tmp = path.with_extension(tmp_ext);
-    let mut file =
-        OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-    if let Err(err) = file.write_all(bytes) {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    let write_res = (|| -> io::Result<()> {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        if sync {
+            file.sync_all()?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
     if sync {
-        file.sync_all()?;
+        sync_parent_dir(path)?;
     }
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&tmp, path)?;
-    if sync {
-        if let Some(dir) = path.parent() {
-            if let Ok(dir_file) = fs::File::open(dir) {
-                let _ = dir_file.sync_all();
-            }
-        }
+    Ok(())
+}
+
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
 }
@@ -188,5 +208,34 @@ impl<J> Worker<J> {
 impl<J> Drop for Worker<J> {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_private_atomic_syncs_and_sync_parent_dir_propagates_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("fleetpods-os-sync-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("revocations.bin");
+        write_private_atomic(&file, b"ok", "rev.tmp", true).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"ok");
+
+        // Unreadable parent directory (0o300) cannot be opened for fsync; error must propagate.
+        let unreadable = dir.join("unreadable");
+        fs::create_dir_all(&unreadable).unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o300)).unwrap();
+        let err = sync_parent_dir(&unreadable.join("revocations.bin"));
+        // Restore permissions before asserting so cleanup always succeeds (and skip only if root).
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(err.is_err(), "parent directory open/sync error must propagate");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

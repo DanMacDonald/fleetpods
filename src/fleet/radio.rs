@@ -306,6 +306,13 @@ impl Schedule {
     pub fn stop_enrollment_repeat(&mut self) {
         self.repeat.take_if(|r| r.kind == RepeatKind::Enrollment);
     }
+    /// Retire all queued outbound fleet transmissions (letters, repeats, presence, activity,
+    /// pod state, roster, and route), returning whether an active air slot should be released.
+    pub fn retire_all(&mut self) -> bool {
+        let was_on_air = self.on_air.is_some();
+        *self = Self::default();
+        was_on_air
+    }
     pub fn outbound_progress(&self) -> Option<(usize, usize)> {
         if let Some(front) = self.parts.front() {
             return (front.parts.len() > 1).then_some((front.next, front.parts.len()));

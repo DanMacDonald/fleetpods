@@ -12,9 +12,10 @@ use serde_json::{json, Value};
 use crate::fleet::cppmsg::{b64, unb64};
 use crate::fleet::crypto::{Reader, SecretBytes, KEYRING_APP, KEYRING_SCHEMA};
 use crate::fleet::envelope::{
-    open_envelope, AdminSession, DeviceKeypair, RevocationNotice, OLD_KEY_RING_LIMIT,
+    open_envelope, AdminSession, DeviceKeypair, RevocationNotice, SealedRevocation,
+    OLD_KEY_RING_LIMIT,
 };
-use crate::fleet::members::{AccessoryKeys, Fleet, GroupKey, LegacyV1};
+use crate::fleet::members::{AccessoryKeys, Fleet, GroupKey, LegacyV1, REVOKED_PROOF_LIMIT};
 use crate::linux::bluez::Props;
 use crate::linux::{os, paths};
 use crate::types::{Address, FleetId};
@@ -23,6 +24,7 @@ pub const FLEET_V1_ITEM: &str = "fleet-v1";
 pub const FLEET_ITEM: &str = "fleet-v2";
 pub const DEVICE_KEY_ITEM: &str = "device-key-v1";
 pub const ADMIN_KEY_ITEM: &str = "fleet-admin-v1";
+pub const REVOCATIONS_ITEM: &str = "fleet-revocations-v1";
 pub const REVOCATIONS_FILE: &str = "revocations.bin";
 const REVOCATIONS_MAGIC: &[u8; 5] = b"FPRV1";
 const MAX_REVOCATIONS: usize = 32;
@@ -51,6 +53,11 @@ pub struct StoredRevocation {
 
 pub fn revocations_path() -> Option<PathBuf> {
     os::xdg_dir("XDG_STATE_HOME", ".local/state")
+        .map(|dir| dir.join(paths::STATUS_DIR).join(REVOCATIONS_FILE))
+}
+
+pub fn revocations_backup_path() -> Option<PathBuf> {
+    os::xdg_dir("XDG_CONFIG_HOME", ".config")
         .map(|dir| dir.join(paths::STATUS_DIR).join(REVOCATIONS_FILE))
 }
 
@@ -107,27 +114,52 @@ pub fn upsert_revocation(entries: &mut Vec<StoredRevocation>, entry: StoredRevoc
     }
 }
 
-pub fn load_revocations_at(path: &FsPath) -> Result<Vec<StoredRevocation>, String> {
-    match fs::read(path) {
-        Ok(bytes) => decode_revocations(&bytes)
-            .ok_or_else(|| "revocations state file is corrupt".to_string()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(err) => Err(format!("could not read revocations state file: {err}")),
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RevocationLoadError {
+    Io(String),
+    Corrupt(String),
+}
+
+impl std::fmt::Display for RevocationLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(msg) | Self::Corrupt(msg) => f.write_str(msg),
+        }
     }
 }
 
-pub fn load_revocations() -> Result<Vec<StoredRevocation>, String> {
-    let path = revocations_path().ok_or_else(|| "state directory is not set".to_string())?;
-    load_revocations_at(&path)
+pub fn load_revocations_at(path: &FsPath) -> Result<Vec<StoredRevocation>, RevocationLoadError> {
+    match fs::read(path) {
+        Ok(bytes) => decode_revocations(&bytes).ok_or_else(|| {
+            RevocationLoadError::Corrupt("revocations state file is corrupt".into())
+        }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => {
+            Err(RevocationLoadError::Io(format!("could not read revocations state file: {err}")))
+        }
+    }
+}
+
+pub fn load_revocations() -> Result<Vec<StoredRevocation>, RevocationLoadError> {
+    let primary = revocations_path()
+        .ok_or_else(|| RevocationLoadError::Io("state directory is not set".into()))?;
+    let mut entries = load_revocations_at(&primary)?;
+    if let Some(backup) = revocations_backup_path().filter(|b| b != &primary) {
+        for entry in load_revocations_at(&backup)? {
+            upsert_revocation(&mut entries, entry);
+        }
+    }
+    Ok(entries)
 }
 
 pub fn persist_revocation_at(path: &FsPath, entry: StoredRevocation) -> Result<(), String> {
     let mut entries = match load_revocations_at(path) {
         Ok(existing) => existing,
-        Err(err) => {
-            eprintln!("fleetpodsd: resetting unreadable revocations state file: {err}");
+        Err(RevocationLoadError::Corrupt(err)) => {
+            eprintln!("fleetpodsd: resetting corrupt revocations state file: {err}");
             Vec::new()
         }
+        Err(RevocationLoadError::Io(err)) => return Err(err),
     };
     upsert_revocation(&mut entries, entry);
     let encoded = encode_revocations(&entries)
@@ -136,9 +168,37 @@ pub fn persist_revocation_at(path: &FsPath, entry: StoredRevocation) -> Result<(
         .map_err(|err| format!("could not write revocations state file: {err}"))
 }
 
+fn persist_revocation_in_keyring(entry: StoredRevocation) -> Result<(), String> {
+    let bus = session_bus()?;
+    let mut session = None;
+    let mut entries = match load_item_on(&bus, &mut session, REVOCATIONS_ITEM)? {
+        SecretLoad::Locked => return Err("keyring is locked".into()),
+        SecretLoad::Missing => Vec::new(),
+        SecretLoad::Found(bytes) => decode_revocations(&bytes).unwrap_or_default(),
+    };
+    upsert_revocation(&mut entries, entry);
+    let encoded = encode_revocations(&entries)
+        .ok_or_else(|| "could not encode revocation record".to_string())?;
+    store_secret_on(&bus, &mut session, REVOCATIONS_ITEM, &encoded)
+}
+
 pub(super) fn persist_revocation(entry: StoredRevocation) -> Result<(), String> {
-    let path = revocations_path().ok_or_else(|| "state directory is not set".to_string())?;
-    persist_revocation_at(&path, entry)
+    let primary = revocations_path();
+    let primary_res = match &primary {
+        Some(path) => persist_revocation_at(path, entry.clone()),
+        None => Err("state directory is not set".to_string()),
+    };
+    let backup_res = match revocations_backup_path().filter(|b| primary.as_ref() != Some(b)) {
+        Some(path) => persist_revocation_at(&path, entry.clone()),
+        None => Err("config directory is not set".to_string()),
+    };
+    if primary_res.is_ok() || backup_res.is_ok() {
+        return Ok(());
+    }
+    if persist_revocation_in_keyring(entry).is_ok() {
+        return Ok(());
+    }
+    primary_res.or(backup_res)
 }
 
 pub fn fleet_is_revoked(
@@ -189,13 +249,28 @@ pub fn encode(fleet: &Fleet) -> SecretBytes {
     let raw = fleet.raw_envelope.as_bytes();
     let env_len = u16::try_from(raw.len()).unwrap_or(0);
     let old_count = fleet.old_keys.len().min(OLD_KEY_RING_LIMIT);
-    let mut out = Vec::with_capacity(4 + raw.len() + old_count * 32);
+    let proof_count = fleet.revoked_proofs.len().min(REVOKED_PROOF_LIMIT);
+    let proof_bytes: usize =
+        fleet.revoked_proofs.values().take(proof_count).map(|s| 8 + s.as_bytes().len()).sum();
+    let mut out = Vec::with_capacity(
+        4 + raw.len() + old_count * 32 + usize::from(proof_count > 0) + proof_bytes,
+    );
     out.push(RECORD_VERSION);
     out.extend_from_slice(&env_len.to_be_bytes());
     out.extend_from_slice(&raw[..usize::from(env_len)]);
     out.push(old_count as u8);
     for key in fleet.old_keys.iter().take(old_count) {
         out.extend_from_slice(key.as_bytes());
+    }
+    if proof_count > 0 {
+        out.push(proof_count as u8);
+        for (addr, proof) in fleet.revoked_proofs.iter().take(proof_count) {
+            let bytes = proof.as_bytes();
+            let len = u16::try_from(bytes.len()).unwrap_or(0);
+            out.extend_from_slice(&addr.bytes());
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&bytes[..usize::from(len)]);
+        }
     }
     SecretBytes::new(out)
 }
@@ -220,11 +295,27 @@ pub fn decode(bytes: &[u8], device: &DeviceKeypair) -> Option<Fleet> {
     for _ in 0..old_count {
         old_keys.push_back(GroupKey::new(tail.take::<32>()?));
     }
+    let mut revoked_proofs = BTreeMap::new();
+    if let Some(proof_count) = tail.u8().map(usize::from) {
+        if proof_count > REVOKED_PROOF_LIMIT {
+            return None;
+        }
+        for _ in 0..proof_count {
+            let addr = Address::new(tail.take::<6>()?)?;
+            let len = usize::from(u16::from_be_bytes(tail.take::<2>()?));
+            let slice = tail.take_slice(len)?;
+            let sealed = SealedRevocation::from_wire(slice.to_vec())?;
+            revoked_proofs.insert(addr, sealed);
+        }
+    }
     if !tail.rest().is_empty() {
         return None;
     }
     let opened = open_envelope(raw_envelope, device).ok()?;
-    Some(Fleet::from_opened(opened, old_keys))
+    let mut fleet = Fleet::from_opened(opened, old_keys);
+    fleet.revoked_proofs = revoked_proofs;
+    fleet.prune_revoked_proofs();
+    Some(fleet)
 }
 
 pub fn encode_keys(keys: &BTreeMap<Address, AccessoryKeys>) -> SecretBytes {
@@ -379,55 +470,92 @@ fn load_admin_session_on<'a>(
     }
 }
 
-pub fn load() -> Result<Load, String> {
+pub fn load() -> Result<(Load, Vec<StoredRevocation>), String> {
+    let mut revocations = match load_revocations() {
+        Ok(entries) => entries,
+        Err(RevocationLoadError::Corrupt(msg)) => return Ok((Load::Invalid(msg), Vec::new())),
+        Err(RevocationLoadError::Io(msg)) => return Err(msg),
+    };
     let bus = session_bus()?;
     let mut session = None;
+    match load_item_on(&bus, &mut session, REVOCATIONS_ITEM)? {
+        SecretLoad::Locked => return Ok((Load::Locked, revocations)),
+        SecretLoad::Found(bytes) => {
+            let Some(entries) = decode_revocations(&bytes) else {
+                return Ok((
+                    Load::Invalid("revocations keyring item is invalid".to_string()),
+                    revocations,
+                ));
+            };
+            for entry in entries {
+                upsert_revocation(&mut revocations, entry);
+            }
+        }
+        SecretLoad::Missing => {}
+    }
     let device_key = match load_or_create_device_key_on(&bus, &mut session)? {
         DeviceKeyLoad::Ready(key) => key,
-        DeviceKeyLoad::Locked => return Ok(Load::Locked),
-        DeviceKeyLoad::Invalid(msg) => return Ok(Load::Invalid(msg)),
+        DeviceKeyLoad::Locked => return Ok((Load::Locked, revocations)),
+        DeviceKeyLoad::Invalid(msg) => return Ok((Load::Invalid(msg), revocations)),
     };
-    match load_item_on(&bus, &mut session, FLEET_ITEM)? {
-        SecretLoad::Locked => Ok(Load::Locked),
+    let load = match load_item_on(&bus, &mut session, FLEET_ITEM)? {
+        SecretLoad::Locked => Load::Locked,
         SecretLoad::Found(secret) => {
-            let revocations = load_revocations()?;
             let fleet = match resolve_loaded_fleet(&secret, &device_key, &revocations) {
                 Ok(Some(fleet)) => fleet,
                 Ok(None) => {
-                    let _ = delete_item_on(&bus, FLEET_ITEM);
-                    let _ = delete_item_on(&bus, ADMIN_KEY_ITEM);
-                    let _ = delete_item_on(&bus, FLEET_V1_ITEM);
-                    eprintln!("fleetpodsd: rejected revoked saved fleet roster; cleared keyring");
-                    return Ok(Load::Missing { device_key });
+                    if let Err(err) = clear_fleet_on(&bus) {
+                        eprintln!(
+                            "fleetpodsd: rejected revoked saved fleet roster, but could not clear keyring yet: {err}"
+                        );
+                    } else {
+                        eprintln!(
+                            "fleetpodsd: rejected revoked saved fleet roster; cleared keyring"
+                        );
+                    }
+                    return Ok((Load::Missing { device_key }, revocations));
                 }
-                Err(msg) => return Ok(Load::Invalid(msg.to_string())),
+                Err(msg) => return Ok((Load::Invalid(msg.to_string()), revocations)),
             };
             let admin_session = load_admin_session_on(&bus, &mut session, fleet.admin_pk);
-            Ok(Load::Open { device_key, fleet: Box::new(fleet), admin_session })
+            Load::Open { device_key, fleet: Box::new(fleet), admin_session }
         }
         SecretLoad::Missing => match load_item_on(&bus, &mut session, FLEET_V1_ITEM)? {
-            SecretLoad::Locked => Ok(Load::Locked),
+            SecretLoad::Locked => Load::Locked,
             SecretLoad::Found(bytes) => {
                 if let Some(legacy) = decode_v1_legacy(&bytes) {
-                    Ok(Load::LegacyV1 { device_key, legacy })
+                    Load::LegacyV1 { device_key, legacy }
                 } else {
                     let _ = delete_item_on(&bus, FLEET_V1_ITEM);
-                    Ok(Load::Missing { device_key })
+                    Load::Missing { device_key }
                 }
             }
-            SecretLoad::Missing => Ok(Load::Missing { device_key }),
+            SecretLoad::Missing => Load::Missing { device_key },
         },
-    }
+    };
+    Ok((load, revocations))
 }
 
 pub(crate) struct KeyringCleared(());
-pub(crate) struct KeyringStoredFleet(());
+pub(crate) struct KeyringStoredFleet {
+    pub(crate) legacy_v1_clear_needed: bool,
+}
 
 pub(super) fn store(fleet: &Fleet) -> Result<KeyringStoredFleet, String> {
     let encoded = encode(fleet);
-    store_secret(FLEET_ITEM, &encoded)?;
-    let _ = delete_item(FLEET_V1_ITEM);
-    Ok(KeyringStoredFleet(()))
+    let bus = session_bus()?;
+    let mut session = None;
+    store_secret_on(&bus, &mut session, FLEET_ITEM, &encoded)?;
+    let legacy_v1_clear_needed = match delete_item_on(&bus, FLEET_V1_ITEM) {
+        Ok(()) => false,
+        Err(err) => {
+            eprintln!(
+                "fleetpodsd: stored fleet-v2, but could not delete legacy fleet-v1 yet: {err}"
+            );
+            true
+        }
+    };
+    Ok(KeyringStoredFleet { legacy_v1_clear_needed })
 }
 
 pub(super) fn store_admin_session(session: &AdminSession) -> Result<(), String> {
@@ -439,14 +567,38 @@ pub(super) fn clear_admin_key() -> Result<(), String> {
     delete_item(ADMIN_KEY_ITEM)
 }
 
+pub(super) fn clear_legacy_v1() -> Result<(), String> {
+    delete_item(FLEET_V1_ITEM)
+}
+
 pub(super) fn clear_fleet() -> Result<KeyringCleared, String> {
-    delete_item(FLEET_ITEM)?;
-    delete_item(ADMIN_KEY_ITEM)?;
-    delete_item(FLEET_V1_ITEM)?;
+    let bus = session_bus()?;
+    clear_fleet_on(&bus)?;
     Ok(KeyringCleared(()))
 }
 
-fn delete_item(name: &str) -> Result<(), String> {
+fn clear_fleet_on(bus: &Connection) -> Result<(), String> {
+    let mut first_err = None;
+    // Remove FLEET_V1_ITEM before FLEET_ITEM so a failed legacy deletion never exposes FLEET_V1_ITEM
+    // as a fallback on restart. ADMIN_KEY_ITEM deletion failure must NOT block removing FLEET_ITEM.
+    let v1_err = delete_item_on(bus, FLEET_V1_ITEM).err();
+    if v1_err.is_none() {
+        if let Err(err) = delete_item_on(bus, FLEET_ITEM) {
+            first_err.get_or_insert(err);
+        }
+    } else {
+        first_err = v1_err;
+    }
+    if let Err(err) = delete_item_on(bus, ADMIN_KEY_ITEM) {
+        first_err.get_or_insert(err);
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+pub(super) fn delete_item(name: &str) -> Result<(), String> {
     let bus = session_bus()?;
     delete_item_on(&bus, name)
 }
@@ -540,7 +692,7 @@ impl KeyringCleared {
 #[cfg(test)]
 impl KeyringStoredFleet {
     pub(crate) fn for_test() -> Self {
-        Self(())
+        Self { legacy_v1_clear_needed: false }
     }
 }
 
@@ -558,7 +710,7 @@ mod tests {
         assert_eq!(fleet.get("application").map(String::as_str), Some(KEYRING_APP));
         assert_eq!(fleet.get("name").map(String::as_str), Some("fleet-v2"));
         assert_eq!(fleet.get("xdg:schema").map(String::as_str), Some(KEYRING_SCHEMA));
-        for name in [IRK_ITEM, ENC_ITEM, KEYS_ITEM, DEVICE_KEY_ITEM] {
+        for name in [IRK_ITEM, ENC_ITEM, KEYS_ITEM, DEVICE_KEY_ITEM, REVOCATIONS_ITEM] {
             let keys = attributes(name);
             assert!(!fleet.iter().all(|(key, value)| keys.get(key) == Some(value)));
         }
@@ -611,7 +763,13 @@ mod tests {
         };
         let raw = seal_envelope(&body, &GroupKey::new([0x11; 32]), &admin).unwrap();
         let opened = open_envelope(raw.as_bytes(), &dev1).unwrap();
-        let fleet = Fleet::from_opened(opened, VecDeque::from([GroupKey::new([0x09; 32])]));
+        let mut fleet = Fleet::from_opened(opened, VecDeque::from([GroupKey::new([0x09; 32])]));
+        let removed_addr = Address::parse("10:00:00:00:00:03").unwrap();
+        let removed_dev = DeviceKeypair::from_secret([3; 32]);
+        let rev_notice =
+            RevocationNotice::sign(fleet_id, 4, removed_addr, removed_dev.public(), &admin, vec![]);
+        let sealed_rev = rev_notice.seal_for(removed_dev.public()).unwrap();
+        fleet.record_revoked_proof(removed_addr, sealed_rev.clone());
 
         let bytes = encode(&fleet);
         let decoded = decode(&bytes, &dev1).unwrap();
@@ -620,8 +778,21 @@ mod tests {
         assert_eq!(decoded.members[0].label, "gram");
         assert_eq!(decoded.old_keys.len(), 1);
         assert_eq!(decoded.old_keys[0], GroupKey::new([0x09; 32]));
+        assert_eq!(decoded.revoked_proofs.get(&removed_addr), Some(&sealed_rev));
         assert!(decode(&bytes, &stranger).is_none());
         assert!(decode(b"bad", &dev1).is_none());
+
+        // Record without trailing revoked_proofs section still decodes cleanly as empty proofs.
+        let raw_bytes = fleet.raw_envelope.as_bytes();
+        let mut v2 = Vec::new();
+        v2.push(RECORD_VERSION);
+        v2.extend_from_slice(&(raw_bytes.len() as u16).to_be_bytes());
+        v2.extend_from_slice(raw_bytes);
+        v2.push(1);
+        v2.extend_from_slice(&[0x09; 32]);
+        let decoded_v2 = decode(&v2, &dev1).unwrap();
+        assert_eq!(decoded_v2.id, fleet_id);
+        assert!(decoded_v2.revoked_proofs.is_empty());
     }
 
     #[test]
@@ -697,7 +868,7 @@ mod tests {
         };
         persist_revocation_at(&rev_path, valid_entry.clone()).unwrap();
         let loaded = load_revocations_at(&rev_path).unwrap();
-        assert_eq!(loaded, vec![valid_entry]);
+        assert_eq!(loaded, vec![valid_entry.clone()]);
         assert!(resolve_loaded_fleet(&encoded_epoch2, &dev1, &loaded).unwrap().is_none());
 
         // Legitimate re-enrollment at epoch 4 (> revoked epoch 3) is accepted.
@@ -705,9 +876,9 @@ mod tests {
         let encoded_epoch4 = encode(&epoch4);
         assert!(resolve_loaded_fleet(&encoded_epoch4, &dev1, &loaded).unwrap().is_some());
 
-        // Corrupt state file fails closed on load, and a new persist recovers cleanly.
+        // Corrupt state file fails closed with Corrupt on load, and a new persist recovers cleanly.
         fs::write(&rev_path, b"corrupt").unwrap();
-        assert!(load_revocations_at(&rev_path).is_err());
+        assert!(matches!(load_revocations_at(&rev_path), Err(RevocationLoadError::Corrupt(_))));
         let newer_entry = StoredRevocation {
             fleet_id,
             device_pk: dev1.public(),
@@ -715,7 +886,19 @@ mod tests {
             notice: RevocationNotice::sign(fleet_id, 5, addr1, dev1.public(), &admin2, vec![]),
         };
         persist_revocation_at(&rev_path, newer_entry.clone()).unwrap();
-        assert_eq!(load_revocations_at(&rev_path).unwrap(), vec![newer_entry]);
+        assert_eq!(load_revocations_at(&rev_path).unwrap(), vec![newer_entry.clone()]);
+
+        // Unreadable state file (OS I/O error) must fail closed and MUST NOT be wiped by persist.
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&rev_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let io_load = load_revocations_at(&rev_path);
+        let io_persist = persist_revocation_at(&rev_path, valid_entry);
+        fs::set_permissions(&rev_path, fs::Permissions::from_mode(0o600)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(matches!(io_load, Err(RevocationLoadError::Io(_))));
+            assert!(io_persist.is_err());
+            assert_eq!(load_revocations_at(&rev_path).unwrap(), vec![newer_entry]);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

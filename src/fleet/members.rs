@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use sha2::{Digest, Sha256};
@@ -6,11 +6,12 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::envelope::{
     verify_transition, AdminKeybox, AdminRotationLink, AdminSession, EnvelopeError, OpenedEnvelope,
-    RosterBody, RosterMember, SealedEnvelope, OLD_KEY_RING_LIMIT,
+    RosterBody, RosterMember, SealedEnvelope, SealedRevocation, OLD_KEY_RING_LIMIT,
 };
 use crate::types::{valid_name, Address, FleetId, UnixMs};
 
 pub const MEMBER_LIMIT: usize = 32;
+pub const REVOKED_PROOF_LIMIT: usize = 16;
 
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct GroupKey([u8; 32]);
@@ -129,6 +130,7 @@ pub struct Fleet {
     pub admin_key_chain: Vec<AdminRotationLink>,
     pub raw_envelope: SealedEnvelope,
     pub old_keys: VecDeque<GroupKey>,
+    pub revoked_proofs: BTreeMap<Address, SealedRevocation>,
 }
 
 impl Fleet {
@@ -151,6 +153,29 @@ impl Fleet {
             admin_key_chain: opened.body.admin_key_chain,
             raw_envelope: opened.raw,
             old_keys,
+            revoked_proofs: BTreeMap::new(),
+        }
+    }
+
+    pub fn record_revoked_proof(&mut self, peer: Address, notice: SealedRevocation) {
+        if self.revoked_proofs.len() >= REVOKED_PROOF_LIMIT
+            && !self.revoked_proofs.contains_key(&peer)
+        {
+            if let Some(&first) = self.revoked_proofs.keys().next() {
+                self.revoked_proofs.remove(&first);
+            }
+        }
+        self.revoked_proofs.insert(peer, notice);
+    }
+
+    pub fn prune_revoked_proofs(&mut self) {
+        for member in &self.members {
+            self.revoked_proofs.remove(&member.address);
+        }
+        while self.revoked_proofs.len() > REVOKED_PROOF_LIMIT {
+            if let Some(&first) = self.revoked_proofs.keys().next() {
+                self.revoked_proofs.remove(&first);
+            }
         }
     }
 
@@ -319,6 +344,7 @@ impl Membership {
             Store::Empty | Store::Legacy(_) => {
                 let mut next = proposal;
                 next.old_keys.truncate(OLD_KEY_RING_LIMIT);
+                next.prune_revoked_proofs();
                 Ok(next)
             }
             Store::Open(cur_ef) => {
@@ -359,6 +385,10 @@ impl Membership {
                 }
                 ring.truncate(OLD_KEY_RING_LIMIT);
                 next.old_keys = ring;
+                for (peer, notice) in &cur.revoked_proofs {
+                    next.revoked_proofs.entry(*peer).or_insert_with(|| notice.clone());
+                }
+                next.prune_revoked_proofs();
                 Ok(next)
             }
         }

@@ -246,13 +246,12 @@ impl Peers {
         }
         out.into_bytes()
     }
-    pub fn import_air(&mut self, bytes: &[u8]) {
-        let Ok(text) = std::str::from_utf8(bytes) else { return };
+    pub fn import_air(&mut self, bytes: &[u8]) -> bool {
+        let Ok(text) = std::str::from_utf8(bytes) else { return false };
         let mut lines = text.lines();
         if lines.next() != Some("v1") {
-            return;
+            return false;
         }
-        self.air_seen.clear();
         let parse = |line: &str| -> Option<(Address, AirMark)> {
             let [a, h, seq, sent]: [&str; 4] =
                 line.split_whitespace().collect::<Vec<_>>().try_into().ok()?;
@@ -265,7 +264,18 @@ impl Peers {
                 },
             ))
         };
-        self.air_seen.extend(lines.filter_map(parse));
+        let mut parsed = BTreeMap::new();
+        for line in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Some((addr, mark)) = parse(line) else {
+                return false;
+            };
+            parsed.insert(addr, mark);
+        }
+        self.air_seen = parsed;
+        true
     }
 }
 

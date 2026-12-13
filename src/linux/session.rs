@@ -80,7 +80,7 @@ enum Job {
 }
 
 type RotateResult =
-    Result<(Fleet, AdminSession, bool, Option<SealedRevocation>, KeyringStoredFleet), String>;
+    Result<(Fleet, AdminSession, bool, bool, Option<SealedRevocation>, KeyringStoredFleet), String>;
 
 enum SecretJob {
     ResetFleet(Sender<Result<KeyringCleared, String>>),
@@ -109,7 +109,9 @@ enum SecretJob {
         prune_revocation_chain: bool,
         reply: Sender<RotateResult>,
     },
-    ClearAdminKey(Option<Sender<Result<(), String>>>),
+    ClearAdminKeySync(Sender<Result<(), String>>),
+    ClearAdminKeyAsync(WriteId),
+    ClearLegacyV1Async(WriteId),
     PersistRevocation {
         id: WriteId,
         entry: Box<keyring::StoredRevocation>,
@@ -136,6 +138,7 @@ pub struct Session {
     daemon: Daemon,
     radio: Option<Worker<Job>>,
     reports: Receiver<Input>,
+    reports_tx: Option<Sender<Input>>,
     reports_wake: Option<Wake>,
     reports_thread: Option<JoinHandle<()>>,
     audio: Option<pipewire::Handle>,
@@ -144,6 +147,8 @@ pub struct Session {
     secret_thread: Option<JoinHandle<()>>,
     warned: bool,
     watermark: Option<PathBuf>,
+    retry_watermark: Option<MonoMs>,
+    retry_activity: Option<MonoMs>,
     mic_path: Arc<MicPath>,
     mic: Option<MicSlot>,
     mic_picture: Option<(bool, bool)>,
@@ -159,6 +164,7 @@ impl Session {
             daemon,
             radio: None,
             reports,
+            reports_tx: None,
             reports_wake: None,
             reports_thread: None,
             audio: None,
@@ -167,6 +173,8 @@ impl Session {
             secret_thread: None,
             warned: false,
             watermark: None,
+            retry_watermark: None,
+            retry_activity: None,
             mic_path,
             mic,
             mic_picture: None,
@@ -183,33 +191,36 @@ impl Session {
         });
         let audio = pipewire::spawn(reports_tx.clone());
         let players = players::spawn(reports_tx.clone());
-        let (secrets, secret_thread) = spawn_secrets(reports_tx);
+        let (secrets, secret_thread) = spawn_secrets(reports_tx.clone());
         let mut daemon = Daemon::new(name);
         daemon.apple_labels = crate::devices::load();
-        if let Ok(revocations) = keyring::load_revocations() {
-            daemon.restore_revocations(revocations);
-        }
         match keyring::load() {
-            Ok(Load::Open { device_key, fleet, admin_session }) => {
-                daemon.set_device_key(device_key);
-                daemon.restore_fleet(*fleet);
-                daemon.set_admin_session(admin_session, true);
-            }
-            Ok(Load::LegacyV1 { device_key, legacy }) => {
-                daemon.set_device_key(device_key);
-                daemon.membership.set_legacy_v1(legacy);
-            }
-            Ok(Load::Missing { device_key }) => {
-                daemon.set_device_key(device_key);
-            }
-            Ok(Load::Invalid(err)) => {
-                eprintln!("fleetpodsd: {err}; run 'fleetpods fleet-reset' to clear it");
-                daemon.membership.mark_unavailable(true);
-            }
-            other => {
-                if let Err(err) = other {
-                    eprintln!("fleetpodsd: keyring unavailable; retrying: {err}");
+            Ok((load, revocations)) => {
+                daemon.restore_revocations(revocations);
+                match load {
+                    Load::Open { device_key, fleet, admin_session } => {
+                        daemon.set_device_key(device_key);
+                        daemon.restore_fleet(*fleet);
+                        daemon.set_admin_session(admin_session, true);
+                    }
+                    Load::LegacyV1 { device_key, legacy } => {
+                        daemon.set_device_key(device_key);
+                        daemon.membership.set_legacy_v1(legacy);
+                    }
+                    Load::Missing { device_key } => {
+                        daemon.set_device_key(device_key);
+                    }
+                    Load::Invalid(err) => {
+                        eprintln!("fleetpodsd: {err}; run 'fleetpods fleet-reset' to clear it");
+                        daemon.membership.mark_unavailable(true);
+                    }
+                    Load::Locked => {
+                        daemon.membership.mark_unavailable(false);
+                    }
                 }
+            }
+            Err(err) => {
+                eprintln!("fleetpodsd: keyring unavailable; retrying: {err}");
                 daemon.membership.mark_unavailable(false);
             }
         }
@@ -219,27 +230,50 @@ impl Session {
         let mut s = Self::shell(daemon, reports_rx);
         (
             s.radio,
+            s.reports_tx,
             s.reports_wake,
             s.reports_thread,
             s.audio,
             s.players,
             s.secrets,
             s.secret_thread,
-        ) = (radio, reports_wake, reports_thread, audio, players, secrets, secret_thread);
+        ) = (
+            radio,
+            Some(reports_tx),
+            reports_wake,
+            reports_thread,
+            audio,
+            players,
+            secrets,
+            secret_thread,
+        );
         s
     }
     pub fn use_roster_file(&mut self, path: &Path) {
         self.watermark = Some(path.to_path_buf());
-        if let Ok(b) = fs::read(path) {
-            self.daemon.import_roster_watermark(&b);
+        match fs::read(path) {
+            Ok(b) => {
+                if !self.daemon.import_roster_watermark(&b) {
+                    eprintln!("fleetpodsd: ignoring malformed watermark file {}", path.display());
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => eprintln!("fleetpodsd: could not read {}: {err}", path.display()),
         }
-        if let Ok(b) = fs::read(path.with_file_name("activity.preference")) {
-            self.daemon.activity_preference.restore(&b);
+        let pref = path.with_file_name("activity.preference");
+        match fs::read(&pref) {
+            Ok(b) => {
+                if !self.daemon.restore_activity_preference(&b) {
+                    eprintln!("fleetpodsd: ignoring malformed activity file {}", pref.display());
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => eprintln!("fleetpodsd: could not read {}: {err}", pref.display()),
         }
     }
     fn step_and_perform(&mut self, input: Input, now: Clock) -> Option<String> {
         let out = self.daemon.step(input, now);
-        self.perform(&out.effects);
+        self.perform(&out.effects, now.mono);
         out.reply
     }
     pub fn command(&mut self, command: Command, now: Clock) -> Option<String> {
@@ -378,7 +412,7 @@ impl Session {
     }
     fn lock_admin(&mut self, now: Clock) -> String {
         if let Err(e) = self.secret_rpc(
-            |reply| SecretJob::ClearAdminKey(Some(reply)),
+            SecretJob::ClearAdminKeySync,
             "could not clear saved admin sign-in",
             "admin sign-out failed",
         ) {
@@ -405,34 +439,36 @@ impl Session {
             Err(e) => return format!("error: {e}\n"),
         };
         let was_unlocked = target.unlocked_admin.is_some();
-        let (next_fleet, new_admin, admin_persisted, revocation, stored) = match self.secret_rpc(
-            |reply| SecretJob::RotateFleet {
-                current: Box::new(target.fleet),
-                device_key: target.device_key,
-                unlocked_admin: target.unlocked_admin,
-                remove,
-                passphrase,
-                new_passphrase,
-                now_unix: now.unix,
-                persist_admin: target.persist_admin,
-                prune_chain: target.prune_chain,
-                prune_revocation_chain: target.prune_revocation_chain,
-                reply,
-            },
-            "fleet was not updated",
-            "fleet update failed",
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                self.daemon.note_admin_fail(now);
-                return e;
-            }
-        };
+        let (next_fleet, new_admin, admin_persisted, admin_clear_needed, revocation, stored) =
+            match self.secret_rpc(
+                |reply| SecretJob::RotateFleet {
+                    current: Box::new(target.fleet),
+                    device_key: target.device_key,
+                    unlocked_admin: target.unlocked_admin,
+                    remove,
+                    passphrase,
+                    new_passphrase,
+                    now_unix: now.unix,
+                    persist_admin: target.persist_admin,
+                    prune_chain: target.prune_chain,
+                    prune_revocation_chain: target.prune_revocation_chain,
+                    reply,
+                },
+                "fleet was not updated",
+                "fleet update failed",
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.daemon.note_admin_fail(now);
+                    return e;
+                }
+            };
         let removed = remove.zip(revocation);
         self.daemon.apply_rotated_fleet(
             next_fleet,
             was_unlocked.then_some(new_admin),
             admin_persisted,
+            admin_clear_needed,
             removed,
             stored,
             now,
@@ -473,6 +509,14 @@ impl Session {
         while let Ok(input) = self.reports.try_recv() {
             self.step_and_perform(input, now);
         }
+        if self.retry_watermark.is_some_and(|at| now.mono >= at) {
+            self.retry_watermark = None;
+            self.daemon.roster_dirty = true;
+        }
+        if self.retry_activity.is_some_and(|at| now.mono >= at) {
+            self.retry_activity = None;
+            self.daemon.activity_preference.mark_dirty();
+        }
         self.step_and_perform(Input::Tick, now);
         self.observe_microphone(now);
         if !self.daemon.membership.is_unavailable() || self.daemon.membership.is_invalid() {
@@ -512,23 +556,40 @@ impl Session {
             }
             p.stop();
         }
+        if let Some(entry) = self.daemon.pending_revocation_entry() {
+            let _ = keyring::persist_revocation(entry);
+            let _ = keyring::clear_fleet();
+        }
         if let Some(s) = self.secrets.take() {
             let _ = s.send(SecretJob::Stop);
         }
         if let Some(r) = &mut self.radio {
             r.stop();
         }
+        self.reports_tx = None;
         for t in [self.secret_thread.take(), self.reports_thread.take()].into_iter().flatten() {
             let _ = t.join();
         }
     }
-    fn store_roster_file(&self, file: Option<&str>, bytes: &[u8]) {
-        if let Some(p) = &self.watermark {
-            let target = file.map(|name| p.with_file_name(name));
-            store_state(target.as_deref().unwrap_or(p), bytes);
+    fn store_roster_file(&mut self, file: Option<&str>, bytes: &[u8], now: MonoMs) {
+        let Some(p) = &self.watermark else { return };
+        let target = file.map(|name| p.with_file_name(name));
+        let path = target.as_deref().unwrap_or(p);
+        if let Err(err) = store_state(path, bytes) {
+            eprintln!("fleetpodsd: could not save {}: {err}", path.display());
+            let next = Some(now.saturating_add(5_000));
+            if file.is_some() {
+                self.retry_activity = next;
+            } else {
+                self.retry_watermark = next;
+            }
+        } else if file.is_some() {
+            self.retry_activity = None;
+        } else {
+            self.retry_watermark = None;
         }
     }
-    fn perform(&mut self, effects: &[Effect]) {
+    fn perform(&mut self, effects: &[Effect], now: MonoMs) {
         let mut ops = Vec::new();
         for effect in effects {
             match effect {
@@ -631,7 +692,12 @@ impl Session {
                                 admin: admin.as_deref().cloned(),
                             });
                         }
-                        Effect::ClearAdminKey => self.secret(SecretJob::ClearAdminKey(None)),
+                        Effect::ClearAdminKey { id } => {
+                            self.secret(SecretJob::ClearAdminKeyAsync(*id));
+                        }
+                        Effect::ClearLegacyV1 { id } => {
+                            self.secret(SecretJob::ClearLegacyV1Async(*id));
+                        }
                         Effect::PersistRevocation { id, entry } => {
                             self.secret(SecretJob::PersistRevocation {
                                 id: *id,
@@ -643,9 +709,9 @@ impl Session {
                         Effect::Listen => self.radio(Job::Scan(true)),
                         Effect::StopListen => self.radio(Job::Scan(false)),
                         Effect::PauseForPairing => self.radio(Job::PairingPause),
-                        Effect::StoreWatermark(b) => self.store_roster_file(None, b),
+                        Effect::StoreWatermark(b) => self.store_roster_file(None, b, now),
                         Effect::StoreActivity(b) => {
-                            self.store_roster_file(Some("activity.preference"), b)
+                            self.store_roster_file(Some("activity.preference"), b, now)
                         }
                         Effect::StoreDevices(labels) => {
                             if let Err(err) = crate::devices::store(labels) {
@@ -689,8 +755,47 @@ impl Session {
         }
     }
     fn secret(&mut self, job: SecretJob) {
-        if let Some(s) = &self.secrets {
-            let _ = s.send(job);
+        let failed = match &self.secrets {
+            Some(tx) => match tx.send(job) {
+                Ok(()) => return,
+                Err(mpsc::SendError(job)) => {
+                    self.secrets = None;
+                    if let Some(t) = self.secret_thread.take() {
+                        let _ = t.join();
+                    }
+                    if let Some(reports_tx) = &self.reports_tx {
+                        let (secrets, thread) = spawn_secrets(reports_tx.clone());
+                        self.secrets = secrets;
+                        self.secret_thread = thread;
+                    }
+                    job
+                }
+            },
+            None => {
+                if let Some(reports_tx) = &self.reports_tx {
+                    let (secrets, thread) = spawn_secrets(reports_tx.clone());
+                    self.secrets = secrets;
+                    self.secret_thread = thread;
+                }
+                job
+            }
+        };
+        let report = match failed {
+            SecretJob::WriteKeyring { id, .. } => Some(Input::KeyringWriteResult {
+                id,
+                ok: false,
+                admin_persisted: false,
+                legacy_v1_clear_needed: false,
+            }),
+            SecretJob::PersistRevocation { id, .. } => {
+                Some(Input::RevocationPersisted { id, ok: false })
+            }
+            SecretJob::ClearAdminKeyAsync(id) => Some(Input::AdminKeyCleared { id, ok: false }),
+            SecretJob::ClearLegacyV1Async(id) => Some(Input::LegacyV1Cleared { id, ok: false }),
+            _ => None,
+        };
+        if let (Some(tx), Some(input)) = (&self.reports_tx, report) {
+            let _ = tx.send(input);
         }
     }
 }
@@ -701,29 +806,34 @@ impl Drop for Session {
     }
 }
 
-fn store_state(path: &Path, bytes: &[u8]) {
-    let _ = os::write_private_atomic(path, bytes, "tmp", true);
+fn store_state(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    os::write_private_atomic(path, bytes, "tmp", true)
 }
 
 fn load_accessory_keys() -> Option<BTreeMap<Address, AccessoryKeys>> {
-    if let Some(map) = keyring::load_secret(keyring::KEYS_ITEM)
-        .ok()
-        .flatten()
-        .and_then(|b| keyring::decode_keys(&b))
-        .filter(|m| !m.is_empty())
-    {
-        return Some(map);
-    }
-    let address = configured_accessory()?;
-    let irk = keyring::load_secret(keyring::IRK_ITEM).ok().flatten()?;
-    let enc = keyring::load_secret(keyring::ENC_ITEM).ok().flatten()?;
-    Some(BTreeMap::from([(
-        address,
-        AccessoryKeys {
-            irk: irk.as_bytes().try_into().ok()?,
-            encryption: enc.as_bytes().try_into().ok()?,
+    match keyring::load_secret(keyring::KEYS_ITEM) {
+        Ok(Some(bytes)) => match keyring::decode_keys(&bytes) {
+            Some(map) if !map.is_empty() => Some(map),
+            Some(_) => None,
+            None => {
+                eprintln!("fleetpodsd: ignoring malformed accessory keys keyring item");
+                None
+            }
         },
-    )]))
+        Ok(None) => {
+            let address = configured_accessory()?;
+            let irk = keyring::load_secret(keyring::IRK_ITEM).ok().flatten()?;
+            let enc = keyring::load_secret(keyring::ENC_ITEM).ok().flatten()?;
+            Some(BTreeMap::from([(
+                address,
+                AccessoryKeys {
+                    irk: irk.as_bytes().try_into().ok()?,
+                    encryption: enc.as_bytes().try_into().ok()?,
+                },
+            )]))
+        }
+        Err(_) => None,
+    }
 }
 
 enum CallKind {
@@ -808,6 +918,8 @@ fn spawn_secrets(reports: Sender<Input>) -> (Option<Sender<SecretJob>>, Option<J
                             let session = AdminSession { keypair, wrap_key };
                             if stay_signed_in {
                                 keyring::store_admin_session(&session)?;
+                            } else {
+                                keyring::clear_admin_key()?;
                             }
                             Ok(session)
                         })();
@@ -930,88 +1042,133 @@ fn spawn_secrets(reports: Sender<Input>) -> (Option<Sender<SecretJob>>, Option<J
                             let mut ring = current.old_keys.clone();
                             ring.push_front(current.key.clone());
                             ring.truncate(crate::fleet::envelope::OLD_KEY_RING_LIMIT);
-                            let next_fleet = Fleet::from_opened(opened, ring);
+                            let mut next_fleet = Fleet::from_opened(opened, ring);
+                            next_fleet.revoked_proofs = current.revoked_proofs.clone();
+                            if let (Some(peer), Some(notice)) = (remove, revocation.as_ref()) {
+                                next_fleet.record_revoked_proof(peer, notice.clone());
+                            }
+                            next_fleet.prune_revoked_proofs();
                             let stored = keyring::store(&next_fleet)?;
-                            let admin_persisted = if persist_admin {
+                            let (admin_persisted, admin_clear_needed) = if persist_admin {
                                 match keyring::store_admin_session(&next_session) {
-                                    Ok(()) => true,
+                                    Ok(()) => (true, false),
                                     Err(err) => {
                                         eprintln!(
                                             "fleetpodsd: could not store rotated admin session: {err}"
                                         );
-                                        false
+                                        let clear_needed = keyring::clear_admin_key().is_err();
+                                        (false, clear_needed)
                                     }
                                 }
                             } else {
-                                false
+                                let clear_needed = keyring::clear_admin_key().is_err();
+                                (false, clear_needed)
                             };
-                            Ok((next_fleet, next_session, admin_persisted, revocation, stored))
+                            Ok((
+                                next_fleet,
+                                next_session,
+                                admin_persisted,
+                                admin_clear_needed,
+                                revocation,
+                                stored,
+                            ))
                         })();
                         let _ = reply.send(res);
                     }
-                    SecretJob::ClearAdminKey(reply) => {
-                        let res = keyring::clear_admin_key();
-                        if let Some(r) = reply {
-                            let _ = r.send(res);
-                        } else if let Err(err) = res {
-                            eprintln!("fleetpodsd: could not clear fleet admin key: {err}");
-                        }
+                    SecretJob::ClearAdminKeySync(reply) => {
+                        let _ = reply.send(keyring::clear_admin_key());
+                    }
+                    SecretJob::ClearAdminKeyAsync(id) => {
+                        let ok = match keyring::clear_admin_key() {
+                            Ok(()) => true,
+                            Err(err) => {
+                                eprintln!("fleetpodsd: could not clear fleet admin key: {err}");
+                                false
+                            }
+                        };
+                        let _ = reports.send(Input::AdminKeyCleared { id, ok });
+                    }
+                    SecretJob::ClearLegacyV1Async(id) => {
+                        let ok = match keyring::clear_legacy_v1() {
+                            Ok(()) => true,
+                            Err(err) => {
+                                eprintln!("fleetpodsd: could not clear legacy fleet-v1: {err}");
+                                false
+                            }
+                        };
+                        let _ = reports.send(Input::LegacyV1Cleared { id, ok });
                     }
                     SecretJob::PersistRevocation { id, entry } => {
-                        let ok = match keyring::persist_revocation(*entry) {
-                            Ok(()) => {
-                                if let Err(err) = keyring::clear_fleet() {
-                                    eprintln!(
-                                        "fleetpodsd: persisted fleet revocation, but could not clear keyring item yet: {err}"
-                                    );
-                                }
-                                true
-                            }
+                        let persist_ok = match keyring::persist_revocation(*entry) {
+                            Ok(()) => true,
                             Err(err) => {
                                 eprintln!("fleetpodsd: could not persist fleet revocation: {err}");
                                 false
                             }
                         };
-                        let _ = reports.send(Input::RevocationPersisted { id, ok });
-                    }
-                    SecretJob::WriteKeyring { id, fleet, admin } => {
-                        let (ok, admin_persisted) = match keyring::store(&fleet) {
-                            Ok(_) => {
-                                let persisted = match admin.as_ref() {
-                                    Some(session) => match keyring::store_admin_session(session) {
-                                        Ok(()) => true,
-                                        Err(err) => {
-                                            eprintln!(
-                                                "fleetpodsd: could not store fleet admin key: {err}"
-                                            );
-                                            false
-                                        }
-                                    },
-                                    None => false,
-                                };
-                                (true, persisted)
-                            }
+                        let clear_ok = match keyring::clear_fleet() {
+                            Ok(_) => true,
                             Err(err) => {
-                                eprintln!("fleetpodsd: could not store the fleet: {err}");
-                                (false, false)
+                                eprintln!(
+                                    "fleetpodsd: could not clear revoked fleet keyring item yet: {err}"
+                                );
+                                false
                             }
                         };
-                        let _ = reports.send(Input::KeyringWriteResult { id, ok, admin_persisted });
+                        let _ = reports.send(Input::RevocationPersisted {
+                            id,
+                            ok: persist_ok && clear_ok,
+                        });
+                    }
+                    SecretJob::WriteKeyring { id, fleet, admin } => {
+                        let (ok, admin_persisted, legacy_v1_clear_needed) =
+                            match keyring::store(&fleet) {
+                                Ok(stored) => {
+                                    let persisted = match admin.as_ref() {
+                                        Some(session) => {
+                                            match keyring::store_admin_session(session) {
+                                                Ok(()) => true,
+                                                Err(err) => {
+                                                    eprintln!(
+                                                        "fleetpodsd: could not store fleet admin key: {err}"
+                                                    );
+                                                    false
+                                                }
+                                            }
+                                        }
+                                        None => false,
+                                    };
+                                    (true, persisted, stored.legacy_v1_clear_needed)
+                                }
+                                Err(err) => {
+                                    eprintln!("fleetpodsd: could not store the fleet: {err}");
+                                    (false, false, false)
+                                }
+                            };
+                        let _ = reports.send(Input::KeyringWriteResult {
+                            id,
+                            ok,
+                            admin_persisted,
+                            legacy_v1_clear_needed,
+                        });
                     }
                     SecretJob::Item { name, bytes } => {
                         if let Err(err) = keyring::store_secret(&name, &bytes) {
                             eprintln!("fleetpodsd: could not store {name}: {err}");
+                        } else if name == keyring::KEYS_ITEM {
+                            let _ = keyring::delete_item(keyring::IRK_ITEM);
+                            let _ = keyring::delete_item(keyring::ENC_ITEM);
                         }
                     }
                     SecretJob::Reload => {
-                        let Ok(load) = keyring::load() else { continue };
+                        let Ok((load, revocations)) = keyring::load() else { continue };
                         if matches!(load, Load::Locked) {
                             continue;
                         }
                         let keys = (!matches!(load, Load::Invalid(_)))
                             .then(load_accessory_keys)
                             .flatten();
-                        let _ = reports.send(Input::KeyringLoaded { load, keys });
+                        let _ = reports.send(Input::KeyringLoaded { load, keys, revocations });
                     }
                 }
             }
@@ -2715,7 +2872,11 @@ fn configured_accessory() -> Option<Address> {
 fn store_configured_accessory(address: Option<Address>) {
     let Some(path) = accessory_file() else { return };
     match address {
-        Some(addr) => store_state(&path, format!("{}\n", addr.display()).as_bytes()),
+        Some(addr) => {
+            if let Err(err) = store_state(&path, format!("{}\n", addr.display()).as_bytes()) {
+                eprintln!("fleetpodsd: could not save configured accessory: {err}");
+            }
+        }
         None => {
             let _ = fs::remove_file(&path);
         }
@@ -2980,6 +3141,62 @@ mod fleet_reset_tests {
         assert!(matches!(
             air.advance_advertisement(t0, false),
             Some(AdvertisementAction::Unregister(_))
+        ));
+    }
+
+    #[test]
+    fn dead_secret_worker_reports_failure_instead_of_stalling_pending_writes() {
+        let (reports_tx, inbox) = mpsc::channel();
+        let (jobs_tx, jobs_rx) = mpsc::channel();
+        drop(jobs_rx); // simulate terminated keyring worker thread
+        let mut s = Session::shell(Daemon::new("test-host"), inbox);
+        s.secrets = Some(jobs_tx);
+        s.reports_tx = Some(reports_tx);
+
+        let rev_id = WriteId(11);
+        let admin = AdminKeypair::from_secret([7; 32]);
+        let dev = DeviceKeypair::from_secret([3; 32]);
+        let addr = Address::parse("10:00:00:00:00:01").unwrap();
+        let entry = keyring::StoredRevocation {
+            fleet_id: FleetId::new([1; 16]),
+            device_pk: dev.public(),
+            address: addr,
+            notice: RevocationNotice::sign(
+                FleetId::new([1; 16]),
+                3,
+                addr,
+                dev.public(),
+                &admin,
+                vec![],
+            ),
+        };
+        s.secret(SecretJob::PersistRevocation { id: rev_id, entry: Box::new(entry) });
+        assert!(matches!(
+            s.reports.try_recv(),
+            Ok(Input::RevocationPersisted { id, ok: false }) if id == rev_id
+        ));
+
+        // Shut down any respawned worker before checking the next dead-channel submission.
+        s.secrets = None;
+        let (jobs_tx2, jobs_rx2) = mpsc::channel();
+        drop(jobs_rx2);
+        s.secrets = Some(jobs_tx2);
+        let clear_id = WriteId(12);
+        s.secret(SecretJob::ClearAdminKeyAsync(clear_id));
+        assert!(matches!(
+            s.reports.try_recv(),
+            Ok(Input::AdminKeyCleared { id, ok: false }) if id == clear_id
+        ));
+
+        s.secrets = None;
+        let (jobs_tx3, jobs_rx3) = mpsc::channel();
+        drop(jobs_rx3);
+        s.secrets = Some(jobs_tx3);
+        let v1_id = WriteId(13);
+        s.secret(SecretJob::ClearLegacyV1Async(v1_id));
+        assert!(matches!(
+            s.reports.try_recv(),
+            Ok(Input::LegacyV1Cleared { id, ok: false }) if id == v1_id
         ));
     }
 }

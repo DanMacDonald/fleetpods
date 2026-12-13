@@ -8,10 +8,13 @@ pub fn load() -> HashMap<Address, String> {
     let mut labels = HashMap::new();
     if let Some(path) = fleet_path() {
         merge(&mut labels, &path, false);
+        let before = labels.clone();
         if let Some(cfg) = crate::linux::os::xdg_dir("XDG_CONFIG_HOME", ".config") {
             merge(&mut labels, &cfg.join("omnipods/devices.json"), true);
         }
-        let _ = save(&path, &labels);
+        if labels != before {
+            let _ = save(&path, &labels);
+        }
     }
     labels
 }

@@ -314,12 +314,33 @@ fn a10_populated_inaccessible_and_empty_keyrings_differ() {
 fn revocation_persists_across_restart_even_when_keyring_delete_fails() {
     let mut w = World::joined_trio();
     w.fail_keyring_clear("mbp");
+    w.fail_revocation_persist("mbp", 2);
     assert!(w.remove_member_revoking("xps", "mbp", "secret", None));
-    w.run_for(8_000);
-    assert!(!w.enrolled("mbp"));
+    // First two disk persistence attempts fail (0s and +1s backoff); third commits revocations.bin
+    // after +5s backoff while keyring deletion keeps failing (keeping mbp suspended and retrying).
+    w.run_for(12_000);
     assert!(w.saved_fleet("mbp").is_some(), "simulated keyring kept pre-revocation roster");
 
+    // Restarting while the keyring still holds the pre-revocation roster must reject it using the
+    // durably persisted revocation record.
     w.restart("mbp");
     w.run_for(4_000);
     assert!(!w.enrolled("mbp"), "restarted host must reject retained pre-revocation roster");
+}
+
+#[test]
+fn admin_restart_delivers_undelivered_revocation_to_offline_member() {
+    let mut w = World::joined_trio();
+    // Simulate mbp missing the initial revocation burst when xps removes it.
+    w.drop_letter("xps", "revoked");
+    assert!(w.remove_member_revoking("xps", "mbp", "secret", None));
+    w.run_for(6_000);
+    assert!(w.enrolled("mbp"), "mbp missed initial revocation");
+
+    // Admin restarts! Persisted revoked_proofs must survive restart so once mbp's stale-epoch
+    // presence is heard again, restarted xps re-sends Letter::Revoked and mbp clears its fleet.
+    w.restart("xps");
+    w.allow_letter("xps", "revoked");
+    w.run_for(30_000);
+    assert!(!w.enrolled("mbp"), "restarted admin must still revoke offline removed member");
 }

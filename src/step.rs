@@ -26,49 +26,132 @@ pub struct BluetoothConfig {
 
 pub enum Input {
     Outputs(Vec<Output>),
-    OutputRestarted { id: u64, ok: bool },
-    OutputStarted { id: u64, ok: bool },
-    Transport { accessory: Address, active: bool },
-    Volume { accessory: Address, level: u8 },
+    OutputRestarted {
+        id: u64,
+        ok: bool,
+    },
+    OutputStarted {
+        id: u64,
+        ok: bool,
+    },
+    Transport {
+        accessory: Address,
+        active: bool,
+    },
+    Volume {
+        accessory: Address,
+        level: u8,
+    },
     Command(Command),
     Tick,
-    Lid { open: bool },
-    LinkFailed { generation: Generation, busy: bool },
-    LinkReleased { accessory: Address, generation: Generation, ok: bool },
-    Accessory { generation: Generation, packet: Vec<u8> },
-    KeyringWriteResult { id: WriteId, ok: bool, admin_persisted: bool },
-    RevocationPersisted { id: WriteId, ok: bool },
-    KeyringLoaded { load: KeyringLoad, keys: Option<BTreeMap<Address, AccessoryKeys>> },
+    Lid {
+        open: bool,
+    },
+    LinkFailed {
+        generation: Generation,
+        busy: bool,
+    },
+    LinkReleased {
+        accessory: Address,
+        generation: Generation,
+        ok: bool,
+    },
+    Accessory {
+        generation: Generation,
+        packet: Vec<u8>,
+    },
+    KeyringWriteResult {
+        id: WriteId,
+        ok: bool,
+        admin_persisted: bool,
+        legacy_v1_clear_needed: bool,
+    },
+    RevocationPersisted {
+        id: WriteId,
+        ok: bool,
+    },
+    AdminKeyCleared {
+        id: WriteId,
+        ok: bool,
+    },
+    LegacyV1Cleared {
+        id: WriteId,
+        ok: bool,
+    },
+    KeyringLoaded {
+        load: KeyringLoad,
+        keys: Option<BTreeMap<Address, AccessoryKeys>>,
+        revocations: Vec<crate::linux::keyring::StoredRevocation>,
+    },
     Controller(Address),
     BluetoothConfig(BluetoothConfig),
-    KnownAccessory { address: Address, name: String, connected: bool },
-    Paired { address: Address, name: String },
-    Bonded { address: Address, saved: bool },
-    Unpaired { address: Address },
+    KnownAccessory {
+        address: Address,
+        name: String,
+        connected: bool,
+    },
+    Paired {
+        address: Address,
+        name: String,
+    },
+    Bonded {
+        address: Address,
+        saved: bool,
+    },
+    Unpaired {
+        address: Address,
+    },
     Bluez(bool),
-    AttachAvailable { generation: Generation },
-    ControlSocket { up: bool, generation: Generation },
+    AttachAvailable {
+        generation: Generation,
+    },
+    ControlSocket {
+        up: bool,
+        generation: Generation,
+    },
     Observation(Observation),
     Profiles(Vec<Profile>),
     ActivateAudio,
     Advertisement(Vec<u8>),
-    Proximity { address: Address, payload: Vec<u8> },
-    NearbyMetadata { address: Address, name: String, rssi: Option<i16> },
+    Proximity {
+        address: Address,
+        payload: Vec<u8>,
+    },
+    NearbyMetadata {
+        address: Address,
+        name: String,
+        rssi: Option<i16>,
+    },
     KeyringLocked(bool),
-    Microphone { streaming: bool, muted: bool },
+    Microphone {
+        streaming: bool,
+        muted: bool,
+    },
     Suspend,
     Resume,
     BluezLost,
     BluezBack,
     AdapterPower(bool),
     AudioLost,
-    ProfileResult { id: RequestId, ok: bool },
-    TransportReply { id: RequestId, reply: TransportReply },
+    ProfileResult {
+        id: RequestId,
+        ok: bool,
+    },
+    TransportReply {
+        id: RequestId,
+        reply: TransportReply,
+    },
     BluetoothProfiles(Profiles),
-    HandsfreeReply { id: RequestId, ok: bool },
+    HandsfreeReply {
+        id: RequestId,
+        ok: bool,
+    },
     Streams(Vec<StreamSnap>),
     Players(Vec<PlayerSeen>),
-    Player { service: String, playing: Option<bool> },
+    Player {
+        service: String,
+        playing: Option<bool>,
+    },
     Audio(Graph),
     AudibleStreams(Vec<AudibleStream>),
 }
@@ -96,7 +179,8 @@ pub enum Effect {
     StoreDevices(HashMap<Address, String>),
     Restore(Vec<StreamSnap>),
     WriteKeyring { id: WriteId, fleet: Box<Fleet>, admin: Option<Box<AdminSession>> },
-    ClearAdminKey,
+    ClearAdminKey { id: WriteId },
+    ClearLegacyV1 { id: WriteId },
     PersistRevocation { id: WriteId, entry: Box<crate::linux::keyring::StoredRevocation> },
     WriteControl { accessory: Address, generation: Generation, bytes: Vec<u8> },
     SelectProfile { id: RequestId, card: String, profile: String },
@@ -271,14 +355,20 @@ impl Daemon {
                 }
             }
             Input::Accessory { .. } => {}
-            Input::KeyringWriteResult { id, ok, admin_persisted } => {
-                self.finish_keyring_write(id, ok, admin_persisted);
+            Input::KeyringWriteResult { id, ok, admin_persisted, legacy_v1_clear_needed } => {
+                self.finish_keyring_write(id, ok, admin_persisted, legacy_v1_clear_needed);
             }
             Input::RevocationPersisted { id, ok } => {
-                self.finish_revocation(id, ok);
+                self.finish_revocation(id, ok, now.mono);
             }
-            Input::KeyringLoaded { load, keys } => {
-                self.keyring_loaded(load, keys);
+            Input::AdminKeyCleared { id, ok } => {
+                self.finish_admin_clear(id, ok, now.mono);
+            }
+            Input::LegacyV1Cleared { id, ok } => {
+                self.finish_legacy_v1_clear(id, ok, now.mono);
+            }
+            Input::KeyringLoaded { load, keys, revocations } => {
+                self.keyring_loaded(load, keys, revocations);
             }
             Input::Observation(obs) => self.apply_observation(obs, self.connection.generation, now),
             Input::Profiles(profiles) => self.audio.offers = profiles,
@@ -522,8 +612,19 @@ impl Daemon {
     }
     pub(crate) fn collect_background_effects(&mut self, now: Clock) -> Vec<Effect> {
         let mut effects = Vec::new();
+        self.retry_pending_revocation(now.mono);
+        self.retry_pending_admin_clear(now.mono);
+        self.retry_pending_legacy_v1_clear(now.mono);
         if std::mem::take(&mut self.apple_labels_dirty) {
             effects.push(Effect::StoreDevices(self.apple_labels.clone()));
+        }
+        if self.revocation_pending() {
+            self.outbox.clear();
+            if self.outbound.retire_all() {
+                effects.push(Effect::ReleaseAir);
+            }
+            effects.append(&mut self.effects.queued);
+            return effects;
         }
         let active = self.enrollment.phase().active();
         if let Some(from) = self.local_address {

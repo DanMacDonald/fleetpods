@@ -77,10 +77,11 @@ pub struct World {
     saved_admin: BTreeMap<String, AdminSession>,
     revocations: BTreeMap<String, Vec<fleetpods::linux::keyring::StoredRevocation>>,
     fail_keyring_clear: BTreeSet<String>,
+    fail_revocation_persist: BTreeMap<String, usize>,
     locked: BTreeSet<String>,
     plays: u64,
     dropped_letters: BTreeSet<(String, String)>,
-    blocked_frames: BTreeSet<(String, [u8; 8])>,
+    blocked_frames: BTreeSet<(String, String, [u8; 8])>,
     letters: Vec<(String, Address, Vec<u8>)>,
     dropped_fragments: usize,
     dropped_routes: BTreeMap<String, usize>,
@@ -307,6 +308,9 @@ impl World {
     pub fn fail_keyring_clear(&mut self, host: &str) {
         self.fail_keyring_clear.insert(host.into());
     }
+    pub fn fail_revocation_persist(&mut self, host: &str, times: usize) {
+        self.fail_revocation_persist.insert(host.into(), times);
+    }
     pub fn remove_member(
         &mut self,
         admin_host: &str,
@@ -404,7 +408,12 @@ impl World {
         let opened = open_envelope(raw.as_bytes(), &dev).unwrap();
         let mut ring = current.old_keys.clone();
         ring.push_front(current.key.clone());
-        let next_fleet = Fleet::from_opened(opened, ring);
+        let mut next_fleet = Fleet::from_opened(opened, ring);
+        next_fleet.revoked_proofs = current.revoked_proofs.clone();
+        if let Some(notice) = revocation.as_ref() {
+            next_fleet.record_revoked_proof(target_addr, notice.clone());
+        }
+        next_fleet.prune_revoked_proofs();
         self.saved.insert(admin_host.into(), next_fleet.clone());
         self.saved_admin.insert(admin_host.into(), new_session.clone());
         self.hosts.get_mut(admin_host).unwrap().daemon.apply_rotated_for_test(
@@ -572,6 +581,7 @@ impl World {
     }
     pub fn allow_letter(&mut self, host: &str, kind: &str) {
         self.dropped_letters.remove(&(host.into(), kind.into()));
+        self.blocked_frames.retain(|(h, k, _)| !(h == host && k == kind));
     }
     pub fn dropped_fragments(&self) -> usize {
         self.dropped_fragments
@@ -715,6 +725,7 @@ impl World {
                     if self.dropped_letters.contains(&(name.to_owned(), kind.to_owned())) {
                         self.blocked_frames.insert((
                             name.to_owned(),
+                            kind.to_owned(),
                             Sha256::digest(&bytes)[..8].try_into().unwrap(),
                         ));
                     }
@@ -734,7 +745,8 @@ impl World {
                     && bytes.len() > fleetpods::fleet::radio::HEADER
                     && self
                         .blocked_frames
-                        .contains(&(name.to_owned(), bytes[23..31].try_into().unwrap()))
+                        .iter()
+                        .any(|(h, _, hash)| h == name && hash == &bytes[23..31])
                 {
                     self.dropped_fragments += 1;
                     return;
@@ -744,23 +756,51 @@ impl World {
                 }
             }
             Effect::Restore(s) => self.hosts.get_mut(name).unwrap().restorations.extend(s),
-            Effect::ClearAdminKey => {
-                self.saved_admin.remove(name);
+            Effect::ClearAdminKey { id } => {
+                let ok = !self.locked.contains(name);
+                if ok {
+                    self.saved_admin.remove(name);
+                }
+                self.step_host(name, Input::AdminKeyCleared { id, ok });
+            }
+            Effect::ClearLegacyV1 { id } => {
+                let ok = !self.locked.contains(name);
+                self.step_host(name, Input::LegacyV1Cleared { id, ok });
             }
             Effect::PersistRevocation { id, ref entry } => {
-                fleetpods::linux::keyring::upsert_revocation(
-                    self.revocations.entry(name.into()).or_default(),
-                    (**entry).clone(),
-                );
-                if !self.locked.contains(name) && !self.fail_keyring_clear.contains(name) {
+                let persist_ok = if let Some(remaining) = self.fail_revocation_persist.get_mut(name)
+                {
+                    if *remaining > 0 {
+                        *remaining -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                };
+                if persist_ok {
+                    fleetpods::linux::keyring::upsert_revocation(
+                        self.revocations.entry(name.into()).or_default(),
+                        (**entry).clone(),
+                    );
+                }
+                let clear_ok =
+                    !self.locked.contains(name) && !self.fail_keyring_clear.contains(name);
+                if clear_ok {
                     self.saved.remove(name);
                     self.saved_admin.remove(name);
                 }
-                self.step_host(name, Input::RevocationPersisted { id, ok: true });
+                self.step_host(name, Input::RevocationPersisted { id, ok: persist_ok && clear_ok });
             }
             Effect::WriteKeyring { id, ref fleet, ref admin } => {
                 let input = if self.locked.contains(name) {
-                    Input::KeyringWriteResult { id, ok: false, admin_persisted: false }
+                    Input::KeyringWriteResult {
+                        id,
+                        ok: false,
+                        admin_persisted: false,
+                        legacy_v1_clear_needed: false,
+                    }
                 } else {
                     self.saved.insert(name.into(), (**fleet).clone());
                     let admin_persisted = if let Some(admin) = admin {
@@ -769,7 +809,12 @@ impl World {
                     } else {
                         false
                     };
-                    Input::KeyringWriteResult { id, ok: true, admin_persisted }
+                    Input::KeyringWriteResult {
+                        id,
+                        ok: true,
+                        admin_persisted,
+                        legacy_v1_clear_needed: false,
+                    }
                 };
                 self.step_host(name, input);
             }
@@ -943,6 +988,7 @@ fn letter_kind(bytes: &[u8]) -> Option<&'static str> {
         12 => "code_rejected",
         13 => "roster_sync",
         14 => "roster_ack",
+        16 => "revoked",
         _ => return None,
     })
 }

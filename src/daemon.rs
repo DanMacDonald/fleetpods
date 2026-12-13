@@ -176,17 +176,31 @@ pub(crate) enum PendingWrite {
         ack: SealedRosterAck,
     },
     Revocation {
-        id: crate::step::WriteId,
         entry: crate::linux::keyring::StoredRevocation,
+        retry: crate::retry::Task,
+        requests: crate::retry::Requests,
+        in_flight: Option<(crate::step::WriteId, crate::pods::lifecycle::RequestId, u32)>,
     },
 }
 
+pub(crate) struct PendingKeyringCleanup {
+    retry: crate::retry::Task,
+    requests: crate::retry::Requests,
+    in_flight: Option<(crate::step::WriteId, crate::pods::lifecycle::RequestId)>,
+}
+
+const REVOCATION_PERSIST_POLICY: crate::retry::Policy = crate::retry::Policy {
+    delay: crate::retry::Delay::Staged(&[1_000, 5_000, 15_000, 60_000]),
+    limit: crate::retry::Limit::UntilCancelled,
+    request_timeout_ms: None,
+    confirmation_timeout_ms: None,
+};
+
 impl PendingWrite {
-    fn write_id(&self) -> crate::step::WriteId {
+    fn write_id(&self) -> Option<crate::step::WriteId> {
         match *self {
-            Self::Enrollment { id, .. }
-            | Self::RosterSync { id, .. }
-            | Self::Revocation { id, .. } => id,
+            Self::Enrollment { id, .. } | Self::RosterSync { id, .. } => Some(id),
+            Self::Revocation { in_flight, .. } => in_flight.map(|(id, _, _)| id),
         }
     }
 }
@@ -410,6 +424,8 @@ pub struct Daemon {
     pub(crate) bluetooth_config: crate::step::BluetoothConfig,
     next_write_seq: u64,
     pub(crate) pending_write: Option<PendingWrite>,
+    admin_clear: Option<PendingKeyringCleanup>,
+    legacy_v1_clear: Option<PendingKeyringCleanup>,
     peer_playback: HashMap<Address, PeerPlayback>,
     pub(crate) idle_claim: IdleClaim,
     pub(crate) activity_preference: ActivityPref,
@@ -422,7 +438,6 @@ pub struct Daemon {
     roster_sync_sent: BTreeMap<Address, (MonoMs, u8)>,
     pub(crate) peer_current_epoch_seen: BTreeMap<Address, MonoMs>,
     stale_presence_seen: BTreeMap<Address, UnixMs>,
-    revoked_proofs: BTreeMap<Address, SealedRevocation>,
     local_revocations: Vec<crate::linux::keyring::StoredRevocation>,
 }
 
@@ -454,6 +469,14 @@ impl Daemon {
     }
     pub(crate) fn revocation_pending(&self) -> bool {
         matches!(self.pending_write, Some(PendingWrite::Revocation { .. }))
+    }
+    pub(crate) fn pending_revocation_entry(
+        &self,
+    ) -> Option<crate::linux::keyring::StoredRevocation> {
+        match &self.pending_write {
+            Some(PendingWrite::Revocation { entry, .. }) => Some(entry.clone()),
+            _ => None,
+        }
     }
     pub fn restore_revocations(
         &mut self,
@@ -598,7 +621,7 @@ impl Daemon {
         crate::step::WriteId(self.next_write_seq)
     }
     pub(crate) fn queue_keyring_write(&mut self, pending: PendingWrite) {
-        if self.revocation_pending() {
+        if self.pending_write.is_some() {
             return;
         }
         let (id, fleet, admin) = match &pending {
@@ -616,6 +639,110 @@ impl Daemon {
             fleet: Box::new(fleet),
             admin: admin.map(Box::new),
         });
+    }
+    fn schedule_cleanup(
+        slot: &mut Option<PendingKeyringCleanup>,
+        next_write_seq: &mut u64,
+        queued: &mut Vec<crate::step::Effect>,
+        make_effect: fn(crate::step::WriteId) -> crate::step::Effect,
+    ) {
+        if slot.is_some() {
+            return;
+        }
+        let mut retry = crate::retry::Task::new(REVOCATION_PERSIST_POLICY);
+        let mut requests = crate::retry::Requests::default();
+        let Some(req_id) = retry.launch(&mut requests, Generation(0), MonoMs(0)) else {
+            return;
+        };
+        *next_write_seq = next_write_seq.wrapping_add(1).max(1);
+        let id = crate::step::WriteId(*next_write_seq);
+        *slot = Some(PendingKeyringCleanup { retry, requests, in_flight: Some((id, req_id)) });
+        queued.push(make_effect(id));
+    }
+    fn finish_cleanup(
+        slot: &mut Option<PendingKeyringCleanup>,
+        id: crate::step::WriteId,
+        ok: bool,
+        now: MonoMs,
+        label: &str,
+    ) {
+        let Some(pending) = slot.as_mut() else { return };
+        let Some((cur_id, req_id)) = pending.in_flight else { return };
+        if cur_id != id {
+            return;
+        }
+        pending.in_flight = None;
+        if ok {
+            *slot = None;
+        } else {
+            pending.retry.reply(req_id, false, now);
+            eprintln!("fleetpodsd: could not clear {label}; will retry");
+        }
+    }
+    fn retry_cleanup(
+        slot: &mut Option<PendingKeyringCleanup>,
+        next_write_seq: &mut u64,
+        queued: &mut Vec<crate::step::Effect>,
+        now: MonoMs,
+        make_effect: fn(crate::step::WriteId) -> crate::step::Effect,
+    ) {
+        let next_id = next_write_seq.wrapping_add(1).max(1);
+        let Some(pending) = slot.as_mut() else { return };
+        if pending.in_flight.is_some() {
+            return;
+        }
+        let Some(req_id) = pending.retry.launch(&mut pending.requests, Generation(0), now) else {
+            return;
+        };
+        *next_write_seq = next_id;
+        let id = crate::step::WriteId(next_id);
+        pending.in_flight = Some((id, req_id));
+        queued.push(make_effect(id));
+    }
+    pub(crate) fn schedule_admin_clear(&mut self) {
+        Self::schedule_cleanup(
+            &mut self.admin_clear,
+            &mut self.next_write_seq,
+            &mut self.effects.queued,
+            |id| crate::step::Effect::ClearAdminKey { id },
+        );
+    }
+    pub(crate) fn finish_admin_clear(&mut self, id: crate::step::WriteId, ok: bool, now: MonoMs) {
+        Self::finish_cleanup(&mut self.admin_clear, id, ok, now, "stale fleet admin key");
+    }
+    pub(crate) fn retry_pending_admin_clear(&mut self, now: MonoMs) {
+        Self::retry_cleanup(
+            &mut self.admin_clear,
+            &mut self.next_write_seq,
+            &mut self.effects.queued,
+            now,
+            |id| crate::step::Effect::ClearAdminKey { id },
+        );
+    }
+    pub(crate) fn schedule_legacy_v1_clear(&mut self) {
+        Self::schedule_cleanup(
+            &mut self.legacy_v1_clear,
+            &mut self.next_write_seq,
+            &mut self.effects.queued,
+            |id| crate::step::Effect::ClearLegacyV1 { id },
+        );
+    }
+    pub(crate) fn finish_legacy_v1_clear(
+        &mut self,
+        id: crate::step::WriteId,
+        ok: bool,
+        now: MonoMs,
+    ) {
+        Self::finish_cleanup(&mut self.legacy_v1_clear, id, ok, now, "legacy fleet-v1 item");
+    }
+    pub(crate) fn retry_pending_legacy_v1_clear(&mut self, now: MonoMs) {
+        Self::retry_cleanup(
+            &mut self.legacy_v1_clear,
+            &mut self.next_write_seq,
+            &mut self.effects.queued,
+            now,
+            |id| crate::step::Effect::ClearLegacyV1 { id },
+        );
     }
     fn apply_fleet(&mut self, fleet: Fleet) -> Result<(), Reject> {
         self.apply_fleet_with_admin(fleet, None)
@@ -647,7 +774,7 @@ impl Daemon {
             self.peer_current_epoch_seen.clear();
         }
         if clear_admin {
-            self.effects.queued.push(crate::step::Effect::ClearAdminKey);
+            self.schedule_admin_clear();
         }
         for address in old_addresses {
             if Some(address) != self.local_address && !addresses.contains(&address) {
@@ -656,7 +783,6 @@ impl Daemon {
         }
         for address in addresses {
             self.discovery.clear_unjoined(address);
-            self.revoked_proofs.remove(&address);
             self.apple_labels_dirty |= self.apple_labels.remove(&address).is_some();
         }
         Ok(())
@@ -666,13 +792,17 @@ impl Daemon {
         id: crate::step::WriteId,
         ok: bool,
         admin_persisted: bool,
+        legacy_v1_clear_needed: bool,
     ) {
         if self.revocation_pending()
-            || self.pending_write.as_ref().is_none_or(|w| w.write_id() != id)
+            || self.pending_write.as_ref().and_then(PendingWrite::write_id) != Some(id)
         {
             return;
         }
         let Some(pending) = self.pending_write.take() else { return };
+        if ok && legacy_v1_clear_needed {
+            self.schedule_legacy_v1_clear();
+        }
         match pending {
             PendingWrite::Enrollment { invitation, fleet, admin, .. } => {
                 if !ok {
@@ -706,25 +836,60 @@ impl Daemon {
             PendingWrite::Revocation { .. } => {}
         }
     }
-    pub(crate) fn finish_revocation(&mut self, id: crate::step::WriteId, ok: bool) {
-        if !matches!(self.pending_write, Some(PendingWrite::Revocation { id: cur, .. }) if cur == id)
-        {
+    pub(crate) fn finish_revocation(&mut self, id: crate::step::WriteId, ok: bool, now: MonoMs) {
+        let Some(PendingWrite::Revocation { entry, retry, in_flight, .. }) =
+            &mut self.pending_write
+        else {
+            return;
+        };
+        let Some((cur_id, req_id, persisted_epoch)) = *in_flight else {
+            return;
+        };
+        if cur_id != id {
+            return;
+        }
+        *in_flight = None;
+        if !ok {
+            retry.reply(req_id, false, now);
+            eprintln!(
+                "fleetpodsd: could not persist fleet revocation at epoch {}; keeping fleet suspended and retrying",
+                entry.notice.epoch
+            );
+            return;
+        }
+        if entry.notice.epoch > persisted_epoch {
+            retry.reset();
+            self.retry_pending_revocation(now);
             return;
         }
         let Some(PendingWrite::Revocation { entry, .. }) = self.pending_write.take() else {
             return;
         };
-        if !ok {
-            eprintln!(
-                "fleetpodsd: could not persist fleet revocation at epoch {}; keeping revocation incomplete",
-                entry.notice.epoch
-            );
-            return;
-        }
         let epoch = entry.notice.epoch;
         crate::linux::keyring::upsert_revocation(&mut self.local_revocations, entry);
         self.clear_local_fleet_state();
         eprintln!("fleetpodsd: removed from fleet by admin at epoch {epoch}; cleared local fleet");
+    }
+    pub(crate) fn retry_pending_revocation(&mut self, now: MonoMs) {
+        let next_id = self.next_write_seq.wrapping_add(1).max(1);
+        let Some(PendingWrite::Revocation { entry, retry, requests, in_flight }) =
+            &mut self.pending_write
+        else {
+            return;
+        };
+        if in_flight.is_some() {
+            return;
+        }
+        let Some(req_id) = retry.launch(requests, Generation(0), now) else {
+            return;
+        };
+        self.next_write_seq = next_id;
+        let id = crate::step::WriteId(next_id);
+        *in_flight = Some((id, req_id, entry.notice.epoch));
+        let entry = entry.clone();
+        self.effects
+            .queued
+            .push(crate::step::Effect::PersistRevocation { id, entry: Box::new(entry) });
     }
     fn sign_sealed_roster_ack(
         &self,
@@ -887,8 +1052,8 @@ impl Daemon {
         self.note_roster_sync_sent(peer, now.mono);
         self.send(peer, Letter::RosterSync { envelope });
     }
-    pub(crate) fn apply_revoked(&mut self, sealed: SealedRevocation) -> bool {
-        if self.membership.is_unavailable() || self.revocation_pending() {
+    pub(crate) fn apply_revoked(&mut self, sealed: SealedRevocation, now: MonoMs) -> bool {
+        if self.membership.is_unavailable() {
             return false;
         }
         let Some(local) = self.local_address else { return false };
@@ -897,18 +1062,43 @@ impl Daemon {
         if !notice.verify(fleet.id, fleet.epoch, fleet.admin_pk, local, self.device_key.public()) {
             return false;
         }
+        if let Some(PendingWrite::Revocation { entry, retry, in_flight, .. }) =
+            &mut self.pending_write
+        {
+            if notice.epoch > entry.notice.epoch {
+                entry.notice = notice;
+                if in_flight.is_none() {
+                    retry.reset();
+                }
+                return true;
+            }
+            return false;
+        }
+        let epoch = notice.epoch;
         let entry = crate::linux::keyring::StoredRevocation {
             fleet_id: fleet.id,
             device_pk: self.device_key.public(),
             address: local,
             notice,
         };
+        let mut retry = crate::retry::Task::new(REVOCATION_PERSIST_POLICY);
+        let mut requests = crate::retry::Requests::default();
+        let Some(req_id) = retry.launch(&mut requests, Generation(0), now) else {
+            return false;
+        };
         let id = self.next_write_id();
-        self.pending_write = Some(PendingWrite::Revocation { id, entry: entry.clone() });
-        self.outbound.presence = None;
-        self.outbound.roster = None;
-        self.outbound.pod_state = None;
-        self.outbound.route = None;
+        self.pending_write = Some(PendingWrite::Revocation {
+            entry: entry.clone(),
+            retry,
+            requests,
+            in_flight: Some((id, req_id, epoch)),
+        });
+        self.enrollment = Default::default();
+        self.abort_routing();
+        self.outbox.clear();
+        if self.outbound.retire_all() {
+            self.effects.queued.push(crate::step::Effect::ReleaseAir);
+        }
         self.effects
             .queued
             .push(crate::step::Effect::PersistRevocation { id, entry: Box::new(entry) });
@@ -946,7 +1136,9 @@ impl Daemon {
                 }
                 return true;
             }
-            if let Some(notice) = self.revoked_proofs.get(&peer).cloned() {
+            if let Some(notice) =
+                self.membership.fleet().and_then(|f| f.revoked_proofs.get(&peer)).cloned()
+            {
                 if !self.enrollment.phase().active() && self.roster_sync_due(peer, now.mono) {
                     self.note_roster_sync_sent(peer, now.mono);
                     self.send(peer, Letter::Revoked(notice));
@@ -1141,12 +1333,12 @@ impl Daemon {
     }
     pub(crate) fn accepts_unsolicited_invite(&self, now: MonoMs) -> bool {
         !self.membership.is_unavailable()
-            && !self.revocation_pending()
+            && self.pending_write.is_none()
             && (self.membership.fleet().is_none() || self.panel_open(now))
     }
     pub(crate) fn accepts_join_request(&self, now: MonoMs) -> bool {
         !self.membership.is_unavailable()
-            && !self.revocation_pending()
+            && self.pending_write.is_none()
             && self.membership.fleet().is_some()
             && self.panel_open(now)
             && !self.enrollment.phase().active()
@@ -1363,11 +1555,11 @@ impl Daemon {
         }
         self.roster_dirty |= outcome != Ingest::Replay;
     }
-    pub fn import_roster_watermark(&mut self, bytes: &[u8]) {
-        self.peers.import_air(bytes);
+    pub fn import_roster_watermark(&mut self, bytes: &[u8]) -> bool {
+        self.peers.import_air(bytes)
     }
-    pub fn restore_activity_preference(&mut self, bytes: &[u8]) {
-        self.activity_preference.restore(bytes);
+    pub fn restore_activity_preference(&mut self, bytes: &[u8]) -> bool {
+        self.activity_preference.restore(bytes)
     }
     pub(crate) fn queue_outgoing_route(&mut self, now: Clock) {
         if !self.routing.phase.busy() {
@@ -1912,17 +2104,22 @@ impl Daemon {
         &mut self,
         load: crate::linux::keyring::Load,
         keys: Option<BTreeMap<Address, AccessoryKeys>>,
+        revocations: Vec<crate::linux::keyring::StoredRevocation>,
     ) {
         use crate::linux::keyring::Load;
+        self.restore_revocations(revocations);
         match load {
             Load::Locked => return,
             Load::Invalid(err) => {
+                if !self.membership.is_unavailable() {
+                    return;
+                }
                 eprintln!("fleetpodsd: {err}; run 'fleetpods fleet-reset' to clear it");
                 self.membership.mark_unavailable(true);
                 return;
             }
             Load::Open { device_key, fleet, admin_session } => {
-                if !self.membership.is_unavailable() {
+                if !self.membership.is_unavailable() || self.revocation_pending() {
                     return;
                 }
                 self.device_key = device_key;
@@ -1956,10 +2153,14 @@ impl Daemon {
             }
         }
         match keys {
-            Some(keys) if self.membership.accessory_keys.is_empty() => {
-                self.membership.accessory_keys.extend(keys);
+            Some(loaded) => {
+                for (addr, k) in &loaded {
+                    self.membership.accessory_keys.entry(*addr).or_insert_with(|| k.clone());
+                }
+                if self.membership.accessory_keys != loaded {
+                    self.queue_accessory_keys();
+                }
             }
-            Some(_) => {}
             None => self.queue_accessory_keys(),
         }
     }
@@ -1981,7 +2182,10 @@ impl Daemon {
         if self.membership.fleet().is_some() {
             return Err("this computer is already in a fleet");
         }
-        if self.routing.phase.busy() || self.enrollment.phase().active() {
+        if self.routing.phase.busy()
+            || self.enrollment.phase().active()
+            || self.pending_write.is_some()
+        {
             return Err("finish or cancel the current fleet operation, then retry");
         }
         validate_passphrase_for_set(passphrase).map_err(|e| e.message())
@@ -1997,7 +2201,10 @@ impl Daemon {
         stay_signed_in: bool,
         now: Clock,
     ) -> bool {
-        if self.membership.is_unavailable() || self.membership.fleet().is_some() {
+        if self.membership.is_unavailable()
+            || self.membership.fleet().is_some()
+            || self.pending_write.is_some()
+        {
             return false;
         }
         let Some(id) = os::random_array().map(InvitationId::new) else {
@@ -2038,6 +2245,9 @@ impl Daemon {
         if self.membership.is_unavailable() {
             return Err("unlock the keyring before signing in as fleet admin");
         }
+        if self.revocation_pending() {
+            return Err("fleet revocation is pending persistence");
+        }
         let Some(fleet) = self.membership.fleet() else {
             return Err("this computer is not in a fleet");
         };
@@ -2047,9 +2257,13 @@ impl Daemon {
         self.admin_fail_until = Some(now.mono.saturating_add(1_000));
     }
     pub fn on_admin_unlocked(&mut self, admin: AdminSession, persisted: bool, now: Clock) {
+        if self.revocation_pending() {
+            return;
+        }
         if !self.membership.unlock_admin(UnlockedAdmin { session: admin, persisted }) {
             return;
         }
+        self.admin_clear = None;
         self.admin_fail_until = None;
         if self.enrollment.phase() == EnrollPhase::AwaitingAdmin {
             if let Ok(code) = Code::from_os() {
@@ -2061,6 +2275,7 @@ impl Daemon {
         }
     }
     pub fn on_admin_locked(&mut self) {
+        self.admin_clear = None;
         self.membership.lock_admin();
     }
     pub(crate) fn rotation_target(
@@ -2119,7 +2334,7 @@ impl Daemon {
     #[cfg(feature = "accept")]
     pub fn apply_rotated_for_test(
         &mut self,
-        next: Fleet,
+        mut next: Fleet,
         new_admin: AdminSession,
         removed: Option<(Address, Option<SealedRevocation>)>,
         now: Clock,
@@ -2127,12 +2342,14 @@ impl Daemon {
         self.pending_write = None;
         self.admin_fail_until = None;
         let persisted = self.membership.admin_persisted();
+        if let Some((peer, Some(notice))) = &removed {
+            next.record_revoked_proof(*peer, notice.clone());
+        }
         let _ = self
             .apply_fleet_with_admin(next, Some(UnlockedAdmin { session: new_admin, persisted }));
         if let Some((peer, notice)) = removed {
             self.forget_removed_peer(peer);
             if let Some(notice) = notice {
-                self.revoked_proofs.insert(peer, notice.clone());
                 self.roster_sync_sent.insert(peer, (now.mono, 0));
                 self.send(peer, Letter::Revoked(notice));
             }
@@ -2141,28 +2358,36 @@ impl Daemon {
             self.queue_roster_sync_others(local, now);
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_rotated_fleet(
         &mut self,
-        next: Fleet,
+        mut next: Fleet,
         new_admin: Option<AdminSession>,
         admin_persisted: bool,
+        admin_clear_needed: bool,
         removed: Option<(Address, SealedRevocation)>,
-        _stored: KeyringStoredFleet,
+        stored: KeyringStoredFleet,
         now: Clock,
     ) {
         self.pending_write = None;
         self.admin_fail_until = None;
+        if admin_persisted {
+            self.admin_clear = None;
+        }
+        if let Some((peer, notice)) = &removed {
+            next.record_revoked_proof(*peer, notice.clone());
+        }
         let replacement =
             new_admin.map(|session| UnlockedAdmin { session, persisted: admin_persisted });
         let _ = self.apply_fleet_with_admin(next, replacement);
+        if admin_clear_needed {
+            self.schedule_admin_clear();
+        }
+        if stored.legacy_v1_clear_needed {
+            self.schedule_legacy_v1_clear();
+        }
         if let Some((peer, notice)) = removed {
             self.forget_removed_peer(peer);
-            if self.revoked_proofs.len() >= 16 {
-                if let Some(&first) = self.revoked_proofs.keys().next() {
-                    self.revoked_proofs.remove(&first);
-                }
-            }
-            self.revoked_proofs.insert(peer, notice.clone());
             self.roster_sync_sent.insert(peer, (now.mono, 0));
             self.send(peer, Letter::Revoked(notice));
             self.queue_roster_sync_others(peer, now);
@@ -2214,10 +2439,11 @@ impl Daemon {
     }
     fn clear_local_fleet_state(&mut self) {
         self.pending_write = None;
+        self.admin_clear = None;
+        self.legacy_v1_clear = None;
         self.admin_fail_until = None;
         self.roster_sync_sent.clear();
         self.peer_current_epoch_seen.clear();
-        self.revoked_proofs.clear();
         self.membership.clear_to_empty();
         (
             self.enrollment,
@@ -2756,6 +2982,9 @@ impl Daemon {
         self.pod_peers.iter().copied().filter(|p| self.is_fleet_peer(*p)).collect()
     }
     fn fleet(&mut self, command: FleetCommand, now: Clock) -> &'static str {
+        if self.revocation_pending() {
+            return "error: fleet revocation is pending persistence";
+        }
         if self.routing.phase.busy() && matches!(command, FleetCommand::Invite { .. }) {
             return "error: fleet request could not be completed";
         }
@@ -2822,6 +3051,7 @@ impl Daemon {
     pub(crate) fn join_os(&mut self, peer: Address, name: &str, now: Clock) -> bool {
         let (Some(local), Some(id)) = (
             (!self.membership.is_unavailable()
+                && self.pending_write.is_none()
                 && self.membership.fleet().is_none()
                 && !self.enrollment.phase().active())
             .then_some(self.local_address)
@@ -2839,7 +3069,9 @@ impl Daemon {
     }
     pub(crate) fn invite_os(&mut self, peer: Address, name: &str, now: Clock) -> bool {
         let (Some(code), Some(id)) = (
-            (!self.membership.is_unavailable()).then(|| Code::from_os().ok()).flatten(),
+            (!self.membership.is_unavailable() && self.pending_write.is_none())
+                .then(|| Code::from_os().ok())
+                .flatten(),
             os::random_array().map(InvitationId::new),
         ) else {
             return false;
@@ -2940,6 +3172,14 @@ impl Daemon {
         }
     }
     pub(crate) fn unpaired(&mut self, address: Address, now: Clock) {
+        self.tracked.remove(&address);
+        self.config.saved_prefs.remove(&address);
+        if self.membership.accessory_keys.remove(&address).is_some() {
+            self.effects.queued.push(crate::step::Effect::WriteSecret {
+                name: crate::linux::keyring::KEYS_ITEM.into(),
+                bytes: crate::linux::keyring::encode_keys(&self.membership.accessory_keys),
+            });
+        }
         if self.config.accessory != Some(address) {
             return;
         }
@@ -3574,6 +3814,7 @@ mod tests {
                 admin_session: None,
             },
             None,
+            Vec::new(),
         );
         let unlocked = locked.step(Input::Tick, Clock::new(now.mono.0 + 100, now.unix.0 + 100));
         let frame = advertised(&unlocked.effects);
@@ -3679,7 +3920,15 @@ mod tests {
             fleet: proposal,
             admin: None,
         });
-        d.step(Input::KeyringWriteResult { id: write_id, ok: true, admin_persisted: false }, now);
+        d.step(
+            Input::KeyringWriteResult {
+                id: write_id,
+                ok: true,
+                admin_persisted: false,
+                legacy_v1_clear_needed: false,
+            },
+            now,
+        );
         assert!(d.discovery.hosts().iter().all(|h| h.address != peer));
         assert!(d.enrollment.note_confirmed(id));
         assert_eq!(d.enrollment.phase(), EnrollPhase::Success);
@@ -4226,7 +4475,12 @@ mod tests {
             .expect("WriteKeyring queued for RosterSync");
         assert!(!gram.membership.contains(mbp));
         gram.step(
-            Input::KeyringWriteResult { id: fail_id, ok: false, admin_persisted: false },
+            Input::KeyringWriteResult {
+                id: fail_id,
+                ok: false,
+                admin_persisted: false,
+                legacy_v1_clear_needed: false,
+            },
             at(2_000),
         );
         assert!(!gram.membership.contains(mbp));
@@ -4247,7 +4501,12 @@ mod tests {
             })
             .unwrap();
         let out = gram.step(
-            Input::KeyringWriteResult { id: ok_id, ok: true, admin_persisted: false },
+            Input::KeyringWriteResult {
+                id: ok_id,
+                ok: true,
+                admin_persisted: false,
+                legacy_v1_clear_needed: false,
+            },
             at(2_500),
         );
         assert!(gram.membership.contains(mbp));
@@ -4325,13 +4584,14 @@ mod tests {
             persisted,
             Some(admin2_session),
             true,
+            false,
             Some((mbp, sealed_mbp_rev.clone())),
             crate::linux::keyring::KeyringStoredFleet::for_test(),
             at(3_000),
         );
         // apply_rotated_fleet must keep the newly rotated admin session without emitting ClearAdminKey!
         assert!(xps.admin_unlocked());
-        assert!(!xps.effects.queued.iter().any(|e| matches!(e, Effect::ClearAdminKey)));
+        assert!(!xps.effects.queued.iter().any(|e| matches!(e, Effect::ClearAdminKey { .. })));
         assert!(!xps.membership.contains(mbp));
         assert_eq!(xps.saved_fleet().unwrap().epoch, 3);
         xps.outbox.clear();
@@ -4398,15 +4658,19 @@ mod tests {
         mbp_daemon.set_local_address(Some(mbp));
         mbp_daemon.restore_fleet(epoch2.clone());
         mbp_daemon.membership.set_locked(true);
-        assert!(!mbp_daemon.apply_revoked(sealed_mbp_rev.clone())); // keyring locked
+        assert!(!mbp_daemon.apply_revoked(sealed_mbp_rev.clone(), at(10_000).mono)); // keyring locked
         mbp_daemon.membership.set_locked(false);
         let mut stale_rev = mbp_rev.clone();
         stale_rev.epoch = 2;
-        assert!(!mbp_daemon.apply_revoked(stale_rev.seal_for(dev_key_for(mbp).public()).unwrap()));
+        assert!(!mbp_daemon.apply_revoked(
+            stale_rev.seal_for(dev_key_for(mbp).public()).unwrap(),
+            at(10_000).mono
+        ));
         let mut bad_sig = mbp_rev.clone();
         bad_sig.signature = [0; 64];
-        assert!(!mbp_daemon.apply_revoked(bad_sig.seal_for(dev_key_for(mbp).public()).unwrap()));
-        assert!(!gram.apply_revoked(sealed_mbp_rev)); // sealed to mbp, cannot open or revoke gram
+        assert!(!mbp_daemon
+            .apply_revoked(bad_sig.seal_for(dev_key_for(mbp).public()).unwrap(), at(10_000).mono));
+        assert!(!gram.apply_revoked(sealed_mbp_rev, at(10_000).mono)); // sealed to mbp, cannot open or revoke gram
         assert!(gram.membership.fleet().is_some());
         // Offline revocation signed by rotated admin2 with continuity chain [admin1 -> admin2] succeeds!
         let mut rev_admin2 = crate::fleet::envelope::RevocationNotice::sign(
@@ -4417,11 +4681,14 @@ mod tests {
             &admin2,
             vec![],
         );
-        assert!(!mbp_daemon.apply_revoked(rev_admin2.seal_for(dev_key_for(mbp).public()).unwrap())); // missing chain
+        assert!(!mbp_daemon.apply_revoked(
+            rev_admin2.seal_for(dev_key_for(mbp).public()).unwrap(),
+            at(10_000).mono,
+        )); // missing chain
         rev_admin2.admin_key_chain = vec![link];
         let valid_sealed = rev_admin2.seal_for(dev_key_for(mbp).public()).unwrap();
-        assert!(mbp_daemon.apply_revoked(valid_sealed.clone()));
-        // While revocation persistence is in flight, fleet keys are suspended but membership is
+        assert!(mbp_daemon.apply_revoked(valid_sealed, at(10_000).mono));
+        // While revocation persistence is in flight, fleet keys are suspended and membership is
         // not yet cleared until durable persistence succeeds.
         assert!(mbp_daemon.membership.fleet().is_some());
         assert!(mbp_daemon.fleet_keys().is_none());
@@ -4434,25 +4701,36 @@ mod tests {
                 _ => None,
             })
             .expect("PersistRevocation queued");
-        // Failed persistence must NOT treat revocation as complete.
+        // Failed persistence must keep the fleet suspended (fleet_keys() stays None!) and schedule
+        // an automatic retry after backoff rather than dropping the pending revocation.
         mbp_daemon.step(Input::RevocationPersisted { id: fail_rev_id, ok: false }, at(10_100));
         assert!(mbp_daemon.membership.fleet().is_some());
-        assert!(mbp_daemon.fleet_keys().is_some());
+        assert!(mbp_daemon.fleet_keys().is_none());
+        assert!(mbp_daemon.revocation_pending());
+        // Before backoff elapses, no duplicate PersistRevocation is emitted and keys stay suspended.
+        let before_backoff = mbp_daemon.step(Input::Tick, at(10_500));
+        assert!(!before_backoff
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::PersistRevocation { .. })));
+        assert!(mbp_daemon.fleet_keys().is_none());
 
-        // Retried revocation succeeds once persisted durably, clears local fleet, and blocks
-        // re-applying the revoked epoch-2 roster.
-        assert!(mbp_daemon.apply_revoked(valid_sealed));
-        let retry_out = mbp_daemon.step(Input::Tick, at(10_200));
+        // Once backoff elapses (1s), the daemon automatically retries PersistRevocation without
+        // needing another over-the-air revocation letter.
+        let retry_out = mbp_daemon.step(Input::Tick, at(11_200));
         let ok_rev_id = retry_out
             .effects
             .iter()
             .find_map(|e| match e {
-                Effect::PersistRevocation { id, .. } => Some(*id),
+                Effect::PersistRevocation { id, entry } if entry.notice.epoch == 4 => Some(*id),
                 _ => None,
             })
-            .expect("retried PersistRevocation queued");
-        mbp_daemon.step(Input::RevocationPersisted { id: ok_rev_id, ok: true }, at(10_300));
+            .expect("automatic PersistRevocation retry queued after backoff");
+        assert_ne!(ok_rev_id, fail_rev_id);
+        assert!(mbp_daemon.fleet_keys().is_none());
+        mbp_daemon.step(Input::RevocationPersisted { id: ok_rev_id, ok: true }, at(11_300));
         assert!(mbp_daemon.membership.fleet().is_none());
+        assert!(!mbp_daemon.revocation_pending());
         assert!(mbp_daemon.apply_fleet(epoch2.clone()).is_err());
 
         // Live local/peer hostname updates show in status without mutating the signed roster.
@@ -4860,9 +5138,13 @@ mod tests {
         session_only.effects.queued.clear();
         session_only.restore_fleet(f2.clone());
         assert!(!session_only.admin_unlocked());
-        assert!(!session_only.effects.queued.iter().any(|e| matches!(e, Effect::ClearAdminKey)));
+        assert!(!session_only
+            .effects
+            .queued
+            .iter()
+            .any(|e| matches!(e, Effect::ClearAdminKey { .. })));
 
-        // Persisted (persisted: true) admin rotation MUST queue Effect::ClearAdminKey.
+        // Persisted (persisted: true) admin rotation MUST queue Effect::ClearAdminKey and retry on failure.
         let mut persisted = make_daemon("xps", 1, None, None);
         persisted.restore_fleet(f1);
         persisted.set_admin_session(
@@ -4879,6 +5161,266 @@ mod tests {
         persisted.effects.queued.clear();
         persisted.restore_fleet(f2);
         assert!(!persisted.admin_unlocked());
-        assert!(persisted.effects.queued.iter().any(|e| matches!(e, Effect::ClearAdminKey)));
+        let first_clear_id = persisted
+            .effects
+            .queued
+            .iter()
+            .find_map(|e| match e {
+                Effect::ClearAdminKey { id } => Some(*id),
+                _ => None,
+            })
+            .expect("ClearAdminKey queued");
+        persisted.effects.queued.clear();
+        persisted.step(Input::AdminKeyCleared { id: first_clear_id, ok: false }, at(1_000));
+        let before = persisted.step(Input::Tick, at(1_500));
+        assert!(!before.effects.iter().any(|e| matches!(e, Effect::ClearAdminKey { .. })));
+        let retry = persisted.step(Input::Tick, at(2_200));
+        let retry_id = retry
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::ClearAdminKey { id } => Some(*id),
+                _ => None,
+            })
+            .expect("ClearAdminKey retried after backoff");
+        assert_ne!(retry_id, first_clear_id);
+        persisted.step(Input::AdminKeyCleared { id: retry_id, ok: true }, at(2_300));
+        let after = persisted.step(Input::Tick, at(10_000));
+        assert!(!after.effects.iter().any(|e| matches!(e, Effect::ClearAdminKey { .. })));
+    }
+
+    #[test]
+    fn higher_epoch_revocation_during_in_flight_persist_is_persisted_before_clearing() {
+        let mbp = addr(3);
+        let admin = admin_for(5);
+        let epoch2 = fleet_with_epoch(
+            5,
+            7,
+            2,
+            2_000,
+            &admin,
+            vec![],
+            &[(addr(1), "xps"), (mbp, "omarchy-mbp")],
+        );
+        let mut d = Daemon::new("mbp");
+        d.set_device_key(dev_key_for(mbp));
+        d.set_local_address(Some(mbp));
+        d.restore_fleet(epoch2.clone());
+
+        let rev3 = crate::fleet::envelope::RevocationNotice::sign(
+            epoch2.id,
+            3,
+            mbp,
+            dev_key_for(mbp).public(),
+            &admin,
+            vec![],
+        )
+        .seal_for(dev_key_for(mbp).public())
+        .unwrap();
+        let rev5 = crate::fleet::envelope::RevocationNotice::sign(
+            epoch2.id,
+            5,
+            mbp,
+            dev_key_for(mbp).public(),
+            &admin,
+            vec![],
+        )
+        .seal_for(dev_key_for(mbp).public())
+        .unwrap();
+
+        assert!(d.apply_revoked(rev3, at(1_000).mono));
+        let out1 = d.step(Input::Tick, at(1_000));
+        let id3 = out1
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::PersistRevocation { id, entry } if entry.notice.epoch == 3 => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        // Newer epoch 5 revocation arrives while epoch 3 write is still in flight.
+        assert!(d.apply_revoked(rev5, at(1_100).mono));
+        // Epoch 3 persistence completes, but daemon must immediately persist epoch 5 before clearing!
+        let out2 = d.step(Input::RevocationPersisted { id: id3, ok: true }, at(1_200));
+        assert!(d.revocation_pending());
+        assert!(d.membership.fleet().is_some());
+        let id5 = out2
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::PersistRevocation { id, entry } if entry.notice.epoch == 5 => Some(*id),
+                _ => None,
+            })
+            .expect("must persist higher epoch 5 before completing revocation");
+        assert_ne!(id5, id3);
+        d.step(Input::RevocationPersisted { id: id5, ok: true }, at(1_300));
+        assert!(!d.revocation_pending());
+        assert!(d.membership.fleet().is_none());
+    }
+
+    #[test]
+    fn keyring_loaded_merges_accessory_keys_and_ignores_late_invalid_when_unlocked() {
+        let mut d = Daemon::new("xps");
+        let a1 = addr(10);
+        let a2 = addr(11);
+        let k1 = AccessoryKeys { irk: [1; 16], encryption: [2; 16] };
+        let k2 = AccessoryKeys { irk: [3; 16], encryption: [4; 16] };
+        d.membership.accessory_keys.insert(a2, k2.clone());
+        // Already unlocked (e.g. freshly reset): a late Load::Invalid must be ignored.
+        d.keyring_loaded(
+            crate::linux::keyring::Load::Invalid("stale corrupt".into()),
+            None,
+            Vec::new(),
+        );
+        assert!(!d.membership.is_unavailable());
+
+        // When unlocking from unavailable, loaded keys merge with existing in-memory keys and
+        // re-queue KEYS_ITEM so neither pair is erased.
+        d.membership.mark_unavailable(false);
+        d.effects.queued.clear();
+        d.keyring_loaded(
+            crate::linux::keyring::Load::Missing { device_key: dev_key_for(addr(1)) },
+            Some(BTreeMap::from([(a1, k1.clone())])),
+            Vec::new(),
+        );
+        assert_eq!(d.membership.accessory_keys.get(&a1), Some(&k1));
+        assert_eq!(d.membership.accessory_keys.get(&a2), Some(&k2));
+        assert!(d.effects.queued.iter().any(|e| matches!(
+            e,
+            Effect::WriteSecret { name, .. } if name == crate::linux::keyring::KEYS_ITEM
+        )));
+    }
+
+    #[test]
+    fn suspended_member_retires_all_queued_letters_and_emits_no_advertisements() {
+        let mbp = addr(3);
+        let admin = admin_for(5);
+        let epoch2 = fleet_with_epoch(
+            5,
+            7,
+            2,
+            2_000,
+            &admin,
+            vec![],
+            &[(addr(1), "xps"), (mbp, "omarchy-mbp")],
+        );
+        let mut d = Daemon::new("mbp");
+        d.set_device_key(dev_key_for(mbp));
+        d.set_local_address(Some(mbp));
+        d.restore_fleet(epoch2.clone());
+
+        // Queue multi-fragment letter, repeat, and presence, and get on air.
+        d.send(addr(1), Letter::RosterSync { envelope: epoch2.raw_envelope.clone() });
+        let first = d.step(Input::Tick, at(2_000));
+        assert!(first.effects.iter().any(|e| matches!(e, Effect::Advertise(_))));
+
+        // Accepting revocation must retire all queued letters/repeats/presence and release air.
+        let rev = crate::fleet::envelope::RevocationNotice::sign(
+            epoch2.id,
+            3,
+            mbp,
+            dev_key_for(mbp).public(),
+            &admin,
+            vec![],
+        )
+        .seal_for(dev_key_for(mbp).public())
+        .unwrap();
+        assert!(d.apply_revoked(rev, at(2_100).mono));
+        let suspended = d.step(Input::Tick, at(2_200));
+        assert!(suspended.effects.iter().any(|e| matches!(e, Effect::ReleaseAir)));
+        assert!(!suspended.effects.iter().any(|e| matches!(e, Effect::Advertise(_))));
+
+        // Subsequent ticks while suspended must emit zero BLE advertisements.
+        for step_ms in [2_500, 3_000, 5_000, 10_000] {
+            let out = d.step(Input::Tick, at(step_ms));
+            assert!(
+                !out.effects.iter().any(|e| matches!(e, Effect::Advertise(_))),
+                "suspended member advertised at {step_ms}ms"
+            );
+        }
+    }
+
+    #[test]
+    fn roster_commit_succeeds_independently_of_legacy_v1_cleanup_and_retries_cleanup() {
+        let mut d = make_daemon("xps", 1, None, None);
+        let f1 = fleet_with(5, 6, &[(addr(1), "xps"), (addr(2), "gram")]);
+        let id = d.next_write_id();
+        let inv = crate::types::InvitationId::new([0x44; 16]);
+        d.queue_keyring_write(PendingWrite::Enrollment {
+            id,
+            invitation: inv,
+            fleet: f1,
+            admin: None,
+        });
+        d.effects.queued.clear();
+
+        // Roster write succeeded, but deleting legacy fleet-v1 failed: roster MUST commit and
+        // ClearLegacyV1 must be queued and retried independently.
+        let out = d.step(
+            Input::KeyringWriteResult {
+                id,
+                ok: true,
+                admin_persisted: false,
+                legacy_v1_clear_needed: true,
+            },
+            at(1_000),
+        );
+        assert!(d.membership.fleet().is_some());
+        let clear_id = out
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::ClearLegacyV1 { id } => Some(*id),
+                _ => None,
+            })
+            .expect("ClearLegacyV1 queued");
+        d.step(Input::LegacyV1Cleared { id: clear_id, ok: false }, at(1_100));
+        let before = d.step(Input::Tick, at(1_500));
+        assert!(!before.effects.iter().any(|e| matches!(e, Effect::ClearLegacyV1 { .. })));
+        let retry = d.step(Input::Tick, at(2_200));
+        let retry_id = retry
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::ClearLegacyV1 { id } => Some(*id),
+                _ => None,
+            })
+            .expect("ClearLegacyV1 retried after backoff");
+        d.step(Input::LegacyV1Cleared { id: retry_id, ok: true }, at(2_300));
+        let after = d.step(Input::Tick, at(10_000));
+        assert!(!after.effects.iter().any(|e| matches!(e, Effect::ClearLegacyV1 { .. })));
+    }
+
+    #[test]
+    fn forget_and_unpaired_remove_stored_accessory_keys_and_tracked_state() {
+        let pods1 = addr(20);
+        let pods2 = addr(21);
+        let mut d = make_daemon("xps", 1, None, Some(pods1));
+        let k1 = AccessoryKeys { irk: [1; 16], encryption: [2; 16] };
+        let k2 = AccessoryKeys { irk: [3; 16], encryption: [4; 16] };
+        d.membership.accessory_keys.insert(pods1, k1);
+        d.membership.accessory_keys.insert(pods2, k2.clone());
+        d.tracked.insert(pods2, Accessory::default());
+
+        // Unpairing a non-selected tracked pair deletes its keys and tracked entry.
+        let out_unpair = d.step(Input::Unpaired { address: pods2 }, at(1_000));
+        assert!(!d.membership.accessory_keys.contains_key(&pods2));
+        assert!(!d.tracked.contains_key(&pods2));
+        assert!(d.membership.accessory_keys.contains_key(&pods1));
+        assert!(out_unpair.effects.iter().any(|e| matches!(
+            e,
+            Effect::WriteSecret { name, .. } if name == crate::linux::keyring::KEYS_ITEM
+        )));
+
+        // Forgetting the selected pair removes its keys and writes the now-empty KEYS_ITEM.
+        let out_forget = d.step(Input::Command(Command::Forget), at(2_000));
+        assert!(d.membership.accessory_keys.is_empty());
+        assert_eq!(d.config.accessory, None);
+        assert!(out_forget.effects.iter().any(|e| matches!(
+            e,
+            Effect::WriteSecret { name, bytes }
+                if name == crate::linux::keyring::KEYS_ITEM
+                    && crate::linux::keyring::decode_keys(bytes) == Some(BTreeMap::new())
+        )));
     }
 }

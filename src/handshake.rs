@@ -29,7 +29,7 @@ impl Daemon {
         match letter {
             Letter::RosterSync { envelope } => self.apply_roster_sync(from, envelope, now),
             Letter::RosterAck(ack) => self.on_roster_ack(from, ack, now),
-            Letter::Revoked(notice) => self.apply_revoked(notice),
+            Letter::Revoked(notice) => self.apply_revoked(notice, now.mono),
             Letter::JoinRequest { id, name } => {
                 if !self.accepts_join_request(now.mono) || self.enrollment.has_seen_id(id) {
                     return false;
@@ -553,6 +553,7 @@ mod tests {
                             id: *id,
                             ok: true,
                             admin_persisted: admin.is_some(),
+                            legacy_v1_clear_needed: false,
                         },
                         now,
                     )
@@ -609,7 +610,7 @@ mod tests {
             })
             .expect("WriteKeyring queued on inviter");
         inviter.effects.queued.clear();
-        inviter.finish_keyring_write(write_id, true, false);
+        inviter.finish_keyring_write(write_id, true, false, false);
         transfer(&mut inviter, &mut joiner, now);
         (inviter, joiner, now)
     }
@@ -628,7 +629,7 @@ mod tests {
             })
             .unwrap();
         joiner.effects.queued.clear();
-        joiner.finish_keyring_write(j_write, true, false);
+        joiner.finish_keyring_write(j_write, true, false, false);
         let forged = Letter::Dismiss { id, proof: [0; 32], sealed_done: Some(vec![0; 32]) };
         feed_parts(&mut inviter, &wire_parts(2, 1, "gram", &forged, 1), now);
         assert_eq!(inviter.enrollment.phase(), Phase::WaitingDone);
@@ -1038,7 +1039,15 @@ mod tests {
             })
             .unwrap();
         let stored_effects = xps
-            .step(Input::KeyringWriteResult { id: write_id, ok: true, admin_persisted: false }, now)
+            .step(
+                Input::KeyringWriteResult {
+                    id: write_id,
+                    ok: true,
+                    admin_persisted: false,
+                    legacy_v1_clear_needed: false,
+                },
+                now,
+            )
             .effects;
         let targets: Vec<Address> = stored_effects
             .iter()
@@ -1139,7 +1148,15 @@ mod tests {
         inv2.effects.queued.clear();
         assert!(inv2.enrollment.cancel(id2));
         let out = inv2
-            .step(Input::KeyringWriteResult { id: write_id, ok: true, admin_persisted: false }, now)
+            .step(
+                Input::KeyringWriteResult {
+                    id: write_id,
+                    ok: true,
+                    admin_persisted: false,
+                    legacy_v1_clear_needed: false,
+                },
+                now,
+            )
             .effects;
         assert_eq!(inv2.membership.fleet().unwrap().epoch, 2);
         assert!(inv2.membership.contains(address(2)));
