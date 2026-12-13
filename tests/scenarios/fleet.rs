@@ -344,3 +344,38 @@ fn admin_restart_delivers_undelivered_revocation_to_offline_member() {
     w.run_for(30_000);
     assert!(!w.enrolled("mbp"), "restarted admin must still revoke offline removed member");
 }
+
+#[test]
+fn revocation_before_any_write_or_delete_does_not_reactivate_on_restart() {
+    let mut w = World::joined_trio();
+    // Fail BOTH every revocation persistence attempt and every keyring deletion on mbp.
+    w.fail_keyring_clear("mbp");
+    w.fail_revocation_persist("mbp", 20);
+    assert!(w.remove_member_revoking("xps", "mbp", "secret", None));
+    // Let xps and gram converge to the rotated epoch while every revocation write and keyring
+    // deletion on mbp fails (so ZERO durable marker or keyring deletion has succeeded).
+    w.run_for(8_000);
+    assert_eq!(w.saved_fleet("gram").unwrap().epoch, w.saved_fleet("xps").unwrap().epoch);
+    assert!(!w.enrolled("mbp"), "suspended member must not appear enrolled");
+    assert!(w.saved_fleet("mbp").is_some(), "keyring still holds pre-revocation roster");
+    assert!(w.revocations("mbp").is_empty(), "no durable revocation marker persisted yet");
+
+    // Restart mbp BEFORE any persistence or keyring deletion has succeeded, and suppress
+    // redelivery of Letter::Revoked so mbp cannot rely on receiving a fresh revocation yet.
+    w.drop_letter("xps", "revoked");
+    w.restart("mbp");
+    w.run_for(10_000);
+    assert!(
+        !w.enrolled("mbp"),
+        "restarted host must not reactivate retained pre-revocation fleet without fresh confirmation"
+    );
+    assert!(!w.has_device("mbp", "xps", false));
+
+    // Once redelivery and storage recover, the restarted host commits revocation and clears keyring.
+    w.clear_keyring_clear_failure("mbp");
+    w.clear_revocation_persist_failure("mbp");
+    w.allow_letter("xps", "revoked");
+    w.run_for(15_000);
+    assert!(!w.enrolled("mbp"));
+    assert!(w.saved_fleet("mbp").is_none());
+}

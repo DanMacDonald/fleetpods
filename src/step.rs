@@ -468,10 +468,17 @@ impl Daemon {
             bytes,
             self.local_address,
             now.unix,
-            self.fleet_keys().as_ref(),
+            self.revalidation_keys().as_ref(),
         ) {
-            if sight.authenticated {
+            if sight.authenticated && self.membership.contains(sight.address) {
+                let new_session = sight
+                    .session
+                    .is_some_and(|s| !self.discovery.has_authenticated_session(sight.address, s));
+                self.membership.mark_revalidated();
                 self.peer_current_epoch_seen.insert(sight.address, now.mono);
+                if new_session {
+                    self.presence_air.aired = None;
+                }
             }
             if sight.authenticated || !self.membership.contains(sight.address) {
                 self.discovery.observe_presence(sight);

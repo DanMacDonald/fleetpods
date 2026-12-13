@@ -337,10 +337,11 @@ fn fleet_value(
         "expires_ms": cur.filter(|x| x.phase().active()).map_or(0, |x| now.unix_at(x.expiry).0),
         "error": cur.map_or("", |x| x.error()),
         "code_attempt": cur.map_or(0, |x| x.code_attempt()),
-        "enrolled": d.membership.fleet().is_some(),
+        "enrolled": d.fleet_active(),
+        "revalidating": !d.revocation_pending() && d.membership.needs_revalidation(),
         "admin_unlocked": d.admin_unlocked(),
         "admin_persisted": d.membership.admin_persisted(),
-        "epoch": d.membership.fleet().map_or(0, |f| f.epoch),
+        "epoch": d.membership.active_fleet().map_or(0, |f| f.epoch),
         "legacy_upgrade": d.membership.legacy_v1().is_some(),
         "legacy_members": d.membership.legacy_v1_members().iter().map(|a| a.display()).collect::<Vec<_>>(),
         "waiting_for_keyring": d.membership.waiting_for_keyring(),
@@ -376,7 +377,9 @@ fn fleet_value(
 
 fn devices(d: &Daemon) -> Vec<Value> {
     let mut rows = std::collections::BTreeMap::new();
-    if let Some(fleet) = d.membership.fleet() {
+    let visible_fleet =
+        if d.fleet_active() || d.membership.is_unavailable() { d.membership.fleet() } else { None };
+    if let Some(fleet) = visible_fleet {
         for member in &fleet.members {
             let presence = d.discovery.hosts().iter().find(|h| h.address == member.address);
             let unjoined = presence.is_some_and(|h| !h.authenticated && h.enrolled == Some(false));

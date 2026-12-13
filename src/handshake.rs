@@ -537,7 +537,8 @@ mod tests {
         d.set_device_key(dev_key(n));
         d.set_local_address(Some(address(n)));
         if let Some(f) = f {
-            d.restore_fleet(f);
+            d.restore_saved_fleet(f, None);
+            d.membership.mark_revalidated();
         }
         d.set_admin_session(admin, false);
         d.membership.set_locked(locked);

@@ -21,7 +21,7 @@ function defaultStatus() {
     isProSeries: false, isHeadset: false, supportsNoiseOff: true, supportsNoiseControl: true, supportsAdaptive: false,
     noiseMode: NOISE_UNKNOWN, earDetectionBehavior: EAR_PAUSE_ONE_OUT, lidState: LID_UNKNOWN, bleConnectionState: 255, bleElsewhereConnected: null, bleElsewherePlaying: null,
     caseConfirmedDocked: false, waitingForPlayback: false, caseLidState: LID_UNKNOWN, lidUpdatedMs: 0,
-    devices: {}, accessories: [], fleetOutcome: null, fleetWaitingForKeyring: false, fleetLegacyUpgrade: false, fleetLegacyMembers: [],
+    devices: {}, accessories: [], fleetOutcome: null, fleetWaitingForKeyring: false, fleetRevalidating: false, fleetLegacyUpgrade: false, fleetLegacyMembers: [],
     left: defaultPod(), right: defaultPod(), caseBattery: { level: LEVEL_UNKNOWN, charging: false },
     headset: { level: LEVEL_UNKNOWN, charging: false, worn: null }, pairingKeysReady: true, bluetoothPaired: true,
     bluetoothBonded: null, bluetoothConfig: { bleAdvertisingBlocked: false, privacyMode: "", appleVendorId: null },
@@ -206,6 +206,7 @@ function parseStatus(raw) {
     pairingMode: p.pairing_mode === true, pairingCandidates: intOr(p.pairing_candidates, 0),
     bluezConnected: p.bluez_connected === true, wantOmarchySeat: p.want_omarchy_seat === true, holdingOmarchySeat: p.holding_omarchy_seat === true,
     fleet: fleet, fleetWaitingForKeyring: fleet.waiting_for_keyring === true,
+    fleetRevalidating: fleet.revalidating === true,
     fleetLegacyUpgrade: fleet.legacy_upgrade === true,
     fleetLegacyMembers: addressList(fleet.legacy_members),
     fleetOutcome: outcome && typeof outcome === "object" && outcome.at_ms > 0 && outcome.result

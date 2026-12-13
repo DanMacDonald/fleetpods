@@ -1,6 +1,7 @@
 import QtQuick
 import QtTest
 import ".."
+import "../Model.js" as Model
 
 Item {
   width: 460; height: 640
@@ -202,6 +203,50 @@ Item {
       seats.fleetEnrolled = false
       wait(10)
       compare(byName(seats, "fleetEnrollButton").text, "Join fleet")
+    }
+
+    function test_revalidatingHidesEnrollmentActionsUntilConfirmed() {
+      var raw = JSON.stringify({
+        schema_version: 1,
+        local_address: "AA:BB:CC:DD:EE:01",
+        local_name: "omarchy-xps",
+        fleet: { enrolled: false, revalidating: true },
+        devices: [
+          { address: "AA:BB:CC:DD:EE:02", label: "omarchy-mbp", kind: "omarchy", discovered: true, nearby: true, fleet_enrolled: false }
+        ]
+      })
+      var status = Model.parseStatus(raw)
+      verify(status.ok)
+      compare(status.fleet.enrolled, false)
+      compare(status.fleetRevalidating, true)
+
+      var seats = createTemporaryObject(seatsComponent, parent, {
+        fleetEnrolled: status.fleet.enrolled === true,
+        fleetRevalidating: status.fleetRevalidating,
+        fleetLegacyMembers: []
+      })
+      wait(10)
+      compare(seats.showEnrollment, false)
+      compare(byName(seats, "fleetEnrollButton").visible, false)
+
+      // Even if the nearby peer advertises another fleet, enrollment actions stay hidden during revalidation.
+      seats.presentation = ({
+        seats: { apple: [], omarchy: [] },
+        availableOmarchy: [{ address: "AA:BB:CC:DD:EE:02", label: "omarchy-mbp", kind: "omarchy", discovered: true, fleetEnrolled: true }],
+        audioPeer: { label: "", kind: "", address: "" },
+        connectedToOmarchy: false, audioPlaying: false, appleOwnsAudio: false, omarchyOwnsAudio: false,
+        audioDeviceAddress: "", appleSeatUnknown: false, appleTrayRemembered: false
+      })
+      wait(10)
+      compare(byName(seats, "fleetEnrollButton").visible, false)
+
+      // Once a peer confirms membership, enrollment actions return as "+ Add to fleet".
+      seats.fleetRevalidating = false
+      seats.fleetEnrolled = true
+      wait(10)
+      compare(seats.showEnrollment, true)
+      compare(byName(seats, "fleetEnrollButton").visible, true)
+      compare(byName(seats, "fleetEnrollButton").text, "+ Add to fleet")
     }
   }
 }

@@ -311,6 +311,12 @@ impl World {
     pub fn fail_revocation_persist(&mut self, host: &str, times: usize) {
         self.fail_revocation_persist.insert(host.into(), times);
     }
+    pub fn clear_keyring_clear_failure(&mut self, host: &str) {
+        self.fail_keyring_clear.remove(host);
+    }
+    pub fn clear_revocation_persist_failure(&mut self, host: &str) {
+        self.fail_revocation_persist.remove(host);
+    }
     pub fn remove_member(
         &mut self,
         admin_host: &str,
@@ -588,6 +594,9 @@ impl World {
     }
     pub fn saved_fleet(&self, host: &str) -> Option<Fleet> {
         self.saved.get(host).cloned()
+    }
+    pub fn revocations(&self, host: &str) -> Vec<fleetpods::linux::keyring::StoredRevocation> {
+        self.revocations.get(host).cloned().unwrap_or_default()
     }
 
     pub fn replay_letter(&mut self, host: &str, kind: &str) {
@@ -938,12 +947,9 @@ impl World {
                 }
             } else {
                 let pk = fleet.admin_pk;
-                next.daemon.restore_fleet(fleet);
-                if let Some(admin) =
-                    self.saved_admin.get(name).filter(|s| s.keypair.public() == pk).cloned()
-                {
-                    next.daemon.set_admin_session(Some(admin), true);
-                }
+                let admin =
+                    self.saved_admin.get(name).filter(|s| s.keypair.public() == pk).cloned();
+                next.daemon.restore_saved_fleet(fleet, admin);
             }
         }
         if let Some(w) = &prev.watermark {

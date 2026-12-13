@@ -180,6 +180,13 @@ check(
     { address: peerAddr, label: "omarchy-mbp", isLocal: false, nearby: true }
   ]
 )
+check("fleetRevalidating defaults to false", snap.fleetRevalidating, false)
+const revalSnap = Model.parseStatus(wire({
+  local_address: localAddr,
+  local_name: "omarchy-xps",
+  fleet: { enrolled: false, revalidating: true }
+}))
+check("fleetRevalidating parses true when awaiting peer confirmation", [revalSnap.fleet.enrolled, revalSnap.fleetRevalidating], [false, true])
 
 if (failures > 0) Deno.exit(1)
 console.log("model.test.js: all checks passed")

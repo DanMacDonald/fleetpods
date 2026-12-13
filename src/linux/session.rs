@@ -200,8 +200,7 @@ impl Session {
                 match load {
                     Load::Open { device_key, fleet, admin_session } => {
                         daemon.set_device_key(device_key);
-                        daemon.restore_fleet(*fleet);
-                        daemon.set_admin_session(admin_session, true);
+                        daemon.restore_saved_fleet(*fleet, admin_session);
                     }
                     Load::LegacyV1 { device_key, legacy } => {
                         daemon.set_device_key(device_key);
@@ -2926,7 +2925,8 @@ mod fleet_reset_tests {
         let mut daemon = Daemon::new("test-host");
         daemon.set_device_key(test_device_key());
         let saved = fleet();
-        daemon.restore_fleet(saved.clone());
+        daemon.restore_saved_fleet(saved.clone(), None);
+        daemon.membership.mark_revalidated();
         let mut s = Session::shell(daemon, inbox);
         s.secrets = Some(jobs);
         let acc = Address::parse("02:00:00:00:00:09").unwrap();

@@ -71,7 +71,7 @@ Item {
   property int connectorPhase: 0; property real connectorOpacity: 0; property real connectionProgress: 0
   readonly property bool connectionAnimating: connectorPhase !== 0
   readonly property bool attemptActive: connectionAnimating || attemptKind === "connecting" || attemptKind === "reconnecting"
-  property bool attemptQuiet: false; property bool reconnectBusy: false; property bool reconnectEnabled: true; property bool fleetWaitingForKeyring: false; property bool fleetEnrolled: false; property var fleetLegacyMembers: []; property bool pairingRequired: false
+  property bool attemptQuiet: false; property bool reconnectBusy: false; property bool reconnectEnabled: true; property bool fleetWaitingForKeyring: false; property bool fleetRevalidating: false; property bool fleetEnrolled: false; property var fleetLegacyMembers: []; property bool pairingRequired: false
   signal enrollClicked(string address, string name, bool peerEnrolled); signal reconnectClicked; signal appleClicked; signal omarchyClicked
   function activateApple() {
     if (root.reconnectBusy || root.rememberedAppleTray || root.pairingRequired) return
@@ -83,7 +83,7 @@ Item {
   readonly property real artworkY: Math.round(root.linkY + root.captionGap + 8)
   readonly property real revealedConnectorEndY: buds.y + buds.revealedConnectorTop(root.budsSize, root.artworkY - buds.y)
   readonly property int moveMs: 450
-  readonly property bool showEnrollment: availableOmarchy.some(function (d) { return d.discovered === true })
+  readonly property bool showEnrollment: !root.fleetWaitingForKeyring && !root.fleetRevalidating && availableOmarchy.some(function (d) { return d.discovered === true })
   readonly property int seatsHeight: Math.ceil(Math.max(120, appleSeat.waitingClearance, omarchySeat.waitingClearance))
   property real captionGap: 12
   readonly property real linkY: Math.max(appleSeat.titleBottom, omarchySeat.titleBottom) + root.captionGap
@@ -488,7 +488,7 @@ Item {
             id: enrollButton; objectName: seat.title === "Omarchy" ? "fleetEnrollButton" : ""
             readonly property bool isLegacyPeer: root.fleetLegacyMembers && root.fleetLegacyMembers.indexOf(waitingDevice.device.address) >= 0
             readonly property bool legacyUpgradePending: !root.fleetEnrolled && root.fleetLegacyMembers && root.fleetLegacyMembers.length > 0
-            visible: seat.title === "Omarchy" && waitingDevice.device.discovered === true && !root.fleetWaitingForKeyring
+            visible: seat.title === "Omarchy" && waitingDevice.device.discovered === true && !root.fleetWaitingForKeyring && !root.fleetRevalidating
               && (!legacyUpgradePending || isLegacyPeer || waitingDevice.device.fleetEnrolled === true)
             width: Math.min(waitingStack.slotWidth + 12, contentItem.implicitWidth + 12); x: (parent.width - width) / 2; height: 20
             text: root.fleetEnrolled ? "+ Add to fleet" : (waitingDevice.device.fleetEnrolled === true ? "Join fleet" : (isLegacyPeer ? "Upgrade fleet" : "Start a fleet")); hoverEnabled: true

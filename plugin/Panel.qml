@@ -51,7 +51,7 @@ Panel {
   onFleetPassphraseFormOpenChanged: { if (!fleetPassphraseFormOpen) panelYielding = false }
   onPanelYieldingChanged: { if (!panelYielding) panelSawActive = fleetOverlay.Window.active }
   function chooseFleet(address, name, peerEnrolled) {
-    if (pods.fleetBusy || pods.view.fleetWaitingForKeyring) return
+    if (pods.fleetBusy || pods.view.fleetWaitingForKeyring || pods.view.fleetRevalidating) return
     if (peerEnrolled && pods.view.fleet.enrolled === true) { fleetChoice.error = ""; fleetChoicePeer = { address: address, name: name } }
     else if (peerEnrolled) { dismissedFleetId = "-"; pods.fleetCommand({ action: "join", address: address, name: name }) }
     else if (pods.view.fleet.enrolled !== true) {
@@ -68,7 +68,7 @@ Panel {
     }
   }
   function openFleetAdmin() {
-    if (pods.fleetBusy || pods.view.fleetWaitingForKeyring || pods.view.fleet.enrolled !== true) return
+    if (pods.fleetBusy || pods.view.fleetWaitingForKeyring || pods.view.fleetRevalidating || pods.view.fleet.enrolled !== true) return
     fleetSettings.incomingJoinPeer = ""; fleetPendingPeer = null
     if (pods.view.fleet.admin_unlocked === true) { fleetPendingAction = ""; fleetSettings.openMode("settings") }
     else { fleetPendingAction = "settings"; fleetSettings.openMode("signin") }
@@ -357,7 +357,7 @@ Panel {
                 Text { textFormat: Text.PlainText; visible: root.pluginVersion !== ""; text: "beta v" + root.pluginVersion; color: root.dim; font { family: root.fontFamily; pixelSize: Style.font.caption } }
                 Rectangle {
                   id: fleetAdminButton; objectName: "fleetAdminButton"
-                  visible: pods.view.fleet.enrolled === true && !pods.view.fleetWaitingForKeyring
+                  visible: pods.view.fleet.enrolled === true && !pods.view.fleetWaitingForKeyring && !pods.view.fleetRevalidating
                   Layout.preferredWidth: 26; Layout.preferredHeight: 26; radius: 4
                   color: fleetAdminMouse.containsMouse || fleetAdminButton.activeFocus ? Qt.alpha(root.foreground, 0.1) : "transparent"
                   Accessible.role: Accessible.Button
@@ -382,9 +382,10 @@ Panel {
           Text { visible: pods.fleetRequestError !== ""; width: parent.width; text: pods.fleetRequestError; textFormat: Text.PlainText; color: root.urgent; font { family: root.fontFamily; pixelSize: Style.font.body } wrapMode: Text.WordWrap }
           Text { readonly property string warning: Model.bluetoothConfigWarning(pods.view); visible: warning !== ""; width: parent.width; text: warning; textFormat: Text.PlainText; color: root.urgent; font { family: root.fontFamily; pixelSize: Style.font.body } wrapMode: Text.WordWrap }
           Text { visible: pods.view.fleetWaitingForKeyring; width: parent.width; text: "Waiting for keyring…\nFleet membership will load automatically once it is available."; textFormat: Text.PlainText; color: root.dim; font { family: root.fontFamily; pixelSize: Style.font.body } wrapMode: Text.WordWrap }
+          Text { objectName: "fleetRevalidatingNotice"; visible: pods.view.fleetRevalidating && !pods.view.fleetWaitingForKeyring; width: parent.width; text: "Confirming fleet membership… Bring a fleet computer nearby to reconnect."; textFormat: Text.PlainText; color: root.dim; font { family: root.fontFamily; pixelSize: Style.font.caption } wrapMode: Text.WordWrap }
           Rectangle {
             objectName: "fleetLegacyUpgradeNotice"
-            visible: pods.view.fleetLegacyUpgrade && !pods.view.fleetWaitingForKeyring
+            visible: pods.view.fleetLegacyUpgrade && !pods.view.fleetWaitingForKeyring && !pods.view.fleetRevalidating
             width: parent.width; implicitHeight: upgradeNoticeText.implicitHeight + Style.space(12); radius: 4
             color: Qt.alpha(Commons.Color.accent, 0.1)
             border { color: Qt.alpha(Commons.Color.accent, 0.35); width: 1 }
@@ -405,7 +406,7 @@ Panel {
           }
           SeatsView {
             id: seats; pairingRequired: root.pairingRequired; visible: root.showSeats; width: parent.width; height: implicitHeight
-            captionGap: Style.space(12); presentation: root.seatPresentation; fleetWaitingForKeyring: pods.view.fleetWaitingForKeyring; fleetEnrolled: pods.view.fleet.enrolled === true; fleetLegacyMembers: pods.view.fleetLegacyMembers
+            captionGap: Style.space(12); presentation: root.seatPresentation; fleetWaitingForKeyring: pods.view.fleetWaitingForKeyring; fleetRevalidating: pods.view.fleetRevalidating; fleetEnrolled: pods.view.fleet.enrolled === true; fleetLegacyMembers: pods.view.fleetLegacyMembers
             audioPlaying: root.opened && root.seatPresentation.audioPlaying
             localAddress: pods.view && pods.view.localAddress ? String(pods.view.localAddress) : ""
             savedOrders: root.seatOrders; onOrderDrawn: function (s, slot, keys) { root.saveSeatOrder(s, slot, keys) }

@@ -61,21 +61,33 @@ pub struct UnlockedAdmin {
 
 /// An enrolled fleet paired with its optional unlocked admin session.
 /// Invariant: if `admin` is `Some(a)`, then `a.session.keypair.public() == fleet.admin_pk`.
+/// `revalidated` is `false` when restored from persisted storage on startup/reload until fresh
+/// membership is confirmed by a current-epoch peer or a verified successor roster.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnrolledFleet {
     fleet: Fleet,
     admin: Option<UnlockedAdmin>,
+    revalidated: bool,
 }
 
 impl EnrolledFleet {
     pub fn new(fleet: Fleet) -> Self {
-        Self { fleet, admin: None }
+        Self { fleet, admin: None, revalidated: true }
     }
     pub fn fleet(&self) -> &Fleet {
         &self.fleet
     }
+    pub fn is_revalidated(&self) -> bool {
+        self.revalidated
+    }
+    pub fn mark_needs_revalidation(&mut self) {
+        self.revalidated = false;
+    }
+    pub fn mark_revalidated(&mut self) {
+        self.revalidated = true;
+    }
     pub fn admin(&self) -> Option<&UnlockedAdmin> {
-        self.admin.as_ref()
+        self.revalidated.then_some(self.admin.as_ref()).flatten()
     }
     pub fn unlock_admin(&mut self, admin: UnlockedAdmin) -> bool {
         if admin.session.keypair.public() != self.fleet.admin_pk {
@@ -93,6 +105,7 @@ impl EnrolledFleet {
     pub fn replace(&mut self, next: Fleet, replacement: Option<UnlockedAdmin>) -> bool {
         let next_admin_pk = next.admin_pk;
         self.fleet = next;
+        self.revalidated = true;
         if let Some(admin) = replacement.filter(|a| a.session.keypair.public() == next_admin_pk) {
             self.admin = Some(admin);
             return false;
@@ -271,6 +284,25 @@ impl Membership {
         match &self.store {
             Store::Open(ef) | Store::Unavailable { cached: Some(ef), .. } => Some(ef.fleet()),
             _ => None,
+        }
+    }
+    pub fn active_fleet(&self) -> Option<&Fleet> {
+        match &self.store {
+            Store::Open(ef) if ef.is_revalidated() => Some(ef.fleet()),
+            _ => None,
+        }
+    }
+    pub fn needs_revalidation(&self) -> bool {
+        matches!(&self.store, Store::Open(ef) if !ef.is_revalidated())
+    }
+    pub fn mark_needs_revalidation(&mut self) {
+        if let Store::Open(ef) = &mut self.store {
+            ef.mark_needs_revalidation();
+        }
+    }
+    pub fn mark_revalidated(&mut self) {
+        if let Store::Open(ef) = &mut self.store {
+            ef.mark_revalidated();
         }
     }
     pub fn admin(&self) -> Option<&UnlockedAdmin> {
