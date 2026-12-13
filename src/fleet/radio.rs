@@ -63,7 +63,7 @@ const MAX_DONE: usize = 64;
 const EXPIRE_MS: u64 = 15_000;
 
 const AIR_MS: u64 = 500;
-const MAX_LETTERS: usize = 4;
+const MAX_LETTERS: usize = 32;
 const REPEAT_MS: u64 = 120_000;
 const TERMINAL_REPEAT_MS: u64 = 10_000;
 const ROSTER_SYNC_REPEAT_MS: u64 = 18_000;
@@ -108,6 +108,12 @@ pub fn fragments(frame: &[u8], source: Address, target: Address, id: [u8; 8]) ->
         .collect()
 }
 
+pub struct AssembledFrame {
+    pub source: Address,
+    pub msg_id: [u8; 8],
+    pub payload: Vec<u8>,
+}
+
 #[derive(Default)]
 struct Assembly {
     count: u8,
@@ -118,7 +124,7 @@ struct Assembly {
 
 #[derive(Default)]
 pub struct Inbox {
-    pending: BTreeMap<[u8; 22], Assembly>,
+    pending: BTreeMap<[u8; 23], Assembly>,
     done: VecDeque<[u8; 14]>,
 }
 
@@ -128,7 +134,7 @@ impl Inbox {
         data: &[u8],
         local: Option<Address>,
         now: MonoMs,
-    ) -> Option<(Address, Vec<u8>)> {
+    ) -> Option<AssembledFrame> {
         self.pending.retain(|_, a| now.saturating_since(a.seen) <= EXPIRE_MS);
         if data.len() <= HEADER || data.len() > HEADER + CHUNK {
             return None;
@@ -155,19 +161,16 @@ impl Inbox {
             return None;
         }
         let digest = r.take::<8>()?;
-        let mut pending_key = [0u8; 22];
+        let mut pending_key = [0u8; 23];
         pending_key[..14].copy_from_slice(&id);
-        pending_key[14..].copy_from_slice(&digest);
+        pending_key[14..22].copy_from_slice(&digest);
+        pending_key[22] = count;
         if !self.pending.contains_key(&pending_key) {
             super::crypto::cap_oldest(&mut self.pending, MAX_PENDING - 1, |a| a.seen);
         }
-        if self.pending.get(&pending_key).is_some_and(|e| e.count != count) {
-            self.pending.remove(&pending_key);
-            return None;
-        }
         let a = self.pending.entry(pending_key).or_default();
         (a.count, a.digest, a.seen) = (count, digest, now);
-        a.parts.insert(part, r.rest().to_vec());
+        a.parts.entry(part).or_insert_with(|| r.rest().to_vec());
         if a.parts.len() != count as usize {
             return None;
         }
@@ -179,12 +182,21 @@ impl Inbox {
         {
             return None;
         }
+        Some(AssembledFrame { source, msg_id, payload })
+    }
+    /// Mark `(source, msg_id)` as accepted and drop any remaining spoofed assemblies
+    /// sharing that ID. Called only after higher-layer decoding and admission succeed.
+    pub fn confirm_done(&mut self, source: Address, msg_id: [u8; 8]) {
+        let mut id = [0u8; 14];
+        id[..6].copy_from_slice(&source.bytes());
+        id[6..].copy_from_slice(&msg_id);
         self.pending.retain(|k, _| k[..14] != id);
-        self.done.push_back(id);
-        if self.done.len() > MAX_DONE {
-            self.done.pop_front();
+        if !self.done.iter().any(|seen| seen == &id) {
+            self.done.push_back(id);
+            if self.done.len() > MAX_DONE {
+                self.done.pop_front();
+            }
         }
-        Some((source, payload))
     }
     pub fn progress_from(&self, source: Address) -> Option<(usize, usize)> {
         let src = source.bytes();
@@ -197,12 +209,14 @@ impl Inbox {
 }
 
 struct QueuedLetter {
+    to: Address,
     parts: Vec<Vec<u8>>,
     next: usize,
     kind: RepeatKind,
 }
 
 struct RepeatSlot {
+    to: Address,
     parts: Vec<Vec<u8>>,
     next: usize,
     until: MonoMs,
@@ -286,6 +300,9 @@ impl Schedule {
     pub fn stop_repeat(&mut self) {
         self.repeat = None;
     }
+    pub fn stop_repeat_for(&mut self, peer: Address) {
+        self.repeat.take_if(|r| r.to == peer);
+    }
     pub fn stop_enrollment_repeat(&mut self) {
         self.repeat.take_if(|r| r.kind == RepeatKind::Enrollment);
     }
@@ -310,7 +327,7 @@ impl Schedule {
                 {
                     self.repeat = None;
                 }
-                self.parts.push_back(QueuedLetter { parts, next: 0, kind });
+                self.parts.push_back(QueuedLetter { to, parts, next: 0, kind });
             }
         }
     }
@@ -348,6 +365,7 @@ impl Schedule {
                 && self.repeat.as_ref().is_some_and(|r| r.kind == RepeatKind::RosterSync);
             if !preserve_sync {
                 self.repeat = Some(RepeatSlot {
+                    to: letter.to,
                     parts: letter.parts,
                     next: 0,
                     until: now.saturating_add(letter.kind.ttl_ms()),
@@ -476,7 +494,8 @@ mod tests {
         let mut inbox = Inbox::default();
         assert!(inbox.accept(&parts[0], Some(addr(2)), MonoMs(0)).is_none());
         let got = inbox.accept(&parts[1], Some(addr(2)), MonoMs(10)).unwrap();
-        assert_eq!(got, (addr(1), frame));
+        assert_eq!((got.source, got.payload), (addr(1), frame));
+        inbox.confirm_done(got.source, got.msg_id);
         assert!(inbox.accept(&parts[0], Some(addr(2)), MonoMs(20)).is_none());
         assert!(inbox.accept(&parts[1], Some(addr(2)), MonoMs(20)).is_none());
     }
@@ -536,7 +555,7 @@ mod tests {
         assert!(inbox.accept(&parts[0], Some(addr(2)), MonoMs(0)).is_none());
         assert!(inbox.accept(&spoofed, Some(addr(2)), MonoMs(5)).is_none());
         let got = inbox.accept(&parts[1], Some(addr(2)), MonoMs(10)).unwrap();
-        assert_eq!(got, (addr(1), frame));
+        assert_eq!((got.source, got.payload), (addr(1), frame));
 
         let mut sched = Schedule::default();
         sched.push(addr(2), vec![3u8; 300], RepeatKind::Enrollment);
@@ -550,5 +569,31 @@ mod tests {
         assert_eq!(sched.outbound_progress(), Some((3, 3)));
         sched.stop_repeat();
         assert_eq!(sched.outbound_progress(), None);
+    }
+
+    #[test]
+    fn unauthenticated_garbage_cannot_poison_done_or_corrupt_live_assembly() {
+        let frame = vec![7u8; 200];
+        let parts = fragments(&frame, addr(1), addr(2), [9; 8]);
+        assert_eq!(parts.len(), 2);
+        let mut inbox = Inbox::default();
+        assert!(inbox.accept(&parts[0], Some(addr(2)), MonoMs(0)).is_none());
+
+        // Attacker injects a 1-part garbage frame sharing (source, target, msg_id) with valid digest.
+        let garbage = fragments(b"garbage", addr(1), addr(2), [9; 8]);
+        assert_eq!(garbage.len(), 1);
+        let got_garbage = inbox.accept(&garbage[0], Some(addr(2)), MonoMs(2)).unwrap();
+        assert_eq!(got_garbage.payload, b"garbage");
+        // Higher layer rejects garbage -> confirm_done is NOT called!
+        // Attacker also tries to overwrite part 0 with corrupt payload sharing digest+count.
+        let mut corrupt_part0 = parts[0].clone();
+        corrupt_part0[HEADER] ^= 0xff;
+        assert!(inbox.accept(&corrupt_part0, Some(addr(2)), MonoMs(4)).is_none());
+
+        // Real part 1 still completes the untouched legitimate assembly!
+        let got = inbox.accept(&parts[1], Some(addr(2)), MonoMs(10)).unwrap();
+        assert_eq!((got.source, got.payload), (addr(1), frame));
+        inbox.confirm_done(got.source, got.msg_id);
+        assert!(inbox.accept(&parts[1], Some(addr(2)), MonoMs(15)).is_none());
     }
 }

@@ -9,8 +9,11 @@ pub const REFRESH_MS: u64 = 3_000;
 const DOMAIN: &[u8] = b"fleetpods-activity-v1";
 const LIFETIME_MS: u64 = 15_000;
 const SETTLE_MS: u64 = 2_000;
-const MAGIC: &[u8] = b"FPAC1";
+const MAGIC_V1: &[u8] = b"FPAC1";
+const MAGIC_V2: &[u8] = b"FPAC2";
 const MAX_RECORDS: usize = 16;
+const MAX_FLOORS: usize = MAX_RECORDS * 2;
+const BODY_LEN: usize = 58;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Record {
@@ -29,6 +32,8 @@ pub struct Offer {
 pub struct Preference {
     records: BTreeMap<Address, Record>,
     floors: BTreeMap<([u8; 16], Address), UnixMs>,
+    seen: BTreeMap<Address, ([u8; 16], u64)>,
+    sequence: u64,
     dirty: bool,
     offered_at: Option<MonoMs>,
     available_since: Option<MonoMs>,
@@ -85,7 +90,9 @@ impl Preference {
             self.raise_floor(r.fleet, r.accessory, r.at);
         }
         let floors = std::mem::take(&mut self.floors);
-        *self = Self { dirty: true, floors, ..Self::default() };
+        let seen = std::mem::take(&mut self.seen);
+        let sequence = self.sequence;
+        *self = Self { dirty: true, floors, seen, sequence, ..Self::default() };
     }
     pub fn forget_owner(&mut self, owner: Address) {
         let removed: Vec<Record> =
@@ -130,14 +137,20 @@ impl Preference {
         &mut self,
         record: Record,
         sender: Address,
+        session: [u8; 16],
         now: crate::types::Clock,
         keys: &FleetKeys,
     ) -> Option<Offer> {
-        if self.offered_at.is_some_and(|at| now.mono.saturating_since(at) < REFRESH_MS) {
+        if session == [0; 16]
+            || self.offered_at.is_some_and(|at| now.mono.saturating_since(at) < REFRESH_MS)
+        {
             return None;
         }
-        let mut body = Vec::new();
+        self.sequence = self.sequence.saturating_add(1);
+        let mut body = Vec::with_capacity(BODY_LEN);
         body.extend(sender.bytes());
+        body.extend(session);
+        body.extend(self.sequence.to_be_bytes());
         body.extend(record.accessory.bytes());
         body.extend(record.owner.bytes());
         body.extend(record.at.0.to_be_bytes());
@@ -147,6 +160,7 @@ impl Preference {
         self.offered_at = Some(now.mono);
         Some(Offer { frame, changed })
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn hear(
         &mut self,
         bytes: &[u8],
@@ -155,41 +169,115 @@ impl Preference {
         local: Option<Address>,
         now: UnixMs,
         member: impl Fn(Address) -> bool,
+        session_ok: impl Fn(Address, [u8; 16]) -> bool,
     ) -> bool {
-        let parse = || -> Option<Record> {
-            let body = keys.open_fixed(VERSION, 34, DOMAIN, bytes)?;
+        let parse = || -> Option<(Address, [u8; 16], u64, Record)> {
+            let body = keys.open_fixed(VERSION, BODY_LEN, DOMAIN, bytes)?;
             let mut r = Reader::new(&body);
-            let (sender, pods, owner, at, sent) =
-                (r.addr()?, r.addr()?, r.addr()?, r.unix()?, r.unix()?);
+            let sender = r.addr()?;
+            let session = r.take::<16>()?;
+            let seq = r.u64()?;
+            let (pods, owner, at, sent) = (r.addr()?, r.addr()?, r.unix()?, r.unix()?);
             (Some(sender) != local
+                && session != [0; 16]
+                && seq != 0
                 && known_accessory(pods)
                 && sender != pods
                 && owner != pods
                 && member(sender)
                 && member(owner)
+                && session_ok(sender, session)
                 && fresh_within(sent, now, SKEW_MS, LIFETIME_MS, false)
                 && at.0 != 0
                 && at.0 <= sent.0.saturating_add(SKEW_MS)
                 && at.0 <= now.0.saturating_add(SKEW_MS))
-            .then_some(Record { fleet: keys.id, accessory: pods, owner, at })
+            .then_some((
+                sender,
+                session,
+                seq,
+                Record { fleet: keys.id, accessory: pods, owner, at },
+            ))
         };
-        parse().is_some_and(|record| self.merge(record))
+        let Some((sender, session, seq, record)) = parse() else { return false };
+        if self
+            .seen
+            .get(&sender)
+            .is_some_and(|&(prev_ses, prev_seq)| prev_ses == session && seq <= prev_seq)
+        {
+            return false;
+        }
+        if self.merge(record) {
+            self.seen.insert(sender, (session, seq));
+            super::crypto::cap_oldest(&mut self.seen, MAX_FLOORS, |&(_, s)| s);
+            true
+        } else {
+            false
+        }
     }
     pub fn take_save(&mut self) -> Option<Vec<u8>> {
         if !std::mem::take(&mut self.dirty) {
             return None;
         }
-        let mut bytes = MAGIC.to_vec();
-        for record in self.records.values() {
+        let mut bytes = MAGIC_V2.to_vec();
+        let rec_count = self.records.len().min(MAX_RECORDS);
+        bytes.push(rec_count as u8);
+        for record in self.records.values().take(rec_count) {
             bytes.extend(record.fleet);
             bytes.extend(record.accessory.bytes());
             bytes.extend(record.owner.bytes());
             bytes.extend(record.at.0.to_be_bytes());
         }
+        let floor_count = self.floors.len().min(MAX_FLOORS);
+        bytes.push(floor_count as u8);
+        for (&(fleet, accessory), &at) in self.floors.iter().take(floor_count) {
+            bytes.extend(fleet);
+            bytes.extend(accessory.bytes());
+            bytes.extend(at.0.to_be_bytes());
+        }
         Some(bytes)
     }
     pub fn restore(&mut self, bytes: &[u8]) {
-        let Some(rest) = bytes.strip_prefix(MAGIC) else { return };
+        if let Some(rest) = bytes.strip_prefix(MAGIC_V2) {
+            let mut r = Reader::new(rest);
+            let Some(rec_count) = r.u8().map(usize::from).filter(|&n| n <= MAX_RECORDS) else {
+                return;
+            };
+            let mut parsed = BTreeMap::new();
+            let mut floors = BTreeMap::new();
+            for _ in 0..rec_count {
+                let (Some(fleet), Some(accessory), Some(owner), Some(at)) =
+                    (r.take::<16>(), r.addr(), r.addr(), r.unix())
+                else {
+                    return;
+                };
+                if at.0 != 0 && accessory != owner {
+                    parsed.insert(accessory, Record { fleet, accessory, owner, at });
+                    floors.insert((fleet, accessory), at);
+                }
+            }
+            let Some(floor_count) = r.u8().map(usize::from).filter(|&n| n <= MAX_FLOORS) else {
+                return;
+            };
+            for _ in 0..floor_count {
+                let (Some(fleet), Some(accessory), Some(at)) = (r.take::<16>(), r.addr(), r.unix())
+                else {
+                    return;
+                };
+                if at.0 != 0 {
+                    floors
+                        .entry((fleet, accessory))
+                        .and_modify(|prev: &mut UnixMs| *prev = (*prev).max(at))
+                        .or_insert(at);
+                }
+            }
+            if !r.rest().is_empty() {
+                return;
+            }
+            self.records = parsed;
+            self.floors = floors;
+            return;
+        }
+        let Some(rest) = bytes.strip_prefix(MAGIC_V1) else { return };
         if rest.is_empty() {
             *self = Self::default();
             return;
@@ -199,6 +287,7 @@ impl Preference {
             return;
         }
         let mut parsed = BTreeMap::new();
+        let mut floors = BTreeMap::new();
         for chunk in chunks {
             let mut r = Reader::new(chunk);
             let (Some(fleet), Some(accessory), Some(owner), Some(at)) =
@@ -208,9 +297,11 @@ impl Preference {
             };
             if at.0 != 0 && accessory != owner {
                 parsed.insert(accessory, Record { fleet, accessory, owner, at });
+                floors.insert((fleet, accessory), at);
             }
         }
         self.records = parsed;
+        self.floors = floors;
     }
 }
 
@@ -229,11 +320,11 @@ mod tests {
         let mut p = Preference::default();
         p.note_local(keys().id, addr(9), addr(owner), UnixMs(at));
         let r = p.record(keys().id, addr(9)).unwrap();
-        p.offer(r, addr(1), Clock::new(sent, sent), &keys()).unwrap().frame
+        p.offer(r, addr(1), [4; 16], Clock::new(sent, sent), &keys()).unwrap().frame
     }
 
     fn hear(p: &mut Preference, bytes: &[u8], now: u64) -> bool {
-        p.hear(bytes, &keys(), |a| a == addr(9), Some(addr(2)), UnixMs(now), |_| true)
+        p.hear(bytes, &keys(), |a| a == addr(9), Some(addr(2)), UnixMs(now), |_| true, |_, _| true)
     }
 
     #[test]
@@ -249,9 +340,18 @@ mod tests {
             |a| a == addr(9),
             Some(addr(2)),
             UnixMs(1_000),
-            |_| true
+            |_| true,
+            |_, _| true,
         ));
-        assert!(!p.hear(&valid, &keys(), |a| a == addr(8), Some(addr(2)), UnixMs(1_000), |_| true));
+        assert!(!p.hear(
+            &valid,
+            &keys(),
+            |a| a == addr(8),
+            Some(addr(2)),
+            UnixMs(1_000),
+            |_| true,
+            |_, _| true,
+        ));
         for excluded in [addr(1), addr(2)] {
             assert!(!p.hear(
                 &valid,
@@ -259,9 +359,20 @@ mod tests {
                 |a| a == addr(9),
                 Some(addr(3)),
                 UnixMs(1_000),
-                |a| a != excluded
+                |a| a != excluded,
+                |_, _| true,
             ));
         }
+        // Unauthenticated / mismatched sender session must be rejected.
+        assert!(!p.hear(
+            &valid,
+            &keys(),
+            |a| a == addr(9),
+            Some(addr(2)),
+            UnixMs(1_000),
+            |_| true,
+            |_, _| false,
+        ));
         assert!(!hear(&mut p, &valid, 16_000));
         assert!(!hear(&mut p, &frame(2, 9_000, 9_000), 1_000));
         assert!(!hear(&mut p, &frame(2, 9_000, 1_000), 1_000));
@@ -272,11 +383,24 @@ mod tests {
     fn rejects_self_sender_and_replays_below_cleared_floor() {
         let mut p = Preference::default();
         let valid = frame(2, 1_000, 1_000);
-        assert!(!p.hear(&valid, &keys(), |a| a == addr(9), Some(addr(1)), UnixMs(1_000), |_| true));
+        assert!(!p.hear(
+            &valid,
+            &keys(),
+            |a| a == addr(9),
+            Some(addr(1)),
+            UnixMs(1_000),
+            |_| true,
+            |_, _| true,
+        ));
         assert!(hear(&mut p, &valid, 1_000));
         p.clear();
         assert!(!hear(&mut p, &valid, 1_500));
-        assert!(hear(&mut p, &frame(2, 2_000, 2_000), 2_000));
+        // Floors survive save/restore across daemon restart.
+        let saved = p.take_save().unwrap();
+        let mut restarted = Preference::default();
+        restarted.restore(&saved);
+        assert!(!hear(&mut restarted, &valid, 1_500));
+        assert!(hear(&mut restarted, &frame(2, 2_000, 2_000), 2_000));
     }
 
     #[test]

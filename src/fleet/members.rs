@@ -396,7 +396,10 @@ fn validate_members(members: &[Member]) -> Result<(), Reject> {
     let mut addrs = BTreeSet::new();
     let mut pks = BTreeSet::new();
     for m in members {
-        if !valid_name(&m.label) || m.x25519_pk == [0u8; 32] {
+        if !valid_name(&m.label)
+            || m.label.len() > 64
+            || !super::envelope::is_contributory_x25519(m.x25519_pk)
+        {
             return Err(Reject::InvalidMember);
         }
         if !addrs.insert(m.address) || !pks.insert(m.x25519_pk) {

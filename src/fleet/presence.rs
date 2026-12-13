@@ -35,7 +35,7 @@ pub fn advertise_setup(
         Some(false) => 1,
         Some(true) => 2,
     };
-    Some([&[SETUP, flag][..], &clear_body(address, name, sent, None)?].concat())
+    Some([&[SETUP, flag][..], &clear_body(address, name, sent, None, false)?].concat())
 }
 
 pub fn is_public(data: &[u8]) -> bool {
@@ -49,7 +49,10 @@ pub fn advertise_sealed(
     keys: &FleetKeys,
     session: Option<[u8; 16]>,
 ) -> Option<Vec<u8>> {
-    let body = clear_body(address, name, sent, session)?;
+    if session == Some([0; 16]) {
+        return None;
+    }
+    let body = clear_body(address, name, sent, session, true)?;
     let frame =
         keys.seal(if session.is_some() { SEALED_SESSION } else { SEALED }, PRESENCE_DOMAIN, &body)?;
     (frame.len() <= MAX_ADVERTISEMENT).then_some(frame)
@@ -91,12 +94,30 @@ pub fn observe(
     if local == Some(address) {
         return None;
     }
-    let session = if version == SEALED_SESSION { Some(r.take::<16>()?) } else { None };
+    let session = if version == SEALED_SESSION {
+        let s = r.take::<16>()?;
+        if s == [0; 16] {
+            return None;
+        }
+        Some(s)
+    } else {
+        None
+    };
     let tail = r.rest();
     if tail.is_empty() || tail.len() > MAX_NAME {
         return None;
     }
-    let name = std::str::from_utf8(tail).ok().filter(|n| valid_name(n))?;
+    let name_bytes = if authenticated {
+        let trimmed = tail.strip_suffix(&[]).unwrap_or(tail);
+        let end = trimmed.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        &trimmed[..end]
+    } else {
+        tail
+    };
+    if name_bytes.is_empty() {
+        return None;
+    }
+    let name = std::str::from_utf8(name_bytes).ok().filter(|n| valid_name(n))?;
     Some(Sight { address, name: name.to_string(), sent, authenticated, session, enrolled })
 }
 
@@ -105,18 +126,23 @@ fn clear_body(
     name: &str,
     sent: UnixMs,
     session: Option<[u8; 16]>,
+    pad_name: bool,
 ) -> Option<Vec<u8>> {
     let encoded = name.as_bytes();
     if !valid_name(name) || encoded.is_empty() || encoded.len() > MAX_NAME {
         return None;
     }
-    let mut body = Vec::with_capacity(30 + encoded.len());
+    let name_cap = if pad_name { MAX_NAME } else { encoded.len() };
+    let mut body = Vec::with_capacity(30 + name_cap);
     body.extend(sent.0.to_be_bytes());
     body.extend(address.bytes());
     if let Some(session) = session {
         body.extend(session);
     }
     body.extend(encoded);
+    if pad_name {
+        body.resize(body.len() + (MAX_NAME - encoded.len()), 0);
+    }
     Some(body)
 }
 
@@ -238,7 +264,7 @@ mod tests {
         Address::new([b, 0, 0, 0, 0, 1]).unwrap()
     }
     fn advertise(address: Address, name: &str, sent: UnixMs) -> Option<Vec<u8>> {
-        Some([&[VERSION][..], &clear_body(address, name, sent, None)?].concat())
+        Some([&[VERSION][..], &clear_body(address, name, sent, None, false)?].concat())
     }
 
     #[test]

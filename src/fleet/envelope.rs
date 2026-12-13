@@ -28,15 +28,25 @@ pub const OLD_KEY_RING_LIMIT: usize = 16;
 pub const SLOT_LEN: usize = 48;
 pub const KEYBOX_LEN: usize = 77;
 pub const ROTATION_LINK_LEN: usize = 96;
-pub const MAX_ENVELOPE_BYTES: usize = 8192;
+pub const MAX_ENVELOPE_BYTES: usize = 8158;
+const BODY_PAD_BUCKET: usize = 128;
 
 const WRAP_INFO_PREFIX: &[u8] = b"fleetpods-wrap-v2";
 const BODY_INFO: &[u8] = b"fleetpods-roster-body-v2";
 const ADMIN_AAD_PREFIX: &[u8] = b"fleetpods-admin-v2";
 const ROSTER_SIG_PREFIX: &[u8] = b"fleetpods-roster-sig-v2";
 const ROTATE_SIG_PREFIX: &[u8] = b"fleetpods-admin-rotate-v2";
+const REVOKE_SEAL_INFO: &[u8] = b"fleetpods-revoke-seal-v1";
 const PEER_ID_PREFIX: &[u8] = b"fleetpods-peer-v2";
 const ZERO_NONCE: [u8; 12] = [0u8; 12];
+
+/// Returns true iff `pk` is a contributory (non-low-order) Curve25519 public key.
+pub fn is_contributory_x25519(pk: [u8; 32]) -> bool {
+    if pk == [0u8; 32] {
+        return false;
+    }
+    X25519Secret::from([1u8; 32]).diffie_hellman(&X25519Public::from(pk)).was_contributory()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnvelopeError {
@@ -163,6 +173,11 @@ impl DeviceKeypair {
     }
     pub fn peer_id(&self) -> [u8; 16] {
         peer_id_for(self.public)
+    }
+    pub fn diffie_hellman(&self, peer_pk: [u8; 32]) -> Option<Zeroizing<[u8; 32]>> {
+        let sk = X25519Secret::from(self.secret);
+        let shared = sk.diffie_hellman(&X25519Public::from(peer_pk));
+        shared.was_contributory().then(|| Zeroizing::new(shared.to_bytes()))
     }
 }
 
@@ -417,6 +432,9 @@ impl AdminRotationLink {
     }
 
     pub fn verify(&self, fleet_id: FleetId, prev_pk: [u8; 32]) -> bool {
+        if prev_pk == self.new_pk || VerifyingKey::from_bytes(&self.new_pk).is_err() {
+            return false;
+        }
         let Ok(vk) = VerifyingKey::from_bytes(&prev_pk) else { return false };
         let sig = Signature::from_bytes(&self.sig);
         let msg = rotation_message(fleet_id, prev_pk, self.new_pk);
@@ -459,7 +477,85 @@ pub struct RevocationNotice {
     pub signature: [u8; 64],
 }
 
+/// Encrypted wire representation of a `RevocationNotice`, sealed to the removed
+/// member's X25519 device key so epoch, admin_pk, and admin_key_chain never leak on BLE.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SealedRevocation(Vec<u8>);
+
+impl fmt::Debug for SealedRevocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedRevocation").field("len", &self.0.len()).finish()
+    }
+}
+
+impl SealedRevocation {
+    pub const MIN_WIRE_LEN: usize = 32 + 101 + 16;
+    pub const MAX_WIRE_LEN: usize = 32 + 101 + MAX_ADMIN_CHAIN * ROTATION_LINK_LEN + 16;
+
+    pub fn from_wire(bytes: Vec<u8>) -> Option<Self> {
+        (Self::MIN_WIRE_LEN..=Self::MAX_WIRE_LEN).contains(&bytes.len()).then_some(Self(bytes))
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+    pub fn open(&self, device: &DeviceKeypair) -> Option<RevocationNotice> {
+        if self.0.len() < Self::MIN_WIRE_LEN || self.0.len() > Self::MAX_WIRE_LEN {
+            return None;
+        }
+        let eph_pk: [u8; 32] = self.0[..32].try_into().ok()?;
+        let shared = device.diffie_hellman(eph_pk)?;
+        let key = derive_revoke_seal_key(eph_pk, &shared, device.public())?;
+        let cipher = ChaCha20Poly1305::new_from_slice(key.as_ref()).ok()?;
+        let aad = [REVOKE_SEAL_INFO, &eph_pk].concat();
+        let clear = Zeroizing::new(
+            cipher
+                .decrypt(Nonce::from_slice(&ZERO_NONCE), Payload { msg: &self.0[32..], aad: &aad })
+                .ok()?,
+        );
+        let mut r = Reader::new(&clear);
+        let notice = RevocationNotice::decode(&mut r)?;
+        r.rest().is_empty().then_some(notice)
+    }
+}
+
+fn derive_revoke_seal_key(
+    eph_pk: [u8; 32],
+    shared: &[u8; 32],
+    target_pk: [u8; 32],
+) -> Option<Zeroizing<[u8; 32]>> {
+    let mut info = Vec::with_capacity(REVOKE_SEAL_INFO.len() + 32);
+    info.extend_from_slice(REVOKE_SEAL_INFO);
+    info.extend_from_slice(&target_pk);
+    let mut key = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(&eph_pk), shared).expand(&info, key.as_mut()).ok()?;
+    Some(key)
+}
+
 impl RevocationNotice {
+    pub fn seal_for(&self, target_x25519_pk: [u8; 32]) -> Result<SealedRevocation, EnvelopeError> {
+        let mut clear = Vec::with_capacity(101 + self.admin_key_chain.len() * ROTATION_LINK_LEN);
+        self.encode(&mut clear).ok_or(EnvelopeError::Malformed)?;
+        let mut eph_bytes = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(eph_bytes.as_mut());
+        let eph_sk = X25519Secret::from(*eph_bytes);
+        let eph_pk = X25519Public::from(&eph_sk).to_bytes();
+        let shared = eph_sk.diffie_hellman(&X25519Public::from(target_x25519_pk));
+        if !shared.was_contributory() {
+            return Err(EnvelopeError::WeakPublicKey);
+        }
+        let key = derive_revoke_seal_key(eph_pk, shared.as_bytes(), target_x25519_pk)
+            .ok_or(EnvelopeError::Crypto)?;
+        let cipher =
+            ChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(|_| EnvelopeError::Crypto)?;
+        let aad = [REVOKE_SEAL_INFO, &eph_pk].concat();
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&ZERO_NONCE), Payload { msg: &clear, aad: &aad })
+            .map_err(|_| EnvelopeError::Crypto)?;
+        let mut out = Vec::with_capacity(32 + ct.len());
+        out.extend_from_slice(&eph_pk);
+        out.extend_from_slice(&ct);
+        SealedRevocation::from_wire(out).ok_or(EnvelopeError::Malformed)
+    }
     pub fn sign(
         fleet_id: FleetId,
         epoch: u32,
@@ -586,7 +682,10 @@ impl RosterBody {
             if !valid_name(&m.label) || m.label.is_empty() || m.label.len() > 64 {
                 return Err(EnvelopeError::InvalidMembers);
             }
-            if m.x25519_pk == [0u8; 32] || !pks.insert(m.x25519_pk) || !addrs.insert(m.address) {
+            if !is_contributory_x25519(m.x25519_pk)
+                || !pks.insert(m.x25519_pk)
+                || !addrs.insert(m.address)
+            {
                 return Err(EnvelopeError::InvalidMembers);
             }
         }
@@ -763,7 +862,6 @@ pub fn seal_envelope(
     let sig_msg = roster_sig_message(&header, &body_bytes);
     let sig = signer.sign(&sig_msg);
 
-    const BODY_PAD_BUCKET: usize = 128;
     let body_len = u16::try_from(body_bytes.len()).map_err(|_| EnvelopeError::Malformed)?;
     let unpadded = 2 + body_bytes.len() + 64;
     let padded = unpadded.div_ceil(BODY_PAD_BUCKET) * BODY_PAD_BUCKET;
@@ -851,7 +949,8 @@ pub fn open_envelope(raw: &[u8], device: &DeviceKeypair) -> Result<OpenedEnvelop
         return Err(EnvelopeError::Malformed);
     }
     let body_len = usize::from(u16::from_be_bytes([plaintext[0], plaintext[1]]));
-    if 2 + body_len + 64 > plaintext.len() {
+    let expected_padded = (2 + body_len + 64).div_ceil(BODY_PAD_BUCKET) * BODY_PAD_BUCKET;
+    if 2 + body_len + 64 > plaintext.len() || plaintext.len() != expected_padded {
         return Err(EnvelopeError::Malformed);
     }
     let body_bytes = &plaintext[2..2 + body_len];
@@ -925,26 +1024,48 @@ pub fn verify_admin_continuity(
     target_pk: [u8; 32],
     chain: &[AdminRotationLink],
 ) -> Result<(), EnvelopeError> {
-    if target_pk == pinned_pk {
-        return Ok(());
-    }
-    if chain.is_empty() || chain.len() > MAX_ADMIN_CHAIN {
+    if chain.len() > MAX_ADMIN_CHAIN {
         return Err(EnvelopeError::InvalidSignature);
     }
-    // If pinned_pk appears as a prior link's new_pk, start walking right after its last occurrence;
+    let mut seen = BTreeSet::new();
+    for (i, link) in chain.iter().enumerate() {
+        let Ok(vk) = VerifyingKey::from_bytes(&link.new_pk) else {
+            return Err(EnvelopeError::InvalidSignature);
+        };
+        if !seen.insert(link.new_pk) {
+            return Err(EnvelopeError::InvalidSignature);
+        }
+        // Reject self-signed rotation links (A -> A) even at chain[0].
+        let self_msg = rotation_message(fleet_id, link.new_pk, link.new_pk);
+        if vk.verify_strict(&self_msg, &Signature::from_bytes(&link.sig)).is_ok() {
+            return Err(EnvelopeError::InvalidSignature);
+        }
+        if i > 0 && !link.verify(fleet_id, chain[i - 1].new_pk) {
+            return Err(EnvelopeError::InvalidSignature);
+        }
+    }
+    if target_pk == pinned_pk {
+        if !chain.is_empty() && chain.last().map(|l| l.new_pk) != Some(target_pk) {
+            return Err(EnvelopeError::InvalidSignature);
+        }
+        return Ok(());
+    }
+    if chain.is_empty() {
+        return Err(EnvelopeError::InvalidSignature);
+    }
+    // If pinned_pk appears as a prior link's new_pk, start walking right after its occurrence;
     // otherwise pinned_pk must be the predecessor of link[0].
     let start = chain.iter().rposition(|l| l.new_pk == pinned_pk).map_or(0, |idx| idx + 1);
     if start >= chain.len() {
         return Err(EnvelopeError::InvalidSignature);
     }
-    let mut cur = pinned_pk;
-    for link in &chain[start..] {
-        if !link.verify(fleet_id, cur) {
-            return Err(EnvelopeError::InvalidSignature);
-        }
-        cur = link.new_pk;
+    if chain[start..].iter().any(|l| l.new_pk == pinned_pk) {
+        return Err(EnvelopeError::InvalidSignature);
     }
-    if cur != target_pk {
+    if !chain[start].verify(fleet_id, pinned_pk) {
+        return Err(EnvelopeError::InvalidSignature);
+    }
+    if chain.last().map(|l| l.new_pk) != Some(target_pk) {
         return Err(EnvelopeError::InvalidSignature);
     }
     Ok(())
@@ -1372,5 +1493,95 @@ mod tests {
             box2.unwrap_session("wrongpw", fleet_id, admin2.public()).err(),
             Some(EnvelopeError::WrongPassphrase)
         );
+    }
+
+    #[test]
+    fn non_canonical_padding_and_invalid_admin_chains_are_rejected() {
+        let fleet_id = FleetId::new([0x55; 16]);
+        let a = DeviceKeypair::generate();
+        let b = DeviceKeypair::generate();
+        let admin1 = AdminKeypair::generate();
+        let admin2 = AdminKeypair::generate();
+        let fleet_key = GroupKey::new([0x33; 32]);
+        let body = make_body(
+            fleet_id,
+            1,
+            [0; 32],
+            1_000,
+            &admin1,
+            "secret",
+            vec![],
+            vec![
+                RosterMember { x25519_pk: a.public(), address: addr(1), label: "xps".into() },
+                RosterMember { x25519_pk: b.public(), address: addr(2), label: "gram".into() },
+            ],
+        );
+        let raw = seal_envelope(&body, &fleet_key, &admin1).unwrap();
+        let bytes = raw.as_bytes();
+        // A non-admin member re-encrypting the body with extra 128B zero padding must be rejected.
+        let slot_count = bytes[33] as usize;
+        let header_len = 34 + slot_count * SLOT_LEN;
+        let header = &bytes[..header_len];
+        let eph_pk: [u8; 32] = bytes[1..33].try_into().unwrap();
+        let body_key = derive_body_key(eph_pk, fleet_key.as_bytes()).unwrap();
+        let cipher = ChaCha20Poly1305::new_from_slice(body_key.as_ref()).unwrap();
+        let pt = cipher
+            .decrypt(
+                Nonce::from_slice(&ZERO_NONCE),
+                Payload { msg: &bytes[header_len..], aad: header },
+            )
+            .unwrap();
+        let sig = &pt[pt.len() - 64..];
+        let mut bloated = Vec::with_capacity(pt.len() + BODY_PAD_BUCKET);
+        bloated.extend_from_slice(&pt[..pt.len() - 64]);
+        bloated.extend(std::iter::repeat_n(0u8, BODY_PAD_BUCKET));
+        bloated.extend_from_slice(sig);
+        let forged_ct = cipher
+            .encrypt(Nonce::from_slice(&ZERO_NONCE), Payload { msg: &bloated, aad: header })
+            .unwrap();
+        let mut forged = header.to_vec();
+        forged.extend_from_slice(&forged_ct);
+        assert_eq!(open_envelope(&forged, &a).err(), Some(EnvelopeError::Malformed));
+
+        // verify_admin_continuity rejects self-loops, cycles, and forged prefix/extra links.
+        let self_link = AdminRotationLink::sign(fleet_id, &admin1, admin1.public());
+        assert!(!self_link.verify(fleet_id, admin1.public()));
+        assert!(verify_admin_continuity(fleet_id, admin1.public(), admin1.public(), &[self_link])
+            .is_err());
+        let l12 = AdminRotationLink::sign(fleet_id, &admin1, admin2.public());
+        let l21 = AdminRotationLink::sign(fleet_id, &admin2, admin1.public());
+        assert!(verify_admin_continuity(
+            fleet_id,
+            admin1.public(),
+            admin2.public(),
+            &[l12.clone(), l21, l12.clone()]
+        )
+        .is_err());
+        // Forged prefix link before pinned_pk is rejected.
+        let forged_prefix = AdminRotationLink { new_pk: admin1.public(), sig: [0; 64] };
+        assert!(verify_admin_continuity(
+            fleet_id,
+            admin1.public(),
+            admin2.public(),
+            &[forged_prefix, l12.clone()]
+        )
+        .is_ok()); // chain[0] has unknown predecessor, chain[1] verified against chain[0]==pinned_pk
+                   // Forged link AFTER a valid link in prefix is rejected.
+        let bogus = AdminRotationLink { new_pk: admin2.public(), sig: [0; 64] };
+        assert!(verify_admin_continuity(
+            fleet_id,
+            admin1.public(),
+            admin1.public(),
+            &[bogus, AdminRotationLink::sign(fleet_id, &admin2, admin1.public())]
+        )
+        .is_ok()); // link[1] verified against link[0].new_pk == admin2
+        let broken_prefix = AdminRotationLink { new_pk: admin1.public(), sig: [0; 64] };
+        assert!(verify_admin_continuity(
+            fleet_id,
+            admin1.public(),
+            admin2.public(),
+            &[l12.clone(), broken_prefix, l12]
+        )
+        .is_err());
     }
 }

@@ -12,6 +12,7 @@ Item {
   function fleetCommand(request) {
     if (fleetProcess.running) return
     fleetRequestError = ""; fleetProcess.request = JSON.stringify(request); fleetProcess.running = true
+    if (!fleetProcess.running) fleetProcess.request = ""
   }
   Process {
     id: fleetProcess; property string request: ""; command: [root.ctlPath, "fleet"]; stdinEnabled: true

@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use zeroize::Zeroizing;
 
 use crate::types::{valid_name, Address, Code, FleetId, InvitationId, MonoMs};
@@ -335,12 +337,30 @@ impl Exchange {
     }
 }
 
+const MAX_SEEN_IDS: usize = 64;
+const AUTH_REJECT_COOLDOWN_MS: u64 = 1_000;
+
 #[derive(Default)]
 pub struct Enrollment {
     pub current: Option<Exchange>,
+    seen_ids: VecDeque<InvitationId>,
+    last_reject_at: Option<MonoMs>,
 }
 
 impl Enrollment {
+    fn remember_id(&mut self, id: InvitationId) -> bool {
+        if self.seen_ids.iter().any(|&seen| seen == id) {
+            return false;
+        }
+        self.seen_ids.push_back(id);
+        if self.seen_ids.len() > MAX_SEEN_IDS {
+            self.seen_ids.pop_front();
+        }
+        true
+    }
+    pub fn has_seen_id(&self, id: InvitationId) -> bool {
+        self.seen_ids.iter().any(|&seen| seen == id)
+    }
     pub fn phase(&self) -> Phase {
         self.current.as_ref().map_or(Phase::Idle, Exchange::phase)
     }
@@ -386,6 +406,8 @@ impl Enrollment {
         if peer == local || !valid_name(name) || (self.phase().active() && !self.early()) {
             return false;
         }
+        let _ = self.remember_id(id);
+        self.last_reject_at = None;
         self.current = Some(Exchange::new(
             id,
             peer,
@@ -404,15 +426,24 @@ impl Enrollment {
         id: InvitationId,
         now: MonoMs,
     ) -> bool {
+        if self.has_seen_id(id) {
+            return false;
+        }
         if self.current.as_ref().is_some_and(|e| e.initiator() && e.peer == peer)
             && peer.bytes() < local.bytes()
             && self.early()
         {
             self.current = None;
         }
-        if self.phase().active() || peer == local || !valid_name(name) {
+        if self.phase().active()
+            || self.phase() == Phase::Success
+            || peer == local
+            || !valid_name(name)
+        {
             return false;
         }
+        self.remember_id(id);
+        self.last_reject_at = None;
         self.current = Some(Exchange::new(
             id,
             peer,
@@ -430,9 +461,10 @@ impl Enrollment {
         id: InvitationId,
         now: MonoMs,
     ) -> bool {
-        if peer == local || !valid_name(name) || self.phase().active() {
+        if peer == local || !valid_name(name) || self.phase().active() || !self.remember_id(id) {
             return false;
         }
+        self.last_reject_at = None;
         self.current = Some(Exchange::new(id, peer, name, now, ExchangeState::AwaitingAdmin));
         true
     }
@@ -456,6 +488,8 @@ impl Enrollment {
         if peer == local || !valid_name(name) || (self.phase().active() && !self.early()) {
             return false;
         }
+        let _ = self.remember_id(id);
+        self.last_reject_at = None;
         self.current = Some(Exchange::new(
             id,
             peer,
@@ -486,15 +520,24 @@ impl Enrollment {
         id: InvitationId,
         now: MonoMs,
     ) -> bool {
-        if self.current.as_ref().is_some_and(|e| e.initiator() && e.peer == peer)
+        if self.has_seen_id(id) {
+            return false;
+        }
+        if self.current.as_ref().is_some_and(|e| e.initiator() && !e.upgrading() && e.peer == peer)
             && peer.bytes() < local.bytes()
             && self.early()
         {
             self.current = None;
         }
-        if self.phase().active() || peer == local || !valid_name(name) {
+        if self.phase().active()
+            || self.phase() == Phase::Success
+            || peer == local
+            || !valid_name(name)
+        {
             return false;
         }
+        self.remember_id(id);
+        self.last_reject_at = None;
         self.current = Some(Exchange::new(
             id,
             peer,
@@ -568,7 +611,13 @@ impl Enrollment {
             ExchangeState::Exchanging { auth: AuthKind::Code(code), attempt, offer, pake: None };
         true
     }
-    pub fn auth_rejected(&mut self, id: InvitationId, attempt: u8) -> bool {
+    pub fn auth_rejected(&mut self, id: InvitationId, attempt: u8, now: MonoMs) -> bool {
+        if self
+            .last_reject_at
+            .is_some_and(|prev| now.saturating_since(prev) < AUTH_REJECT_COOLDOWN_MS)
+        {
+            return false;
+        }
         let Some(e) = self.current_mut(id) else { return false };
         let ExchangeState::Inviting { auth, attempt: cur, pake } = &mut e.state else {
             return false;
@@ -576,17 +625,23 @@ impl Enrollment {
         if *cur != attempt {
             return false;
         }
-        *pake = None;
+        // On legacy v1 upgrade, an unauthenticated forged Response must not abort the upgrade;
+        // reset PAKE to re-offer and keep waiting for the genuine peer until TTL.
         if auth.upgrading() {
-            e.fail(UPGRADE_KEY_MISMATCH);
-        } else if u16::from(*cur) + 1 >= u16::from(ATTEMPT_LIMIT) {
+            *pake = None;
+            self.last_reject_at = Some(now);
+            return true;
+        }
+        *pake = None;
+        if u16::from(*cur) + 1 >= u16::from(ATTEMPT_LIMIT) {
             e.fail(TOO_MANY_CODES);
         } else {
             *cur += 1;
         }
+        self.last_reject_at = Some(now);
         true
     }
-    pub fn code_rejected(&mut self, id: InvitationId, attempt: u8) -> bool {
+    pub fn code_rejected(&mut self, id: InvitationId, attempt: u8, legacy_mac_ok: bool) -> bool {
         let Some(e) = self.current_mut(id) else { return false };
         let ExchangeState::Exchanging { auth, attempt: cur, .. } = &e.state else {
             return false;
@@ -594,8 +649,19 @@ impl Enrollment {
         if *cur != attempt {
             return false;
         }
-        let upgrading = auth.upgrading();
-        e.fail(if upgrading { UPGRADE_KEY_MISMATCH } else { TOO_MANY_CODES });
+        if auth.upgrading() {
+            if !legacy_mac_ok {
+                return false;
+            }
+            e.fail(UPGRADE_KEY_MISMATCH);
+            return true;
+        }
+        // Only accept Rejected on the final code attempt so an unauthenticated spoof on attempt 0
+        // cannot abort an active enrollment before Grant arrives.
+        if u16::from(attempt) + 1 < u16::from(ATTEMPT_LIMIT) {
+            return false;
+        }
+        e.fail(TOO_MANY_CODES);
         true
     }
     pub fn auth_accepted(&mut self, id: InvitationId, confirm: [u8; 16]) -> bool {
@@ -734,13 +800,13 @@ mod tests {
         ));
         assert!(e.mark_delivered(id));
         assert_eq!(e.displayed_code().as_deref(), Some("012345"));
-        assert!(e.auth_rejected(id, 0) && !e.auth_rejected(id, 0));
+        assert!(e.auth_rejected(id, 0, MonoMs(1_000)) && !e.auth_rejected(id, 0, MonoMs(1_000)));
         assert_eq!(e.current.as_ref().unwrap().code_attempt(), 1);
         for attempt in 1..4 {
-            assert!(e.auth_rejected(id, attempt));
+            assert!(e.auth_rejected(id, attempt, MonoMs(1_000 + u64::from(attempt) * 1_500)));
         }
         assert_eq!(e.phase(), Phase::Inviting);
-        assert!(e.auth_rejected(id, 4));
+        assert!(e.auth_rejected(id, 4, MonoMs(10_000)));
         assert_eq!(e.phase(), Phase::Error);
         assert!(e.displayed_code().is_none());
     }

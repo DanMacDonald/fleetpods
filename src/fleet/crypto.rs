@@ -82,12 +82,48 @@ impl AuthenticatedPeerKey {
     }
 }
 
-/// Authenticated acknowledgement for a signed roster sync epoch.
+/// Authenticated acknowledgement for a signed roster sync epoch, bound to both
+/// peers' addresses and their pairwise X25519 shared secret so neither eavesdroppers
+/// nor other fleet members can forge an acknowledgement for an offline peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RosterAckProof {
     pub epoch: u32,
     pub hash_prefix: [u8; 8],
-    pub mac: [u8; 8],
+    pub mac: [u8; 16],
+}
+
+/// AEAD-sealed wire representation of `RosterAckProof` under `FleetKeys`, keeping
+/// `epoch`, `hash_prefix`, and `mac` confidential on BLE.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SealedRosterAck(Vec<u8>);
+
+impl fmt::Debug for SealedRosterAck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedRosterAck").field("len", &self.0.len()).finish()
+    }
+}
+
+impl SealedRosterAck {
+    pub const WIRE_LEN: usize = 1 + 12 + (4 + 8 + 16) + 16;
+
+    pub fn from_wire(bytes: Vec<u8>) -> Option<Self> {
+        (bytes.len() == Self::WIRE_LEN).then_some(Self(bytes))
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+    pub fn open(&self, keys: &FleetKeys) -> Option<RosterAckProof> {
+        let (&version, rest) = self.0.split_first()?;
+        if version != 2 {
+            return None;
+        }
+        let clear = keys.open(2, ROSTER_ACK_DOMAIN, rest)?;
+        let mut r = Reader::new(&clear);
+        let epoch = u32::from_be_bytes(r.take::<4>()?);
+        let hash_prefix = r.take::<8>()?;
+        let mac = r.take::<16>()?;
+        r.rest().is_empty().then_some(RosterAckProof { epoch, hash_prefix, mac })
+    }
 }
 
 impl RosterAckProof {
@@ -96,18 +132,41 @@ impl RosterAckProof {
         fleet_key: &[u8; 32],
         epoch: u32,
         envelope_hash: &[u8; 32],
+        sender: Address,
+        target: Address,
+        pairwise_dh: &[u8; 32],
     ) -> Self {
         let mut hash_prefix = [0u8; 8];
         hash_prefix.copy_from_slice(&envelope_hash[..8]);
-        let mac = roster_ack_mac(fleet_id.bytes(), fleet_key, epoch, &hash_prefix);
+        let mac = roster_ack_mac(
+            fleet_id.bytes(),
+            fleet_key,
+            epoch,
+            &hash_prefix,
+            sender,
+            target,
+            pairwise_dh,
+        );
         Self { epoch, hash_prefix, mac }
     }
+    pub fn seal_wire(&self, keys: &FleetKeys) -> Option<SealedRosterAck> {
+        let mut clear = Vec::with_capacity(4 + 8 + 16);
+        clear.extend_from_slice(&self.epoch.to_be_bytes());
+        clear.extend_from_slice(&self.hash_prefix);
+        clear.extend_from_slice(&self.mac);
+        let sealed = keys.seal(2, ROSTER_ACK_DOMAIN, &clear)?;
+        SealedRosterAck::from_wire(sealed)
+    }
+    #[allow(clippy::too_many_arguments)]
     pub fn verify(
         &self,
         fleet_id: FleetId,
         fleet_key: &[u8; 32],
         current_epoch: u32,
         current_hash: &[u8; 32],
+        sender: Address,
+        target: Address,
+        pairwise_dh: &[u8; 32],
     ) -> bool {
         self.epoch == current_epoch
             && self.hash_prefix == current_hash[..8]
@@ -116,6 +175,9 @@ impl RosterAckProof {
                 fleet_key,
                 self.epoch,
                 &self.hash_prefix,
+                sender,
+                target,
+                pairwise_dh,
                 &self.mac,
             )
     }
@@ -128,6 +190,7 @@ pub const KEYRING_APP: &str = "omnipods";
 pub const PRESENCE_DOMAIN: &[u8] = b"omnipods-presence-v1";
 pub const ROSTER_DOMAIN: &[u8] = b"omnipods-roster-v1";
 pub const ROUTE_DOMAIN: &[u8] = b"omnipods-routing-v1";
+pub const ROSTER_ACK_DOMAIN: &[u8] = b"omnipods-roster-ack-v2";
 
 pub fn enrollment_context(
     id: InvitationId,
@@ -171,12 +234,15 @@ pub struct Pake {
 
 // Only these single-purpose proofs outlive the pairing session key.
 pub(crate) struct Dismissal {
-    pub local: [u8; 32],
+    local: Zeroizing<[u8; 32]>,
     peer: CtOutput<Hmac<Sha256>>,
     pub sealed_done: Option<Vec<u8>>,
 }
 
 impl Dismissal {
+    pub fn local_bytes(&self) -> [u8; 32] {
+        *self.local
+    }
     pub fn accepts(&self, proof: [u8; 32]) -> bool {
         self.peer == CtOutput::new(proof.into())
     }
@@ -219,28 +285,34 @@ impl Pake {
             _ => None,
         }
     }
-    pub fn confirm_response(&self, x25519_pk: &[u8; 32]) -> Option<[u8; 16]> {
-        let mut mac = self.mac(self.initiator)?;
-        mac.update(b"/pk/");
-        mac.update(x25519_pk);
-        let bytes = mac.finalize().into_bytes();
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&bytes[..16]);
-        Some(out)
-    }
-    pub fn verify_response_key(
-        &self,
-        raw_x25519_pk: [u8; 32],
-        tag: &[u8; 16],
-    ) -> Option<AuthenticatedPeerKey> {
-        if raw_x25519_pk == [0u8; 32] {
+    /// Encrypt and authenticate the joiner's static X25519 public key under a dedicated
+    /// PAKE subkey (`joiner-pk`) with `ZERO_NONCE` and `context` as AAD (48 bytes total,
+    /// hiding the static key on BLE while simultaneously proving PAKE key confirmation).
+    pub fn seal_response_pk(&self, x25519_pk: [u8; 32]) -> Option<[u8; 48]> {
+        if self.initiator || !super::envelope::is_contributory_x25519(x25519_pk) {
             return None;
         }
-        let mut mac = self.mac(!self.initiator)?;
-        mac.update(b"/pk/");
-        mac.update(&raw_x25519_pk);
-        mac.verify_truncated_left(tag).ok()?;
-        Some(AuthenticatedPeerKey(raw_x25519_pk))
+        let mut subkey = Zeroizing::new([0u8; 32]);
+        Hkdf::<Sha256>::new(None, self.key()?).expand(b"joiner-pk", subkey.as_mut()).ok()?;
+        let cipher = ChaCha20Poly1305::new_from_slice(subkey.as_ref()).ok()?;
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&[0u8; 12]), Payload { msg: &x25519_pk, aad: &self.context })
+            .ok()?;
+        ct.try_into().ok()
+    }
+    /// Decrypt and authenticate the joiner's static X25519 public key from `Letter::Response`.
+    pub fn open_response_pk(&self, sealed_pk: &[u8; 48]) -> Option<AuthenticatedPeerKey> {
+        if !self.initiator {
+            return None;
+        }
+        let mut subkey = Zeroizing::new([0u8; 32]);
+        Hkdf::<Sha256>::new(None, self.key()?).expand(b"joiner-pk", subkey.as_mut()).ok()?;
+        let cipher = ChaCha20Poly1305::new_from_slice(subkey.as_ref()).ok()?;
+        let pt = cipher
+            .decrypt(Nonce::from_slice(&[0u8; 12]), Payload { msg: sealed_pk, aad: &self.context })
+            .ok()?;
+        let pk: [u8; 32] = pt.try_into().ok()?;
+        super::envelope::is_contributory_x25519(pk).then_some(AuthenticatedPeerKey(pk))
     }
     pub fn grant_tag(&self, envelope: &[u8]) -> Option<[u8; 16]> {
         let mut mac = self.mac(self.initiator)?;
@@ -264,7 +336,7 @@ impl Pake {
             Some(mac.finalize())
         };
         Some(Dismissal {
-            local: proof(self.initiator)?.into_bytes().into(),
+            local: Zeroizing::new(proof(self.initiator)?.into_bytes().into()),
             peer: proof(!self.initiator)?,
             sealed_done: if self.initiator { None } else { Some(self.seal(b"done")?) },
         })
@@ -410,12 +482,25 @@ fn roster_ack_hmac(
     fleet_key: &[u8; 32],
     epoch: u32,
     hash_prefix: &[u8; 8],
+    sender: Address,
+    target: Address,
+    pairwise_dh: &[u8; 32],
 ) -> Hmac<Sha256> {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(fleet_key).expect("32-byte HMAC key");
-    mac.update(b"fleetpods-roster-ack-v1");
+    let mut ikm = Zeroizing::new([0u8; 64]);
+    ikm[..32].copy_from_slice(pairwise_dh);
+    ikm[32..].copy_from_slice(fleet_key);
+    let mut mac_key = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(&fleet_id), ikm.as_ref())
+        .expand(b"fleetpods-roster-ack-key-v2", mac_key.as_mut())
+        .expect("32-byte HKDF output");
+    let mut mac =
+        <Hmac<Sha256> as Mac>::new_from_slice(mac_key.as_ref()).expect("32-byte HMAC key");
+    mac.update(b"fleetpods-roster-ack-v2");
     mac.update(&fleet_id);
     mac.update(&epoch.to_be_bytes());
     mac.update(hash_prefix);
+    mac.update(&sender.bytes());
+    mac.update(&target.bytes());
     mac
 }
 
@@ -424,21 +509,33 @@ pub fn roster_ack_mac(
     fleet_key: &[u8; 32],
     epoch: u32,
     hash_prefix: &[u8; 8],
-) -> [u8; 8] {
-    let bytes = roster_ack_hmac(fleet_id, fleet_key, epoch, hash_prefix).finalize().into_bytes();
-    let mut out = [0u8; 8];
-    out.copy_from_slice(&bytes[..8]);
+    sender: Address,
+    target: Address,
+    pairwise_dh: &[u8; 32],
+) -> [u8; 16] {
+    let bytes =
+        roster_ack_hmac(fleet_id, fleet_key, epoch, hash_prefix, sender, target, pairwise_dh)
+            .finalize()
+            .into_bytes();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&bytes[..16]);
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn verify_roster_ack_mac(
     fleet_id: [u8; 16],
     fleet_key: &[u8; 32],
     epoch: u32,
     hash_prefix: &[u8; 8],
-    tag: &[u8; 8],
+    sender: Address,
+    target: Address,
+    pairwise_dh: &[u8; 32],
+    tag: &[u8; 16],
 ) -> bool {
-    roster_ack_hmac(fleet_id, fleet_key, epoch, hash_prefix).verify_truncated_left(tag).is_ok()
+    roster_ack_hmac(fleet_id, fleet_key, epoch, hash_prefix, sender, target, pairwise_dh)
+        .verify_truncated_left(tag)
+        .is_ok()
 }
 
 fn upgrade_hello_hmac(
@@ -447,12 +544,14 @@ fn upgrade_hello_hmac(
     source: Address,
     target: Address,
     name: &str,
+    sent: UnixMs,
 ) -> Hmac<Sha256> {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("32-byte HMAC key");
-    mac.update(b"fleetpods-v1-hello-v1");
+    mac.update(b"fleetpods-v1-hello-v2");
     mac.update(&id.bytes());
     mac.update(&source.bytes());
     mac.update(&target.bytes());
+    mac.update(&sent.0.to_be_bytes());
     mac.update(name.as_bytes());
     mac
 }
@@ -463,8 +562,9 @@ pub fn upgrade_hello_mac(
     source: Address,
     target: Address,
     name: &str,
+    sent: UnixMs,
 ) -> [u8; 16] {
-    let bytes = upgrade_hello_hmac(secret, id, source, target, name).finalize().into_bytes();
+    let bytes = upgrade_hello_hmac(secret, id, source, target, name, sent).finalize().into_bytes();
     let mut out = [0u8; 16];
     out.copy_from_slice(&bytes[..16]);
     out
@@ -476,9 +576,56 @@ pub fn verify_upgrade_hello_mac(
     source: Address,
     target: Address,
     name: &str,
+    sent: UnixMs,
     tag: &[u8; 16],
 ) -> bool {
-    upgrade_hello_hmac(secret, id, source, target, name).verify_truncated_left(tag).is_ok()
+    upgrade_hello_hmac(secret, id, source, target, name, sent).verify_truncated_left(tag).is_ok()
+}
+
+fn upgrade_control_hmac(
+    secret: &[u8; 32],
+    kind: u8,
+    id: InvitationId,
+    attempt: u8,
+    source: Address,
+    target: Address,
+) -> Hmac<Sha256> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("32-byte HMAC key");
+    mac.update(b"fleetpods-v1-ctrl-v1");
+    mac.update(&[kind, attempt]);
+    mac.update(&id.bytes());
+    mac.update(&source.bytes());
+    mac.update(&target.bytes());
+    mac
+}
+
+pub fn upgrade_control_mac(
+    secret: &[u8; 32],
+    kind: u8,
+    id: InvitationId,
+    attempt: u8,
+    source: Address,
+    target: Address,
+) -> [u8; 16] {
+    let bytes =
+        upgrade_control_hmac(secret, kind, id, attempt, source, target).finalize().into_bytes();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&bytes[..16]);
+    out
+}
+
+pub fn verify_upgrade_control_mac(
+    secret: &[u8; 32],
+    kind: u8,
+    id: InvitationId,
+    attempt: u8,
+    source: Address,
+    target: Address,
+    tag: &[u8; 16],
+) -> bool {
+    upgrade_control_hmac(secret, kind, id, attempt, source, target)
+        .verify_truncated_left(tag)
+        .is_ok()
 }
 
 #[cfg(test)]
@@ -500,19 +647,19 @@ mod tests {
             .unwrap()
             .ends_with(",2]"));
 
-        let pk = [0x42; 32];
+        let pk = crate::fleet::envelope::DeviceKeypair::from_secret([0x42; 32]).public();
         let (mut inv, offer) = Pake::start(true, b"012345", &from_inviter);
         let (mut join, resp) = Pake::start(false, b"012345", &from_inviter);
         assert!(join.finish(&offer) && inv.finish(&resp));
-        let tag = join.confirm_response(&pk).unwrap();
-        assert_eq!(inv.verify_response_key(pk, &tag).map(AuthenticatedPeerKey::as_bytes), Some(pk));
-        assert!(inv.verify_response_key([0; 32], &tag).is_none());
+        let sealed_pk = join.seal_response_pk(pk).unwrap();
+        assert_eq!(inv.open_response_pk(&sealed_pk).map(AuthenticatedPeerKey::as_bytes), Some(pk));
+        assert!(join.seal_response_pk([0; 32]).is_none());
 
         let (mut inv, offer) = Pake::start(true, b"012345", &from_inviter);
         let (mut join, resp) = Pake::start(false, b"999999", &from_inviter);
         assert!(join.finish(&offer) && inv.finish(&resp));
-        let bad_tag = join.confirm_response(&pk).unwrap();
-        assert!(inv.verify_response_key(pk, &bad_tag).is_none());
+        let bad_sealed = join.seal_response_pk(pk).unwrap();
+        assert!(inv.open_response_pk(&bad_sealed).is_none());
     }
 
     #[test]

@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
 
 use crate::fleet::cppmsg::Letter;
-use crate::fleet::crypto::{enrollment_context, AuthenticatedPeerKey, Pake};
+use crate::fleet::crypto::{
+    enrollment_context, verify_upgrade_control_mac, AuthenticatedPeerKey, Pake,
+};
 use crate::fleet::enroll::{Exchange, ExchangeState, Phase};
 use crate::fleet::envelope::{
     open_envelope, seal_envelope, RosterBody, RosterMember, SealedEnvelope,
@@ -14,6 +16,7 @@ use crate::daemon::{Daemon, PendingWrite};
 
 impl Daemon {
     /// Single admission + delivery gate for all decoded BLE wire letters.
+    /// Returns `true` iff the letter was admitted/handled (allowing `radio_inbox.confirm_done`).
     /// `note_letter_peer` runs strictly post-admission so unauthenticated or rejected frames
     /// cannot mutate `discovery` or `enrollment`.
     pub(crate) fn deliver_wire(
@@ -22,37 +25,40 @@ impl Daemon {
         letter: Letter,
         sender_name: Option<String>,
         now: Clock,
-    ) {
+    ) -> bool {
         match letter {
-            Letter::RosterSync { envelope } => {
-                self.apply_roster_sync(from, envelope, now);
-            }
-            Letter::RosterAck(ack) => {
-                self.on_roster_ack(from, ack, now);
-            }
-            Letter::Revoked(notice) => {
-                self.apply_revoked(notice);
-            }
+            Letter::RosterSync { envelope } => self.apply_roster_sync(from, envelope, now),
+            Letter::RosterAck(ack) => self.on_roster_ack(from, ack, now),
+            Letter::Revoked(notice) => self.apply_revoked(notice),
             Letter::JoinRequest { id, name } => {
-                if !self.accepts_join_request(now.mono) {
-                    return;
+                if !self.accepts_join_request(now.mono) || self.enrollment.has_seen_id(id) {
+                    return false;
                 }
-                self.note_letter_peer(from, sender_name, false, now);
                 if self.admin_unlocked() {
                     if let Ok(code) = crate::types::Code::from_os() {
                         if self.invite(from, &name, code, id, now) {
+                            self.note_letter_peer(from, sender_name, false, now);
                             self.send_offer();
+                            return true;
                         }
                     }
+                    false
                 } else if let Some(local) = self.local_address {
-                    self.enrollment.receive_join_needing_admin(local, from, &name, id, now.mono);
+                    if self.enrollment.receive_join_needing_admin(local, from, &name, id, now.mono)
+                    {
+                        self.note_letter_peer(from, sender_name, false, now);
+                        return true;
+                    }
+                    false
+                } else {
+                    false
                 }
             }
-            Letter::UpgradeHello { id, name, mac } => {
-                let Some(secret) = self.verify_upgrade_hello(from, id, &name, &mac) else {
-                    return;
+            Letter::UpgradeHello { id, name, sent, mac } => {
+                let Some(secret) = self.verify_upgrade_hello(from, id, &name, sent, &mac, now)
+                else {
+                    return false;
                 };
-                self.note_letter_peer(from, sender_name, false, now);
                 if self.enrollment.receive_legacy_upgrade(
                     self.local_address.unwrap_or(from),
                     from,
@@ -61,8 +67,11 @@ impl Daemon {
                     id,
                     now.mono,
                 ) {
+                    self.note_letter_peer(from, sender_name, false, now);
                     self.send(from, Letter::Ack { id });
+                    return true;
                 }
+                false
             }
             Letter::Hello { id, name } => {
                 let requested = self.enrollment.current.as_ref().is_some_and(|e| {
@@ -82,19 +91,31 @@ impl Daemon {
                 if requested || fresh {
                     self.note_letter_peer(from, sender_name, false, now);
                     self.send(from, Letter::Ack { id });
+                    return true;
                 }
+                false
             }
             other => {
-                let Some(id) = other.id() else { return };
+                let Some(id) = other.id() else { return false };
                 if !self.enrollment.current.as_ref().is_some_and(|e| e.id == id && e.peer == from) {
-                    return;
+                    return false;
                 }
-                self.note_letter_peer(from, sender_name, false, now);
-                self.deliver_exchange(from, id, other, now);
+                let active_before = self.enrollment.phase().active();
+                let accepted = self.deliver_exchange(from, id, other, now);
+                if accepted && active_before {
+                    self.note_letter_peer(from, sender_name, false, now);
+                }
+                accepted
             }
         }
     }
-    fn deliver_exchange(&mut self, from: Address, id: InvitationId, letter: Letter, now: Clock) {
+    fn deliver_exchange(
+        &mut self,
+        from: Address,
+        id: InvitationId,
+        letter: Letter,
+        now: Clock,
+    ) -> bool {
         match letter {
             Letter::Ack { .. } => {
                 if self.enrollment.mark_delivered(id) {
@@ -103,6 +124,9 @@ impl Daemon {
                     } else {
                         self.outbound.stop_repeat();
                     }
+                    true
+                } else {
+                    false
                 }
             }
             Letter::Offer { attempt, public, .. } => {
@@ -114,17 +138,21 @@ impl Daemon {
                     } else if ack_offer {
                         self.send(from, Letter::Ack { id });
                     }
+                    true
+                } else {
+                    false
                 }
             }
-            Letter::Response { attempt, public, confirm, x25519_pk, .. } => {
-                self.on_response(from, id, attempt, &public, confirm, x25519_pk, now);
+            Letter::Response { attempt, public, sealed_pk, .. } => {
+                self.on_response(from, id, attempt, &public, sealed_pk, now)
             }
-            Letter::Grant { confirm, envelope, .. } => {
-                self.on_grant(id, confirm, envelope);
-            }
+            Letter::Grant { confirm, envelope, .. } => self.on_grant(from, id, confirm, envelope),
             Letter::Saved { .. } => {
                 if self.enrollment.note_peer_saved(id) {
                     self.send(from, Letter::Commit { id });
+                    true
+                } else {
+                    false
                 }
             }
             Letter::Commit { .. } => {
@@ -136,22 +164,36 @@ impl Daemon {
                 {
                     self.send(from, Letter::Done { id });
                     self.enrollment.note_confirmed(id);
+                    true
+                } else {
+                    false
                 }
             }
             Letter::Done { .. } if self.enrollment.phase() == Phase::WaitingDone => {
                 self.enrollment.note_confirmed(id);
                 self.peer_current_epoch_seen.insert(from, now.mono);
                 self.queue_roster_sync_others(from, now);
+                true
             }
             Letter::Dismiss { proof, sealed_done, .. } => {
+                let mut handled = false;
                 if sealed_done.is_some() && self.enrollment.phase() == Phase::WaitingDone {
                     self.enrollment.note_confirmed(id);
                     self.peer_current_epoch_seen.insert(from, now.mono);
                     self.queue_roster_sync_others(from, now);
+                    handled = true;
                 }
+                let had_current = self.enrollment.current.is_some();
                 self.enrollment.peer_dismissed(id, proof);
+                handled || (had_current && self.enrollment.current.is_none())
             }
-            Letter::Cancel { .. } if self.enrollment.phase().active() => {
+            Letter::Cancel { sealed, .. } if self.enrollment.phase().active() => {
+                // During legacy v1 upgrade before PAKE is ready, ignore unauthenticated Cancel.
+                if self.enrollment.current.as_ref().is_some_and(Exchange::upgrading)
+                    && sealed.is_none()
+                {
+                    return false;
+                }
                 if matches!(
                     self.enrollment.phase(),
                     Phase::Exchanging
@@ -159,15 +201,31 @@ impl Daemon {
                         | Phase::WaitingCommit
                         | Phase::WaitingDone
                 ) {
-                    self.enrollment.fail(id, "The other device could not finish fleet setup. Check its message before trying again.");
+                    self.enrollment.fail(id, "The other device could not finish fleet setup. Check its message before trying again.")
                 } else {
-                    self.enrollment.cancel(id);
+                    self.enrollment.cancel(id)
                 }
             }
-            Letter::Rejected { attempt, .. } => {
-                self.enrollment.code_rejected(id, attempt);
+            Letter::Rejected { attempt, mac, .. } => {
+                let legacy_mac_ok = match (
+                    mac,
+                    self.local_address,
+                    self.enrollment
+                        .current
+                        .as_ref()
+                        .filter(|e| e.upgrading())
+                        .and_then(|e| e.pake_secret()),
+                ) {
+                    (Some(tag), Some(local), Some(secret)) if secret.len() == 32 => {
+                        let mut key = [0u8; 32];
+                        key.copy_from_slice(secret);
+                        verify_upgrade_control_mac(&key, 1, id, attempt, from, local, &tag)
+                    }
+                    _ => false,
+                };
+                self.enrollment.code_rejected(id, attempt, legacy_mac_ok)
             }
-            _ => {}
+            _ => false,
         }
     }
     pub(crate) fn answer_submit(&mut self) {
@@ -180,52 +238,48 @@ impl Daemon {
         if !pake.finish(offer) {
             return;
         }
-        let Some(confirm) = pake.confirm_response(&x25519_pk) else { return };
+        let Some(sealed_pk) = pake.seal_response_pk(x25519_pk) else { return };
         e.set_pake(pake);
-        self.send(peer, Letter::Response { id, attempt, public, confirm, x25519_pk });
+        self.send(peer, Letter::Response { id, attempt, public, sealed_pk });
     }
-    #[allow(clippy::too_many_arguments)]
     fn on_response(
         &mut self,
         from: Address,
         id: InvitationId,
         attempt: u8,
         public: &[u8],
-        confirm: [u8; 16],
-        raw_peer_x25519_pk: [u8; 32],
+        sealed_pk: [u8; 48],
         now: Clock,
-    ) {
+    ) -> bool {
         let verified_key = {
             let Some(e) = self.enrollment.current.as_mut().filter(
                 |e| matches!(e.state, ExchangeState::Inviting { attempt: a, .. } if a == attempt),
             ) else {
-                return;
+                return false;
             };
-            let Some(pake) = e.pake_mut() else { return };
-            pake.finish(public)
-                .then(|| pake.verify_response_key(raw_peer_x25519_pk, &confirm))
-                .flatten()
+            let Some(pake) = e.pake_mut() else { return false };
+            pake.finish(public).then(|| pake.open_response_pk(&sealed_pk)).flatten()
         };
         let Some(peer_key) = verified_key else {
-            if !self.enrollment.auth_rejected(id, attempt) {
-                return;
+            if !self.enrollment.auth_rejected(id, attempt, now.mono) {
+                return false;
             }
             if self.enrollment.phase() == Phase::Error {
-                self.send(from, Letter::Rejected { id, attempt });
+                self.send(from, Letter::Rejected { id, attempt, mac: None });
             } else {
                 self.send_offer();
             }
-            return;
+            return false;
         };
         let Some(proposal) =
             self.proposal_for_peer(peer_key, now).and_then(|p| self.prepare_enrollment(id, p))
         else {
-            return;
+            return false;
         };
         let Some(tag) =
             self.enrollment.pake().and_then(|p| p.grant_tag(proposal.raw_envelope.as_bytes()))
         else {
-            return;
+            return false;
         };
         let pending_admin = self
             .enrollment
@@ -234,7 +288,7 @@ impl Daemon {
             .and_then(|e| e.pending_admin.take())
             .map(|(_, session, _, persisted)| UnlockedAdmin { session, persisted });
         if !self.enrollment.auth_accepted(id, tag) {
-            return;
+            return false;
         }
         self.outbound.stop_repeat();
         let write_id = self.next_write_id();
@@ -244,18 +298,48 @@ impl Daemon {
             fleet: proposal,
             admin: pending_admin,
         });
+        true
     }
-    fn on_grant(&mut self, id: InvitationId, confirm: [u8; 16], envelope: SealedEnvelope) {
+    fn on_grant(
+        &mut self,
+        from: Address,
+        id: InvitationId,
+        confirm: [u8; 16],
+        envelope: SealedEnvelope,
+    ) -> bool {
         if !self.enrollment.current.as_ref().is_some_and(|e| {
             e.awaiting_grant()
                 && e.pake().is_some_and(|p| p.verify_grant_tag(envelope.as_bytes(), &confirm))
         }) {
-            return;
+            return false;
         }
         let Ok(opened) = open_envelope(envelope.as_bytes(), &self.device_key) else {
             self.reject_enrollment(id, Reject::InvalidSignature);
-            return;
+            return true;
         };
+        let Some(local) = self.local_address else {
+            self.reject_enrollment(id, Reject::InvalidMember);
+            return true;
+        };
+        let local_pk = self.device_key.public();
+        let local_matches =
+            opened.body.members.iter().any(|m| m.x25519_pk == local_pk && m.address == local);
+        let peer_in_roster = opened.body.members.iter().any(|m| m.address == from);
+        if !local_matches || !peer_in_roster {
+            self.reject_enrollment(id, Reject::InvalidMember);
+            return true;
+        }
+        // On Legacy v1 -> v2 auto-upgrade, enforce epoch == 1 and members subset of legacy v1.
+        if self.enrollment.current.as_ref().is_some_and(Exchange::upgrading) {
+            let valid_legacy = self.membership.legacy_v1().is_some_and(|legacy| {
+                opened.body.epoch == 1
+                    && opened.body.members.iter().all(|m| legacy.has_member(m.address))
+            });
+            if !valid_legacy {
+                self.reject_enrollment(id, Reject::InvalidMember);
+                return true;
+            }
+        }
         let proposal = Fleet::from_opened(opened, VecDeque::new());
         if let Some(proposal) = self.prepare_enrollment(id, proposal) {
             if self.enrollment.grant_accepted(id) {
@@ -269,6 +353,7 @@ impl Daemon {
                 });
             }
         }
+        true
     }
     fn prepare_enrollment(&mut self, id: InvitationId, proposal: Proposal) -> Option<Proposal> {
         self.membership.prepare(proposal).map_err(|r| self.reject_enrollment(id, r)).ok()
@@ -556,7 +641,7 @@ mod tests {
             assert!(host.enrollment.pake().is_none());
         }
         let (_, dismissal) = inviter.enrollment.dismiss(id).unwrap();
-        let close = Letter::Dismiss { id, proof: dismissal.local, sealed_done: None };
+        let close = Letter::Dismiss { id, proof: dismissal.local_bytes(), sealed_done: None };
         feed_parts(&mut joiner, &wire_parts(3, 2, "other", &close, 2), now);
         feed_parts(&mut joiner, &wire_parts(1, 2, "xps", &forged, 3), now);
         assert_eq!(joiner.enrollment.phase(), Phase::Success);
@@ -579,13 +664,7 @@ mod tests {
         deliver(
             &mut inviter,
             address(2),
-            Letter::Response {
-                id,
-                attempt: 99,
-                public: vec![0x42; 32],
-                confirm: [0; 16],
-                x25519_pk: dev_key(2).public(),
-            },
+            Letter::Response { id, attempt: 99, public: vec![0x42; 32], sealed_pk: [0; 48] },
             now,
         );
         assert!(inviter.enrollment.pake().is_some());
@@ -605,8 +684,7 @@ mod tests {
                 id: InvitationId::new([5; 16]),
                 attempt: 0,
                 public: vec![0x42; 32],
-                confirm: [0; 16],
-                x25519_pk: dev_key(2).public(),
+                sealed_pk: [0; 48],
             },
             now,
         );
@@ -909,7 +987,7 @@ mod tests {
         feed_parts(&mut inviter, &wire_parts(7, 1, "attacker", &fake_ack, 1), now);
         assert!(inviter.discovery.hosts().is_empty());
 
-        // MITM swapping x25519_pk in Letter::Response must fail PAKE confirm verification.
+        // MITM tampering with sealed_pk in Letter::Response must fail PAKE AEAD decryption.
         let id = InvitationId::new([0x33; 16]);
         let code = Code::parse("246810").unwrap();
         assert!(inviter.invite(address(2), "gram", code.clone(), id, now));
@@ -920,8 +998,8 @@ mod tests {
         assert!(joiner.enrollment.submit_code(id, code));
         joiner.answer_submit();
         let (_, mut letter) = joiner.outbox.pop().unwrap();
-        if let Letter::Response { ref mut x25519_pk, .. } = letter {
-            *x25519_pk = dev_key(99).public();
+        if let Letter::Response { ref mut sealed_pk, .. } = letter {
+            sealed_pk[0] ^= 0xff;
         } else {
             panic!("expected Response");
         }
@@ -1111,8 +1189,8 @@ mod tests {
         let (mut p_inv, offer) = Pake::start(true, b"123456", b"ctx");
         let (mut p_join, resp) = Pake::start(false, b"123456", b"ctx");
         assert!(p_join.finish(&offer) && p_inv.finish(&resp));
-        let tag = p_join.confirm_response(&dev_key(3).public()).unwrap();
-        let peer_key = p_inv.verify_response_key(dev_key(3).public(), &tag).unwrap();
+        let sealed_pk = p_join.seal_response_pk(dev_key(3).public()).unwrap();
+        let peer_key = p_inv.open_response_pk(&sealed_pk).unwrap();
 
         // Sleeping peer (gram not yet seen at epoch 4): chain MUST be preserved for enrollment & rotation.
         let mut xps = host("xps", 1, Some(fleet.clone()), Some(admin_session(3)), false);
@@ -1142,5 +1220,108 @@ mod tests {
         xps.enrollment.current = None;
         let rot_pruned = xps.rotation_target(None, false, None, now).unwrap();
         assert!(rot_pruned.prune_chain);
+    }
+
+    #[test]
+    fn enrollment_hardening_blocks_spoofed_rejected_hello_displacement_and_rogue_v1_upgrade() {
+        let now = Clock::new(10_000, 1_700_000_010_000);
+        let legacy = crate::fleet::members::LegacyV1 {
+            id: FleetId::new([7; 16]),
+            key: GroupKey::new([8; 32]),
+            members: vec![address(1), address(2)],
+        };
+        let mut xps = host("xps", 1, None, None, false);
+        let mut gram = host("gram", 2, None, None, false);
+        xps.membership.set_legacy_v1(legacy.clone());
+        gram.membership.set_legacy_v1(legacy.clone());
+
+        // 1. Unauthenticated Hello from lower-MAC peer cannot displace an active UpgradeHello.
+        let a1 = admin_session(1);
+        let kb =
+            AdminKeybox::wrap_with_key(&a1.wrap_key, FleetId::new([9; 16]), &a1.keypair).unwrap();
+        assert!(gram.begin_create_fleet(
+            address(1),
+            "xps",
+            FleetId::new([9; 16]),
+            a1,
+            kb,
+            true,
+            now
+        ));
+        assert!(gram.enrollment.current.as_ref().unwrap().upgrading());
+        assert!(!gram.deliver_wire(
+            address(1),
+            Letter::Hello { id: InvitationId::new([0xaa; 16]), name: "xps".into() },
+            Some("xps".into()),
+            now,
+        ));
+        assert!(gram.enrollment.current.as_ref().unwrap().upgrading());
+
+        // 2. Stale UpgradeHello timestamp is rejected, and replayed InvitationId is rejected.
+        let (_, upgrade_hello) = gram.outbox.pop().unwrap();
+        let Letter::UpgradeHello { id: up_id, name: up_name, sent: up_sent, mac: up_mac } =
+            upgrade_hello
+        else {
+            panic!("expected UpgradeHello");
+        };
+        assert!(!xps.deliver_wire(
+            address(2),
+            Letter::UpgradeHello {
+                id: up_id,
+                name: up_name.clone(),
+                sent: crate::types::UnixMs(now.unix.0 - 60_000),
+                mac: up_mac,
+            },
+            Some("gram".into()),
+            now,
+        ));
+        assert!(xps.deliver_wire(
+            address(2),
+            Letter::UpgradeHello { id: up_id, name: up_name.clone(), sent: up_sent, mac: up_mac },
+            Some("gram".into()),
+            now,
+        ));
+        // Cancel and replay same InvitationId -> must be rejected by seen_ids!
+        assert!(xps.enrollment.cancel(up_id));
+        assert!(!xps.deliver_wire(
+            address(2),
+            Letter::UpgradeHello { id: up_id, name: up_name, sent: up_sent, mac: up_mac },
+            Some("gram".into()),
+            now,
+        ));
+
+        // 3. Spoofed Rejected at attempt 0 cannot abort a code-based enrollment in Exchanging.
+        let mut inv = host("xps", 1, None, None, false);
+        let mut join = host("gram", 2, None, None, false);
+        let id = InvitationId::new([0xbb; 16]);
+        let code = Code::parse("123456").unwrap();
+        assert!(inv.invite(address(2), "gram", code.clone(), id, now));
+        assert!(join.enrollment.receive_invite(address(2), address(1), "xps", id, now.mono));
+        assert!(inv.enrollment.mark_delivered(id));
+        inv.send_offer();
+        transfer(&mut inv, &mut join, now);
+        assert!(join.enrollment.submit_code(id, code));
+        join.answer_submit();
+        assert_eq!(join.enrollment.phase(), Phase::Exchanging);
+        assert!(!join.deliver_wire(
+            address(1),
+            Letter::Rejected { id, attempt: 0, mac: None },
+            None,
+            now
+        ));
+        assert_eq!(join.enrollment.phase(), Phase::Exchanging);
+
+        // 4. Locked keyring with cached fleet suppresses fleet_keys() and unauthenticated SETUP
+        //    does not spoof offline fleet members into discovery.
+        let fleet = signed_fleet(1, 1, 1, &[(1, "xps"), (2, "gram")]);
+        let mut locked = host("xps", 1, Some(fleet), None, false);
+        locked.membership.set_locked(true);
+        assert!(locked.fleet_keys().is_none());
+        locked.membership.set_locked(false);
+        let spoof_setup =
+            crate::fleet::presence::advertise_setup(address(2), "fake-gram", now.unix, Some(false))
+                .unwrap();
+        locked.step(Input::Advertisement(spoof_setup), now);
+        assert!(locked.discovery.hosts().is_empty());
     }
 }

@@ -211,7 +211,7 @@ Panel {
   onOpenedChanged: {
     connectionNotification.tick()
     if (opened) pods.setPanelOpen(true)
-    else { panelYielding = false; panelSawActive = false; if (!anySibling("opened", false)) pods.setPanelOpen(false) }
+    else { panelYielding = false; panelSawActive = false; fleetSettings.clearFields(); if (!anySibling("opened", false)) pods.setPanelOpen(false) }
     if (!opened) return
     statusConsole.expanded = false; cursor = -1; fleetPane.hiddenWhilePairing = false; pods.refresh()
     if (!fleetVisible) pods.requestActivity("panel-opened", Date.now())

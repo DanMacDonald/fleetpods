@@ -13,7 +13,7 @@ use crate::audio::mic::{MicConsumer, MicPath};
 use crate::fleet::crypto::{SecretBytes, SecretText};
 use crate::fleet::envelope::{
     open_envelope, push_rotation_link, seal_envelope, AdminKeybox, AdminKeypair, AdminRotationLink,
-    AdminSession, DeviceKeypair, RevocationNotice, RosterBody, RosterMember,
+    AdminSession, DeviceKeypair, RevocationNotice, RosterBody, RosterMember, SealedRevocation,
     KDF_PROFILE_ARGON2ID_V1,
 };
 use crate::fleet::members::{AccessoryKeys, Fleet, GroupKey};
@@ -80,7 +80,7 @@ enum Job {
 }
 
 type RotateResult =
-    Result<(Fleet, AdminSession, bool, Option<RevocationNotice>, KeyringStoredFleet), String>;
+    Result<(Fleet, AdminSession, bool, Option<SealedRevocation>, KeyringStoredFleet), String>;
 
 enum SecretJob {
     ResetFleet(Sender<Result<KeyringCleared, String>>),
@@ -398,6 +398,7 @@ impl Session {
             Ok(v) => v,
             Err(e) => return format!("error: {e}\n"),
         };
+        let was_unlocked = target.unlocked_admin.is_some();
         let (next_fleet, new_admin, admin_persisted, revocation, stored) = match self.secret_rpc(
             |reply| SecretJob::RotateFleet {
                 current: Box::new(target.fleet),
@@ -424,7 +425,7 @@ impl Session {
         let removed = remove.zip(revocation);
         self.daemon.apply_rotated_fleet(
             next_fleet,
-            new_admin,
+            was_unlocked.then_some(new_admin),
             admin_persisted,
             removed,
             stored,
@@ -830,23 +831,31 @@ fn spawn_secrets(reports: Sender<Input>) -> (Option<Sender<SecretJob>>, Option<J
                                 .epoch
                                 .checked_add(1)
                                 .ok_or_else(|| "fleet epoch overflow".to_string())?;
-                            let revocation = remove.and_then(|peer| {
-                                current.members.iter().find(|m| m.address == peer).map(|m| {
+                            let revocation = match remove
+                                .and_then(|peer| current.members.iter().find(|m| m.address == peer))
+                            {
+                                Some(m) => {
                                     let rev_chain = if prune_revocation_chain {
                                         Vec::new()
                                     } else {
                                         current.admin_key_chain.clone()
                                     };
-                                    RevocationNotice::sign(
+                                    let notice = RevocationNotice::sign(
                                         current.id,
                                         next_epoch,
                                         m.address,
                                         m.x25519_pk,
                                         &old_session.keypair,
                                         rev_chain,
+                                    );
+                                    Some(
+                                        notice
+                                            .seal_for(m.x25519_pk)
+                                            .map_err(|e| e.message().to_string())?,
                                     )
-                                })
-                            });
+                                }
+                                None => None,
+                            };
                             // Always rotate admin_sk on removal or password change. When keeping
                             // the same password, re-wrap with the cached Argon2id AdminWrapKey
                             // and a fresh random nonce (instant, zero password re-prompt).

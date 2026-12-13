@@ -362,12 +362,13 @@ impl Daemon {
         }
     }
     fn apply_advertisement(&mut self, bytes: &[u8], now: Clock) {
-        if let Some((source, frame)) = self.radio_inbox.accept(bytes, self.local_address, now.mono)
-        {
+        if let Some(frame) = self.radio_inbox.accept(bytes, self.local_address, now.mono) {
             if let Some((letter, name)) =
-                crate::fleet::cppmsg::decode(&frame, self.enrollment.pake())
+                crate::fleet::cppmsg::decode(&frame.payload, self.enrollment.pake())
             {
-                self.deliver_wire(source, letter, name, now);
+                if self.deliver_wire(frame.source, letter, name, now) {
+                    self.radio_inbox.confirm_done(frame.source, frame.msg_id);
+                }
             }
         } else if let Some(sight) = crate::fleet::presence::observe(
             bytes,
@@ -378,10 +379,7 @@ impl Daemon {
             if sight.authenticated {
                 self.peer_current_epoch_seen.insert(sight.address, now.mono);
             }
-            if sight.authenticated
-                || sight.enrolled == Some(false)
-                || !self.membership.contains(sight.address)
-            {
+            if sight.authenticated || !self.membership.contains(sight.address) {
                 self.discovery.observe_presence(sight);
             }
         } else if self.check_stale_epoch_presence(bytes, now) {
@@ -408,6 +406,7 @@ impl Daemon {
                     let selected = self.config.accessory;
                     let tracked = &self.tracked;
                     let acc_keys = &self.membership.accessory_keys;
+                    let discovery = &self.discovery;
                     self.activity_preference.hear(
                         bytes,
                         &keys,
@@ -419,6 +418,7 @@ impl Daemon {
                         local,
                         now.unix,
                         |addr| Some(addr) == local || f.members.iter().any(|m| m.address == addr),
+                        |r, s| discovery.has_authenticated_session(r, s),
                     );
                 }
             } else if let Some(s) = crate::fleet::roster::read(bytes, &keys) {
@@ -531,8 +531,11 @@ impl Daemon {
                     &body,
                     self.enrollment.pake(),
                 ) {
-                    let repeat = if matches!(body, crate::fleet::cppmsg::Letter::RosterSync { .. })
-                    {
+                    let repeat = if matches!(
+                        body,
+                        crate::fleet::cppmsg::Letter::RosterSync { .. }
+                            | crate::fleet::cppmsg::Letter::Revoked(_)
+                    ) {
                         crate::fleet::radio::RepeatKind::RosterSync
                     } else if active {
                         crate::fleet::radio::RepeatKind::Enrollment

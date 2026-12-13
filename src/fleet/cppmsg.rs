@@ -1,6 +1,6 @@
-use super::crypto::{Pake, Reader, RosterAckProof};
-use super::envelope::{RevocationNotice, SealedEnvelope};
-use crate::types::{valid_name, Address, InvitationId};
+use super::crypto::{Pake, Reader, SealedRosterAck};
+use super::envelope::{SealedEnvelope, SealedRevocation, MAX_ENVELOPE_BYTES};
+use crate::types::{valid_name, Address, InvitationId, UnixMs};
 
 pub const WIRE_V2: u8 = 2;
 
@@ -25,66 +25,22 @@ const MAX_NAME: usize = 64;
 
 #[derive(Debug)]
 pub enum Letter {
-    JoinRequest {
-        id: InvitationId,
-        name: String,
-    },
-    Hello {
-        id: InvitationId,
-        name: String,
-    },
-    UpgradeHello {
-        id: InvitationId,
-        name: String,
-        mac: [u8; 16],
-    },
-    Ack {
-        id: InvitationId,
-    },
-    Offer {
-        id: InvitationId,
-        attempt: u8,
-        public: Vec<u8>,
-    },
-    Response {
-        id: InvitationId,
-        attempt: u8,
-        public: Vec<u8>,
-        confirm: [u8; 16],
-        x25519_pk: [u8; 32],
-    },
-    Grant {
-        id: InvitationId,
-        confirm: [u8; 16],
-        envelope: SealedEnvelope,
-    },
-    Saved {
-        id: InvitationId,
-    },
-    Commit {
-        id: InvitationId,
-    },
-    Done {
-        id: InvitationId,
-    },
-    Dismiss {
-        id: InvitationId,
-        proof: [u8; 32],
-        sealed_done: Option<Vec<u8>>,
-    },
-    Cancel {
-        id: InvitationId,
-        sealed: Option<Vec<u8>>,
-    },
-    Rejected {
-        id: InvitationId,
-        attempt: u8,
-    },
-    RosterSync {
-        envelope: SealedEnvelope,
-    },
-    RosterAck(RosterAckProof),
-    Revoked(RevocationNotice),
+    JoinRequest { id: InvitationId, name: String },
+    Hello { id: InvitationId, name: String },
+    UpgradeHello { id: InvitationId, name: String, sent: UnixMs, mac: [u8; 16] },
+    Ack { id: InvitationId },
+    Offer { id: InvitationId, attempt: u8, public: Vec<u8> },
+    Response { id: InvitationId, attempt: u8, public: Vec<u8>, sealed_pk: [u8; 48] },
+    Grant { id: InvitationId, confirm: [u8; 16], envelope: SealedEnvelope },
+    Saved { id: InvitationId },
+    Commit { id: InvitationId },
+    Done { id: InvitationId },
+    Dismiss { id: InvitationId, proof: [u8; 32], sealed_done: Option<Vec<u8>> },
+    Cancel { id: InvitationId, sealed: Option<Vec<u8>> },
+    Rejected { id: InvitationId, attempt: u8, mac: Option<[u8; 16]> },
+    RosterSync { envelope: SealedEnvelope },
+    RosterAck(SealedRosterAck),
+    Revoked(SealedRevocation),
 }
 
 impl Letter {
@@ -128,10 +84,11 @@ pub fn encode(
             out.extend_from_slice(&id.bytes());
             push_name(&mut out, name)?;
         }
-        Letter::UpgradeHello { id, name, mac } => {
+        Letter::UpgradeHello { id, name, sent, mac } => {
             out.push(TAG_UPGRADE_HELLO);
             out.extend_from_slice(&id.bytes());
             push_name(&mut out, name)?;
+            out.extend_from_slice(&sent.0.to_be_bytes());
             out.extend_from_slice(mac);
         }
         Letter::Ack { id } => {
@@ -145,17 +102,16 @@ pub fn encode(
             out.push(*attempt);
             push_bytes_u8(&mut out, public)?;
         }
-        Letter::Response { id, attempt, public, confirm, x25519_pk } => {
+        Letter::Response { id, attempt, public, sealed_pk } => {
             out.push(TAG_RESPONSE);
             out.extend_from_slice(&id.bytes());
             out.push(*attempt);
             push_bytes_u8(&mut out, public)?;
-            out.extend_from_slice(confirm);
-            out.extend_from_slice(x25519_pk);
+            out.extend_from_slice(sealed_pk);
         }
         Letter::Grant { id, confirm, envelope } => {
             let bytes = envelope.as_bytes();
-            if bytes.is_empty() || bytes.len() > u16::MAX as usize {
+            if bytes.is_empty() || bytes.len() > MAX_ENVELOPE_BYTES {
                 return None;
             }
             out.push(TAG_GRANT);
@@ -201,28 +157,32 @@ pub fn encode(
                 out.push(0);
             }
         }
-        Letter::Rejected { id, attempt } => {
+        Letter::Rejected { id, attempt, mac } => {
             out.push(TAG_REJECTED);
             out.extend_from_slice(&id.bytes());
             out.push(*attempt);
+            if let Some(m) = mac {
+                out.push(1);
+                out.extend_from_slice(m);
+            } else {
+                out.push(0);
+            }
         }
         Letter::RosterSync { envelope } => {
             let bytes = envelope.as_bytes();
-            if bytes.is_empty() || bytes.len() > u16::MAX as usize {
+            if bytes.is_empty() || bytes.len() > MAX_ENVELOPE_BYTES {
                 return None;
             }
             out.push(TAG_ROSTER_SYNC);
             out.extend_from_slice(bytes);
         }
-        Letter::RosterAck(ack) => {
+        Letter::RosterAck(sealed) => {
             out.push(TAG_ROSTER_ACK);
-            out.extend_from_slice(&ack.epoch.to_be_bytes());
-            out.extend_from_slice(&ack.hash_prefix);
-            out.extend_from_slice(&ack.mac);
+            out.extend_from_slice(sealed.as_bytes());
         }
-        Letter::Revoked(notice) => {
+        Letter::Revoked(sealed) => {
             out.push(TAG_REVOKED);
-            notice.encode(&mut out)?;
+            out.extend_from_slice(sealed.as_bytes());
         }
     }
     Some(out)
@@ -240,16 +200,12 @@ pub fn decode(payload: &[u8], pake: Option<&Pake>) -> Option<(Letter, Option<Str
             Some((Letter::RosterSync { envelope }, None))
         }
         TAG_ROSTER_ACK => {
-            let epoch = u32::from_be_bytes(r.take::<4>()?);
-            let hash_prefix = r.take::<8>()?;
-            let mac = r.take::<8>()?;
-            r.rest()
-                .is_empty()
-                .then_some((Letter::RosterAck(RosterAckProof { epoch, hash_prefix, mac }), None))
+            let sealed = SealedRosterAck::from_wire(r.rest().to_vec())?;
+            Some((Letter::RosterAck(sealed), None))
         }
         TAG_REVOKED => {
-            let notice = RevocationNotice::decode(&mut r)?;
-            r.rest().is_empty().then_some((Letter::Revoked(notice), None))
+            let sealed = SealedRevocation::from_wire(r.rest().to_vec())?;
+            Some((Letter::Revoked(sealed), None))
         }
         _ => decode_invitation(tag, r, pake),
     }
@@ -275,9 +231,10 @@ fn decode_invitation(
         }
         TAG_UPGRADE_HELLO => {
             let name = read_name(&mut r)?;
+            let sent = UnixMs(u64::from_be_bytes(r.take::<8>()?));
             let mac = r.take::<16>()?;
             sender_name = Some(name.clone());
-            Letter::UpgradeHello { id, name, mac }
+            Letter::UpgradeHello { id, name, sent, mac }
         }
         TAG_ACK => {
             sender_name = Some(read_name(&mut r)?);
@@ -291,9 +248,8 @@ fn decode_invitation(
         TAG_RESPONSE => {
             let attempt = r.u8()?;
             let public = read_bytes_u8(&mut r)?;
-            let confirm = r.take::<16>()?;
-            let x25519_pk = r.take::<32>()?;
-            Letter::Response { id, attempt, public, confirm, x25519_pk }
+            let sealed_pk = r.take::<48>()?;
+            Letter::Response { id, attempt, public, sealed_pk }
         }
         TAG_GRANT => {
             let confirm = r.take::<16>()?;
@@ -350,7 +306,15 @@ fn decode_invitation(
             }
             Letter::Cancel { id, sealed }
         }
-        TAG_REJECTED => Letter::Rejected { id, attempt: r.u8()? },
+        TAG_REJECTED => {
+            let attempt = r.u8()?;
+            let mac = match r.u8()? {
+                0 => None,
+                1 => Some(r.take::<16>()?),
+                _ => return None,
+            };
+            Letter::Rejected { id, attempt, mac }
+        }
         _ => return None,
     };
     if !r.rest().is_empty() {
@@ -427,11 +391,33 @@ pub(crate) fn unb64(text: &str) -> Option<Vec<u8>> {
     if !bytes.len().is_multiple_of(4) {
         return None;
     }
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for c in bytes.chunks(4) {
+    let chunks = bytes.len() / 4;
+    let mut out = Vec::with_capacity(chunks * 3);
+    for (idx, c) in bytes.chunks(4).enumerate() {
+        let last = idx + 1 == chunks;
+        if (c[2] == b'=' || c[3] == b'=') && !last {
+            return None;
+        }
+        if c[2] == b'=' && c[3] != b'=' {
+            return None;
+        }
         let (a, b) = (val(c[0])?, val(c[1])?);
-        let c2 = if c[2] == b'=' { 0 } else { val(c[2])? };
-        let c3 = if c[3] == b'=' { 0 } else { val(c[3])? };
+        let c2 = if c[2] == b'=' {
+            if b & 0x0f != 0 {
+                return None;
+            }
+            0
+        } else {
+            val(c[2])?
+        };
+        let c3 = if c[3] == b'=' {
+            if c2 & 0x03 != 0 {
+                return None;
+            }
+            0
+        } else {
+            val(c[3])?
+        };
         let n = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c2) << 6) | u32::from(c3);
         out.push((n >> 16) as u8);
         if c[2] != b'=' {
@@ -477,24 +463,23 @@ mod tests {
                 .unwrap();
         assert!(offer_wire.len() <= CHUNK, "Offer was {} bytes (> {CHUNK})", offer_wire.len());
 
+        let dev = crate::fleet::envelope::DeviceKeypair::from_secret([0x42; 32]);
+        let sealed_pk = join.seal_response_pk(dev.public()).unwrap();
         let resp_wire = encode(
             addr(2),
             addr(1),
             "gram",
-            &Letter::Response {
-                id,
-                attempt: 0,
-                public: resp,
-                confirm: join.confirm_response(&[0x42; 32]).unwrap(),
-                x25519_pk: [0x42; 32],
-            },
+            &Letter::Response { id, attempt: 0, public: resp, sealed_pk },
             None,
         )
         .unwrap();
         assert!(resp_wire.len() <= CHUNK, "Response was {} bytes (> {CHUNK})", resp_wire.len());
+        // Joiner's static X25519 public key must never appear in plaintext on BLE.
+        assert!(!resp_wire.windows(32).any(|w| w == dev.public()));
         assert!(matches!(
             decode(&resp_wire, None),
-            Some((Letter::Response { x25519_pk, .. }, None)) if x25519_pk == [0x42; 32]
+            Some((Letter::Response { sealed_pk: got, .. }, None))
+                if inv.open_response_pk(&got).map(|k| k.as_bytes()) == Some(dev.public())
         ));
 
         let plain_cancel =
@@ -519,35 +504,44 @@ mod tests {
             encode(addr(1), addr(2), "xps", &Letter::Commit { id }, Some(&inv)).unwrap();
         let done_wire =
             encode(addr(2), addr(1), "gram", &Letter::Done { id }, Some(&join)).unwrap();
-        let ack_wire = encode(
+        let fk = crate::fleet::crypto::FleetKeys { id: [1; 16], key: [2; 32] };
+        let ack = crate::fleet::crypto::RosterAckProof::sign(
+            crate::types::FleetId::new([1; 16]),
+            &[2; 32],
+            4,
+            &[9; 32],
             addr(2),
             addr(1),
-            "gram",
-            &Letter::RosterAck(RosterAckProof { epoch: 4, hash_prefix: [9; 8], mac: [5; 8] }),
-            None,
+            &[3; 32],
         )
+        .seal_wire(&fk)
         .unwrap();
-        let rev_wire = encode(
-            addr(1),
-            addr(2),
-            "xps",
-            &Letter::Revoked(RevocationNotice {
-                epoch: 5,
-                admin_pk: [3; 32],
-                admin_key_chain: vec![],
-                signature: [7; 64],
-            }),
-            None,
-        )
+        let ack_wire = encode(addr(2), addr(1), "gram", &Letter::RosterAck(ack), None).unwrap();
+        let rev = crate::fleet::envelope::RevocationNotice {
+            epoch: 5,
+            admin_pk: [3; 32],
+            admin_key_chain: vec![],
+            signature: [7; 64],
+        }
+        .seal_for(dev.public())
         .unwrap();
+        let rev_wire = encode(addr(1), addr(2), "xps", &Letter::Revoked(rev), None).unwrap();
+        // Sealed Revoked hides epoch/admin_pk and fits in 2 BLE fragments.
+        assert!(!rev_wire.windows(32).any(|w| w == [3; 32]));
+        assert!(rev_wire.len() <= CHUNK * 2);
         for (label, w) in [
             ("Saved", saved_wire),
             ("Commit", commit_wire),
             ("Done", done_wire),
             ("RosterAck", ack_wire),
-            ("Revoked", rev_wire),
         ] {
             assert!(w.len() <= CHUNK, "{label} was {} bytes (> {CHUNK})", w.len());
         }
+
+        // unb64 rejects malformed / non-canonical Base64 padding.
+        assert_eq!(unb64(&b64(b"hello!")), Some(b"hello!".to_vec()));
+        assert!(unb64("AA==AA==").is_none());
+        assert!(unb64("AA=B").is_none());
+        assert!(unb64("AB==").is_none());
     }
 }

@@ -164,6 +164,7 @@ fn seal(packet: &Packet, keys: &FleetKeys) -> Option<Vec<u8>> {
 fn parse_reading<T>(
     r: &mut Reader<'_>,
     sent: UnixMs,
+    now: UnixMs,
     decode: impl Fn([u8; 2]) -> Option<T>,
 ) -> Option<Option<Reading<T>>> {
     let value = r.take::<2>()?;
@@ -171,7 +172,7 @@ fn parse_reading<T>(
     if at == 0 {
         return (value == [255; 2]).then_some(None);
     }
-    if at > sent.0.saturating_add(SKEW_MS) {
+    if at > sent.0.saturating_add(SKEW_MS) || at > now.0.saturating_add(SKEW_MS) {
         return None;
     }
     Some(Some(Reading { value: decode(value)?, observed: UnixMs(at) }))
@@ -210,15 +211,19 @@ fn read(bytes: &[u8], keys: &FleetKeys, now: UnixMs) -> Option<Packet> {
         sequence,
         sent,
         state: State {
-            left: parse_reading(&mut r, sent, cell)?,
-            right: parse_reading(&mut r, sent, cell)?,
-            left_place: parse_reading(&mut r, sent, place)?,
-            right_place: parse_reading(&mut r, sent, place)?,
-            case: parse_reading(&mut r, sent, cell)?,
-            lid: parse_reading(&mut r, sent, lid)?,
+            left: parse_reading(&mut r, sent, now, cell)?,
+            right: parse_reading(&mut r, sent, now, cell)?,
+            left_place: parse_reading(&mut r, sent, now, place)?,
+            right_place: parse_reading(&mut r, sent, now, place)?,
+            case: parse_reading(&mut r, sent, now, cell)?,
+            lid: parse_reading(&mut r, sent, now, lid)?,
         },
     })
 }
+
+const MAX_WATER: usize = 64;
+type WaterKey = ([u8; 16], Address, Address);
+type WaterMark = ([u8; 16], u64, UnixMs);
 
 #[derive(Default)]
 pub struct Sharing {
@@ -226,12 +231,15 @@ pub struct Sharing {
     pub(crate) offered: Option<(Identity, State, MonoMs)>,
     sequence: u64,
     received: HashMap<Address, (Packet, MonoMs)>,
+    water: std::collections::BTreeMap<WaterKey, WaterMark>,
 }
 
 impl Sharing {
     pub fn scope(&mut self, scope: Option<([u8; 16], Address)>) {
         if self.scope != scope {
-            *self = Self { scope, ..Self::default() };
+            self.scope = scope;
+            self.offered = None;
+            self.received.clear();
         }
     }
     pub fn offer(
@@ -277,17 +285,20 @@ impl Sharing {
         {
             return None;
         }
-        if let Some((old, _)) = self.received.get(&id.reporter) {
-            let stale = packet.sent < old.sent
-                || if id.session == old.identity.session {
-                    packet.sequence <= old.sequence
+        let water_key = (keys.id, accessory, id.reporter);
+        if let Some(&(old_session, old_seq, old_sent)) = self.water.get(&water_key) {
+            let stale = packet.sent < old_sent
+                || if id.session == old_session {
+                    packet.sequence <= old_seq
                 } else {
-                    packet.sent == old.sent
+                    packet.sent == old_sent
                 };
             if stale {
                 return None;
             }
         }
+        self.water.insert(water_key, (id.session, packet.sequence, packet.sent));
+        super::crypto::cap_oldest(&mut self.water, MAX_WATER, |&(_, _, sent)| sent);
         self.received.insert(id.reporter, (packet, now.mono));
         Some(id.reporter)
     }
@@ -398,5 +409,13 @@ mod tests {
         assert!(sharing.current(keys().id, id, clock(1500 + TTL_MS)).is_none());
         sharing.scope(None);
         assert!(sharing.current(keys().id, id, clock(1600)).is_none());
+
+        // Switching accessory back preserves replay watermarks and monotonic sequence.
+        assert!(hear(&mut sharing, &seal(&newer, &keys()).unwrap(), clock(1700)).is_none());
+        // Readings more than SKEW_MS ahead of `now` (even if within SKEW_MS of `sent`) are rejected.
+        let mut future_reading = packet(clock(1000 + SKEW_MS));
+        future_reading.state.left.as_mut().unwrap().observed =
+            UnixMs(clock(1000).unix.0 + SKEW_MS + 1);
+        assert!(read(&seal(&future_reading, &keys()).unwrap(), &keys(), clock(1000).unix).is_none());
     }
 }

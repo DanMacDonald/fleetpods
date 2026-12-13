@@ -122,6 +122,8 @@ fn valid_message(m: &Message) -> bool {
     if m.source == m.target
         || m.accessory == m.source
         || m.accessory == m.target
+        || m.source_session == [0; 16]
+        || m.target_session == [0; 16]
         || m.sequence == 0
         || m.sent.0 == 0
         || (m.result == Answer::VerifyConnection && m.kind != Kind::Admission)

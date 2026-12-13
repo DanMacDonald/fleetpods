@@ -10,11 +10,13 @@ use crate::audio::route::{Graph, Health, Router};
 use crate::audio::seat::{Holder, Inputs as SeatInputs, Resolved, Seat};
 use crate::fleet::activity::{Preference as ActivityPref, Record as ActivityRecord};
 use crate::fleet::cppmsg::Letter;
-use crate::fleet::crypto::{upgrade_hello_mac, verify_upgrade_hello_mac, RosterAckProof};
+use crate::fleet::crypto::{
+    fresh_within, upgrade_hello_mac, verify_upgrade_hello_mac, RosterAckProof, SealedRosterAck,
+};
 use crate::fleet::enroll::{Enrollment, Exchange, Phase as EnrollPhase};
 use crate::fleet::envelope::{
     open_envelope, validate_passphrase_for_set, AdminKeybox, AdminSession, DeviceKeypair,
-    RevocationNotice, SealedEnvelope,
+    SealedEnvelope, SealedRevocation,
 };
 use crate::fleet::members::{AccessoryKeys, Fleet, Membership, Reject, UnlockedAdmin};
 use crate::fleet::pod_state::{Identity as PodStateId, Packet as PodStatePacket, Sharing};
@@ -171,7 +173,7 @@ pub(crate) enum PendingWrite {
         id: crate::step::WriteId,
         fleet: Fleet,
         from: Address,
-        ack: RosterAckProof,
+        ack: SealedRosterAck,
     },
 }
 
@@ -413,7 +415,8 @@ pub struct Daemon {
     admin_fail_until: Option<MonoMs>,
     roster_sync_sent: BTreeMap<Address, (MonoMs, u8)>,
     pub(crate) peer_current_epoch_seen: BTreeMap<Address, MonoMs>,
-    revoked_proofs: BTreeMap<Address, RevocationNotice>,
+    stale_presence_seen: BTreeMap<Address, UnixMs>,
+    revoked_proofs: BTreeMap<Address, SealedRevocation>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,6 +446,9 @@ impl Daemon {
         }
     }
     pub(crate) fn fleet_keys(&self) -> Option<FleetKeys> {
+        if self.membership.is_unavailable() {
+            return None;
+        }
         self.membership.fleet().map(|f| FleetKeys { id: f.id.bytes(), key: *f.key.as_bytes() })
     }
     pub(crate) fn ready(&self) -> bool {
@@ -666,48 +672,113 @@ impl Daemon {
             }
         }
     }
+    fn sign_sealed_roster_ack(
+        &self,
+        fleet_id: FleetId,
+        fleet_key: &[u8; 32],
+        epoch: u32,
+        envelope_hash: &[u8; 32],
+        target: Address,
+        target_pk: [u8; 32],
+    ) -> Option<SealedRosterAck> {
+        let local = self.local_address?;
+        let dh = self.device_key.diffie_hellman(target_pk)?;
+        let proof =
+            RosterAckProof::sign(fleet_id, fleet_key, epoch, envelope_hash, local, target, &dh);
+        let keys = FleetKeys { id: fleet_id.bytes(), key: *fleet_key };
+        proof.seal_wire(&keys)
+    }
     pub(crate) fn apply_roster_sync(
         &mut self,
         from: Address,
         raw_envelope: SealedEnvelope,
-        _now: Clock,
-    ) {
+        now: Clock,
+    ) -> bool {
         if self.membership.is_unavailable()
             || self.enrollment.phase().active()
             || self.pending_write.is_some()
         {
-            return;
+            return false;
         }
-        let Some(current) = self.membership.fleet() else { return };
-        let Ok(opened) = open_envelope(raw_envelope.as_bytes(), &self.device_key) else { return };
-        let from_is_member = current.members.iter().any(|m| m.address == from)
-            || opened.body.members.iter().any(|m| m.address == from);
-        if !from_is_member || opened.hash == current.envelope_hash() {
-            return;
+        let Some(current) = self.membership.fleet() else { return false };
+        let Ok(opened) = open_envelope(raw_envelope.as_bytes(), &self.device_key) else {
+            return false;
+        };
+        // Only accept RosterSync attributed to a member present in the incoming signed roster
+        // (never a just-removed peer) so RosterAck cannot be redirected away from the admin.
+        let Some(sender_pk) =
+            opened.body.members.iter().find(|m| m.address == from).map(|m| m.x25519_pk)
+        else {
+            return false;
+        };
+        if opened.hash == current.envelope_hash() {
+            // Re-acknowledge if a previous ACK was lost, rate-limited by roster_sync_due.
+            if self.roster_sync_due(from, now.mono) {
+                if let Some(ack) = self.sign_sealed_roster_ack(
+                    current.id,
+                    current.key.as_bytes(),
+                    current.epoch,
+                    &current.envelope_hash(),
+                    from,
+                    sender_pk,
+                ) {
+                    self.note_roster_sync_sent(from, now.mono);
+                    self.send(from, Letter::RosterAck(ack));
+                }
+            }
+            return true;
         }
-        let ack = RosterAckProof::sign(
+        let Some(ack) = self.sign_sealed_roster_ack(
             opened.body.fleet_id,
             opened.fleet_key.as_bytes(),
             opened.body.epoch,
             &opened.hash,
-        );
+            from,
+            sender_pk,
+        ) else {
+            return false;
+        };
         let candidate = Fleet::from_opened(opened, VecDeque::new());
-        let Ok(updated) = self.membership.prepare(candidate) else { return };
+        let Ok(updated) = self.membership.prepare(candidate) else { return false };
         let id = self.next_write_id();
         self.queue_keyring_write(PendingWrite::RosterSync { id, fleet: updated, from, ack });
+        true
     }
-    pub(crate) fn on_roster_ack(&mut self, from: Address, ack: RosterAckProof, now: Clock) {
-        if !self.membership.contains(from) {
-            return;
+    pub(crate) fn on_roster_ack(
+        &mut self,
+        from: Address,
+        sealed: SealedRosterAck,
+        now: Clock,
+    ) -> bool {
+        if self.membership.is_unavailable() {
+            return false;
         }
-        let Some(fleet) = self.membership.fleet() else { return };
-        if ack.verify(fleet.id, fleet.key.as_bytes(), fleet.epoch, &fleet.envelope_hash()) {
+        let Some(local) = self.local_address else { return false };
+        let Some(fleet) = self.membership.fleet() else { return false };
+        let Some(sender_pk) = fleet.members.iter().find(|m| m.address == from).map(|m| m.x25519_pk)
+        else {
+            return false;
+        };
+        let keys = FleetKeys { id: fleet.id.bytes(), key: *fleet.key.as_bytes() };
+        let Some(ack) = sealed.open(&keys) else { return false };
+        let Some(dh) = self.device_key.diffie_hellman(sender_pk) else { return false };
+        if ack.verify(
+            fleet.id,
+            fleet.key.as_bytes(),
+            fleet.epoch,
+            &fleet.envelope_hash(),
+            from,
+            local,
+            &dh,
+        ) {
             self.peer_current_epoch_seen.insert(from, now.mono);
             self.roster_sync_sent.remove(&from);
             if !self.enrollment.phase().active() {
-                self.outbound.stop_repeat();
+                self.outbound.stop_repeat_for(from);
             }
+            return true;
         }
+        false
     }
     pub(crate) fn other_members_at_current_epoch(&self, exclude: Option<Address>) -> bool {
         let Some(fleet) = self.membership.fleet() else { return false };
@@ -762,12 +833,13 @@ impl Daemon {
         self.note_roster_sync_sent(peer, now.mono);
         self.send(peer, Letter::RosterSync { envelope });
     }
-    pub(crate) fn apply_revoked(&mut self, notice: RevocationNotice) -> bool {
+    pub(crate) fn apply_revoked(&mut self, sealed: SealedRevocation) -> bool {
         if self.membership.is_unavailable() {
             return false;
         }
         let Some(local) = self.local_address else { return false };
         let Some(fleet) = self.membership.fleet() else { return false };
+        let Some(notice) = sealed.open(&self.device_key) else { return false };
         if !notice.verify(fleet.id, fleet.epoch, fleet.admin_pk, local, self.device_key.public()) {
             return false;
         }
@@ -778,7 +850,9 @@ impl Daemon {
         true
     }
     pub(crate) fn check_stale_epoch_presence(&mut self, bytes: &[u8], now: Clock) -> bool {
-        if !matches!(bytes.first(), Some(&presence::SEALED | &presence::SEALED_SESSION)) {
+        if self.membership.is_unavailable()
+            || !matches!(bytes.first(), Some(&presence::SEALED | &presence::SEALED_SESSION))
+        {
             return false;
         }
         let Some(fleet) = self.membership.fleet() else { return false };
@@ -790,15 +864,18 @@ impl Daemon {
             let keys = FleetKeys { id: fleet_id, key: *old_key.as_bytes() };
             presence::observe(bytes, self.local_address, now.unix, Some(&keys))
                 .filter(|s| s.authenticated)
-                .map(|s| s.address)
+                .map(|s| (s.address, s.sent))
         });
-        if let Some(peer) = matched {
+        if let Some((peer, sent)) = matched {
+            if self.stale_presence_seen.get(&peer).is_some_and(|&prev| sent <= prev) {
+                return true;
+            }
+            self.stale_presence_seen.insert(peer, sent);
             if self.membership.contains(peer) {
-                let fresh_current = self
-                    .peer_current_epoch_seen
-                    .get(&peer)
-                    .is_some_and(|&at| now.mono.saturating_since(at) < 30_000);
-                if !fresh_current {
+                // Once a peer has been confirmed at the current epoch (via sealed presence,
+                // pairwise RosterAck, or Done), its persisted epoch cannot roll back, so ignore
+                // stale-epoch presence spoofed by a revoked member holding an old group key.
+                if !self.peer_current_epoch_seen.contains_key(&peer) {
                     self.queue_roster_sync_peer(peer, now);
                 }
                 return true;
@@ -984,14 +1061,17 @@ impl Daemon {
         from: Address,
         id: InvitationId,
         name: &str,
+        sent: UnixMs,
         mac: &[u8; 16],
+        now: Clock,
     ) -> Option<zeroize::Zeroizing<[u8; 32]>> {
-        if !self.accepts_legacy_upgrade(from) {
+        if !self.accepts_legacy_upgrade(from) || !fresh_within(sent, now.unix, 5_000, 30_000, true)
+        {
             return None;
         }
         let local = self.local_address?;
         let secret = self.membership.legacy_v1()?.upgrade_secret();
-        verify_upgrade_hello_mac(&secret, id, from, local, name, mac).then_some(secret)
+        verify_upgrade_hello_mac(&secret, id, from, local, name, sent, mac).then_some(secret)
     }
     pub(crate) fn accepts_unsolicited_invite(&self, now: MonoMs) -> bool {
         !self.membership.is_unavailable()
@@ -1854,11 +1934,11 @@ impl Daemon {
             .map(crate::fleet::members::LegacyV1::upgrade_secret);
         let letter = if let Some(secret) = legacy_secret {
             let Some(local) = self.local_address else { return false };
-            let mac = upgrade_hello_mac(&secret, id, local, peer, &self.local_name);
+            let mac = upgrade_hello_mac(&secret, id, local, peer, &self.local_name, now.unix);
             if !self.enrollment.begin_legacy_upgrade(local, peer, name, secret, id, now.mono) {
                 return false;
             }
-            Letter::UpgradeHello { id, name: self.local_name.clone(), mac }
+            Letter::UpgradeHello { id, name: self.local_name.clone(), sent: now.unix, mac }
         } else {
             let Ok(code) = Code::from_os() else { return false };
             if !self.invite(peer, name, code, id, now) {
@@ -1983,18 +2063,17 @@ impl Daemon {
     pub(crate) fn apply_rotated_fleet(
         &mut self,
         next: Fleet,
-        new_admin: AdminSession,
+        new_admin: Option<AdminSession>,
         admin_persisted: bool,
-        removed: Option<(Address, RevocationNotice)>,
+        removed: Option<(Address, SealedRevocation)>,
         _stored: KeyringStoredFleet,
         now: Clock,
     ) {
         self.pending_write = None;
         self.admin_fail_until = None;
-        let _ = self.apply_fleet_with_admin(
-            next,
-            Some(UnlockedAdmin { session: new_admin, persisted: admin_persisted }),
-        );
+        let replacement =
+            new_admin.map(|session| UnlockedAdmin { session, persisted: admin_persisted });
+        let _ = self.apply_fleet_with_admin(next, replacement);
         if let Some((peer, notice)) = removed {
             self.forget_removed_peer(peer);
             if self.revoked_proofs.len() >= 16 {
@@ -2401,7 +2480,8 @@ impl Daemon {
             self.outbound.activity = None;
             return;
         };
-        if let Some(offer) = self.activity_preference.offer(record, local, now, &keys) {
+        let session = self.routing_session(Some(FleetId::new(keys.id)));
+        if let Some(offer) = self.activity_preference.offer(record, local, session, now, &keys) {
             self.outbound.offer_activity(offer);
         }
     }
@@ -2643,7 +2723,7 @@ impl Daemon {
                         peer,
                         Letter::Dismiss {
                             id,
-                            proof: dismissal.local,
+                            proof: dismissal.local_bytes(),
                             sealed_done: dismissal.sealed_done,
                         },
                     );
@@ -4121,19 +4201,26 @@ mod tests {
         // Removed mbp cannot open epoch3.
         assert!(open_envelope(epoch3.raw_envelope.as_bytes(), &dev_key_for(mbp)).is_err());
 
-        let mbp_rev =
-            RevocationNotice::sign(epoch2.id, 3, mbp, dev_key_for(mbp).public(), &admin1, vec![]);
+        let mbp_rev = crate::fleet::envelope::RevocationNotice::sign(
+            epoch2.id,
+            3,
+            mbp,
+            dev_key_for(mbp).public(),
+            &admin1,
+            vec![],
+        );
+        let sealed_mbp_rev = mbp_rev.seal_for(dev_key_for(mbp).public()).unwrap();
         let rev_wire = crate::fleet::cppmsg::encode(
             addr(1),
             mbp,
             "xps",
-            &Letter::Revoked(mbp_rev.clone()),
+            &Letter::Revoked(sealed_mbp_rev.clone()),
             None,
         )
         .unwrap();
-        assert!(rev_wire.len() <= crate::fleet::radio::CHUNK, "Revoked must fit 1 BLE fragment");
-        // Plaintext fleet_id must never appear in Letter::Revoked wire bytes.
+        // Plaintext fleet_id and admin_pk must never appear in Letter::Revoked wire bytes.
         assert!(!rev_wire.windows(16).any(|w| w == epoch2.id.bytes()));
+        assert!(!rev_wire.windows(32).any(|w| w == admin1.public()));
 
         let persisted = crate::linux::keyring::decode(
             &crate::linux::keyring::encode(&epoch3),
@@ -4155,9 +4242,9 @@ mod tests {
         );
         xps.apply_rotated_fleet(
             persisted,
-            admin2_session,
+            Some(admin2_session),
             true,
-            Some((mbp, mbp_rev.clone())),
+            Some((mbp, sealed_mbp_rev.clone())),
             crate::linux::keyring::KeyringStoredFleet::for_test(),
             at(3_000),
         );
@@ -4167,30 +4254,50 @@ mod tests {
         assert!(!xps.membership.contains(mbp));
         assert_eq!(xps.saved_fleet().unwrap().epoch, 3);
         xps.outbox.clear();
-        // Forged RosterAck with wrong MAC must not stop repeats or clear roster_sync_sent.
+        // Forged RosterAck with wrong MAC or wrong sender binding must not stop repeats or clear roster_sync_sent.
         let e3 = xps.saved_fleet().unwrap();
-        let mut forged_ack = RosterAckProof::sign(e3.id, e3.key.as_bytes(), 3, &e3.envelope_hash());
-        let valid_ack = forged_ack;
-        forged_ack.mac = [0; 8];
-        xps.on_roster_ack(addr(2), forged_ack, at(3_000));
+        let e3_keys = FleetKeys { id: e3.id.bytes(), key: *e3.key.as_bytes() };
+        let dh = dev_key_for(addr(2)).diffie_hellman(dev_key_for(addr(1)).public()).unwrap();
+        let valid_proof = RosterAckProof::sign(
+            e3.id,
+            e3.key.as_bytes(),
+            3,
+            &e3.envelope_hash(),
+            addr(2),
+            addr(1),
+            &dh,
+        );
+        let mut forged_proof = valid_proof;
+        forged_proof.mac = [0; 16];
+        assert!(!xps.on_roster_ack(addr(2), forged_proof.seal_wire(&e3_keys).unwrap(), at(3_000)));
         assert!(xps.roster_sync_sent.contains_key(&addr(2)));
-        xps.on_roster_ack(addr(2), valid_ack, at(3_000));
+        // Replaying gram's valid proof under a different sender address must also be rejected.
+        let valid_sealed = valid_proof.seal_wire(&e3_keys).unwrap();
+        assert!(!xps.on_roster_ack(mbp, valid_sealed.clone(), at(3_000)));
+        assert!(xps.on_roster_ack(addr(2), valid_sealed, at(3_000)));
         assert!(!xps.roster_sync_sent.contains_key(&addr(2)));
         assert!(xps.peer_current_epoch_seen.contains_key(&addr(2)));
 
-        // Replayed epoch-2 presence shortly after gram's valid epoch-3 RosterAck is suppressed.
+        // Once gram has proven epoch 3, spoofed epoch-2 presence (even >30s later) must NOT
+        // trigger RosterSync amplification from a revoked member holding an old key.
         let old_keys = FleetKeys { id: [5; 16], key: [7; 32] };
         let stale_gram_early =
             presence::advertise_sealed(addr(2), "gram", at(10_000).unix, &old_keys, Some([4; 16]))
                 .unwrap();
         xps.step(Input::Advertisement(stale_gram_early), at(10_000));
         assert!(!xps.roster_sync_sent.contains_key(&addr(2)));
-
-        // Once the current-epoch sighting ages out, stale epoch-2 presence triggers RosterSync.
-        let stale_gram =
-            presence::advertise_sealed(addr(2), "gram", at(35_000).unix, &old_keys, Some([4; 16]))
+        let stale_gram_late =
+            presence::advertise_sealed(addr(2), "gram", at(45_000).unix, &old_keys, Some([4; 16]))
                 .unwrap();
-        xps.step(Input::Advertisement(stale_gram), at(35_000));
+        xps.step(Input::Advertisement(stale_gram_late), at(45_000));
+        assert!(!xps.roster_sync_sent.contains_key(&addr(2)));
+
+        // A genuinely sleeping peer (not yet seen at epoch 3) DOES trigger RosterSync on old presence.
+        xps.peer_current_epoch_seen.remove(&addr(2));
+        let stale_gram_sleeping =
+            presence::advertise_sealed(addr(2), "gram", at(50_000).unix, &old_keys, Some([4; 16]))
+                .unwrap();
+        xps.step(Input::Advertisement(stale_gram_sleeping), at(50_000));
         assert!(xps.roster_sync_sent.contains_key(&addr(2)));
 
         // When revoked mbp wakes up with stale epoch-2 presence, xps re-sends Letter::Revoked.
@@ -4203,29 +4310,35 @@ mod tests {
             .iter()
             .any(|e| matches!(e, Effect::Send { to, .. } if *to == mbp)));
 
-        // Revoked mbp verifies signed Letter::Revoked (including across admin_pk rotation),
+        // Revoked mbp verifies sealed & signed Letter::Revoked (including across admin_pk rotation),
         // rejects forged/wrong-target/stale/keyring-locked notices, and clears its fleet.
         let mut mbp_daemon = Daemon::new("mbp");
         mbp_daemon.set_device_key(dev_key_for(mbp));
         mbp_daemon.set_local_address(Some(mbp));
         mbp_daemon.restore_fleet(epoch2.clone());
         mbp_daemon.membership.set_locked(true);
-        assert!(!mbp_daemon.apply_revoked(mbp_rev.clone())); // keyring locked
+        assert!(!mbp_daemon.apply_revoked(sealed_mbp_rev.clone())); // keyring locked
         mbp_daemon.membership.set_locked(false);
         let mut stale_rev = mbp_rev.clone();
         stale_rev.epoch = 2;
-        assert!(!mbp_daemon.apply_revoked(stale_rev)); // stale epoch
+        assert!(!mbp_daemon.apply_revoked(stale_rev.seal_for(dev_key_for(mbp).public()).unwrap()));
         let mut bad_sig = mbp_rev.clone();
         bad_sig.signature = [0; 64];
-        assert!(!mbp_daemon.apply_revoked(bad_sig)); // forged sig
-        assert!(!gram.apply_revoked(mbp_rev)); // bound to mbp, cannot revoke gram
+        assert!(!mbp_daemon.apply_revoked(bad_sig.seal_for(dev_key_for(mbp).public()).unwrap()));
+        assert!(!gram.apply_revoked(sealed_mbp_rev)); // sealed to mbp, cannot open or revoke gram
         assert!(gram.membership.fleet().is_some());
         // Offline revocation signed by rotated admin2 with continuity chain [admin1 -> admin2] succeeds!
-        let mut rev_admin2 =
-            RevocationNotice::sign(epoch2.id, 4, mbp, dev_key_for(mbp).public(), &admin2, vec![]);
-        assert!(!mbp_daemon.apply_revoked(rev_admin2.clone())); // missing chain
+        let mut rev_admin2 = crate::fleet::envelope::RevocationNotice::sign(
+            epoch2.id,
+            4,
+            mbp,
+            dev_key_for(mbp).public(),
+            &admin2,
+            vec![],
+        );
+        assert!(!mbp_daemon.apply_revoked(rev_admin2.seal_for(dev_key_for(mbp).public()).unwrap())); // missing chain
         rev_admin2.admin_key_chain = vec![link];
-        assert!(mbp_daemon.apply_revoked(rev_admin2));
+        assert!(mbp_daemon.apply_revoked(rev_admin2.seal_for(dev_key_for(mbp).public()).unwrap()));
         assert!(mbp_daemon.membership.fleet().is_none());
         let clear_out = mbp_daemon.step(Input::Tick, at(10_000));
         assert!(clear_out.effects.iter().any(|e| matches!(e, Effect::ClearFleet)));

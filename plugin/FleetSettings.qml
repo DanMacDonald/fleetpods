@@ -73,17 +73,23 @@ ColumnLayout {
     if (mode === "create") {
       if (firstField.text.length < 6) { errorText = "Password must be at least 6 characters."; return }
       if (firstField.text !== secondField.text) { errorText = "Passwords do not match."; return }
-      createRequested(firstField.text, staySignedIn)
+      var pw = firstField.text
+      clearFields()
+      createRequested(pw, staySignedIn)
     } else if (mode === "signin") {
       if (!firstField.text.length) { errorText = "Enter the fleet admin password."; return }
-      unlockRequested(firstField.text, staySignedIn)
+      var pw = firstField.text
+      clearFields()
+      unlockRequested(pw, staySignedIn)
     } else if (mode === "remove") {
       removeRequested(removeTargetAddress)
     } else if (mode === "passwd") {
       if (!firstField.text.length) { errorText = "Enter your current admin password."; return }
       if (secondField.text.length < 6) { errorText = "New password must be at least 6 characters."; return }
       if (secondField.text !== thirdField.text) { errorText = "New passwords do not match."; return }
-      changePassphraseRequested(firstField.text, secondField.text)
+      var curPw = firstField.text, nextPw = secondField.text
+      clearFields()
+      changePassphraseRequested(curPw, nextPw)
     }
   }
   function handleClose() {
@@ -118,8 +124,6 @@ ColumnLayout {
       if (e.key === Qt.Key_Escape) { root.handleClose(); e.accepted = true }
       else if ((e.modifiers & Qt.ControlModifier) && (e.modifiers & Qt.ShiftModifier)) {
         if (e.key === Qt.Key_V) { pf.paste(); e.accepted = true }
-        else if (e.key === Qt.Key_C) { pf.copy(); e.accepted = true }
-        else if (e.key === Qt.Key_X) { pf.cut(); e.accepted = true }
       } else if (e.key === Qt.Key_Insert && (e.modifiers & Qt.ShiftModifier)) {
         pf.paste(); e.accepted = true
       }
