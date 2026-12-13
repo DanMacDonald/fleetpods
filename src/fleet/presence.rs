@@ -231,7 +231,7 @@ impl Discovery {
             .any(|h| h.address == address && h.authenticated && h.session == Some(session))
     }
     pub fn expire(&mut self, now: UnixMs) {
-        self.hosts.retain(|h| h.fresh.0.saturating_add(FRESH_MS) >= now.0);
+        self.hosts.retain(|h| fresh_within(h.fresh, now, SKEW_MS, FRESH_MS, true));
     }
     pub fn refresh_session(&mut self, address: Address, session: [u8; 16], sent: UnixMs) -> bool {
         let Some(h) = self
@@ -361,5 +361,17 @@ mod tests {
         assert!(!d.observe(addr(2), "stale", UnixMs(5_000), true, Some([1; 16])));
         assert!(!d.observe(addr(2), "older", UnixMs(4_000), true, Some([1; 16])));
         assert!(d.observe(addr(2), "newer", UnixMs(6_000), true, Some([2; 16])));
+    }
+
+    #[test]
+    fn discovery_expire_drops_entries_pinned_in_future_after_backward_clock_jump() {
+        let mut d = Discovery::default();
+        assert!(d.observe(addr(2), "xps", UnixMs(100_000), true, Some([1; 16])));
+        // Small backward skew within SKEW_MS stays fresh.
+        d.expire(UnixMs(100_000 - SKEW_MS));
+        assert_eq!(d.hosts().len(), 1);
+        // Large backward wall-clock jump beyond SKEW_MS must fail closed and drop the entry.
+        d.expire(UnixMs(100_000 - SKEW_MS - 1));
+        assert!(d.hosts().is_empty());
     }
 }

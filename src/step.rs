@@ -358,7 +358,13 @@ impl Daemon {
             }
             Input::Accessory { .. } => {}
             Input::KeyringWriteResult { id, ok, admin_persisted, legacy_v1_clear_needed } => {
-                self.finish_keyring_write(id, ok, admin_persisted, legacy_v1_clear_needed);
+                self.finish_keyring_write(
+                    id,
+                    ok,
+                    admin_persisted,
+                    legacy_v1_clear_needed,
+                    now.mono,
+                );
             }
             Input::RevocationPersisted { id, ok } => {
                 self.finish_revocation(id, ok, now.mono);
@@ -385,7 +391,7 @@ impl Daemon {
             }
             Input::Advertisement(bytes) => self.apply_advertisement(&bytes, now),
             Input::KeyringLocked(locked) => {
-                if locked && self.fleet_active() {
+                if locked {
                     self.pause_fleet();
                 }
                 self.membership.set_locked(locked);
@@ -404,9 +410,8 @@ impl Daemon {
             Input::Suspend => {
                 self.suspending = true;
                 self.membership.reset_confirmations();
-                if self.membership.needs_revalidation() {
-                    self.pause_fleet();
-                }
+                self.membership.lock_session_admin();
+                self.pause_fleet();
                 self.interrupt(InterruptReason::Suspend, now);
             }
             Input::Resume => {
@@ -486,9 +491,6 @@ impl Daemon {
                     .session
                     .is_some_and(|s| !self.discovery.has_authenticated_session(sight.address, s));
                 self.challenge_roster_peer(sight.address, now.mono);
-                if self.fleet_active() {
-                    self.peer_current_epoch_seen.insert(sight.address, now.mono);
-                }
                 if new_session {
                     self.presence_air.aired = None;
                 }

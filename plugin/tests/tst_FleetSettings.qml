@@ -248,5 +248,14 @@ Item {
       compare(byName(seats, "fleetEnrollButton").visible, true)
       compare(byName(seats, "fleetEnrollButton").text, "+ Add to fleet")
     }
+
+    function test_fleetOverlayGateRejectsInteractiveModesOnAuthorityLoss() {
+      compare(Model.fleetOverlayAllowed("settings", { enrolled: true, revalidating: false, waiting_for_keyring: false }), true)
+      compare(Model.fleetOverlayAllowed("settings", { enrolled: false, revalidating: true, waiting_for_keyring: false }), false)
+      compare(Model.fleetOverlayAllowed("remove", { enrolled: false, revalidating: false, waiting_for_keyring: true }), false)
+      compare(Model.fleetOverlayAllowed("passwd", { enrolled: false, revalidating: false, waiting_for_keyring: false }), false)
+      compare(Model.fleetOverlayAllowed("create", { enrolled: false, revalidating: true, waiting_for_keyring: false }), false)
+      compare(Model.fleetOverlayAllowed("result", { enrolled: false, revalidating: true, waiting_for_keyring: false }), true)
+    }
   }
 }

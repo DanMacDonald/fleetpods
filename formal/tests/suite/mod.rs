@@ -29,6 +29,7 @@ macro_rules! suite_tests {
 mod apple_reconnect;
 mod audio_recovery;
 mod bluez_adv;
+mod fleet_authority;
 mod fleet_handoff;
 mod fleet_roster;
 mod pods_lifecycle;

@@ -289,7 +289,7 @@ impl Daemon {
             .current
             .as_mut()
             .and_then(|e| e.pending_admin.take())
-            .map(|(_, session, _, persisted)| UnlockedAdmin { session, persisted });
+            .map(|(_, session, _, persisted)| UnlockedAdmin::new(session, persisted, now.mono));
         if !self.enrollment.auth_accepted(id, tag) {
             return false;
         }
@@ -359,6 +359,10 @@ impl Daemon {
         true
     }
     fn prepare_enrollment(&mut self, id: InvitationId, proposal: Proposal) -> Option<Proposal> {
+        if self.revocation_pending() || self.is_fleet_revoked(&proposal) {
+            self.reject_enrollment(id, Reject::StaleEpoch);
+            return None;
+        }
         self.membership.prepare(proposal).map_err(|r| self.reject_enrollment(id, r)).ok()
     }
     pub(crate) fn reject_enrollment(&mut self, id: InvitationId, reject: Reject) {
@@ -393,37 +397,30 @@ impl Daemon {
         }
         let fresh_key = GroupKey::new(os::random_array()?);
         let (fleet_id, epoch, prev_hash, admin_key, admin_keybox, admin_key_chain, mut members) =
-            match self.membership.fleet() {
-                Some(fleet) => {
-                    let admin = &self.membership.admin()?.session.keypair;
-                    let chain = if self.other_members_at_current_epoch(None) {
-                        Vec::new()
-                    } else {
-                        fleet.admin_key_chain.clone()
-                    };
-                    (
-                        fleet.id,
-                        fleet.epoch.checked_add(1)?,
-                        fleet.envelope_hash(),
-                        admin,
-                        fleet.admin_keybox.clone(),
-                        chain,
-                        fleet.members.clone(),
-                    )
+            if self.membership.fleet().is_some() {
+                let fleet = self.active_fleet()?;
+                let admin = &self.active_admin()?.session.keypair;
+                let chain = if self.other_members_at_current_epoch(None) {
+                    Vec::new()
+                } else {
+                    fleet.admin_key_chain.clone()
+                };
+                (
+                    fleet.id,
+                    fleet.epoch.checked_add(1)?,
+                    fleet.envelope_hash(),
+                    admin,
+                    fleet.admin_keybox.clone(),
+                    chain,
+                    fleet.members.clone(),
+                )
+            } else {
+                if self.revocation_pending() || self.membership.is_unavailable() {
+                    return None;
                 }
-                None => {
-                    let (fleet_id, session, keybox, _) =
-                        self.enrollment.current.as_ref()?.pending_admin.as_ref()?;
-                    (
-                        *fleet_id,
-                        1,
-                        [0u8; 32],
-                        &session.keypair,
-                        keybox.clone(),
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                }
+                let (fleet_id, session, keybox, _) =
+                    self.enrollment.current.as_ref()?.pending_admin.as_ref()?;
+                (*fleet_id, 1, [0u8; 32], &session.keypair, keybox.clone(), Vec::new(), Vec::new())
             };
         upsert_member(
             &mut members,
@@ -614,7 +611,7 @@ mod tests {
             })
             .expect("WriteKeyring queued on inviter");
         inviter.effects.queued.clear();
-        inviter.finish_keyring_write(write_id, true, false, false);
+        inviter.finish_keyring_write(write_id, true, false, false, now.mono);
         transfer(&mut inviter, &mut joiner, now);
         (inviter, joiner, now)
     }
@@ -633,7 +630,7 @@ mod tests {
             })
             .unwrap();
         joiner.effects.queued.clear();
-        joiner.finish_keyring_write(j_write, true, false, false);
+        joiner.finish_keyring_write(j_write, true, false, false, now.mono);
         let forged = Letter::Dismiss { id, proof: [0; 32], sealed_done: Some(vec![0; 32]) };
         feed_parts(&mut inviter, &wire_parts(2, 1, "gram", &forged, 1), now);
         assert_eq!(inviter.enrollment.phase(), Phase::WaitingDone);
@@ -1352,5 +1349,55 @@ mod tests {
                 .unwrap();
         locked.step(Input::Advertisement(spoof_setup), now);
         assert!(locked.discovery.hosts().is_empty());
+    }
+
+    #[test]
+    fn expired_admin_cannot_mint_grant_and_forged_cancel_cannot_abort_legacy_upgrade() {
+        let now = Clock::new(1_000, 1_000);
+        // 1. Admin whose confirmation lease expired while inviting cannot mint an epoch+1 grant.
+        let f = signed_fleet(1, 1, 1, &[(1, "xps"), (9, "other")]);
+        let mut inviter = host("xps", 1, Some(f), Some(admin_session(1)), false);
+        let mut joiner = host("gram", 2, None, None, false);
+        let id = InvitationId::new([0xcc; 16]);
+        let code = Code::parse("246810").unwrap();
+        assert!(inviter.invite(address(2), "gram", code.clone(), id, now));
+        assert!(joiner.enrollment.receive_invite(address(2), address(1), "xps", id, now.mono));
+        assert!(inviter.enrollment.mark_delivered(id));
+        inviter.send_offer();
+        transfer(&mut inviter, &mut joiner, now);
+        assert!(joiner.enrollment.submit_code(id, code));
+        joiner.answer_submit();
+        // Expire inviter's confirmation lease before Response arrives!
+        let later = Clock::new(1_000 + 35_000, 1_000 + 35_000);
+        inviter.step(Input::Tick, later);
+        assert!(!inviter.fleet_active());
+        transfer(&mut joiner, &mut inviter, later);
+        assert!(
+            inviter.pending_write.is_none(),
+            "expired/unconfirmed admin must never queue a new enrollment keyring write"
+        );
+
+        // 2. Unauthenticated wire Cancel with arbitrary non-empty sealed bytes cannot abort a
+        //    legacy v1 upgrade before PAKE completes.
+        let mut upgrader = host("xps", 1, None, None, false);
+        let secret = zeroize::Zeroizing::new([0x55; 32]);
+        let up_id = InvitationId::new([0xdd; 16]);
+        assert!(upgrader.enrollment.begin_legacy_upgrade(
+            address(1),
+            address(2),
+            "gram",
+            secret,
+            up_id,
+            now.mono,
+        ));
+        let parts = wire_parts(
+            2,
+            1,
+            "gram",
+            &Letter::Cancel { id: up_id, sealed: Some(vec![0xaa; 24]) },
+            1,
+        );
+        feed_parts(&mut upgrader, &parts, now);
+        assert_eq!(upgrader.enrollment.phase(), Phase::Connecting);
     }
 }

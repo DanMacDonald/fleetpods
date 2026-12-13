@@ -86,18 +86,11 @@ struct Boot(i64, std::cell::Cell<Option<i64>>);
 impl Boot {
     // Include time asleep so an outstanding membership lease cannot survive a
     // long sleep, even if the login manager's suspend signal was missed.
-    fn boot_us() -> i64 {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
-            panic!("cannot read Linux boot clock: {}", io::Error::last_os_error());
-        }
-        ts.tv_sec * 1_000_000 + ts.tv_nsec / 1_000
-    }
     fn now() -> Self {
-        Self(Self::boot_us(), std::cell::Cell::new(None))
+        Self(os::boot_us(), std::cell::Cell::new(None))
     }
     fn clock(&self) -> Clock {
-        let mono_us = Self::boot_us() - self.0;
+        let mono_us = os::boot_us() - self.0;
         let unix_us =
             SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0);
         let mono = mono_us / 1_000;

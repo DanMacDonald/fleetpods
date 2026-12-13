@@ -479,6 +479,9 @@ impl Daemon {
             _ => None,
         }
     }
+    pub(crate) fn is_fleet_revoked(&self, fleet: &Fleet) -> bool {
+        crate::linux::keyring::fleet_is_revoked(fleet, &self.device_key, &self.local_revocations)
+    }
     pub fn restore_revocations(
         &mut self,
         revocations: Vec<crate::linux::keyring::StoredRevocation>,
@@ -491,6 +494,7 @@ impl Daemon {
         if self.membership.expire_confirmations(now) {
             self.pause_fleet();
         }
+        self.membership.expire_admin(now);
     }
     pub(crate) fn pause_fleet(&mut self) {
         if self.enrollment.phase().active() {
@@ -505,7 +509,10 @@ impl Daemon {
     }
     fn retire_fleet_traffic(&mut self) {
         self.abort_routing();
+        self.route_air.clear_tx();
+        self.route_air.reply = None;
         self.peers.invalidate();
+        self.pod_state.scope(None);
         self.selected.held_peers.clear();
         self.selected.held_reporter = None;
         self.session.handoff = session::HandoffGuard::None;
@@ -513,18 +520,29 @@ impl Daemon {
         if self.outbound.retire_all() {
             self.effects.queued.push(crate::step::Effect::ReleaseAir);
         }
+        self.roster_air.stamp = Default::default();
         self.presence_air = Default::default();
     }
-    pub(crate) fn fleet_active(&self) -> bool {
-        !self.revocation_pending() && self.membership.active_fleet().is_some()
-    }
-    pub(crate) fn fleet_keys(&self) -> Option<FleetKeys> {
+    pub(crate) fn active_fleet(&self) -> Option<&Fleet> {
         if self.revocation_pending() {
             return None;
         }
-        self.membership
-            .active_fleet()
-            .map(|f| FleetKeys { id: f.id.bytes(), key: *f.key.as_bytes() })
+        self.membership.active_fleet()
+    }
+    pub(crate) fn fleet_active(&self) -> bool {
+        self.active_fleet().is_some()
+    }
+    pub(crate) fn active_admin(&self) -> Option<&UnlockedAdmin> {
+        if self.revocation_pending() {
+            return None;
+        }
+        self.membership.admin()
+    }
+    pub(crate) fn admin_persisted(&self) -> bool {
+        self.active_admin().is_some_and(|a| a.persisted)
+    }
+    pub(crate) fn fleet_keys(&self) -> Option<FleetKeys> {
+        self.active_fleet().map(|f| FleetKeys { id: f.id.bytes(), key: *f.key.as_bytes() })
     }
     pub(crate) fn revalidation_keys(&self) -> Option<FleetKeys> {
         if self.membership.is_unavailable() || self.revocation_pending() {
@@ -639,21 +657,28 @@ impl Daemon {
         self.output_health.forget_server();
     }
     pub fn set_device_key(&mut self, key: DeviceKeypair) {
-        self.device_key = key;
+        if self.device_key.public() != key.public() {
+            self.pause_fleet();
+            self.device_key = key;
+            self.membership.identify_local(self.local_address, self.device_key.public());
+        } else {
+            self.device_key = key;
+        }
     }
     pub fn set_admin_session(&mut self, session: Option<AdminSession>, persisted: bool) {
         match session {
             Some(session) => {
-                let _ = self.membership.unlock_admin(UnlockedAdmin { session, persisted });
+                let _ =
+                    self.membership.unlock_admin(UnlockedAdmin::new(session, persisted, MonoMs(0)));
             }
             None => self.membership.lock_admin(),
         }
     }
     pub fn admin_unlocked(&self) -> bool {
-        !self.revocation_pending() && self.membership.admin().is_some()
+        self.active_admin().is_some()
     }
     pub fn set_local_address(&mut self, address: Option<Address>) {
-        if self.local_address != address && self.fleet_active() {
+        if self.local_address != address {
             self.pause_fleet();
         }
         self.local_address = address;
@@ -799,13 +824,7 @@ impl Daemon {
         fleet: Fleet,
         replacement_admin: Option<UnlockedAdmin>,
     ) -> Result<(), Reject> {
-        if self.revocation_pending()
-            || crate::linux::keyring::fleet_is_revoked(
-                &fleet,
-                &self.device_key,
-                &self.local_revocations,
-            )
-        {
+        if self.revocation_pending() || self.is_fleet_revoked(&fleet) {
             return Err(Reject::StaleEpoch);
         }
         let old_hash = self.membership.fleet().map(Fleet::envelope_hash);
@@ -825,6 +844,7 @@ impl Daemon {
                 self.retire_fleet_traffic();
             }
             self.peer_current_epoch_seen.clear();
+            self.roster_sync_sent.clear();
         }
         if clear_admin {
             self.schedule_admin_clear();
@@ -846,6 +866,7 @@ impl Daemon {
         ok: bool,
         admin_persisted: bool,
         legacy_v1_clear_needed: bool,
+        now: MonoMs,
     ) {
         if self.revocation_pending()
             || self.pending_write.as_ref().and_then(PendingWrite::write_id) != Some(id)
@@ -862,10 +883,8 @@ impl Daemon {
                     let _ = self.enrollment.fail(invitation, "keyring write failed");
                     return;
                 }
-                let replacement = admin.map(|a| UnlockedAdmin {
-                    session: a.session,
-                    persisted: a.persisted && admin_persisted,
-                });
+                let replacement = admin
+                    .map(|a| UnlockedAdmin::new(a.session, a.persisted && admin_persisted, now));
                 let envelope = fleet.raw_envelope.clone();
                 if let Err(reject) = self.apply_fleet_with_admin(fleet, replacement) {
                     self.reject_enrollment(invitation, reject);
@@ -951,12 +970,15 @@ impl Daemon {
         RosterChannel::new(self.membership.fleet()?, &self.device_key, self.local_address?, peer)
     }
     pub(crate) fn renew_due_peers(&mut self, now: MonoMs) {
+        if self.radio_quiet() {
+            return;
+        }
         for peer in self.membership.renewal_due_peers(now) {
             self.challenge_roster_peer(peer, now);
         }
     }
     pub(crate) fn challenge_roster_peer(&mut self, peer: Address, now: MonoMs) {
-        if self.pending_write.is_some() {
+        if self.radio_quiet() || self.roster_channel(peer).is_none() {
             return;
         }
         let Some(nonce) = self.membership.challenge_peer(peer, now) else { return };
@@ -1024,10 +1046,18 @@ impl Daemon {
         {
             return false;
         }
+        let Some(local) = self.local_address else { return false };
+        if from == local {
+            return false;
+        }
         let Some(current) = self.membership.fleet() else { return false };
         let Ok(opened) = open_envelope(raw_envelope.as_bytes(), &self.device_key) else {
             return false;
         };
+        let local_pk = self.device_key.public();
+        if !opened.body.members.iter().any(|m| m.x25519_pk == local_pk && m.address == local) {
+            return false;
+        }
         // Only accept RosterSync attributed to a member present in the incoming signed roster
         // (never a just-removed peer) so RosterAck cannot be redirected away from the admin.
         let Some(sender_pk) =
@@ -1068,6 +1098,9 @@ impl Daemon {
         };
         let candidate = Fleet::from_opened(opened, VecDeque::new());
         let Ok(updated) = self.membership.prepare(candidate) else { return false };
+        if self.is_fleet_revoked(&updated) {
+            return false;
+        }
         let id = self.next_write_id();
         self.queue_keyring_write(PendingWrite::RosterSync { id, fleet: updated, from, ack });
         true
@@ -1160,6 +1193,10 @@ impl Daemon {
         {
             if notice.epoch > entry.notice.epoch {
                 entry.notice = notice;
+                crate::linux::keyring::upsert_revocation(
+                    &mut self.local_revocations,
+                    entry.clone(),
+                );
                 if in_flight.is_none() {
                     retry.reset();
                 }
@@ -1180,12 +1217,15 @@ impl Daemon {
             return false;
         };
         let id = self.next_write_id();
+        crate::linux::keyring::upsert_revocation(&mut self.local_revocations, entry.clone());
         self.pending_write = Some(PendingWrite::Revocation {
             entry: entry.clone(),
             retry,
             requests,
             in_flight: Some((id, req_id, epoch)),
         });
+        self.membership.reset_confirmations();
+        self.membership.lock_session_admin();
         self.enrollment = Default::default();
         self.retire_fleet_traffic();
         self.effects
@@ -1405,6 +1445,7 @@ impl Daemon {
     }
     pub(crate) fn accepts_legacy_upgrade(&self, peer: Address) -> bool {
         !self.membership.is_unavailable()
+            && self.pending_write.is_none()
             && self.membership.legacy_v1().is_some_and(|l| l.has_member(peer))
     }
     pub(crate) fn verify_upgrade_hello(
@@ -1502,7 +1543,7 @@ impl Daemon {
     }
     pub(crate) fn offer_roster(&mut self, now: Clock) {
         let (Some(reporter), Some(fleet), Some(accessory)) =
-            (self.local_address, self.membership.fleet().map(|f| f.id), self.config.accessory)
+            (self.local_address, self.active_fleet().map(|f| f.id), self.config.accessory)
         else {
             self.outbound.roster = None;
             return;
@@ -1703,7 +1744,7 @@ impl Daemon {
             let target_session = self.discovery.hosts().iter().find_map(|h| {
                 (h.address == target && h.authenticated).then_some(h.session).flatten()
             })?;
-            let fleet = self.membership.fleet()?.id;
+            let fleet = self.active_fleet()?.id;
             let frame = self.make_route_frame(
                 RouteMessage {
                     kind,
@@ -1746,7 +1787,7 @@ impl Daemon {
         let mut peers = Vec::new();
         let mut add = |p: Address| {
             if p != accessory
-                && self.membership.contains(p)
+                && (Some(p) == self.local_address || self.is_fleet_peer(p))
                 && !peers.contains(&p)
                 && peers.len() < 2
             {
@@ -1952,7 +1993,7 @@ impl Daemon {
         if msg.target != local || !route_air::fresh(msg.sent, now.unix) {
             return;
         }
-        let Some(fleet) = self.membership.fleet().map(|f| f.id) else { return };
+        let Some(fleet) = self.active_fleet().map(|f| f.id) else { return };
         if msg.target_session != self.routing_session(Some(fleet))
             || !self.is_fleet_peer(msg.source)
             || !self.discovery.refresh_session(msg.source, msg.source_session, msg.sent)
@@ -2141,7 +2182,7 @@ impl Daemon {
         retain: Option<Address>,
         now: Clock,
     ) -> bool {
-        let Some(fleet) = self.membership.fleet().map(|f| f.id) else { return false };
+        let Some(fleet) = self.active_fleet().map(|f| f.id) else { return false };
         let Some(pkt) = self.make_route_frame(
             RouteMessage {
                 kind,
@@ -2214,32 +2255,29 @@ impl Daemon {
                 if !self.membership.is_unavailable() || self.revocation_pending() {
                     return;
                 }
+                self.retire_fleet_traffic();
                 self.device_key = device_key;
-                self.membership.mark_unlocked();
-                if crate::linux::keyring::fleet_is_revoked(
-                    &fleet,
-                    &self.device_key,
-                    &self.local_revocations,
-                ) {
+                self.membership.clear_to_empty();
+                if self.is_fleet_revoked(&fleet) {
                     self.clear_local_fleet_state();
                     return;
                 }
                 self.restore_saved_fleet(*fleet, admin_session);
             }
             Load::LegacyV1 { device_key, legacy } => {
-                if !self.membership.is_unavailable() {
+                if !self.membership.is_unavailable() || self.revocation_pending() {
                     return;
                 }
+                self.clear_local_fleet_state();
                 self.device_key = device_key;
-                self.membership.mark_unlocked();
                 self.membership.set_legacy_v1(legacy);
             }
             Load::Missing { device_key } => {
-                if !self.membership.is_unavailable() {
+                if !self.membership.is_unavailable() || self.revocation_pending() {
                     return;
                 }
+                self.clear_local_fleet_state();
                 self.device_key = device_key;
-                self.membership.mark_unlocked();
             }
         }
         match keys {
@@ -2294,6 +2332,8 @@ impl Daemon {
         if self.membership.is_unavailable()
             || self.membership.fleet().is_some()
             || self.pending_write.is_some()
+            || self.enrollment.phase().active()
+            || self.routing.phase.busy()
         {
             return false;
         }
@@ -2338,7 +2378,7 @@ impl Daemon {
         if self.revocation_pending() {
             return Err("fleet revocation is pending persistence");
         }
-        let Some(fleet) = self.membership.active_fleet() else {
+        let Some(fleet) = self.active_fleet() else {
             return Err(if self.membership.needs_revalidation() {
                 "waiting for all other fleet computers to confirm membership"
             } else {
@@ -2350,23 +2390,23 @@ impl Daemon {
     pub(crate) fn note_admin_fail(&mut self, now: Clock) {
         self.admin_fail_until = Some(now.mono.saturating_add(1_000));
     }
-    pub fn on_admin_unlocked(&mut self, admin: AdminSession, persisted: bool, now: Clock) {
-        if self.revocation_pending() {
-            return;
+    pub fn on_admin_unlocked(&mut self, admin: AdminSession, persisted: bool, now: Clock) -> bool {
+        if !self.fleet_active() {
+            return false;
         }
-        if !self.membership.unlock_admin(UnlockedAdmin { session: admin, persisted }) {
-            return;
+        if !self.membership.unlock_admin(UnlockedAdmin::new(admin, persisted, now.mono)) {
+            return false;
         }
         self.admin_clear = None;
         self.admin_fail_until = None;
         if self.enrollment.phase() == EnrollPhase::AwaitingAdmin {
             if let Ok(code) = Code::from_os() {
                 if self.enrollment.approve_join_after_admin(code).is_some() {
-                    let _ = now;
                     self.send_offer();
                 }
             }
         }
+        true
     }
     pub fn on_admin_locked(&mut self) {
         self.admin_clear = None;
@@ -2397,14 +2437,16 @@ impl Daemon {
         if let Some(new_pw) = new_passphrase {
             validate_passphrase_for_set(new_pw).map_err(|e| e.message())?;
         }
-        let Some(fleet) = self.membership.active_fleet().cloned() else {
-            return Err(if self.membership.needs_revalidation() {
+        let Some(fleet) = self.active_fleet().cloned() else {
+            return Err(if self.revocation_pending() {
+                "fleet revocation is pending persistence"
+            } else if self.membership.needs_revalidation() {
                 "waiting for all other fleet computers to confirm membership"
             } else {
                 "this computer is not in a fleet"
             });
         };
-        let unlocked = self.membership.admin().map(|a| a.session.clone());
+        let unlocked = self.active_admin().map(|a| a.session.clone());
         if !has_passphrase && unlocked.is_none() {
             return Err("sign in as fleet admin first");
         }
@@ -2426,7 +2468,7 @@ impl Daemon {
             fleet,
             device_key: self.device_key.clone(),
             unlocked_admin: unlocked,
-            persist_admin: self.membership.admin_persisted(),
+            persist_admin: self.admin_persisted(),
         })
     }
     #[cfg(feature = "accept")]
@@ -2437,14 +2479,21 @@ impl Daemon {
         removed: Option<(Address, Option<SealedRevocation>)>,
         now: Clock,
     ) {
+        if self.revocation_pending() {
+            return;
+        }
         self.pending_write = None;
         self.admin_fail_until = None;
-        let persisted = self.membership.admin_persisted();
+        let persisted = self.admin_persisted();
         if let Some((peer, Some(notice))) = &removed {
             next.record_revoked_proof(*peer, notice.clone());
         }
-        let _ = self
-            .apply_fleet_with_admin(next, Some(UnlockedAdmin { session: new_admin, persisted }));
+        if self
+            .apply_fleet_with_admin(next, Some(UnlockedAdmin::new(new_admin, persisted, now.mono)))
+            .is_err()
+        {
+            return;
+        }
         if let Some((peer, notice)) = removed {
             self.forget_removed_peer(peer);
             if let Some(notice) = notice {
@@ -2466,7 +2515,13 @@ impl Daemon {
         removed: Option<(Address, SealedRevocation)>,
         stored: KeyringStoredFleet,
         now: Clock,
-    ) {
+    ) -> bool {
+        if self.revocation_pending() {
+            if admin_clear_needed {
+                self.schedule_admin_clear();
+            }
+            return false;
+        }
         self.pending_write = None;
         self.admin_fail_until = None;
         if admin_persisted {
@@ -2476,8 +2531,13 @@ impl Daemon {
             next.record_revoked_proof(*peer, notice.clone());
         }
         let replacement =
-            new_admin.map(|session| UnlockedAdmin { session, persisted: admin_persisted });
-        let _ = self.apply_fleet_with_admin(next, replacement);
+            new_admin.map(|session| UnlockedAdmin::new(session, admin_persisted, now.mono));
+        if self.apply_fleet_with_admin(next, replacement).is_err() {
+            if admin_clear_needed {
+                self.schedule_admin_clear();
+            }
+            return false;
+        }
         if admin_clear_needed {
             self.schedule_admin_clear();
         }
@@ -2492,6 +2552,7 @@ impl Daemon {
         } else if let Some(local) = self.local_address {
             self.queue_roster_sync_others(local, now);
         }
+        true
     }
     fn forget_removed_peer(&mut self, peer: Address) {
         self.activity_preference.forget_owner(peer);
@@ -2523,6 +2584,7 @@ impl Daemon {
     }
     pub(crate) fn check_rejoin(&self, peer: Address) -> Result<(), &'static str> {
         if self.enrollment.phase().active()
+            || self.pending_write.is_some()
             || self.local_address.is_none()
             || self.local_address == Some(peer)
         {
@@ -2542,7 +2604,11 @@ impl Daemon {
         self.admin_fail_until = None;
         self.roster_sync_sent.clear();
         self.peer_current_epoch_seen.clear();
+        self.stale_presence_seen.clear();
         self.membership.clear_to_empty();
+        if self.outbound.retire_all() {
+            self.effects.queued.push(crate::step::Effect::ReleaseAir);
+        }
         (
             self.enrollment,
             self.radio_inbox,
@@ -2567,7 +2633,7 @@ impl Daemon {
         self.routing_session(None);
     }
     pub fn restore_saved_fleet(&mut self, fleet: Fleet, admin: Option<AdminSession>) {
-        let replacement = admin.map(|session| UnlockedAdmin { session, persisted: true });
+        let replacement = admin.map(UnlockedAdmin::persisted);
         if self.apply_fleet_with_admin(fleet, replacement).is_ok() {
             self.membership.reset_confirmations();
         }
@@ -2859,6 +2925,9 @@ impl Daemon {
         }
     }
     pub(crate) fn remember_activity(&mut self, now: Clock) {
+        if self.revocation_pending() {
+            return;
+        }
         let (Some(fleet), Some(accessory), Some(local)) =
             (self.membership.fleet(), self.config.accessory, self.local_address)
         else {
@@ -2870,15 +2939,13 @@ impl Daemon {
         }
     }
     pub(crate) fn preferred_connector(&self) -> Option<ActivityRecord> {
-        let rec = self
-            .activity_preference
-            .record(self.membership.fleet()?.id.bytes(), self.config.accessory?)?;
-        (Some(rec.owner) == self.local_address || self.membership.contains(rec.owner))
-            .then_some(rec)
+        let fleet = self.active_fleet()?;
+        let rec = self.activity_preference.record(fleet.id.bytes(), self.config.accessory?)?;
+        (Some(rec.owner) == self.local_address || self.is_fleet_peer(rec.owner)).then_some(rec)
     }
     pub(crate) fn preferred_connection_allowed(&self) -> bool {
         !self.membership.is_unavailable()
-            && (self.membership.fleet().is_none()
+            && (self.active_fleet().is_none()
                 || self.preferred_connector().is_some_and(|r| Some(r.owner) == self.local_address))
     }
     pub(crate) fn offer_activity(&mut self, now: Clock) {
@@ -2894,8 +2961,7 @@ impl Daemon {
         }
     }
     pub(crate) fn offer_pod_state(&mut self, now: Clock) {
-        let scope =
-            self.membership.fleet().zip(self.config.accessory).map(|(f, a)| (f.id.bytes(), a));
+        let scope = self.active_fleet().zip(self.config.accessory).map(|(f, a)| (f.id.bytes(), a));
         self.pod_state.scope(scope);
         let eligible = !self.membership.is_unavailable()
             && self.ready()
@@ -2907,7 +2973,7 @@ impl Daemon {
             (self.pod_state.offered, self.outbound.pod_state) = (None, None);
             return;
         };
-        let session = self.routing_session(self.membership.fleet().map(|f| f.id));
+        let session = self.routing_session(self.active_fleet().map(|f| f.id));
         if session != [0; 16] {
             let id = PodStateId { reporter: local, accessory, session };
             if let Some(frame) = self.pod_state.offer(id, &self.accessory, now, &keys) {
@@ -2916,13 +2982,12 @@ impl Daemon {
         }
     }
     pub(crate) fn fleet_pod_state(&self, now: Clock) -> Option<&PodStatePacket> {
-        let (fleet, accessory) = (self.membership.active_fleet()?, self.config.accessory?);
+        let (fleet, accessory) = (self.active_fleet()?, self.config.accessory?);
         let Holder::Remote { address: Some(address), .. } = self.resolved(now).holder else {
             return None;
         };
         let report = self
-            .membership
-            .contains(address)
+            .is_fleet_peer(address)
             .then(|| self.peers.fresh_from(now, accessory, address))
             .flatten()
             .filter(|r| {
@@ -2937,7 +3002,7 @@ impl Daemon {
         )
     }
     fn outside_device_playing(&self, now: Clock) -> bool {
-        let outside = |a: Address| Some(a) != self.local_address && !self.membership.contains(a);
+        let outside = |a: Address| Some(a) != self.local_address && !self.is_fleet_peer(a);
         matches!(self.resolved(now).holder, Holder::Remote { address: Some(a), playing: true } if outside(a))
             || self.config.accessory.and_then(|a| self.peers.fresh(now, a)).is_some_and(|r| {
                 !r.flag.is_pending()
@@ -5815,7 +5880,7 @@ mod tests {
             assert!(d.apply_roster_sync(addr(1), next.raw_envelope.clone(), at(1_000)));
             let id = d.pending_write.as_ref().unwrap().write_id().unwrap();
             assert!(d.fleet_keys().is_none());
-            d.finish_keyring_write(id, ok, false, false);
+            d.finish_keyring_write(id, ok, false, false, at(1_000).mono);
             assert!(!d.fleet_active());
             assert!(d.fleet_keys().is_none());
             assert_eq!(d.saved_fleet().unwrap().epoch, if ok { 2 } else { 1 });
@@ -5840,8 +5905,8 @@ mod tests {
         // Start active on the initial epoch-2 roster with unlocked admin, active lease, and queued air slot.
         d.apply_fleet_with_admin(
             initial.clone(),
-            Some(UnlockedAdmin {
-                session: AdminSession {
+            Some(UnlockedAdmin::session(
+                AdminSession {
                     keypair: admin.clone(),
                     wrap_key: crate::fleet::envelope::AdminWrapKey::from_parts(
                         [215; 32],
@@ -5849,8 +5914,8 @@ mod tests {
                         crate::fleet::envelope::KDF_PROFILE_TEST_FAST,
                     ),
                 },
-                persisted: false,
-            }),
+                at(1_000).mono,
+            )),
         )
         .unwrap();
         d.confirm_roster(at(1_000).mono);
@@ -5864,7 +5929,7 @@ mod tests {
         assert!(d.apply_roster_sync(gram, winning.raw_envelope.clone(), at(2_000)));
         let id = d.pending_write.as_ref().unwrap().write_id().unwrap();
         d.effects.queued.clear();
-        d.finish_keyring_write(id, true, false, false);
+        d.finish_keyring_write(id, true, false, false, at(2_000).mono);
 
         assert_eq!(d.saved_fleet().unwrap().envelope_hash(), winning.envelope_hash());
         assert!(!d.fleet_active(), "same-epoch swap must rebuild confirmations");
@@ -5892,5 +5957,272 @@ mod tests {
         let mbp_reply = mbp_ch.seal(Check::Confirmation, &mbp_nonce).unwrap();
         assert!(d.on_roster_check(mbp, Check::Confirmation, mbp_reply, at(2_400).mono));
         assert!(d.fleet_active() && d.fleet_keys().is_some() && d.admin_unlocked());
+    }
+
+    #[test]
+    fn shared_key_presence_cannot_populate_peer_current_epoch_seen_or_prune_chain() {
+        let (xps, gram, mbp) = (addr(1), addr(2), addr(3));
+        let admin1 = admin_for(5);
+        let admin2 = admin_for(6);
+        let link = crate::fleet::envelope::AdminRotationLink::sign(
+            FleetId::new([5; 16]),
+            &admin1,
+            admin2.public(),
+        );
+        let trio = &[(xps, "xps"), (gram, "gram"), (mbp, "mbp")];
+        let epoch2 = fleet_with_epoch(5, 7, 2, 2_000, &admin2, vec![link], trio);
+
+        let mut d = make_daemon("xps", 1, None, None);
+        d.restore_saved_fleet(epoch2.clone(), None);
+        d.confirm_roster(at(2_000).mono);
+        d.on_admin_unlocked(
+            AdminSession {
+                keypair: admin2.clone(),
+                wrap_key: crate::fleet::envelope::AdminWrapKey::from_parts(
+                    [206; 32],
+                    [6; 16],
+                    crate::fleet::envelope::KDF_PROFILE_TEST_FAST,
+                ),
+            },
+            false,
+            at(2_000),
+        );
+        // Clear pairwise confirmation tracking to simulate gram being offline while mbp spoofs
+        // gram's address using the shared group key.
+        d.peer_current_epoch_seen.clear();
+        let keys = d.fleet_keys().unwrap();
+        let spoofed_gram_presence =
+            presence::advertise_sealed(gram, "gram", at(2_100).unix, &keys, Some([9; 16])).unwrap();
+        d.step(Input::Advertisement(spoofed_gram_presence), at(2_100));
+        assert!(
+            !d.peer_current_epoch_seen.contains_key(&gram),
+            "shared-key presence must never mark a peer as caught up at the current epoch"
+        );
+        let target = d.rotation_target(Some(mbp), false, None, at(2_200)).unwrap();
+        assert!(
+            !target.prune_chain,
+            "admin_key_chain must not be pruned when gram only appeared via shared-key presence"
+        );
+    }
+
+    #[test]
+    fn keyring_lock_while_revalidating_retires_traffic_and_missing_load_never_resurrects_fleet() {
+        let (xps, gram) = (addr(1), addr(2));
+        let mut d = make_daemon("xps", 1, None, None);
+        let saved = fleet(5, 6);
+        d.restore_saved_fleet(saved.clone(), None);
+        assert!(!d.fleet_active() && d.membership.needs_revalidation());
+        // Queue outbound traffic while revalidating and start an enrollment.
+        d.outbound.push(gram, b"check".to_vec(), crate::fleet::radio::RepeatKind::Check);
+        d.outbound.note_source(xps, || Some([7; 8]));
+        assert!(matches!(d.outbound.due(at(100).mono), crate::fleet::radio::Duty::Publish(_)));
+
+        let out = d.step(Input::KeyringLocked(true), at(200));
+        assert!(out.effects.iter().any(|e| matches!(e, Effect::ReleaseAir)));
+        assert!(d.membership.is_unavailable());
+
+        // Authoritative Load::Missing must NOT resurrect the cached fleet.
+        d.step(
+            Input::KeyringLoaded {
+                load: crate::linux::keyring::Load::Missing { device_key: dev_key_for(xps) },
+                keys: None,
+                revocations: vec![],
+            },
+            at(300),
+        );
+        assert!(!d.membership.is_unavailable());
+        assert!(d.saved_fleet().is_none());
+    }
+
+    #[test]
+    fn session_only_admin_expires_on_ttl_suspend_and_keyring_lock() {
+        let mut d = make_daemon("xps", 1, Some((5, 6)), None);
+        let session = AdminSession {
+            keypair: admin_for(5),
+            wrap_key: crate::fleet::envelope::AdminWrapKey::from_parts(
+                [215; 32],
+                [5; 16],
+                crate::fleet::envelope::KDF_PROFILE_TEST_FAST,
+            ),
+        };
+        assert!(d.on_admin_unlocked(session.clone(), false, at(1_000)));
+        assert!(d.admin_unlocked());
+        // Keep confirmation alive past admin TTL to verify independent monotonic bound.
+        let expiry_t = 1_000 + crate::fleet::members::ADMIN_SESSION_TTL_MS;
+        d.confirm_roster(at(expiry_t - 1_000).mono);
+        d.step(Input::Tick, at(expiry_t - 1));
+        assert!(d.admin_unlocked());
+        d.step(Input::Tick, at(expiry_t));
+        assert!(!d.admin_unlocked(), "session-only admin must fail closed at TTL");
+
+        // Suspend must clear session-only admin even after confirmation resumes.
+        assert!(d.on_admin_unlocked(session.clone(), false, at(expiry_t + 100)));
+        d.step(Input::Suspend, at(expiry_t + 200));
+        d.step(Input::Resume, at(expiry_t + 300));
+        d.confirm_roster(at(expiry_t + 400).mono);
+        assert!(!d.admin_unlocked(), "session-only admin must not survive suspend");
+
+        // Keyring lock must clear session-only admin even after unlock + confirmation.
+        assert!(d.on_admin_unlocked(session, false, at(expiry_t + 500)));
+        d.step(Input::KeyringLocked(true), at(expiry_t + 600));
+        d.step(Input::KeyringLocked(false), at(expiry_t + 700));
+        d.confirm_roster(at(expiry_t + 800).mono);
+        assert!(!d.admin_unlocked(), "session-only admin must not survive keyring lock");
+    }
+
+    #[test]
+    fn roster_sync_rejects_revoked_and_unbound_rosters_before_keyring_write() {
+        let (xps, gram, mbp) = (addr(1), addr(2), addr(3));
+        let admin = admin_for(5);
+        let pair = &[(xps, "xps"), (gram, "gram")];
+        let epoch1 = fleet_with_epoch(5, 6, 1, 100, &admin, vec![], pair);
+        let epoch2 = fleet_with_epoch(5, 7, 2, 200, &admin, vec![], pair);
+
+        let mut d = make_daemon("xps", 1, None, None);
+        d.restore_saved_fleet(epoch1, None);
+        d.confirm_roster(at(100).mono);
+        // Install a local revocation for epoch 3 so epoch 2 is revoked.
+        let notice = crate::fleet::envelope::RevocationNotice::sign(
+            FleetId::new([5; 16]),
+            3,
+            xps,
+            dev_key_for(xps).public(),
+            &admin,
+            vec![],
+        );
+        d.restore_revocations(vec![crate::linux::keyring::StoredRevocation {
+            fleet_id: FleetId::new([5; 16]),
+            device_pk: dev_key_for(xps).public(),
+            address: xps,
+            notice,
+        }]);
+        assert!(!d.apply_roster_sync(gram, epoch2.raw_envelope.clone(), at(300)));
+        assert!(d.pending_write.is_none(), "revoked RosterSync must not queue keyring write");
+
+        // Local address mismatch in incoming roster must also be rejected before keyring write.
+        let mut d2 = make_daemon("xps", 1, None, None);
+        let e1 = fleet_with_epoch(5, 6, 1, 100, &admin, vec![], pair);
+        d2.restore_saved_fleet(e1, None);
+        d2.confirm_roster(at(100).mono);
+        // Roster lists xps's x25519_pk under mbp's address instead of local xps address.
+        let mismatched_body = crate::fleet::envelope::RosterBody {
+            fleet_id: FleetId::new([5; 16]),
+            epoch: 2,
+            prev_hash: [0; 32],
+            issued_at: at(200).unix,
+            admin_pk: admin.public(),
+            admin_keybox: AdminKeybox::wrap(
+                "secret",
+                FleetId::new([5; 16]),
+                &admin,
+                crate::fleet::envelope::KDF_PROFILE_TEST_FAST,
+            )
+            .unwrap(),
+            admin_key_chain: vec![],
+            members: vec![
+                crate::fleet::envelope::RosterMember {
+                    x25519_pk: dev_key_for(xps).public(),
+                    address: mbp,
+                    label: "xps".into(),
+                },
+                crate::fleet::envelope::RosterMember {
+                    x25519_pk: dev_key_for(gram).public(),
+                    address: gram,
+                    label: "gram".into(),
+                },
+            ],
+        };
+        let raw = crate::fleet::envelope::seal_envelope(
+            &mismatched_body,
+            &GroupKey::new([7; 32]),
+            &admin,
+        )
+        .unwrap();
+        assert!(!d2.apply_roster_sync(gram, raw, at(300)));
+        assert!(d2.pending_write.is_none());
+    }
+
+    #[test]
+    fn revocation_pending_hides_all_authority_in_status_and_rejects_late_rotation_and_unlock() {
+        let (xps, gram, pods) = (addr(1), addr(2), addr(9));
+        let admin = admin_for(5);
+        let mut d = make_daemon("xps", 1, Some((5, 6)), Some(pods));
+        let session = AdminSession {
+            keypair: admin.clone(),
+            wrap_key: crate::fleet::envelope::AdminWrapKey::from_parts(
+                [215; 32],
+                [5; 16],
+                crate::fleet::envelope::KDF_PROFILE_TEST_FAST,
+            ),
+        };
+        assert!(d.on_admin_unlocked(session.clone(), true, at(100)));
+        d.remember_activity(at(100));
+        assert_eq!(d.status_value(at(100))["fleet"]["admin_persisted"], true);
+        assert_eq!(d.status_value(at(100))["fleet"]["epoch"], 1);
+        assert!(d.status_value(at(100))["fleet_preference"].is_object());
+
+        // Enter revocation_pending via a valid RevocationNotice.
+        let notice = crate::fleet::envelope::RevocationNotice::sign(
+            FleetId::new([5; 16]),
+            2,
+            xps,
+            dev_key_for(xps).public(),
+            &admin,
+            vec![],
+        )
+        .seal_for(dev_key_for(xps).public())
+        .unwrap();
+        assert!(d.apply_revoked(notice, at(200).mono));
+        assert!(d.revocation_pending());
+        assert!(d.membership.active_fleet().is_none());
+        assert!(d.check_rejoin(gram).is_err());
+        assert!(d.is_fleet_revoked(&d.saved_fleet().unwrap()));
+        let st = d.status_value(at(200));
+        assert_eq!(st["fleet"]["enrolled"], false);
+        assert_eq!(st["fleet"]["admin_unlocked"], false);
+        assert_eq!(st["fleet"]["admin_persisted"], false);
+        assert_eq!(st["fleet"]["epoch"], 0);
+        assert!(st["fleet_preference"].is_null());
+        assert!(!d.on_admin_unlocked(session.clone(), true, at(200)));
+
+        // Locking keyring during revocation_pending must not expose revoked members in devices.
+        d.step(Input::KeyringLocked(true), at(250));
+        let locked_st = d.status_value(at(250));
+        let devs = locked_st["devices"].as_array().unwrap_or(&Vec::new()).clone();
+        assert!(devs.iter().all(|row| row["address"] != gram.display()));
+        assert!(locked_st["devices"].get(gram.display()).is_none());
+
+        // Late apply_rotated_fleet must not wipe PendingWrite::Revocation or send letters.
+        let next = fleet_with_epoch(5, 8, 2, 300, &admin, vec![], &[(xps, "xps"), (gram, "gram")]);
+        assert!(!d.apply_rotated_fleet(
+            next,
+            Some(session),
+            true,
+            false,
+            None,
+            crate::linux::keyring::KeyringStoredFleet::for_test(),
+            at(300),
+        ));
+        assert!(d.revocation_pending());
+        assert!(d.outbox.is_empty());
+    }
+
+    #[test]
+    fn radio_quiet_and_retire_leave_zero_stale_challenges_or_route_replies() {
+        let (_xps, gram, pods) = (addr(1), addr(2), addr(9));
+        let mut d = make_daemon("xps", 1, Some((5, 6)), Some(pods));
+        d.route_air.reply = Some((gram, [1; 16], 1, (at(100).unix, vec![1, 2, 3])));
+
+        // Suspend retires route_air.reply and suppresses renew_due_peers while radio_quiet.
+        d.step(Input::Suspend, at(200));
+        assert!(d.route_air.reply.is_none());
+        d.renew_due_peers(at(20_000).mono);
+        d.challenge_roster_peer(gram, at(20_000).mono);
+        assert!(d.outbox.is_empty());
+
+        // After resume, challenging immediately still succeeds (no stale pending challenge consumed).
+        d.step(Input::Resume, at(20_100));
+        d.challenge_roster_peer(gram, at(20_100).mono);
+        assert_eq!(d.outbox.len(), 1);
     }
 }

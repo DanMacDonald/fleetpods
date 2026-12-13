@@ -302,9 +302,22 @@ impl World {
         };
         let session = AdminSession { keypair, wrap_key };
         self.saved_admin.insert(host.into(), session.clone());
-        self.hosts.get_mut(host).unwrap().daemon.on_admin_unlocked(session, true, clock);
+        let ok = self.hosts.get_mut(host).unwrap().daemon.on_admin_unlocked(session, true, clock);
         self.step_host(host, Input::Tick);
-        true
+        ok
+    }
+    pub fn unlock_session_admin(&mut self, host: &str, passphrase: &str) -> bool {
+        let clock = Clock::new(self.mono, self.unix);
+        let Some(fleet) = self.hosts[host].daemon.saved_fleet() else { return false };
+        let Ok((keypair, wrap_key)) =
+            fleet.admin_keybox.unwrap_session(passphrase, fleet.id, fleet.admin_pk)
+        else {
+            return false;
+        };
+        let session = AdminSession { keypair, wrap_key };
+        let ok = self.hosts.get_mut(host).unwrap().daemon.on_admin_unlocked(session, false, clock);
+        self.step_host(host, Input::Tick);
+        ok
     }
     pub fn fail_keyring_clear(&mut self, host: &str) {
         self.fail_keyring_clear.insert(host.into());
@@ -550,6 +563,28 @@ impl World {
         self.defer(move |w| {
             w.locked.insert(h.clone());
             w.step_host(&h, Input::KeyringLocked(true));
+        });
+    }
+
+    pub fn unlock_keyring(&mut self, host: &str) {
+        let h = host.to_string();
+        self.defer(move |w| {
+            w.locked.remove(&h);
+            w.step_host(&h, Input::KeyringLocked(false));
+        });
+    }
+
+    pub fn suspend(&mut self, host: &str) {
+        let h = host.to_string();
+        self.defer(move |w| {
+            w.step_host(&h, Input::Suspend);
+        });
+    }
+
+    pub fn resume(&mut self, host: &str) {
+        let h = host.to_string();
+        self.defer(move |w| {
+            w.step_host(&h, Input::Resume);
         });
     }
 

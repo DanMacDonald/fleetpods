@@ -607,3 +607,68 @@ fn same_epoch_roster_convergence_rebuilds_confirmations_and_recovers() {
         assert_eq!(w.saved_fleet(host).unwrap().envelope_hash(), winning.envelope_hash());
     }
 }
+
+#[test]
+fn session_admin_fails_closed_on_suspend_keyring_lock_and_ttl_even_with_live_leases() {
+    let mut w = World::joined_pair();
+    assert!(w.unlock_session_admin("xps", "secret"));
+    assert_eq!(w.status("xps")["fleet"]["admin_unlocked"], true);
+    assert_eq!(w.status("xps")["fleet"]["admin_persisted"], false);
+
+    // Suspend/resume clears session-only admin even after pairwise confirmation recovers.
+    w.suspend("xps");
+    w.run_for(500);
+    w.resume("xps");
+    w.run_for(12_000);
+    assert!(w.enrolled("xps"));
+    assert_eq!(w.status("xps")["fleet"]["admin_unlocked"], false);
+
+    // Keyring lock/unlock clears session-only admin even after pairwise confirmation recovers.
+    assert!(w.unlock_session_admin("xps", "secret"));
+    assert_eq!(w.status("xps")["fleet"]["admin_unlocked"], true);
+    w.lock_keyring("xps");
+    w.run_for(500);
+    w.unlock_keyring("xps");
+    w.run_for(12_000);
+    assert!(w.enrolled("xps"));
+    assert_eq!(w.status("xps")["fleet"]["admin_unlocked"], false);
+
+    // Monotonic TTL expires session-only admin even while pairwise fleet leases renew continuously.
+    assert!(w.unlock_session_admin("xps", "secret"));
+    assert_eq!(w.status("xps")["fleet"]["admin_unlocked"], true);
+    w.run_for(fleetpods::fleet::members::ADMIN_SESSION_TTL_MS + 1_000);
+    assert!(w.enrolled("xps"), "healthy fleet leases must stay continuously renewed");
+    assert_eq!(
+        w.status("xps")["fleet"]["admin_unlocked"],
+        false,
+        "session-only admin must expire monotonically at ADMIN_SESSION_TTL_MS"
+    );
+}
+
+#[test]
+fn revocation_pending_and_locked_keyring_expose_zero_authority_in_status() {
+    let mut w = World::joined_trio();
+    assert!(w.unlock_admin("mbp", "secret"));
+    assert_eq!(w.status("mbp")["fleet"]["admin_unlocked"], true);
+    assert_eq!(w.status("mbp")["fleet"]["admin_persisted"], true);
+    assert!(w.status("mbp")["fleet"]["epoch"].as_u64().unwrap_or(0) >= 2);
+
+    // Keep mbp stuck in revocation_pending by failing revocation persistence & keyring clear.
+    w.fail_keyring_clear("mbp");
+    w.fail_revocation_persist("mbp", 20);
+    assert!(w.remove_member_revoking("xps", "mbp", "secret", None));
+    w.run_for(5_000);
+
+    let st = w.status("mbp");
+    assert_eq!(st["fleet"]["enrolled"], false);
+    assert_eq!(st["fleet"]["admin_unlocked"], false);
+    assert_eq!(st["fleet"]["admin_persisted"], false);
+    assert_eq!(st["fleet"]["epoch"], 0);
+    assert!(st["fleet_preference"].is_null());
+
+    // Even if keyring locks while revocation_pending, revoked peers must not appear in devices.
+    w.lock_keyring("mbp");
+    w.run_for(500);
+    assert!(!w.has_device("mbp", "xps", false));
+    assert!(!w.has_device("mbp", "gram", false));
+}

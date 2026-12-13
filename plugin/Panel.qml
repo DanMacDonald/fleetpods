@@ -139,7 +139,17 @@ Panel {
   }
   function syncFleet() {
     var st = pods.view.fleet
-    if (fleetChoicePeer && fleetChoicePeer.invitationId && (st.phase !== "incoming" || st.id !== fleetChoicePeer.invitationId)) fleetChoicePeer = null
+    if (fleetChoicePeer) {
+      var keepChoice = st.enrolled === true && !st.revalidating && !st.waiting_for_keyring
+        && (!fleetChoicePeer.invitationId || (st.phase === "incoming" && st.id === fleetChoicePeer.invitationId))
+      if (!keepChoice) fleetChoicePeer = null
+    }
+    if (!pods.fleetBusy && fleetSettings.mode !== "" && !Model.fleetOverlayAllowed(fleetSettings.mode, st)) {
+      fleetSettings.clearFields()
+      fleetSettings.incomingJoinPeer = ""
+      fleetPendingAction = ""; fleetPendingPeer = null
+      fleetSettings.mode = ""
+    }
     if (st.phase === "awaiting_admin" && st.id !== dismissedFleetId) {
       if (fleetSettings.mode !== "signin" || fleetSettings.incomingJoinPeer !== st.peer_name) {
         fleetPendingAction = "approve_join"; fleetPendingPeer = null

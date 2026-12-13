@@ -188,5 +188,22 @@ const revalSnap = Model.parseStatus(wire({
 }))
 check("fleetRevalidating parses true when awaiting peer confirmation", [revalSnap.fleet.enrolled, revalSnap.fleetRevalidating], [false, true])
 
+check(
+  "fleetOverlayAllowed closes interactive modes during revalidating, keyring lock, and revocation while preserving result",
+  [
+    Model.fleetOverlayAllowed("settings", { enrolled: true, revalidating: false, waiting_for_keyring: false }),
+    Model.fleetOverlayAllowed("settings", { enrolled: false, revalidating: true, waiting_for_keyring: false }),
+    Model.fleetOverlayAllowed("remove", { enrolled: false, revalidating: false, waiting_for_keyring: true }),
+    Model.fleetOverlayAllowed("passwd", { enrolled: false, revalidating: false, waiting_for_keyring: false }),
+    Model.fleetOverlayAllowed("signin", { enrolled: false, revalidating: true, waiting_for_keyring: false }),
+    Model.fleetOverlayAllowed("create", { enrolled: false, revalidating: false, waiting_for_keyring: false }),
+    Model.fleetOverlayAllowed("create", { enrolled: false, revalidating: true, waiting_for_keyring: false }),
+    Model.fleetOverlayAllowed("create", { enrolled: true, revalidating: false, waiting_for_keyring: false }),
+    Model.fleetOverlayAllowed("result", { enrolled: false, revalidating: true, waiting_for_keyring: false }),
+    Model.fleetOverlayAllowed("", { enrolled: false, revalidating: true, waiting_for_keyring: true })
+  ],
+  [true, false, false, false, false, true, false, false, true, true]
+)
+
 if (failures > 0) Deno.exit(1)
 console.log("model.test.js: all checks passed")

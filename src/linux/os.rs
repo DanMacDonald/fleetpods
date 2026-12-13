@@ -44,6 +44,14 @@ pub fn xdg_dir(var: &str, home_sub: &str) -> Option<PathBuf> {
     })
 }
 
+pub fn boot_us() -> i64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
+        panic!("cannot read Linux boot clock: {}", io::Error::last_os_error());
+    }
+    ts.tv_sec * 1_000_000 + ts.tv_nsec / 1_000
+}
+
 pub fn random_array<const N: usize>() -> Option<[u8; N]> {
     let mut buf = [0u8; N];
     random_bytes(&mut buf).ok().map(|()| buf)

@@ -152,7 +152,7 @@ pub fn load_revocations() -> Result<Vec<StoredRevocation>, RevocationLoadError> 
     Ok(entries)
 }
 
-pub fn persist_revocation_at(path: &FsPath, entry: StoredRevocation) -> Result<(), String> {
+fn write_revocations_at(path: &FsPath, incoming: &[StoredRevocation]) -> Result<(), String> {
     let mut entries = match load_revocations_at(path) {
         Ok(existing) => existing,
         Err(RevocationLoadError::Corrupt(err)) => {
@@ -161,14 +161,20 @@ pub fn persist_revocation_at(path: &FsPath, entry: StoredRevocation) -> Result<(
         }
         Err(RevocationLoadError::Io(err)) => return Err(err),
     };
-    upsert_revocation(&mut entries, entry);
+    for entry in incoming {
+        upsert_revocation(&mut entries, entry.clone());
+    }
     let encoded = encode_revocations(&entries)
         .ok_or_else(|| "could not encode revocation record".to_string())?;
     os::write_private_atomic(path, &encoded, "rev.tmp", true)
         .map_err(|err| format!("could not write revocations state file: {err}"))
 }
 
-fn persist_revocation_in_keyring(entry: StoredRevocation) -> Result<(), String> {
+pub fn persist_revocation_at(path: &FsPath, entry: StoredRevocation) -> Result<(), String> {
+    write_revocations_at(path, &[entry])
+}
+
+fn persist_revocations_in_keyring(incoming: &[StoredRevocation]) -> Result<(), String> {
     let bus = session_bus()?;
     let mut session = None;
     let mut entries = match load_item_on(&bus, &mut session, REVOCATIONS_ITEM)? {
@@ -176,29 +182,56 @@ fn persist_revocation_in_keyring(entry: StoredRevocation) -> Result<(), String> 
         SecretLoad::Missing => Vec::new(),
         SecretLoad::Found(bytes) => decode_revocations(&bytes).unwrap_or_default(),
     };
-    upsert_revocation(&mut entries, entry);
+    for entry in incoming {
+        upsert_revocation(&mut entries, entry.clone());
+    }
     let encoded = encode_revocations(&entries)
         .ok_or_else(|| "could not encode revocation record".to_string())?;
     store_secret_on(&bus, &mut session, REVOCATIONS_ITEM, &encoded)
 }
 
-pub(super) fn persist_revocation(entry: StoredRevocation) -> Result<(), String> {
-    let primary = revocations_path();
-    let primary_res = match &primary {
-        Some(path) => persist_revocation_at(path, entry.clone()),
+fn persist_revocation_paths(
+    primary: Option<&FsPath>,
+    backup: Option<&FsPath>,
+    entry: StoredRevocation,
+) -> Result<(), (Vec<StoredRevocation>, String)> {
+    // Gather all readable entries from both state and config copies first so healing one
+    // corrupt file never discards earlier revocations preserved in the healthy copy.
+    let mut merged = Vec::new();
+    for path in [primary, backup].into_iter().flatten() {
+        if let Ok(existing) = load_revocations_at(path) {
+            for e in existing {
+                upsert_revocation(&mut merged, e);
+            }
+        }
+    }
+    upsert_revocation(&mut merged, entry);
+    let primary_res = match primary {
+        Some(path) => write_revocations_at(path, &merged),
         None => Err("state directory is not set".to_string()),
     };
-    let backup_res = match revocations_backup_path().filter(|b| primary.as_ref() != Some(b)) {
-        Some(path) => persist_revocation_at(&path, entry.clone()),
+    let backup_res = match backup {
+        Some(path) => write_revocations_at(path, &merged),
         None => Err("config directory is not set".to_string()),
     };
-    if primary_res.is_ok() || backup_res.is_ok() {
-        return Ok(());
+    match primary_res.or(backup_res) {
+        Ok(()) => Ok(()),
+        Err(err) => Err((merged, err)),
     }
-    if persist_revocation_in_keyring(entry).is_ok() {
-        return Ok(());
+}
+
+pub(super) fn persist_revocation(entry: StoredRevocation) -> Result<(), String> {
+    let primary = revocations_path();
+    let backup = revocations_backup_path().filter(|b| primary.as_ref() != Some(b));
+    match persist_revocation_paths(primary.as_deref(), backup.as_deref(), entry) {
+        Ok(()) => Ok(()),
+        Err((merged, err)) => {
+            if persist_revocations_in_keyring(&merged).is_ok() {
+                return Ok(());
+            }
+            Err(err)
+        }
     }
-    primary_res.or(backup_res)
 }
 
 pub fn fleet_is_revoked(
@@ -900,6 +933,49 @@ mod tests {
             assert_eq!(load_revocations_at(&rev_path).unwrap(), vec![newer_entry]);
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_revocation_merges_healthy_backup_when_healing_corrupt_primary() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetpods-rev-merge-{}-{}",
+            std::process::id(),
+            crate::linux::os::random_array::<8>().unwrap()[0]
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let primary = dir.join("primary.rev");
+        let backup = dir.join("backup.rev");
+
+        let dev1 = DeviceKeypair::from_secret([11; 32]);
+        let dev2 = DeviceKeypair::from_secret([12; 32]);
+        let admin = AdminKeypair::from_secret([13; 32]);
+        let addr1 = Address::parse("02:00:00:00:00:11").unwrap();
+        let addr2 = Address::parse("02:00:00:00:00:12").unwrap();
+        let id1 = FleetId::new([0x11; 16]);
+        let id2 = FleetId::new([0x22; 16]);
+        let r1 = StoredRevocation {
+            fleet_id: id1,
+            device_pk: dev1.public(),
+            address: addr1,
+            notice: RevocationNotice::sign(id1, 2, addr1, dev1.public(), &admin, vec![]),
+        };
+        let r2 = StoredRevocation {
+            fleet_id: id2,
+            device_pk: dev2.public(),
+            address: addr2,
+            notice: RevocationNotice::sign(id2, 3, addr2, dev2.public(), &admin, vec![]),
+        };
+
+        persist_revocation_at(&backup, r1.clone()).unwrap();
+        fs::write(&primary, b"corrupt-primary").unwrap();
+        persist_revocation_paths(Some(&primary), Some(&backup), r2.clone()).unwrap();
+
+        let healed_primary = load_revocations_at(&primary).unwrap();
+        let updated_backup = load_revocations_at(&backup).unwrap();
+        assert!(healed_primary.contains(&r1) && healed_primary.contains(&r2));
+        assert!(updated_backup.contains(&r1) && updated_backup.contains(&r2));
         let _ = fs::remove_dir_all(&dir);
     }
 }

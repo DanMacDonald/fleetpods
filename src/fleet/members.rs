@@ -53,11 +53,40 @@ pub struct Member {
 
 pub type Proposal = Fleet;
 
+/// Monotonic lifetime for session-only (`persisted: false`) fleet admin unlocks (15 minutes).
+pub const ADMIN_SESSION_TTL_MS: u64 = 15 * 60_000;
+
 /// An active fleet admin session paired with whether it is persisted in the OS keyring.
+/// Session-only unlocks carry a monotonic (`CLOCK_BOOTTIME`) expiry; persisted unlocks have
+/// `expires_at: None` and remain gated by the 30s pairwise roster confirmation lease.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnlockedAdmin {
     pub session: AdminSession,
     pub persisted: bool,
+    pub expires_at: Option<MonoMs>,
+}
+
+impl UnlockedAdmin {
+    pub fn persisted(session: AdminSession) -> Self {
+        Self { session, persisted: true, expires_at: None }
+    }
+    pub fn session(session: AdminSession, now: MonoMs) -> Self {
+        Self {
+            session,
+            persisted: false,
+            expires_at: Some(now.saturating_add(ADMIN_SESSION_TTL_MS)),
+        }
+    }
+    pub fn new(session: AdminSession, persisted: bool, now: MonoMs) -> Self {
+        if persisted {
+            Self::persisted(session)
+        } else {
+            Self::session(session, now)
+        }
+    }
+    pub fn is_expired(&self, now: MonoMs) -> bool {
+        self.expires_at.is_some_and(|end| now >= end)
+    }
 }
 
 // Retry after two presence refreshes (6s) if a challenge/confirmation exchange did not finish.
@@ -123,6 +152,18 @@ impl EnrolledFleet {
     pub fn lock_admin(&mut self) {
         self.admin = None;
     }
+    pub fn lock_session_admin(&mut self) {
+        if self.admin.as_ref().is_some_and(|a| !a.persisted) {
+            self.admin = None;
+        }
+    }
+    pub fn expire_admin(&mut self, now: MonoMs) -> bool {
+        if self.admin.as_ref().is_some_and(|a| a.is_expired(now)) {
+            self.admin = None;
+            return true;
+        }
+        false
+    }
     /// Replace the fleet with a verified successor and optionally install a matching replacement
     /// admin session. Returns `true` iff a previously persisted admin session was invalidated and
     /// must be cleared from the OS keyring.
@@ -133,8 +174,10 @@ impl EnrolledFleet {
         }
         self.fleet = next;
         if let Some(admin) = replacement.filter(|a| a.session.keypair.public() == next_admin_pk) {
+            let was_persisted = self.admin.as_ref().is_some_and(|a| a.persisted);
+            let now_persisted = admin.persisted;
             self.admin = Some(admin);
-            return false;
+            return was_persisted && !now_persisted;
         }
         if self.admin.as_ref().is_some_and(|a| a.session.keypair.public() != next_admin_pk) {
             let was_persisted = self.admin.take().is_some_and(|a| a.persisted);
@@ -402,9 +445,20 @@ impl Membership {
             _ => false,
         }
     }
+    pub(crate) fn expire_admin(&mut self, now: MonoMs) -> bool {
+        match &mut self.store {
+            Store::Open(ef) | Store::Unavailable { cached: Some(ef), .. } => ef.expire_admin(now),
+            _ => false,
+        }
+    }
     pub fn lock_admin(&mut self) {
         if let Store::Open(ef) | Store::Unavailable { cached: Some(ef), .. } = &mut self.store {
             ef.lock_admin();
+        }
+    }
+    pub fn lock_session_admin(&mut self) {
+        if let Store::Open(ef) | Store::Unavailable { cached: Some(ef), .. } = &mut self.store {
+            ef.lock_session_admin();
         }
     }
     pub fn contains(&self, address: Address) -> bool {
@@ -419,6 +473,7 @@ impl Membership {
     }
     pub fn mark_unavailable(&mut self, invalid: bool) {
         self.reset_confirmations();
+        self.lock_session_admin();
         let prev = std::mem::take(&mut self.store);
         self.store = match prev {
             Store::Open(ef) => Store::Unavailable { invalid, cached: Some(ef) },
@@ -428,15 +483,16 @@ impl Membership {
             Store::Empty | Store::Legacy(_) => Store::Unavailable { invalid, cached: None },
         };
     }
+    /// Restore a previously loaded fleet after a transient keyring lock clears.
+    /// Never clears `invalid: true` and never converts an unloaded (`cached: None`) keyring into
+    /// `Store::Empty` — only an authoritative keyring load (`keyring_loaded`) may leave that state.
     pub fn mark_unlocked(&mut self) {
-        if matches!(self.store, Store::Unavailable { .. }) {
-            let Store::Unavailable { cached, .. } = std::mem::take(&mut self.store) else {
+        if matches!(self.store, Store::Unavailable { invalid: false, cached: Some(_) }) {
+            let Store::Unavailable { cached: Some(ef), .. } = std::mem::take(&mut self.store)
+            else {
                 unreachable!();
             };
-            self.store = match cached {
-                Some(ef) => Store::Open(ef),
-                None => Store::Empty,
-            };
+            self.store = Store::Open(ef);
         }
     }
     pub fn set_locked(&mut self, locked: bool) {
@@ -626,10 +682,10 @@ mod tests {
             [2; 16],
             KDF_PROFILE_TEST_FAST,
         );
-        assert!(open.unlock_admin(UnlockedAdmin {
-            session: AdminSession { keypair: admin1.clone(), wrap_key: wrap1.clone() },
-            persisted: false,
-        }));
+        assert!(open.unlock_admin(UnlockedAdmin::session(
+            AdminSession { keypair: admin1.clone(), wrap_key: wrap1.clone() },
+            MonoMs(0),
+        )));
 
         // Foreign fleet rejected
         let foreign =
@@ -678,5 +734,72 @@ mod tests {
             m.accessory_keys.contains_key(&addr(2)) && !m.accessory_keys.contains_key(&addr(3))
         );
         assert_eq!(m.accessory_for_advertiser(addr(7), |irk, _| *irk == [3; 16]), Some(addr(2)));
+    }
+
+    #[test]
+    fn mark_unlocked_preserves_invalid_and_unloaded_unavailable_state() {
+        let mut invalid = Membership::default();
+        invalid.mark_unavailable(true);
+        invalid.set_locked(false);
+        assert!(invalid.is_unavailable() && invalid.is_invalid());
+
+        let mut unloaded = Membership::default();
+        unloaded.mark_unavailable(false);
+        unloaded.set_locked(false);
+        assert!(unloaded.is_unavailable() && unloaded.waiting_for_keyring());
+
+        // Cached open fleet can be restored on unlock unless marked invalid.
+        let d1 = DeviceKeypair::from_secret([1; 32]);
+        let admin = AdminKeypair::from_secret([10; 32]);
+        let f1 = signed_fleet(1, 9, 1, 100, &admin, vec![], &[(1, "gram", &d1)]);
+        let mut cached = Membership::default();
+        cached.apply(f1, None).unwrap();
+        cached.set_locked(true);
+        assert!(cached.is_unavailable() && !cached.is_invalid());
+        cached.set_locked(false);
+        assert!(!cached.is_unavailable() && cached.fleet().is_some());
+
+        cached.mark_unavailable(true);
+        cached.set_locked(false);
+        assert!(cached.is_unavailable() && cached.is_invalid());
+    }
+
+    #[test]
+    fn session_admin_expires_monotonically_locks_on_unavailable_and_replace_signals_clear() {
+        let d1 = DeviceKeypair::from_secret([1; 32]);
+        let admin = AdminKeypair::from_secret([10; 32]);
+        let wrap = crate::fleet::envelope::AdminWrapKey::from_parts(
+            [1; 32],
+            [2; 16],
+            KDF_PROFILE_TEST_FAST,
+        );
+        let session = AdminSession { keypair: admin.clone(), wrap_key: wrap };
+        let f1 = signed_fleet(1, 9, 1, 100, &admin, vec![], &[(1, "gram", &d1)]);
+        let f2 = signed_fleet(1, 8, 2, 200, &admin, vec![], &[(1, "gram", &d1)]);
+
+        let mut m = Membership::default();
+        m.apply(f1.clone(), None).unwrap();
+        m.identify_local(Some(addr(1)), d1.public());
+        assert!(m.unlock_admin(UnlockedAdmin::session(session.clone(), MonoMs(1_000))));
+        assert!(m.admin().is_some());
+        // Still valid right before expiry.
+        assert!(!m.expire_admin(MonoMs(1_000 + ADMIN_SESSION_TTL_MS - 1)));
+        assert!(m.admin().is_some());
+        // Fails closed on expiry boundary.
+        assert!(m.expire_admin(MonoMs(1_000 + ADMIN_SESSION_TTL_MS)));
+        assert!(m.admin().is_none());
+
+        // Session-only admin is dropped when keyring locks (`mark_unavailable`).
+        assert!(m.unlock_admin(UnlockedAdmin::session(session.clone(), MonoMs(5_000))));
+        m.set_locked(true);
+        m.set_locked(false);
+        assert!(m.admin().is_none());
+
+        // Replacing a persisted admin with a session-only admin must signal ClearAdminKey (`true`).
+        assert!(m.unlock_admin(UnlockedAdmin::persisted(session.clone())));
+        assert!(m.admin_persisted());
+        let needs_clear =
+            m.apply(f2, Some(UnlockedAdmin::session(session, MonoMs(6_000)))).unwrap();
+        assert!(needs_clear);
     }
 }

@@ -311,13 +311,16 @@ fn decode_invitation(
         }
         TAG_CANCEL => {
             let len = r.u8()? as usize;
-            let sealed = if len == 0 { None } else { Some(take_slice(&mut r, len)?) };
-            if pake.is_some_and(Pake::is_ready) {
-                let bytes = sealed.as_ref()?;
-                if pake?.open(bytes).as_deref() != Some(b"cancel") {
+            let raw_sealed = if len == 0 { None } else { Some(take_slice(&mut r, len)?) };
+            let sealed = if pake.is_some_and(Pake::is_ready) {
+                let bytes = raw_sealed?;
+                if pake?.open(&bytes).as_deref() != Some(b"cancel") {
                     return None;
                 }
-            }
+                Some(bytes)
+            } else {
+                None
+            };
             Letter::Cancel { id, sealed }
         }
         TAG_REJECTED => {
@@ -557,5 +560,23 @@ mod tests {
         assert!(unb64("AA==AA==").is_none());
         assert!(unb64("AA=B").is_none());
         assert!(unb64("AB==").is_none());
+    }
+
+    #[test]
+    fn unauthenticated_cancel_with_sealed_bytes_cannot_spoof_authenticated_cancel() {
+        let id = InvitationId::new([7; 16]);
+        let forged = encode(
+            addr(1),
+            addr(2),
+            "xps",
+            &Letter::Cancel { id, sealed: Some(vec![0xde, 0xad, 0xbe, 0xef]) },
+            None,
+        )
+        .unwrap();
+        let (letter, _) = decode(&forged, None).unwrap();
+        assert!(matches!(letter, Letter::Cancel { sealed: None, .. }));
+        let (unready_pake, _) = Pake::start(true, b"123456", b"ctx");
+        let (letter_unready, _) = decode(&forged, Some(&unready_pake)).unwrap();
+        assert!(matches!(letter_unready, Letter::Cancel { sealed: None, .. }));
     }
 }

@@ -83,7 +83,10 @@ type RotateResult =
     Result<(Fleet, AdminSession, bool, bool, Option<SealedRevocation>, KeyringStoredFleet), String>;
 
 enum SecretJob {
-    ResetFleet(Sender<Result<KeyringCleared, String>>),
+    ResetFleet {
+        revocation: Option<Box<keyring::StoredRevocation>>,
+        reply: Sender<Result<KeyringCleared, String>>,
+    },
     WrapNewAdmin {
         passphrase: SecretText,
         reply: Sender<Result<(FleetId, AdminSession, AdminKeybox), String>>,
@@ -340,14 +343,24 @@ impl Session {
             Err(_) => Err(format!("error: keyring worker stopped during {fail}\n")),
         }
     }
+    fn advance_clock(now: Clock, started_boot_us: i64) -> Clock {
+        let elapsed_ms = os::boot_us().saturating_sub(started_boot_us).max(0) as u64 / 1_000;
+        Clock::new(now.mono.0.saturating_add(elapsed_ms), now.unix.0.saturating_add(elapsed_ms))
+    }
     fn reset_fleet(&mut self, now: Clock) -> Result<String, String> {
-        let cleared =
-            self.secret_rpc(SecretJob::ResetFleet, "fleet was not reset", "fleet reset failed")?;
+        let started = os::boot_us();
+        let revocation = self.daemon.pending_revocation_entry().map(Box::new);
+        let cleared = self.secret_rpc(
+            |reply| SecretJob::ResetFleet { revocation, reply },
+            "fleet was not reset",
+            "fleet reset failed",
+        )?;
+        let after = Self::advance_clock(now, started);
         self.daemon.reset_fleet(cleared);
         self.keyring_retry.reset();
         self.radio(Job::Air(None));
-        self.drain_prior_keyring_reports(now);
-        self.step_and_perform(Input::Tick, now);
+        self.drain_prior_keyring_reports(after);
+        self.step_and_perform(Input::Tick, after);
         Ok("Fleet reset on this machine. AirPods pairing preserved.\n".into())
     }
     fn create_fleet(
@@ -361,6 +374,7 @@ impl Session {
         if let Err(e) = self.daemon.check_create_fleet(address, name, &passphrase) {
             return format!("error: {e}\n");
         }
+        let started = os::boot_us();
         let (fleet_id, admin, keybox) = match self.secret_rpc(
             |reply| SecretJob::WrapNewAdmin { passphrase, reply },
             "fleet was not started",
@@ -369,6 +383,8 @@ impl Session {
             Ok(v) => v,
             Err(e) => return e,
         };
+        let after = Self::advance_clock(now, started);
+        self.daemon.expire_fleet(after.mono);
         if !self.daemon.begin_create_fleet(
             address,
             name,
@@ -376,11 +392,11 @@ impl Session {
             admin,
             keybox,
             stay_signed_in,
-            now,
+            after,
         ) {
             return "error: fleet request could not be completed\n".into();
         }
-        self.step_and_perform(Input::Tick, now);
+        self.step_and_perform(Input::Tick, after);
         "ok\n".into()
     }
     fn unlock_admin(&mut self, passphrase: SecretText, stay_signed_in: bool, now: Clock) -> String {
@@ -388,6 +404,7 @@ impl Session {
             Ok(v) => v,
             Err(e) => return format!("error: {e}\n"),
         };
+        let started = os::boot_us();
         let admin = match self.secret_rpc(
             |reply| SecretJob::UnlockAdmin {
                 fleet_id,
@@ -402,15 +419,26 @@ impl Session {
         ) {
             Ok(a) => a,
             Err(e) => {
-                self.daemon.note_admin_fail(now);
+                let after = Self::advance_clock(now, started);
+                self.daemon.note_admin_fail(after);
                 return e;
             }
         };
-        self.daemon.on_admin_unlocked(admin, stay_signed_in, now);
-        self.step_and_perform(Input::Tick, now);
+        let after = Self::advance_clock(now, started);
+        self.daemon.expire_fleet(after.mono);
+        if !self.daemon.on_admin_unlocked(admin, stay_signed_in, after) {
+            if stay_signed_in {
+                self.daemon.schedule_admin_clear();
+            }
+            self.step_and_perform(Input::Tick, after);
+            return "error: admin sign-in could not be applied because fleet state changed; retry\n"
+                .into();
+        }
+        self.step_and_perform(Input::Tick, after);
         "ok\n".into()
     }
     fn lock_admin(&mut self, now: Clock) -> String {
+        let started = os::boot_us();
         if let Err(e) = self.secret_rpc(
             SecretJob::ClearAdminKeySync,
             "could not clear saved admin sign-in",
@@ -418,8 +446,9 @@ impl Session {
         ) {
             return e;
         }
+        let after = Self::advance_clock(now, started);
         self.daemon.on_admin_locked();
-        self.step_and_perform(Input::Tick, now);
+        self.step_and_perform(Input::Tick, after);
         "ok\n".into()
     }
     fn rotate_fleet(
@@ -439,6 +468,7 @@ impl Session {
             Err(e) => return format!("error: {e}\n"),
         };
         let was_unlocked = target.unlocked_admin.is_some();
+        let started = os::boot_us();
         let (next_fleet, new_admin, admin_persisted, admin_clear_needed, revocation, stored) =
             match self.secret_rpc(
                 |reply| SecretJob::RotateFleet {
@@ -459,22 +489,29 @@ impl Session {
             ) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.daemon.note_admin_fail(now);
+                    let after = Self::advance_clock(now, started);
+                    self.daemon.note_admin_fail(after);
                     return e;
                 }
             };
+        let after = Self::advance_clock(now, started);
+        self.daemon.expire_fleet(after.mono);
         let removed = remove.zip(revocation);
-        self.daemon.apply_rotated_fleet(
+        if !self.daemon.apply_rotated_fleet(
             next_fleet,
             was_unlocked.then_some(new_admin),
             admin_persisted,
             admin_clear_needed,
             removed,
             stored,
-            now,
-        );
-        self.drain_prior_keyring_reports(now);
-        self.step_and_perform(Input::Tick, now);
+            after,
+        ) {
+            self.drain_prior_keyring_reports(after);
+            self.step_and_perform(Input::Tick, after);
+            return "error: fleet update could not be applied because fleet state changed\n".into();
+        }
+        self.drain_prior_keyring_reports(after);
+        self.step_and_perform(Input::Tick, after);
         match remove {
             Some(address) => format!(
                 "Removed {} from the fleet and rotated fleet keys. AirPods pairing preserved.\n",
@@ -487,12 +524,14 @@ impl Session {
         for input in self.reports.try_iter().collect::<Vec<_>>() {
             match input {
                 Input::KeyringWriteResult { .. } => {}
-                Input::KeyringLoaded { keys: Some(keys), .. }
-                    if self.daemon.membership.accessory_keys.is_empty() =>
-                {
-                    self.daemon.membership.accessory_keys.extend(keys);
+                Input::KeyringLoaded { keys, revocations, .. } => {
+                    self.daemon.restore_revocations(revocations);
+                    if let Some(keys) = keys {
+                        if self.daemon.membership.accessory_keys.is_empty() {
+                            self.daemon.membership.accessory_keys.extend(keys);
+                        }
+                    }
                 }
-                Input::KeyringLoaded { .. } => {}
                 other => {
                     self.step_and_perform(other, now);
                 }
@@ -540,6 +579,10 @@ impl Session {
     }
     pub fn status(&mut self, now: Clock) -> String {
         self.daemon.expire_fleet(now.mono);
+        let effects = std::mem::take(&mut self.daemon.effects.queued);
+        if !effects.is_empty() {
+            self.perform(&effects, now.mono);
+        }
         self.daemon.status_line(now)
     }
     pub fn shutdown(&mut self) {
@@ -557,10 +600,6 @@ impl Session {
             }
             p.stop();
         }
-        if let Some(entry) = self.daemon.pending_revocation_entry() {
-            let _ = keyring::persist_revocation(entry);
-            let _ = keyring::clear_fleet();
-        }
         if let Some(s) = self.secrets.take() {
             let _ = s.send(SecretJob::Stop);
         }
@@ -570,6 +609,10 @@ impl Session {
         self.reports_tx = None;
         for t in [self.secret_thread.take(), self.reports_thread.take()].into_iter().flatten() {
             let _ = t.join();
+        }
+        if let Some(entry) = self.daemon.pending_revocation_entry() {
+            let _ = keyring::persist_revocation(entry);
+            let _ = keyring::clear_fleet();
         }
     }
     fn store_roster_file(&mut self, file: Option<&str>, bytes: &[u8], now: MonoMs) {
@@ -883,8 +926,15 @@ fn spawn_secrets(reports: Sender<Input>) -> (Option<Sender<SecretJob>>, Option<J
             while let Ok(job) = rx.recv() {
                 match job {
                     SecretJob::Stop => break,
-                    SecretJob::ResetFleet(r) => {
-                        let _ = r.send(keyring::clear_fleet());
+                    SecretJob::ResetFleet { revocation, reply } => {
+                        if let Some(entry) = revocation {
+                            if let Err(err) = keyring::persist_revocation(*entry) {
+                                eprintln!(
+                                    "fleetpodsd: could not persist pending revocation during fleet reset: {err}"
+                                );
+                            }
+                        }
+                        let _ = reply.send(keyring::clear_fleet());
                     }
                     SecretJob::WrapNewAdmin { passphrase, reply } => {
                         let res = (|| {
@@ -2934,9 +2984,9 @@ mod fleet_reset_tests {
         let keys = AccessoryKeys { irk: [3; 16], encryption: [4; 16] };
         s.daemon.membership.accessory_keys.insert(acc, keys.clone());
         let t = thread::spawn(move || {
-            let Ok(SecretJob::ResetFleet(r)) = worker.recv() else { panic!() };
+            let Ok(SecretJob::ResetFleet { reply: r, .. }) = worker.recv() else { panic!() };
             r.send(Err("locked".into())).unwrap();
-            let Ok(SecretJob::ResetFleet(r)) = worker.recv() else { panic!() };
+            let Ok(SecretJob::ResetFleet { reply: r, .. }) = worker.recv() else { panic!() };
             r.send(Ok(keyring::KeyringCleared::for_test())).unwrap();
         });
         assert!(s
@@ -3199,5 +3249,66 @@ mod fleet_reset_tests {
             s.reports.try_recv(),
             Ok(Input::LegacyV1Cleared { id, ok: false }) if id == v1_id
         ));
+    }
+
+    #[test]
+    fn unlock_admin_rejection_after_fleet_change_clears_persisted_admin_and_returns_error() {
+        let (_reports, inbox) = mpsc::channel();
+        let (jobs, worker) = mpsc::channel();
+        let mut daemon = Daemon::new("test-host");
+        let dev = test_device_key();
+        let addr = Address::parse("02:00:00:00:00:01").unwrap();
+        daemon.set_device_key(dev);
+        daemon.set_local_address(Some(addr));
+        let saved = fleet();
+        daemon.restore_saved_fleet(saved, None);
+        daemon.confirm_roster(MonoMs(100));
+        let mut s = Session::shell(daemon, inbox);
+        s.secrets = Some(jobs);
+
+        let wrong_admin = AdminSession {
+            keypair: AdminKeypair::from_secret([99; 32]),
+            wrap_key: crate::fleet::envelope::AdminWrapKey::from_parts(
+                [9; 32],
+                [8; 16],
+                crate::fleet::envelope::KDF_PROFILE_TEST_FAST,
+            ),
+        };
+        let t = thread::spawn(move || {
+            let Ok(SecretJob::UnlockAdmin { reply, .. }) = worker.recv() else { panic!() };
+            reply.send(Ok(wrong_admin)).unwrap();
+            // After daemon rejects the mismatched unlock with stay_signed_in=true, Session must
+            // immediately schedule ClearAdminKeyAsync so ADMIN_KEY_ITEM is not left behind.
+            assert!(matches!(worker.recv(), Ok(SecretJob::ClearAdminKeyAsync(_))));
+        });
+        let reply = s
+            .command(
+                Command::Fleet(Ok(FleetCommand::AdminUnlock {
+                    passphrase: SecretText::new("secret".into()),
+                    stay_signed_in: true,
+                })),
+                Clock::new(100, 100),
+            )
+            .unwrap();
+        assert!(reply.starts_with("error:"), "unexpected reply: {reply}");
+        assert!(!s.daemon.admin_unlocked());
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn shutdown_joins_secret_thread_before_returning() {
+        let (_reports, inbox) = mpsc::channel();
+        let (jobs, worker) = mpsc::channel();
+        let joined = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = joined.clone();
+        let handle = thread::spawn(move || {
+            assert!(matches!(worker.recv(), Ok(SecretJob::Stop)));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let mut s = Session::shell(Daemon::new("test-host"), inbox);
+        s.secrets = Some(jobs);
+        s.secret_thread = Some(handle);
+        s.shutdown();
+        assert!(joined.load(Ordering::SeqCst));
     }
 }

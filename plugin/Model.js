@@ -854,6 +854,14 @@ function statusLogPanel(s, pods, now) {
   seen.heldNow = heldNow; s.taking = taking
 }
 
+function fleetOverlayAllowed(mode, fleet) {
+  if (!mode || mode === "result") return true
+  var st = fleet || {}
+  if (st.revalidating === true || st.waiting_for_keyring === true) return false
+  if (mode === "create") return st.enrolled !== true
+  return st.enrolled === true
+}
+
 function fleetMembersList(devices, localAddress, localName) {
   var local = normalizeAddress(localAddress), out = [], map = devices || {}
   for (var k in map) {
