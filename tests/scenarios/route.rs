@@ -468,3 +468,69 @@ fn three_node_play_upgrades_background_route_and_aborts_unanswered_play_on_pause
     assert_eq!(w2.status("xps")["fleet"]["routing"]["phase"], "failed");
     assert_eq!(w2.status("xps")["fleet"]["routing"]["error"], "interrupted");
 }
+
+#[test]
+fn repeated_three_node_bt_takeovers_never_pause_fleet_and_notify_stayer_immediately() {
+    let mut w = World::joined_trio();
+    w.open_case_on("mbp");
+    w.connect("mbp", 6_000);
+    w.connect("xps", 6_000);
+    w.play("mbp");
+    w.run_for(6_000);
+    assert!(w.seat_up("mbp") && w.seat_up("xps") && !w.seat_up("gram"));
+
+    // Initiate background activity on gram while [xps, mbp] are seated: stayer (mbp) must
+    // immediately observe handover { outgoing: xps, incoming: gram } on the very first Route packet.
+    w.command("gram", "activity");
+    let mut saw_handover = false;
+    for _ in 0..20 {
+        w.run_for(500);
+        for host in ["mbp", "xps", "gram"] {
+            assert_eq!(
+                w.status(host)["fleet"]["revalidating"],
+                false,
+                "{host} paused during gram activity takeover"
+            );
+        }
+        let h = &w.status("mbp")["fleet"]["routing"]["handover"];
+        if h.is_object() {
+            assert_eq!(h["outgoing"], w.host_address("xps").display());
+            assert_eq!(h["incoming"], w.host_address("gram").display());
+            saw_handover = true;
+        }
+        if w.status("gram")["connected"] == true
+            && w.status("mbp")["connected"] == true
+            && !w.seat_up("xps")
+        {
+            break;
+        }
+    }
+    w.run_for(1_000);
+    assert!(saw_handover, "mbp never observed peer handover before gram joined");
+    assert!(w.seat_up("gram") && w.seat_up("mbp") && !w.seat_up("xps"));
+    assert!(w.status("mbp")["fleet"]["routing"]["handover"].is_null());
+
+    // Run repeated back-to-back BT connection takeovers across 60s (>2 full 30s lease windows):
+    // no host may ever pause (fleet.revalidating must remain false across every tick).
+    let mut next = "xps";
+    for _ in 0..6 {
+        w.command(next, "activity");
+        for _ in 0..20 {
+            w.run_for(500);
+            for host in ["mbp", "xps", "gram"] {
+                assert_eq!(
+                    w.status(host)["fleet"]["revalidating"],
+                    false,
+                    "{host} paused during repeated takeover toward {next}"
+                );
+                assert_eq!(
+                    w.status(host)["fleet"]["enrolled"],
+                    true,
+                    "{host} lost enrolled state during repeated takeover toward {next}"
+                );
+            }
+        }
+        assert!(w.seat_up(next), "{next} did not complete background takeover");
+        next = if next == "xps" { "gram" } else { "xps" };
+    }
+}

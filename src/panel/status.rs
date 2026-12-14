@@ -350,6 +350,10 @@ fn fleet_value(
             "phase": d.routing.phase.wire(), "busy": d.routing.phase.busy(),
             "admission": d.routing.admission(), "error": d.routing.error,
             "peer": opt_addr(d.routing.peer), "retain": opt_addr(d.routing.retain),
+            "handover": d.route_air.observed_handover.filter(|_| !d.routing.phase.busy()).map(|h| json!({
+                "outgoing": h.outgoing.display(),
+                "incoming": h.incoming.display(),
+            })),
         },
         "roster": roster_json,
     });

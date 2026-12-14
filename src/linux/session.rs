@@ -48,7 +48,7 @@ const KEYRING_RETRY_POLICY: Policy = Policy {
     confirmation_timeout_ms: None,
 };
 const ADVERTISEMENT_POLICY: Policy = Policy {
-    delay: Delay::Staged(&[5_000, 10_000, 20_000, 40_000]),
+    delay: Delay::Staged(&[1_000, 2_000, 5_000, 10_000]),
     limit: Limit::Attempts(5),
     request_timeout_ms: None,
     confirmation_timeout_ms: None,
@@ -1912,6 +1912,15 @@ impl Radio {
     fn remember_inventory(&mut self, inventory: bluez::Inventory) {
         let privacy_mode = self.refresh_bluetooth_privacy(true);
         (self.live.adapters, self.live.devices) = (inventory.adapters, inventory.devices);
+        for dev in &self.live.devices {
+            if Some(dev.address) != self.configured
+                && self.live.accessory != Some(dev.address)
+                && dev.connected
+                && !dev.has_pairing()
+            {
+                self.live.air.hold.seed_foreign(dev.address);
+            }
+        }
         let selected = bluez::select(&self.live.devices, self.configured)
             .and_then(|d| d.adapter.map(|a| (d.adapter_path.clone(), a)))
             .or_else(|| {
@@ -2468,6 +2477,7 @@ fn scan_duty_from_env() -> Option<ScanDuty> {
 pub struct RadioHold {
     pairing_until: Option<Instant>,
     foreign_devices: BTreeSet<Address>,
+    preexisting_foreign: BTreeSet<Address>,
     foreign_until: Option<Instant>,
     external_until: Option<Instant>,
 }
@@ -2500,7 +2510,14 @@ impl RadioHold {
     }
     pub fn clear_foreign(&mut self) {
         self.foreign_devices.clear();
+        self.preexisting_foreign.clear();
         self.foreign_until = None;
+    }
+    /// Record an unbonded foreign device that was already connected before fleetpodsd started
+    /// (e.g. a passive BLE Mesh peripheral) so it does not black out the fleet radio for 30s
+    /// on startup or 10s on disconnect.
+    pub fn seed_foreign(&mut self, address: Address) {
+        self.preexisting_foreign.insert(address);
     }
     pub fn observe_foreign(
         &mut self,
@@ -2510,10 +2527,13 @@ impl RadioHold {
         now: Instant,
     ) {
         if bonded {
+            self.preexisting_foreign.remove(&address);
             if self.foreign_devices.remove(&address) {
                 self.foreign_until = Some(now + Duration::from_secs(5));
                 self.shorten_pairing(now);
             }
+        } else if self.preexisting_foreign.contains(&address) {
+            // Pre-existing unbonded peripheral (e.g. passive BLE Mesh); ignore until bonded.
         } else if connected {
             if self.foreign_devices.insert(address) {
                 let until = now + Duration::from_secs(30);
@@ -3178,6 +3198,30 @@ mod fleet_reset_tests {
         air.hold.observe_foreign(dev, true, false, t0 + sec(42));
         air.hold.observe_foreign(dev, true, true, t0 + sec(45));
         assert!(air.pairing_paused(t0 + sec(49)) && !air.pairing_paused(t0 + sec(50)));
+    }
+
+    #[test]
+    fn preexisting_unbonded_foreign_device_does_not_black_out_radio_on_startup_or_disconnect() {
+        let mut air = Air::default();
+        let t0 = air.instant(MonoMs(0));
+        let mesh = Address::parse("70:3E:97:8E:42:AF").unwrap();
+
+        // Already connected & unbonded in initial BlueZ inventory: must never pause fleet radio.
+        air.hold.seed_foreign(mesh);
+        air.hold.observe_foreign(mesh, true, false, t0);
+        assert!(!air.pairing_paused(t0));
+        assert!(!air.pairing_paused(t0 + sec(1)));
+
+        // Disconnecting and reconnecting as an unbonded background peripheral must not pause.
+        air.hold.observe_foreign(mesh, false, false, t0 + sec(5));
+        assert!(!air.pairing_paused(t0 + sec(5)));
+        air.hold.observe_foreign(mesh, true, false, t0 + sec(10));
+        assert!(!air.pairing_paused(t0 + sec(10)));
+
+        // A genuinely new unbonded device connecting at runtime still gets the pairing hold.
+        let new_dev = Address::parse("02:00:00:00:00:cc").unwrap();
+        air.hold.observe_foreign(new_dev, true, false, t0 + sec(15));
+        assert!(air.pairing_paused(t0 + sec(15)));
     }
 
     #[test]

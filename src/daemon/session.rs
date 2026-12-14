@@ -555,6 +555,13 @@ impl Daemon {
                 self.finish_admission(reason, now);
             }
         }
+        if self
+            .route_air
+            .observed_handover
+            .is_some_and(|h| self.config.accessory.is_none() || now.mono.0 >= h.until.0)
+        {
+            self.route_air.observed_handover = None;
+        }
         if self.enforce_connection_admission(now.mono) && !self.radio_quiet() {
             let resume_existing = self.preferred_connection_allowed()
                 && self.connection.bluez == Some(true)

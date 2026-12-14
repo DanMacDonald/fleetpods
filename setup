@@ -26,6 +26,50 @@ for command in systemctl omarchy omarchy-shell install awk mktemp; do
   command -v "$command" >/dev/null || { echo "Required command missing: $command" >&2; exit 1; }
 done
 systemctl --user show-environment >/dev/null
+
+# Over SSH (or non-login shells), recover the live Omarchy/Hyprland session
+# environment so omarchy-shell and omarchy-restart-shell's restart-cover.qml
+# attach to the active Wayland display instead of aborting/segfaulting.
+hydrate_omarchy_session_env() {
+  local user_env val hypr_dir display_socket display socket
+  user_env=$(systemctl --user show-environment 2>/dev/null || true)
+
+  if [[ -z ${XDG_RUNTIME_DIR:-} ]]; then
+    val=$(printf '%s\n' "$user_env" | sed -n 's/^XDG_RUNTIME_DIR=//p' | tail -n 1)
+    : "${val:=/run/user/$UID}"
+    [[ -d $val ]] && export XDG_RUNTIME_DIR=$val
+  fi
+
+  if [[ -z ${OMARCHY_PATH:-} ]]; then
+    val=$(printf '%s\n' "$user_env" | sed -n 's/^OMARCHY_PATH=//p' | tail -n 1)
+    [[ -n $val ]] && export OMARCHY_PATH=$val
+  fi
+
+  local runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$UID}"
+  if [[ -z ${HYPRLAND_INSTANCE_SIGNATURE:-} && -d $runtime_dir/hypr ]]; then
+    hypr_dir=$(find "$runtime_dir/hypr" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2- || true)
+    [[ -n $hypr_dir ]] && export HYPRLAND_INSTANCE_SIGNATURE=${hypr_dir##*/}
+  fi
+
+  display_socket=${WAYLAND_DISPLAY:-}
+  [[ $display_socket == /* ]] || display_socket="$runtime_dir/$display_socket"
+  if [[ -z ${WAYLAND_DISPLAY:-} || ! -S $display_socket ]]; then
+    unset WAYLAND_DISPLAY
+    if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && command -v hyprctl >/dev/null && command -v jq >/dev/null; then
+      display=$(hyprctl instances -j 2>/dev/null | jq -r --arg instance "$HYPRLAND_INSTANCE_SIGNATURE" \
+        '.[] | select(.instance == $instance) | .wl_socket // empty' 2>/dev/null || true)
+      if [[ -n $display && -S $runtime_dir/$display ]]; then
+        export WAYLAND_DISPLAY=$display
+      fi
+    fi
+    if [[ -z ${WAYLAND_DISPLAY:-} ]]; then
+      socket=$(find "$runtime_dir" -maxdepth 1 -type s -name 'wayland-[0-9]*' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2- || true)
+      [[ -n $socket && -S $socket ]] && export WAYLAND_DISPLAY=${socket##*/}
+    fi
+  fi
+}
+
+hydrate_omarchy_session_env
 omarchy plugin validate "$root"
 
 kernel_rpa_bug_affected() {
@@ -248,19 +292,51 @@ install -Dm644 "$root/packaging/fleetpods.service" "$config/systemd/user/fleetpo
 plugin_dir="$config/omarchy/plugins/io.github.danmacdonald.fleetpods"
 plugin_changed=false
 mkdir -p "$plugin_dir"
-if [[ $(realpath "$root") != $(realpath "$plugin_dir") ]]; then
+
+install_plugin_files() {
+  local had_plugin=false need_plugin_sync=true
   if [[ -d $plugin_dir/plugin ]]; then
-    diff -rq -x tests "$root/plugin" "$plugin_dir/plugin" >/dev/null 2>&1 || plugin_changed=true
+    had_plugin=true
+    if diff -rq -x tests "$root/plugin" "$plugin_dir/plugin" >/dev/null 2>&1; then
+      need_plugin_sync=false
+    else
+      plugin_changed=true
+    fi
   fi
-  rm -rf "$plugin_dir/plugin"
-  mkdir -p "$plugin_dir/plugin"
-  for entry in "$root/plugin"/*; do
-    [[ -e $entry ]] || continue
-    [[ $(basename -- "$entry") == tests ]] && continue
-    cp -a -- "$entry" "$plugin_dir/plugin/"
+
+  # Stage outside $config/omarchy/plugins so Omarchy's plugin watcher does not
+  # reload against a half-written directory, then swap into place atomically.
+  local stage=""
+  stage=$(mktemp -d "$config/omarchy/.fleetpods-stage.XXXXXX")
+  trap 'rm -rf -- "${stage:-}"' RETURN
+
+  if $need_plugin_sync; then
+    mkdir -p "$stage/plugin"
+    for entry in "$root/plugin"/*; do
+      [[ -e $entry ]] || continue
+      [[ $(basename -- "$entry") == tests ]] && continue
+      cp -a -- "$entry" "$stage/plugin/"
+    done
+    if $had_plugin; then
+      mv "$plugin_dir/plugin" "$stage/plugin.old"
+    fi
+    mv "$stage/plugin" "$plugin_dir/plugin"
+  fi
+
+  local file
+  for file in manifest.json preview.png LICENSE LICENSE-MIT LICENSE-APACHE; do
+    if ! cmp -s "$root/$file" "$plugin_dir/$file"; then
+      if [[ $file == manifest.json ]] && $had_plugin; then
+        plugin_changed=true
+      fi
+      install -m644 "$root/$file" "$stage/$file"
+      mv -f "$stage/$file" "$plugin_dir/$file"
+    fi
   done
-  install -m644 "$root/manifest.json" "$root/preview.png" "$root/LICENSE" \
-    "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$plugin_dir/"
+}
+
+if [[ $(realpath "$root") != $(realpath "$plugin_dir") ]]; then
+  install_plugin_files
 fi
 
 microphone_changed=false
@@ -318,7 +394,15 @@ fi
 omarchy-shell shell rescanPlugins >/dev/null
 omarchy plugin enable io.github.danmacdonald.fleetpods
 if $plugin_changed && command -v omarchy-restart-shell >/dev/null; then
-  omarchy-restart-shell
+  display_socket=${WAYLAND_DISPLAY:-}
+  [[ $display_socket == /* ]] || display_socket="${XDG_RUNTIME_DIR:-/run/user/$UID}/$display_socket"
+  if [[ -n ${WAYLAND_DISPLAY:-} && -S $display_socket && -d ${XDG_RUNTIME_DIR:-} ]]; then
+    QT_QPA_PLATFORM=wayland \
+      QS_DISABLE_FILE_WATCHER=1 QS_NO_RELOAD_POPUP=1 QS_DISABLE_CRASH_HANDLER=1 \
+      omarchy-restart-shell
+  else
+    omarchy-shell -q shell reloadPlugins >/dev/null 2>&1 || true
+  fi
 fi
 
 echo "FleetPods is installed and running. Open its icon in the Omarchy bar to get started."

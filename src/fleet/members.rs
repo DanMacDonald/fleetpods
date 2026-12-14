@@ -89,12 +89,14 @@ impl UnlockedAdmin {
     }
 }
 
-// Retry after two presence refreshes (6s) if a challenge/confirmation exchange did not finish.
-const CHALLENGE_LIFETIME_MS: u64 = 2 * super::presence::REFRESH_MS;
+// Retry every 4.5s if a challenge/confirmation exchange has not landed yet, keeping prior
+// unconsumed challenges valid within the 30s lease so BT takeovers or A2DP jitter never drop a reply.
+const CHALLENGE_RETRY_MS: u64 = 4_500;
+const MAX_PENDING_CHALLENGES: usize = 6;
 // Bounded revocation guarantee: every peer confirmation expires 30s after challenge issuance.
 pub(crate) const CONFIRMATION_LEASE_MS: u64 = 30_000;
-// Start proactive renewal 18s before expiry (12s into the 30s lease), allowing 3 retries on BLE.
-const RENEW_BEFORE_EXPIRY_MS: u64 = 18_000;
+// Start proactive renewal 19.5s before expiry (10.5s into the 30s lease), allowing 5 overlapping tries.
+const RENEW_BEFORE_EXPIRY_MS: u64 = 19_500;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Challenge {
@@ -104,17 +106,17 @@ struct Challenge {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct PeerCheck {
-    pending: Option<Challenge>,
+    pending: VecDeque<Challenge>,
     valid_until: Option<MonoMs>,
 }
 
 impl PeerCheck {
     fn due(&self, now: MonoMs) -> bool {
         self.valid_until.is_none_or(|end| end <= now.saturating_add(RENEW_BEFORE_EXPIRY_MS))
-            && self
-                .pending
-                .as_ref()
-                .is_none_or(|c| now >= c.sent.saturating_add(CHALLENGE_LIFETIME_MS))
+            && self.pending.back().is_none_or(|c| now >= c.sent.saturating_add(CHALLENGE_RETRY_MS))
+    }
+    fn prune(&mut self, now: MonoMs) {
+        self.pending.retain(|c| now < c.sent.saturating_add(CONFIRMATION_LEASE_MS));
     }
 }
 
@@ -364,6 +366,10 @@ impl Membership {
     pub fn needs_revalidation(&self) -> bool {
         matches!(&self.store, Store::Open(ef) if !ef.is_revalidated())
     }
+    pub(crate) fn peer_confirmed(&self, peer: Address) -> bool {
+        let Store::Open(ef) = &self.store else { return false };
+        ef.checks.as_ref().and_then(|p| p.get(&peer)).is_some_and(|c| c.valid_until.is_some())
+    }
     pub(crate) fn identify_local(&mut self, local: Option<Address>, device_pk: [u8; 32]) {
         let Store::Open(ef) = &mut self.store else { return };
         if !ef.fleet.members.iter().any(|m| Some(m.address) == local && m.x25519_pk == device_pk) {
@@ -379,15 +385,22 @@ impl Membership {
             );
         }
     }
-    pub(crate) fn expire_confirmations(&mut self, now: MonoMs) -> bool {
-        let Store::Open(ef) = &mut self.store else { return false };
+    pub(crate) fn expire_confirmations(&mut self, now: MonoMs) -> Vec<Address> {
+        let Store::Open(ef) = &mut self.store else { return Vec::new() };
         let was_active = ef.is_revalidated();
+        let mut expired = Vec::new();
         if let Some(peers) = &mut ef.checks {
-            for check in peers.values_mut() {
-                check.valid_until.take_if(|end| now >= *end);
+            for (&peer, check) in peers.iter_mut() {
+                if check.valid_until.take_if(|end| now >= *end).is_some() {
+                    expired.push(peer);
+                }
             }
         }
-        was_active && !ef.is_revalidated()
+        if was_active && !ef.is_revalidated() {
+            expired
+        } else {
+            Vec::new()
+        }
     }
     pub(crate) fn reset_confirmations(&mut self) {
         if let Store::Open(ef) = &mut self.store {
@@ -398,36 +411,48 @@ impl Membership {
             }
         }
     }
-    pub(crate) fn renewal_due_peers(&self, now: MonoMs) -> Vec<Address> {
+    pub(crate) fn renewal_due_peers(
+        &self,
+        now: MonoMs,
+        nearby: impl Fn(Address) -> bool,
+    ) -> Vec<Address> {
         let Store::Open(ef) = &self.store else { return Vec::new() };
         ef.checks
             .as_ref()
             .into_iter()
             .flat_map(|peers| peers.iter())
-            .filter(|(_, check)| check.valid_until.is_some() && check.due(now))
+            .filter(|(&peer, check)| {
+                (check.valid_until.is_some() || nearby(peer)) && check.due(now)
+            })
             .map(|(&peer, _)| peer)
             .collect()
     }
     pub(crate) fn challenge_peer(&mut self, peer: Address, now: MonoMs) -> Option<[u8; 16]> {
         let Store::Open(ef) = &mut self.store else { return None };
         let check = ef.checks.as_mut()?.get_mut(&peer)?;
+        check.prune(now);
         if !check.due(now) {
             return None;
         }
         let mut nonce = [0; 16];
         rand::rngs::OsRng.try_fill_bytes(&mut nonce).ok()?;
-        check.pending = Some(Challenge { nonce, sent: now });
+        while check.pending.len() >= MAX_PENDING_CHALLENGES {
+            check.pending.pop_front();
+        }
+        check.pending.push_back(Challenge { nonce, sent: now });
         Some(nonce)
     }
     pub(crate) fn confirm_peer(&mut self, peer: Address, nonce: [u8; 16], now: MonoMs) -> bool {
         let Store::Open(ef) = &mut self.store else { return false };
         let Some(check) = ef.checks.as_mut().and_then(|p| p.get_mut(&peer)) else { return false };
-        let Some(challenge) = check.pending.take_if(|c| c.nonce == nonce) else { return false };
-        if now >= challenge.sent.saturating_add(CHALLENGE_LIFETIME_MS) {
-            return false;
-        }
+        check.prune(now);
+        let Some(pos) = check.pending.iter().position(|c| c.nonce == nonce) else { return false };
+        let challenge = check.pending.remove(pos).unwrap();
+        // Consume this one-use challenge and any older ones while preserving newer in-flight tries.
+        check.pending.retain(|c| c.sent > challenge.sent);
         // Time in transit consumes the lease. A delayed response cannot extend it.
-        check.valid_until = Some(challenge.sent.saturating_add(CONFIRMATION_LEASE_MS));
+        let until = challenge.sent.saturating_add(CONFIRMATION_LEASE_MS);
+        check.valid_until = Some(check.valid_until.map_or(until, |cur| cur.max(until)));
         true
     }
     pub fn admin(&self) -> Option<&UnlockedAdmin> {
@@ -801,5 +826,46 @@ mod tests {
         let needs_clear =
             m.apply(f2, Some(UnlockedAdmin::session(session, MonoMs(6_000)))).unwrap();
         assert!(needs_clear);
+    }
+
+    #[test]
+    fn overlapping_challenges_accept_delayed_reply_within_30s_lease_and_enforce_bound() {
+        let d1 = DeviceKeypair::from_secret([1; 32]);
+        let d2 = DeviceKeypair::from_secret([2; 32]);
+        let admin = AdminKeypair::from_secret([10; 32]);
+        let f = signed_fleet(1, 9, 1, 100, &admin, vec![], &[(1, "xps", &d1), (2, "mbp", &d2)]);
+
+        let mut m = Membership::default();
+        m.apply(f, None).unwrap();
+        m.identify_local(Some(addr(1)), d1.public());
+
+        // Initial confirmation at t=0 -> valid_until = 30s.
+        let n0 = m.challenge_peer(addr(2), MonoMs(0)).unwrap();
+        assert!(m.confirm_peer(addr(2), n0, MonoMs(500)));
+        assert!(m.active_fleet().is_some());
+
+        // Proactive renewal starts at t=10.5s (19.5s remaining) and retries at t=15s without clobbering n1.
+        let n1 = m.challenge_peer(addr(2), MonoMs(10_500)).unwrap();
+        assert!(m.challenge_peer(addr(2), MonoMs(14_999)).is_none());
+        let n2 = m.challenge_peer(addr(2), MonoMs(15_000)).unwrap();
+
+        // Delayed reply to n1 arrives at t=21s (10.5s after issuance, after n2 was issued): ACCEPTED,
+        // extending lease to 10.5s + 30s = 40.5s while keeping newer n2 in flight!
+        assert!(m.confirm_peer(addr(2), n1, MonoMs(21_000)));
+        // Replaying n1 is rejected (one-use).
+        assert!(!m.confirm_peer(addr(2), n1, MonoMs(21_500)));
+        // Newer n2 still advances valid_until to 15s + 30s = 45s when its reply lands!
+        assert!(m.confirm_peer(addr(2), n2, MonoMs(22_000)));
+        assert!(m.expire_confirmations(MonoMs(44_999)).is_empty());
+        assert_eq!(m.expire_confirmations(MonoMs(45_000)), vec![addr(2)]);
+
+        // A challenge older than CONFIRMATION_LEASE_MS (30s) is rejected.
+        let n3 = m.challenge_peer(addr(2), MonoMs(50_000)).unwrap();
+        assert!(!m.confirm_peer(addr(2), n3, MonoMs(50_000 + CONFIRMATION_LEASE_MS)));
+
+        // reset_confirmations wipes all pending nonces.
+        let n4 = m.challenge_peer(addr(2), MonoMs(90_000)).unwrap();
+        m.reset_confirmations();
+        assert!(!m.confirm_peer(addr(2), n4, MonoMs(90_500)));
     }
 }

@@ -59,6 +59,7 @@ const REJOIN_DELAY_MS: u64 = 2_000;
 const REJOIN_WINDOW_MS: u64 = 20_000;
 const JOIN_WITNESS_MS: u64 = 30_000;
 const ROUTE_REPLY_AIR_MS: u64 = 6_000;
+const ROUTE_COMPLETE_AIR_MS: u64 = 3_000;
 
 #[cfg(feature = "formal")]
 pub mod formal_reopen {
@@ -266,6 +267,16 @@ impl ActiveRouteTx {
     }
 }
 
+pub(crate) const OBSERVED_HANDOVER_MS: u64 = 15_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ObservedHandover {
+    pub(crate) outgoing: Address,
+    pub(crate) incoming: Address,
+    pub(crate) tx: u64,
+    pub(crate) until: MonoMs,
+}
+
 #[derive(Default)]
 pub(crate) struct RouteAirState {
     seq: u64,
@@ -274,6 +285,7 @@ pub(crate) struct RouteAirState {
     seen: Vec<(Address, [u8; 16], u64, RouteKind, u64)>,
     reply: Option<(Address, [u8; 16], u64, TimedFrame)>,
     pub(crate) pending_admission: Option<PendingAdmission>,
+    pub(crate) observed_handover: Option<ObservedHandover>,
 }
 
 impl RouteAirState {
@@ -492,12 +504,31 @@ impl Daemon {
         }
     }
     pub(crate) fn expire_fleet(&mut self, now: MonoMs) {
-        if self.membership.expire_confirmations(now) {
-            self.pause_fleet();
+        let expired = self.membership.expire_confirmations(now);
+        if !expired.is_empty() {
+            let names: Vec<String> = expired
+                .iter()
+                .map(|&addr| {
+                    self.membership
+                        .fleet()
+                        .and_then(|f| f.members.iter().find(|m| m.address == addr))
+                        .map_or_else(|| addr.display(), |m| m.label.clone())
+                })
+                .collect();
+            eprintln!("fleetpodsd: fleet paused (peer confirmation expired: {})", names.join(", "));
+            self.pause_fleet_keep_checks();
         }
         self.membership.expire_admin(now);
     }
     pub(crate) fn pause_fleet(&mut self) {
+        self.fail_enrollment_on_pause();
+        self.retire_fleet_traffic();
+    }
+    fn pause_fleet_keep_checks(&mut self) {
+        self.fail_enrollment_on_pause();
+        self.retire_fleet_operational_traffic();
+    }
+    fn fail_enrollment_on_pause(&mut self) {
         if self.enrollment.phase().active() {
             if let Some(cur) = &self.enrollment.current {
                 self.enrollment.fail(
@@ -506,9 +537,8 @@ impl Daemon {
                 );
             }
         }
-        self.retire_fleet_traffic();
     }
-    fn retire_fleet_traffic(&mut self) {
+    fn retire_fleet_operational_state(&mut self) {
         self.abort_routing();
         self.route_air.clear_tx();
         self.route_air.reply = None;
@@ -517,12 +547,22 @@ impl Daemon {
         self.selected.held_peers.clear();
         self.selected.held_reporter = None;
         self.session.handoff = session::HandoffGuard::None;
+        self.roster_air.stamp = Default::default();
+        self.presence_air = Default::default();
+    }
+    fn retire_fleet_traffic(&mut self) {
+        self.retire_fleet_operational_state();
         self.outbox.clear();
         if self.outbound.retire_all() {
             self.effects.queued.push(crate::step::Effect::ReleaseAir);
         }
-        self.roster_air.stamp = Default::default();
-        self.presence_air = Default::default();
+    }
+    fn retire_fleet_operational_traffic(&mut self) {
+        self.retire_fleet_operational_state();
+        self.outbox.retain(|(_, letter)| matches!(letter, Letter::RosterCheck { .. }));
+        if self.outbound.retire_operational() {
+            self.effects.queued.push(crate::step::Effect::ReleaseAir);
+        }
     }
     pub(crate) fn active_fleet(&self) -> Option<&Fleet> {
         if self.revocation_pending() {
@@ -614,6 +654,8 @@ impl Daemon {
     pub(crate) fn abort_routing(&mut self) {
         self.routing.restart();
         self.route_air.pending_admission = None;
+        self.route_air.reply = None;
+        self.route_air.observed_handover = None;
         self.outbound.route = None;
     }
     pub(crate) fn queue_control(&mut self, bytes: Vec<u8>) {
@@ -975,7 +1017,10 @@ impl Daemon {
         if self.radio_quiet() {
             return;
         }
-        for peer in self.membership.renewal_due_peers(now) {
+        let due = self.membership.renewal_due_peers(now, |peer| {
+            self.discovery.hosts().iter().any(|h| h.address == peer && h.authenticated)
+        });
+        for peer in due {
             self.challenge_roster_peer(peer, now);
         }
     }
@@ -1004,6 +1049,9 @@ impl Daemon {
                 // never activates this host. Each side needs fresh replies from all other members.
                 let kind = Check::Confirmation;
                 let Some(sealed) = channel.seal(kind, &nonce) else { return false };
+                if !self.membership.peer_confirmed(from) {
+                    self.challenge_roster_peer(from, now);
+                }
                 self.send(from, Letter::RosterCheck { kind, sealed });
             }
             Check::Confirmation => {
@@ -1015,6 +1063,7 @@ impl Daemon {
                 self.peer_current_epoch_seen.insert(from, now);
                 if waiting && self.fleet_active() {
                     self.presence_air.aired = None;
+                    eprintln!("fleetpodsd: fleet active (all peers confirmed)");
                 }
             }
         }
@@ -1522,8 +1571,10 @@ impl Daemon {
     pub(crate) fn presence_plan(&mut self, address: Address, now: MonoMs) -> PresenceMark {
         let fleet = self.membership.fleet().map(|f| f.id);
         let session = fleet.map(|id| self.routing_session(Some(id)));
-        // Leave airtime for lease renewal even while enrollment repeats a lost Commit.
+        // Leave airtime for lease renewal and paused revalidation even while connecting
+        // or repeating a lost Commit.
         let urgent = self.routing.phase.busy()
+            || self.membership.needs_revalidation()
             || (fleet.is_some() && self.enrollment.phase().active())
             || self.outbound.route.as_ref().is_some_and(|r| now <= r.until);
         let public_setup = fleet.is_some() && !urgent && self.panel_open(now);
@@ -1580,7 +1631,7 @@ impl Daemon {
             RosterMark { fleet, session, accessory, peers: peers.clone(), audio_source, flag };
         let changed = self.roster_air.stamp.mark.as_ref() != Some(&mark);
         let aged = self.roster_air.stamp.aged(now.mono, presence::REFRESH_MS);
-        if !changed && (!aged || self.outbound.roster.is_some()) {
+        if !changed && (peers.is_empty() || !aged || self.outbound.roster.is_some()) {
             return;
         }
         self.roster_air.seq = self.roster_air.seq.saturating_add(1);
@@ -1652,6 +1703,15 @@ impl Daemon {
                 }
             }
             if !remembered.is_empty() {
+                if !self.ready()
+                    && !s.flag.is_pending()
+                    && self
+                        .route_air
+                        .observed_handover
+                        .is_some_and(|h| remembered.contains(&h.incoming))
+                {
+                    self.route_air.observed_handover = None;
+                }
                 if !self.selected.pod_order_seen
                     && same_set(&remembered, &self.selected.pod_order)
                     && remembered != self.selected.pod_order
@@ -1856,6 +1916,9 @@ impl Daemon {
         (self.selected.pod_list_seen, self.pod_peers_at) = (true, Some(now));
         self.pod_peers.clone_from(&self.selected.pod_order);
         self.peer_playback.retain(|p, _| self.pod_peers.contains(p));
+        if self.route_air.observed_handover.is_some_and(|h| self.pod_peers.contains(&h.incoming)) {
+            self.route_air.observed_handover = None;
+        }
     }
     pub(crate) fn note_peer_active_playback(&mut self, peer: Address, now: MonoMs) {
         if self.local_address == Some(peer) || !self.pod_peers.contains(&peer) {
@@ -1996,7 +2059,11 @@ impl Daemon {
     }
     pub(crate) fn hear_route(&mut self, msg: RouteMessage, now: Clock) {
         let Some(local) = self.local_address else { return };
-        if msg.target != local || !route_air::fresh(msg.sent, now.unix) {
+        if !route_air::fresh(msg.sent, now.unix) {
+            return;
+        }
+        if msg.target != local {
+            self.observe_peer_route(&msg, now);
             return;
         }
         let Some(fleet) = self.active_fleet().map(|f| f.id) else { return };
@@ -2073,7 +2140,85 @@ impl Daemon {
             (RouteKind::Request, _) => {}
         }
     }
-    fn replay_saved_route(&mut self, msg: &RouteMessage, now: Clock) {
+    fn observe_peer_route(&mut self, msg: &RouteMessage, now: Clock) {
+        let Some(local) = self.local_address else { return };
+        if self.routing_busy()
+            || self.config.accessory != Some(msg.accessory)
+            || !self.is_fleet_peer(msg.source)
+            || !self.is_fleet_peer(msg.target)
+            || self.active_fleet().is_none()
+        {
+            return;
+        }
+        let ready = self.ready();
+        let (seated, other_owns_audio): (Vec<Address>, bool) = if ready {
+            let owns = matches!(self.resolved(now).holder, Holder::Local { .. })
+                || matches!(
+                    self.resolved(now).holder,
+                    Holder::Remote { address: Some(a), .. } if a != msg.target
+                );
+            (self.pod_peers.clone(), owns)
+        } else if let Some(roster) = self.fresh_active_roster(now) {
+            (roster.peers.clone(), roster.audio_source.is_some_and(|a| a != msg.target))
+        } else {
+            return;
+        };
+        let tx = u64::from_be_bytes(msg.transaction);
+        let retain_keeps_other = |outgoing: Address| {
+            if ready {
+                msg.retain == Some(local)
+            } else {
+                msg.retain.is_some_and(|r| r != outgoing)
+            }
+        };
+        match msg.kind {
+            RouteKind::Request => {
+                if seated.len() >= 2
+                    && seated.contains(&msg.target)
+                    && !seated.contains(&msg.source)
+                    && other_owns_audio
+                {
+                    self.route_air.observed_handover = Some(ObservedHandover {
+                        outgoing: msg.target,
+                        incoming: msg.source,
+                        tx,
+                        until: now.mono.saturating_add(OBSERVED_HANDOVER_MS),
+                    });
+                }
+            }
+            RouteKind::Admission => {
+                if matches!(msg.result, Answer::Ok | Answer::VerifyConnection)
+                    && retain_keeps_other(msg.source)
+                    && !seated.contains(&msg.target)
+                {
+                    self.route_air.observed_handover = Some(ObservedHandover {
+                        outgoing: msg.source,
+                        incoming: msg.target,
+                        tx,
+                        until: now.mono.saturating_add(OBSERVED_HANDOVER_MS),
+                    });
+                } else if self.route_air.observed_handover.is_some_and(|h| h.tx == tx) {
+                    self.route_air.observed_handover = None;
+                }
+            }
+            RouteKind::Connection => {
+                if retain_keeps_other(msg.target) && !seated.contains(&msg.source) {
+                    self.route_air.observed_handover = Some(ObservedHandover {
+                        outgoing: msg.target,
+                        incoming: msg.source,
+                        tx,
+                        until: now.mono.saturating_add(OBSERVED_HANDOVER_MS),
+                    });
+                }
+            }
+            RouteKind::Complete => {
+                if self.route_air.observed_handover.is_some_and(|h| h.tx == tx) {
+                    self.route_air.observed_handover = None;
+                }
+            }
+        }
+    }
+    fn replay_saved_route(&mut self, msg: &RouteMessage, now: Clock) -> bool {
         if let Some((sent, pkt)) =
             self.route_air.reply.as_ref().and_then(|(src, ses, seq, timed)| {
                 (*src == msg.source && *ses == msg.source_session && *seq == msg.sequence)
@@ -2083,7 +2228,9 @@ impl Daemon {
             let max_air =
                 if self.routing.phase.busy() { route_air::LIFETIME_MS } else { ROUTE_REPLY_AIR_MS };
             self.offer_route_frame(sent, pkt, max_air, now);
+            return true;
         }
+        false
     }
     fn admission_retain(&self, requester: Address, now: Clock) -> Option<Address> {
         let mut seated = self.seated_members();
@@ -2122,7 +2269,15 @@ impl Daemon {
             .get(&msg.source)
             .is_some_and(|&(ses, seq)| ses == msg.source_session && msg.sequence <= seq)
         {
-            self.replay_saved_route(&msg, now);
+            if !self.replay_saved_route(&msg, now)
+                && !self.routing_busy()
+                && self.route_air.pending_admission.is_none()
+                && self.route_air.water.get(&msg.source)
+                    == Some(&(msg.source_session, msg.sequence))
+                && (!self.ready() || self.config.accessory != Some(msg.accessory))
+            {
+                self.reply_route(&msg, RouteKind::Admission, Answer::Unavailable, None, now);
+            }
             return;
         }
         let (answer, retain, take) =
@@ -2222,6 +2377,8 @@ impl Daemon {
         let max_air =
             if kind == RouteKind::Admission && result == Answer::Ok && self.routing.phase.busy() {
                 route_air::LIFETIME_MS
+            } else if kind == RouteKind::Complete {
+                ROUTE_COMPLETE_AIR_MS
             } else {
                 ROUTE_REPLY_AIR_MS
             };
@@ -6262,6 +6419,115 @@ mod tests {
     }
 
     #[test]
+    fn expired_peer_lease_keeps_challenging_nearby_peer_and_preserves_check_replies() {
+        let (xps, gram, mbp) = (addr(1), addr(2), addr(3));
+        let mut d = make_daemon("xps", 1, None, Some(addr(9)));
+        let saved = fleet_with(5, 6, &[(xps, "xps"), (gram, "gram"), (mbp, "mbp")]);
+        let keys = FleetKeys { id: saved.id.bytes(), key: *saved.key.as_bytes() };
+        d.restore_saved_fleet(saved.clone(), None);
+
+        // Observe authenticated presence for gram & mbp and confirm both peers.
+        for (peer, name) in [(gram, "gram"), (mbp, "mbp")] {
+            let pres = presence::advertise_sealed(peer, name, at(1_000).unix, &keys, Some([7; 16]))
+                .unwrap();
+            let out = d.step(Input::Advertisement(pres), at(1_000));
+            let challenge = out
+                .effects
+                .iter()
+                .find_map(|e| match e {
+                    Effect::Send { to, bytes } if *to == peer => {
+                        crate::fleet::cppmsg::decode(bytes, None)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+                .0;
+            let Letter::RosterCheck { kind, sealed } = challenge else { panic!() };
+            let ch = RosterChannel::new(&saved, &dev_key_for(peer), peer, xps).unwrap();
+            let nonce = ch.open(kind, &sealed).unwrap();
+            let reply = ch.seal(Check::Confirmation, &nonce).unwrap();
+            assert!(d.on_roster_check(peer, Check::Confirmation, reply, at(1_100).mono));
+        }
+        assert!(d.fleet_active());
+
+        // Renew mbp at t=20s so only gram's lease expires at t=31s, and refresh gram's
+        // presence sight so gram is still nearby when its lease expires.
+        let gram_pres =
+            presence::advertise_sealed(gram, "gram", at(20_000).unix, &keys, Some([7; 16]))
+                .unwrap();
+        d.discovery.observe_presence(
+            presence::observe(&gram_pres, Some(xps), at(20_000).unix, Some(&keys)).unwrap(),
+        );
+        d.challenge_roster_peer(mbp, at(20_000).mono);
+        let (_, Letter::RosterCheck { kind, sealed }) = d.outbox.pop().unwrap() else { panic!() };
+        let mbp_ch = RosterChannel::new(&saved, &dev_key_for(mbp), mbp, xps).unwrap();
+        let mbp_nonce = mbp_ch.open(kind, &sealed).unwrap();
+        let mbp_reply = mbp_ch.seal(Check::Confirmation, &mbp_nonce).unwrap();
+        assert!(d.on_roster_check(mbp, Check::Confirmation, mbp_reply, at(20_100).mono));
+        let incoming_chal = mbp_ch.seal(Check::Challenge, &[42; 16]).unwrap();
+        assert!(d.on_roster_check(mbp, Check::Challenge, incoming_chal, at(30_900).mono));
+        assert_eq!(d.outbox.len(), 1);
+
+        // At t=31.1s gram's lease expires and pauses fleet, but mbp's CheckReply survives
+        // and renew_due_peers still proactively challenges nearby gram!
+        let expiry = at(1_000 + crate::fleet::members::CONFIRMATION_LEASE_MS + 100);
+        let out = d.step(Input::Tick, expiry);
+        assert!(d.membership.needs_revalidation());
+        assert!(
+            out.effects.iter().any(|e| matches!(e, Effect::Send { to, .. } if *to == mbp)),
+            "CheckReply to mbp must survive gram's lease-expiry pause"
+        );
+        assert!(
+            out.effects.iter().any(|e| matches!(e, Effect::Send { to, .. } if *to == gram)),
+            "nearby expired peer gram must continue to be proactively challenged"
+        );
+    }
+
+    #[test]
+    fn duplicate_route_request_during_pending_drop_link_never_replies_unavailable() {
+        let (xps, gram, mbp, pods) = (addr(1), addr(2), addr(3), addr(9));
+        let mut d = make_daemon("gram", 2, None, Some(pods));
+        let saved = fleet_with(5, 6, &[(xps, "xps"), (gram, "gram"), (mbp, "mbp")]);
+        let keys = FleetKeys { id: saved.id.bytes(), key: *saved.key.as_bytes() };
+        d.restore_saved_fleet(saved, None);
+        d.confirm_roster(at(1_000).mono);
+        let xps_ses = [0x44; 16];
+        let xps_pres =
+            presence::advertise_sealed(xps, "xps", at(1_000).unix, &keys, Some(xps_ses)).unwrap();
+        d.step(Input::Advertisement(xps_pres), at(1_000));
+        connect_ready(&mut d, Model::AirPodsMax2, at(1_100));
+        seat_peers(&mut d, vec![gram, mbp], Some(mbp), at(1_200));
+        d.step(
+            Input::Observation(Observation::PeerPlaying { address: mbp, playing: true }),
+            at(1_200),
+        );
+
+        let gram_ses = d.routing_session(d.active_fleet().map(|f| f.id));
+        let req = RouteMessage {
+            kind: RouteKind::Request,
+            result: Answer::Ok,
+            source: xps,
+            target: gram,
+            source_session: xps_ses,
+            target_session: gram_ses,
+            sequence: 1,
+            transaction: 1u64.to_be_bytes(),
+            sent: at(2_000).unix,
+            accessory: pods,
+            retain: None,
+        };
+        d.hear_route(req.clone(), at(2_000));
+        assert!(d.routing_busy());
+        assert!(d.route_air.pending_admission.is_some());
+        assert!(d.outbound.route.is_none());
+
+        // Retried Route::Request arriving while DropLink is in flight must NOT reply Unavailable.
+        d.hear_route(req, at(2_500));
+        assert!(d.routing_busy());
+        assert!(d.outbound.route.is_none());
+    }
+
+    #[test]
     fn airpods_max2_removal_hides_mic_and_rewear_restores_output_and_mic() {
         const MIC_STOP: [u8; 12] =
             [0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x01];
@@ -6498,5 +6764,144 @@ mod tests {
             .effects
             .iter()
             .any(|e| matches!(e, Effect::SetDefaultSink { name } if name == spk)));
+    }
+
+    #[test]
+    fn stayer_observes_peer_route_handover_and_clears_on_join_or_expiry() {
+        let (xps, mbp, gram, pods) = (addr(1), addr(2), addr(3), addr(9));
+        let mut d = make_daemon("mbp", 2, None, Some(pods));
+        d.restore_fleet(fleet_with(3, 0x11, &[(xps, "xps"), (mbp, "mbp"), (gram, "gram")]));
+        connect_ready(&mut d, Model::AirPodsMax2, at(0));
+        seat_peers(&mut d, vec![mbp, xps], Some(mbp), at(100));
+
+        let req = RouteMessage {
+            kind: RouteKind::Request,
+            result: Answer::Ok,
+            source: gram,
+            target: xps,
+            source_session: [7; 16],
+            target_session: [8; 16],
+            sequence: 1,
+            transaction: 42u64.to_be_bytes(),
+            sent: at(1_000).unix,
+            accessory: pods,
+            retain: None,
+        };
+        d.hear_route(req.clone(), at(1_000));
+        assert_eq!(
+            d.route_air.observed_handover.map(|h| (h.outgoing, h.incoming)),
+            Some((xps, gram))
+        );
+        let st = crate::panel::status::project(&d, at(1_000));
+        assert_eq!(st["fleet"]["routing"]["handover"]["outgoing"], xps.display());
+        assert_eq!(st["fleet"]["routing"]["handover"]["incoming"], gram.display());
+
+        // Admission failure clears the observed handover immediately.
+        d.hear_route(
+            RouteMessage {
+                kind: RouteKind::Admission,
+                result: Answer::Busy,
+                source: xps,
+                target: gram,
+                ..req.clone()
+            },
+            at(1_500),
+        );
+        assert!(d.route_air.observed_handover.is_none());
+
+        // Admission Ok with retain=mbp records handover; Gram joining clears it immediately.
+        d.hear_route(
+            RouteMessage {
+                kind: RouteKind::Admission,
+                result: Answer::Ok,
+                source: xps,
+                target: gram,
+                retain: Some(mbp),
+                ..req.clone()
+            },
+            at(2_000),
+        );
+        assert_eq!(
+            d.route_air.observed_handover.map(|h| (h.outgoing, h.incoming)),
+            Some((xps, gram))
+        );
+        seat_peers(&mut d, vec![mbp, gram], Some(mbp), at(2_500));
+        assert!(d.route_air.observed_handover.is_none());
+
+        // If incoming peer never joins, observed handover expires after OBSERVED_HANDOVER_MS.
+        seat_peers(&mut d, vec![mbp, xps], Some(mbp), at(3_000));
+        d.hear_route(RouteMessage { sent: at(3_000).unix, ..req.clone() }, at(3_000));
+        assert!(d.route_air.observed_handover.is_some());
+        d.step(Input::Tick, at(3_000 + OBSERVED_HANDOVER_MS));
+        assert!(d.route_air.observed_handover.is_none());
+
+        // Seated stayer catching only Route::Connection (e.g. missed Request/Admission under A2DP)
+        // still records handover until incoming joins.
+        d.hear_route(
+            RouteMessage {
+                kind: RouteKind::Connection,
+                retain: Some(mbp),
+                sent: at(20_000).unix,
+                ..req.clone()
+            },
+            at(20_000),
+        );
+        assert_eq!(
+            d.route_air.observed_handover.map(|h| (h.outgoing, h.incoming)),
+            Some((xps, gram))
+        );
+        seat_peers(&mut d, vec![mbp, gram], Some(mbp), at(20_500));
+        assert!(d.route_air.observed_handover.is_none());
+
+        // Unseated 4th observer records handover via fresh_active_roster and clears on hear_roster.
+        let dev4 = addr(4);
+        let mut obs = make_daemon("dev4", 4, None, Some(pods));
+        let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
+        obs.restore_fleet(fleet_with(
+            3,
+            0x11,
+            &[(xps, "xps"), (mbp, "mbp"), (gram, "gram"), (dev4, "dev4")],
+        ));
+        obs.step(
+            Input::Advertisement(
+                presence::advertise_sealed(mbp, "mbp", at(1_000).unix, &keys, Some([5; 16]))
+                    .unwrap(),
+            ),
+            at(1_000),
+        );
+        obs.step(
+            Input::Advertisement(roster_ad(
+                mbp,
+                [5; 16],
+                1,
+                at(1_000).unix,
+                pods,
+                vec![mbp, xps],
+                Some(mbp),
+                RosterFlag::AudioIdle,
+                &keys,
+            )),
+            at(1_000),
+        );
+        obs.hear_route(RouteMessage { sent: at(1_500).unix, ..req }, at(1_500));
+        assert_eq!(
+            obs.route_air.observed_handover.map(|h| (h.outgoing, h.incoming)),
+            Some((xps, gram))
+        );
+        obs.step(
+            Input::Advertisement(roster_ad(
+                mbp,
+                [5; 16],
+                2,
+                at(2_000).unix,
+                pods,
+                vec![mbp, gram],
+                Some(mbp),
+                RosterFlag::AudioIdle,
+                &keys,
+            )),
+            at(2_000),
+        );
+        assert!(obs.route_air.observed_handover.is_none());
     }
 }

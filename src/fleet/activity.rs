@@ -5,7 +5,7 @@ use super::presence::SKEW_MS;
 use crate::types::{Address, MonoMs, UnixMs};
 
 pub const VERSION: u8 = 9;
-pub const REFRESH_MS: u64 = 3_000;
+pub const REFRESH_MS: u64 = 6_000;
 const DOMAIN: &[u8] = b"fleetpods-activity-v1";
 const LIFETIME_MS: u64 = 15_000;
 const SETTLE_MS: u64 = 2_000;

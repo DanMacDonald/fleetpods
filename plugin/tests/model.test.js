@@ -148,19 +148,44 @@ check("stale BLE ad during BlueZ teardown does not flash connected elsewhere", [
 const xpsDev = { address: localAddr, label: "omarchy-xps", onAcl: true }
 const mbpDev = { address: peerAddr, label: "omarchy-mbp", onAcl: true }
 check(
-  "incoming device from right tray moves incumbent left and takes right seat",
-  Model.orderSeatedPair([xpsDev, mbpDev], peerAddr, [], [], { [localAddr]: "right" }).map(d => d.address),
-  [peerAddr, localAddr]
+  "audio-owning Omarchy device always takes the right seat regardless of input order",
+  [
+    Model.orderSeatedPair([xpsDev, mbpDev], peerAddr, "", []).map(d => d.address),
+    Model.orderSeatedPair([mbpDev, xpsDev], peerAddr, "", []).map(d => d.address),
+    Model.orderSeatedPair([mbpDev, xpsDev], localAddr, "", [localAddr, peerAddr]).map(d => d.address)
+  ],
+  [
+    [localAddr, peerAddr],
+    [localAddr, peerAddr],
+    [peerAddr, localAddr]
+  ]
 )
 check(
-  "incoming device from left tray moves incumbent right and takes left seat",
-  Model.orderSeatedPair([mbpDev, xpsDev], peerAddr, [], [], { [localAddr]: "left" }).map(d => d.address),
+  "when neither Omarchy device owns audio, existing pair order stays stable",
+  Model.orderSeatedPair([mbpDev, xpsDev], iphoneAddr, "", [localAddr, peerAddr]).map(d => d.address),
   [localAddr, peerAddr]
 )
 check(
-  "existing pair order stays stable while both remain seated",
-  Model.orderSeatedPair([mbpDev, xpsDev], "", [localAddr, peerAddr], [], { [localAddr]: "right" }).map(d => d.address),
-  [localAddr, peerAddr]
+  "incoming device joining a solo incumbent lands on the left while incumbent stays right",
+  [
+    Model.orderSeatedPair([xpsDev, mbpDev], "", peerAddr, []).map(d => d.address),
+    Model.orderSeatedPair([mbpDev, xpsDev], "", peerAddr, []).map(d => d.address)
+  ],
+  [
+    [localAddr, peerAddr],
+    [localAddr, peerAddr]
+  ]
+)
+check(
+  "cold-start pair with no Omarchy owner uses deterministic address order across hosts",
+  [
+    Model.orderSeatedPair([xpsDev, mbpDev], "", "", []).map(d => d.address),
+    Model.orderSeatedPair([mbpDev, xpsDev], "", "", []).map(d => d.address)
+  ],
+  [
+    [localAddr, peerAddr],
+    [localAddr, peerAddr]
+  ]
 )
 
 const snap = Model.parseStatus(wire({
@@ -203,6 +228,118 @@ check(
     Model.fleetOverlayAllowed("", { enrolled: false, revalidating: true, waiting_for_keyring: true })
   ],
   [true, false, false, false, false, true, false, false, true, true]
+)
+
+const mbpAddr = "70:13:84:E6:89:84"
+const fleetDevs = [
+  { address: localAddr, label: "omarchy-xps", kind: "omarchy", discovered: false, nearby: true },
+  { address: peerAddr, label: "lg-gram", kind: "omarchy", discovered: false, nearby: true },
+  { address: mbpAddr, label: "omarchy-mbp", kind: "omarchy", discovered: false, nearby: true }
+]
+// 1. Requester (gram) while MBP owns idle audio and XPS is standby: waiting_admission immediately moves XPS to tray.
+const gramReq = stepStatus(null, 5000, {
+  local_address: peerAddr, local_name: "lg-gram", connected: false, devices: fleetDevs,
+  fleet: {
+    enrolled: true, phase: "idle",
+    roster: { reporter: localAddr, peers: [mbpAddr, localAddr], audio_source: mbpAddr, audio_idle: true, pending: false },
+    routing: { phase: "waiting_admission", busy: true, peer: localAddr, retain: "" }
+  }
+})
+check(
+  "requester moves standby peer to tray during idle waiting_admission",
+  [
+    gramReq.seat.seats.omarchy.map((d) => d.label),
+    gramReq.seat.availableOmarchy.map((d) => d.label).sort(),
+    gramReq.seat.incomingOmarchyAddress,
+    gramReq.seat.switching,
+    gramReq.seat.omarchyTransitionLabel
+  ],
+  [["omarchy-mbp"], ["lg-gram", "omarchy-xps"], peerAddr, true, "Switching…"]
+)
+// 2. Evictee (xps) while still BlueZ-connected in waiting_connection (retain=mbp): immediately moves itself to tray.
+const xpsYield = stepStatus(null, 5100, {
+  local_address: localAddr, local_name: "omarchy-xps", connected: true, bluez_connected: true,
+  connected_peers: [mbpAddr, localAddr], peer_list_updated_ms: 5000, devices: fleetDevs,
+  audio_owner: { holder: "remote", playing: false }, remote_source_address: mbpAddr,
+  fleet: {
+    enrolled: true, phase: "idle",
+    routing: { phase: "waiting_connection", busy: true, peer: peerAddr, retain: mbpAddr }
+  }
+})
+check(
+  "evictee moves itself to tray while waiting_connection retains other peer",
+  [
+    xpsYield.seat.seats.omarchy.map((d) => d.label),
+    xpsYield.seat.availableOmarchy.map((d) => d.label).sort(),
+    xpsYield.seat.incomingOmarchyAddress,
+    xpsYield.seat.switching,
+    xpsYield.seat.omarchyTransitionLabel
+  ],
+  [["omarchy-mbp"], ["lg-gram", "omarchy-xps"], peerAddr, true, "Switching…"]
+)
+// 3. Stayer (mbp) observing peer handover (xps -> gram): immediately moves xps to tray while holding right for gram.
+const mbpStay = stepStatus(null, 5200, {
+  local_address: mbpAddr, local_name: "omarchy-mbp", connected: true, bluez_connected: true,
+  connected_peers: [mbpAddr, localAddr], peer_list_updated_ms: 5000, devices: fleetDevs,
+  audio_owner: { holder: "local", playing: false },
+  fleet: {
+    enrolled: true, phase: "idle",
+    routing: { phase: "idle", busy: false, peer: "", retain: "", handover: { outgoing: localAddr, incoming: peerAddr } }
+  }
+})
+check(
+  "stayer moves outgoing peer to tray on observed handover",
+  [
+    mbpStay.seat.seats.omarchy.map((d) => d.label),
+    mbpStay.seat.availableOmarchy.map((d) => d.label).sort(),
+    mbpStay.seat.incomingOmarchyAddress,
+    mbpStay.seat.switching,
+    mbpStay.seat.omarchyTransitionLabel
+  ],
+  [["omarchy-mbp"], ["lg-gram", "omarchy-xps"], peerAddr, true, "Switching…"]
+)
+// 4. Evictee (xps) after disconnecting keeps Switching… and incoming=gram even when MBP broadcasts solo [mbp].
+const xpsAfterDrop = stepStatus(xpsYield, 5600, {
+  local_address: localAddr, local_name: "omarchy-xps", connected: false, bluez_connected: false,
+  connected_peers: [], devices: fleetDevs,
+  fleet: {
+    enrolled: true, phase: "idle",
+    roster: { reporter: mbpAddr, peers: [mbpAddr], audio_source: mbpAddr, audio_idle: true, pending: false },
+    routing: { phase: "waiting_connection", busy: true, peer: peerAddr, retain: mbpAddr }
+  }
+})
+check(
+  "evictee stays switching with incoming peer after disconnect while stayer reports solo roster",
+  [
+    xpsAfterDrop.seat.seats.omarchy.map((d) => d.label),
+    xpsAfterDrop.seat.availableOmarchy.map((d) => d.label).sort(),
+    xpsAfterDrop.seat.incomingOmarchyAddress,
+    xpsAfterDrop.seat.switching,
+    xpsAfterDrop.seat.omarchyTransitionLabel
+  ],
+  [["omarchy-mbp"], ["lg-gram", "omarchy-xps"], peerAddr, true, "Switching…"]
+)
+// 5. Unseated 4th observer immediately moves outgoing peer to tray when handover is observed over BLE.
+const dev4Addr = "11:22:33:44:55:66"
+const dev4Obs = stepStatus(null, 5700, {
+  local_address: dev4Addr, local_name: "omarchy-four", connected: false,
+  devices: fleetDevs.concat([{ address: dev4Addr, label: "omarchy-four", kind: "omarchy", discovered: false, nearby: false }]),
+  fleet: {
+    enrolled: true, phase: "idle",
+    roster: { reporter: mbpAddr, peers: [mbpAddr, localAddr], audio_source: mbpAddr, audio_idle: true, pending: false },
+    routing: { phase: "idle", busy: false, peer: "", retain: "", handover: { outgoing: localAddr, incoming: peerAddr } }
+  }
+})
+check(
+  "unseated observer moves outgoing peer to tray on observed handover",
+  [
+    dev4Obs.seat.seats.omarchy.map((d) => d.label),
+    dev4Obs.seat.availableOmarchy.map((d) => d.label).sort(),
+    dev4Obs.seat.incomingOmarchyAddress,
+    dev4Obs.seat.switching,
+    dev4Obs.seat.omarchyTransitionLabel
+  ],
+  [["omarchy-mbp"], ["lg-gram", "omarchy-four", "omarchy-xps"], peerAddr, true, "Switching…"]
 )
 
 if (failures > 0) Deno.exit(1)

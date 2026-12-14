@@ -672,3 +672,47 @@ fn revocation_pending_and_locked_keyring_expose_zero_authority_in_status() {
     assert!(!w.has_device("mbp", "xps", false));
     assert!(!w.has_device("mbp", "gram", false));
 }
+
+#[test]
+fn active_trio_never_pauses_under_lossy_ble_and_continuous_check_traffic() {
+    let mut w = World::joined_trio();
+    w.open_case_on("mbp");
+    w.connect("mbp", 6_000);
+    w.connect("xps", 6_000);
+    w.play("mbp");
+    w.run_for(4_000);
+
+    // Model real A2DP BR/EDR BLE scan time-slicing observed across the 3-node fleet during
+    // active BT takeovers: every v1 challenge/reply misses its initial TX slot on every host,
+    // AND 50% of all remaining v1 slots on mbp (A2DP streaming) are lost (~75% total RX loss).
+    for host in ["mbp", "xps", "gram"] {
+        w.drop_initial_letter_slots(host, 1);
+    }
+    w.keep_one_of_n_letter_slots("mbp", 2);
+
+    // Run 120 seconds (4 full 30-second lease cycles) of active 3-node fleet operation with
+    // periodic background BT takeovers between gram and xps while mbp streams audio:
+    // no host may ever enter revalidating ("fleet paused").
+    let mut next_taker = "gram";
+    for step in 0..240 {
+        if step > 0 && step % 40 == 0 {
+            w.command(next_taker, "activity");
+            next_taker = if next_taker == "gram" { "xps" } else { "gram" };
+        }
+        w.run_for(500);
+        for host in ["xps", "gram", "mbp"] {
+            assert_eq!(
+                w.status(host)["fleet"]["revalidating"],
+                false,
+                "{host} paused at t={}ms during 3-node active soak with lossy BLE",
+                (step + 1) * 500
+            );
+            assert_eq!(
+                w.status(host)["fleet"]["enrolled"],
+                true,
+                "{host} lost enrolled state at t={}ms",
+                (step + 1) * 500
+            );
+        }
+    }
+}

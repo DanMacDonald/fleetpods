@@ -66,7 +66,7 @@ Item {
   property bool headsetCharging: false; property color lowBatteryColor: "#f7768e"
   readonly property bool caseNeedsDockedBud: leftBatteryLevel >= 0 && rightBatteryLevel >= 0 && caseBatteryLevel < 0
   readonly property bool showBattery: podsVariant === "max" ? headsetBatteryLevel >= 0 : leftBatteryLevel >= 0 || rightBatteryLevel >= 0 || caseBatteryLevel >= 0
-  property bool connectionSpinVisible: false; property bool connectionComplete: false
+  property bool connectionSpinVisible: false; property bool connectionComplete: false; property int connectionSpinMs: 13000
   readonly property string attemptKind: presentation && presentation.attempt ? presentation.attempt.kind : "none"
   property int connectorPhase: 0; property real connectorOpacity: 0; property real connectionProgress: 0
   readonly property bool connectionAnimating: connectorPhase !== 0
@@ -93,7 +93,7 @@ Item {
   QtObject {
     id: motionHistory
     property var placements: ({}); property var seatedSpots: ({}); property var departedAt: ({}); property int departures: 0
-    function capture(addr, pt, seated, iconScale, labelSize) { if (addr) placements[addr] = { x: pt.x, y: pt.y, seated: seated, iconScale: iconScale, labelSize: labelSize, at: Date.now() } }
+    function capture(addr, pt, seated, iconScale, labelSize, connectingProgress) { if (addr) placements[addr] = { x: pt.x, y: pt.y, seated: seated, iconScale: iconScale, labelSize: labelSize, connectingProgress: connectingProgress === undefined ? -1 : connectingProgress, at: Date.now() } }
     function departure(addr, pt, iconScale, labelSize) {
       if (!addr) return
       var now = Date.now()
@@ -113,6 +113,7 @@ Item {
     id: appleSeat; objectName: "appleSeat"; title: "Apple"; orderName: "apple"; waitingUnconfirmed: root.rememberedAppleTray
     unknownConnected: !!(root.presentation && root.presentation.appleElsewhere)
     unknownPlaying: !!(root.presentation && root.presentation.appleElsewherePlaying)
+    connecting: root.reconnectBusy && !root.rememberedAppleTray && !appleSeat.occupant
     layout: Model.appleSeat(root.appleDevices, root.presentation ? root.presentation.availableApple : [], root.activeDeviceAddress,
       { busy: root.reconnectBusy, connected: root.connectedToOmarchy, enabled: root.reconnectEnabled }, root.presentation ? root.presentation.appleTrayAvailable : true, root.rememberedAppleTray)
     ownsAudio: root.appleOwnsAudio; clickSuspended: root.reconnectBusy || root.pairingRequired
@@ -120,6 +121,8 @@ Item {
   }
   SeatChannel {
     id: omarchySeat; objectName: "omarchySeat"; title: "Omarchy"; orderName: "omarchy"
+    allowPairHold: !(root.appleDevices || []).some(function (d) { return d.onAcl === true })
+    incomingAddress: root.presentation && root.presentation.incomingOmarchyAddress ? root.presentation.incomingOmarchyAddress : ""
     statusText: root.presentation ? root.presentation.omarchyTransitionLabel : ""; switching: root.attemptKind === "switching"; connecting: root.attemptActive
     layout: Model.omarchySeat(root.omarchyDevices, root.availableOmarchy, root.activeDeviceAddress, root.connectedToOmarchy,
       !!(root.presentation && root.presentation.linuxHeld), !!(root.presentation && root.presentation.viewOwnershipUnknown))
@@ -300,7 +303,11 @@ Item {
     readonly property bool arriving: firstPerson.arriving || secondPerson.arriving
     property bool drawnConnected: false; property bool switching: false; property bool connecting: false
     readonly property bool connectorConnected: drawnConnected || switching || connecting || (effectiveConnected && arriving)
-    Component.onCompleted: { drawnConnected = effectiveConnected; restoreSavedPair(); if (rawSeated && rawSeated.length === 1 && !rawSeated[0].standIn) soloOccupant = root.norm(rawSeated[0]) }
+    Component.onCompleted: {
+      drawnConnected = effectiveConnected
+      if (seated && seated.length === 2) lastPairOrder = seated.map(root.norm)
+      else if (rawSeated && rawSeated.length === 1 && !rawSeated[0].standIn) soloOccupant = root.norm(rawSeated[0])
+    }
     function holdTray() { waitingStack.captureHold() }
     function syncDrawn() { if (effectiveConnected && !arriving) drawnConnected = true }
     onEffectiveConnectedChanged: { if (!effectiveConnected) drawnConnected = false; else Qt.callLater(syncDrawn) }
@@ -324,31 +331,60 @@ Item {
       const list = Model.seatedDevices(devices, pairHold, root.reconnectBusy)
       return reconnectSeatGuard && root.reconnectBusy && reconnectEmptied ? list.filter(function (d) { return root.norm(d) === root.norm(root.localAddress) }) : list
     }
+    property bool allowPairHold: false
+    property string incomingAddress: ""
+    readonly property string activeAddress: layout.audioDeviceAddress
     property string soloOccupant: ""
     property var lastPairOrder: []
-    property var traySideByKey: ({})
-    function traySideFor(key) { return key && traySideByKey[key] ? traySideByKey[key] : "" }
+    property bool holdingRightSlot: false
+    property string heldRightKey: ""
+    property string holdPeerLabel: ""
+    Timer { id: pairHoldRightTimer; interval: 4000; onTriggered: seat.clearRightHold() }
+    function clearRightHold() { pairHoldRightTimer.stop(); holdingRightSlot = false; heldRightKey = ""; holdPeerLabel = "" }
     readonly property var seated: {
       const list = rawSeated || []
-      return list.length === 2 ? Model.orderSeatedPair(list, soloOccupant, lastPairOrder, savedOrder.pair, traySideByKey) : list
+      return list.length === 2 ? Model.orderSeatedPair(list, activeAddress, soloOccupant, lastPairOrder) : list
     }
-    function restoreSavedPair() {
-      const saved = savedOrder.pair
-      if (saved && saved.length === 2 && (lastPairOrder.length === 0 || root.restoredOrder(saved, lastPairOrder))) lastPairOrder = saved.slice()
-    }
-    onSavedOrderChanged: restoreSavedPair()
     onLastPairOrderChanged: if (orderName && !root.sameOrder(lastPairOrder, savedOrder.pair || [])) root.orderDrawn(orderName, "pair", lastPairOrder.slice())
-    onRawSeatedChanged: {
+    function syncSeatedMemory() {
       const list = seated || []
       if (list.length === 2) {
+        clearRightHold()
         const keys = list.map(root.norm)
         if (!root.sameOrder(keys, lastPairOrder)) lastPairOrder = keys.slice()
       } else if (list.length === 1 && !list[0].standIn) {
         const key = root.norm(list[0])
+        const wasRight = lastPairOrder.length === 2 && lastPairOrder[1] === key
+        const departed = wasRight ? lastPairOrder[0] : ""
         soloOccupant = key
         if (lastPairOrder.length === 2 && lastPairOrder.indexOf(key) >= 0) lastPairOrder = []
+        if (wasRight && allowPairHold) {
+          const candidate = (waiting || []).find(function (d) {
+            const k = root.norm(d)
+            return k && k !== key && k !== departed && d.discovered !== true
+          }) || null
+          if (candidate) {
+            heldRightKey = key
+            holdPeerLabel = String(candidate.label || "")
+            holdingRightSlot = true
+            pairHoldRightTimer.restart()
+          } else {
+            clearRightHold()
+          }
+        } else if (heldRightKey !== key) {
+          clearRightHold()
+        }
       } else if (list.length === 0) {
+        clearRightHold()
         soloOccupant = ""
+      }
+    }
+    onRawSeatedChanged: syncSeatedMemory()
+    onActiveAddressChanged: {
+      const list = seated || []
+      if (list.length === 2) {
+        const keys = list.map(root.norm)
+        if (!root.sameOrder(keys, lastPairOrder)) lastPairOrder = keys.slice()
       }
     }
     readonly property var occupant: seated && seated.length ? seated[0] : null
@@ -373,9 +409,16 @@ Item {
         resetUnknown()
       }
     }
-    readonly property var incomingDevice: (waiting || []).find(function (d) { return root.norm(d) === root.norm(root.localAddress) }) || null
-    readonly property bool pairIncoming: switching && !occupantTwo && !!occupant && root.localAddress !== "" && root.norm(occupant) !== root.norm(root.localAddress) && !!incomingDevice
-    readonly property bool pairIncomingLeft: pairIncoming && traySideFor(root.norm(incomingDevice)) === "left"
+    readonly property var incomingDevice: {
+      if (!waiting || !waiting.length) return null
+      const target = root.norm(incomingAddress)
+      if (target) return waiting.find(function (d) { return root.norm(d) === target }) || null
+      if (!switching) return null
+      const occ = root.norm(occupant), local = root.norm(root.localAddress)
+      return (local && local !== occ && waiting.find(function (d) { return root.norm(d) === local })) || null
+    }
+    readonly property bool pairIncoming: allowPairHold && switching && !occupantTwo && !!occupant && !!incomingDevice && root.norm(incomingDevice) !== root.norm(occupant)
+    readonly property bool holdRight: pairIncoming || (holdingRightSlot && allowPairHold && !occupantTwo && !!occupant && root.norm(occupant) === heldRightKey)
     readonly property string occupantLabel: occupant ? String(occupant.label) : "Empty"
     readonly property string occupantTwoLabel: occupantTwo ? String(occupantTwo.label) : ""
     readonly property bool occupantOnAcl: occupant ? occupant.onAcl !== false : false
@@ -444,12 +487,6 @@ Item {
         const risenPair = seat.lastPairOrder.length === 2 && waitingModel.count === 2 && seat.lastPairOrder.indexOf(waitingModel.get(0).key) >= 0 && seat.lastPairOrder.indexOf(waitingModel.get(1).key) >= 0
         if (!risenPair && last !== "" && beforeKeys.length > 0 && beforeKeys.indexOf(last) < 0 && last !== root.norm(seat.occupant))
           for (var m = 0; m < waitingModel.count; ++m) if (waitingModel.get(m).key === last && m < waitingModel.count - 1) { waitingModel.move(m, waitingModel.count - 1, 1); break }
-        if (waitingModel.count === 2 || (waitingModel.count === 1 && seat.traySideByKey[waitingModel.get(0).key])) {
-          const sides = Object.assign({}, seat.traySideByKey)
-          if (waitingModel.count === 2) { sides[waitingModel.get(0).key] = "left"; sides[waitingModel.get(1).key] = "right" }
-          else delete sides[waitingModel.get(0).key]
-          seat.traySideByKey = sides
-        }
         if (seat.orderName && waitingModel.count === 2) {
           const drawn = [waitingModel.get(0).key, waitingModel.get(1).key]
           if (!root.sameOrder(drawn, seat.savedOrder.tray)) root.orderDrawn(seat.orderName, "tray", drawn)
@@ -467,6 +504,8 @@ Item {
           id: waitingDevice; required property var device; required property int index
           readonly property string label: String(device.label || ""); readonly property bool phone: Model.isPhone(label)
           readonly property string key: root.norm(device); property real entryFade: 1
+          readonly property bool connecting: waitingDevice.device.discovered !== true && (seat.connecting || seat.switching)
+            && (seat.incomingDevice ? key === root.norm(seat.incomingDevice) : seat.orderName === "apple" && seat.connecting)
           Component.onCompleted: {
             var fresh = false; for (var other in motionHistory.departedAt) if (Date.now() - motionHistory.departedAt[other] < 1000) fresh = true
             if (!motionHistory.departedAt[key] && fresh) { entryFade = 0; entryFadeTimer.start() }
@@ -481,9 +520,9 @@ Item {
           onXChanged: motion.relayout(x); spacing: 6
           Item {
             width: parent.width; height: 32.5 * 0.75
-            DeviceIcon { id: waitingIcon; anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom } scale: 0.75 * motion.iconGrow; transformOrigin: Item.Bottom; phone: waitingDevice.phone; level: 1; lineColor: root.foreground; screenFill: root.screenFill }
+            DeviceIcon { id: waitingIcon; anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom } scale: 0.75 * motion.iconGrow; transformOrigin: Item.Bottom; phone: waitingDevice.phone; level: 1; connecting: waitingDevice.connecting; spinDuration: root.connectionSpinMs; lineColor: root.foreground; screenFill: root.screenFill }
           }
-          Text { id: waitingLabel; width: parent.width; textFormat: Text.PlainText; text: waitingDevice.label; color: waitingIcon.strokeColor; font { family: root.fontFamily; pixelSize: 9 } scale: motion.labelGrow; transformOrigin: Item.Top; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight }
+          Text { id: waitingLabel; width: parent.width; textFormat: Text.PlainText; text: waitingDevice.label; color: waitingDevice.connecting ? root.foreground : waitingIcon.strokeColor; font { family: root.fontFamily; pixelSize: 9 } scale: motion.labelGrow; transformOrigin: Item.Top; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight }
           Button {
             id: enrollButton; objectName: seat.title === "Omarchy" ? "fleetEnrollButton" : ""
             readonly property bool isLegacyPeer: root.fleetLegacyMembers && root.fleetLegacyMembers.indexOf(waitingDevice.device.address) >= 0
@@ -555,11 +594,11 @@ Item {
 
     Item {
       id: iconStack; z: 8; anchors { left: parent.left; right: parent.right }
-      readonly property real centerDistance: !(seat.occupantTwo || seat.pairIncoming) ? 0
+      readonly property real centerDistance: !(seat.occupantTwo || seat.holdRight) ? 0
         : Math.max(26 + firstPerson.iconWidth / 2 + secondPerson.iconWidth / 2, 16 + firstPerson.labelWidth / 2 + secondPerson.labelWidth / 2)
       height: Math.max(firstPerson.height, secondPerson.height); y: seat.ellipseTop - seat.stackChipH + 14
-      Occupant { id: firstPerson; x: seat.occupantTwo ? parent.width / 2 - iconStack.centerDistance / 2 - iconWidth / 2 : seat.pairIncoming ? parent.width / 2 + (seat.pairIncomingLeft ? 1 : -1) * iconStack.centerDistance / 2 - iconWidth / 2 : (parent.width - iconWidth) / 2; channel: seat; visible: !!seat.occupant && !seat.occupant.standIn; label: seat.occupantLabel; phone: Model.isPhone(seat.occupantLabel); onAcl: seat.occupantOnAcl; deviceIndex: 0; address: seat.occupant ? seat.occupant.address || "" : "" }
-      Occupant { id: secondPerson; x: parent.width / 2 + iconStack.centerDistance / 2 - iconWidth / 2; channel: seat; visible: !!seat.occupantTwo && !seat.occupantTwo.standIn; label: seat.occupantTwo ? seat.occupantTwoLabel : (seat.incomingDevice ? String(seat.incomingDevice.label || "") : ""); phone: Model.isPhone(seat.occupantTwoLabel); onAcl: seat.occupantTwo ? seat.occupantTwo.onAcl !== false : false; deviceIndex: 1; address: seat.occupantTwo ? seat.occupantTwo.address || "" : "" }
+      Occupant { id: firstPerson; x: seat.occupantTwo ? parent.width / 2 - iconStack.centerDistance / 2 - iconWidth / 2 : seat.holdRight ? parent.width / 2 + iconStack.centerDistance / 2 - iconWidth / 2 : (parent.width - iconWidth) / 2; channel: seat; visible: !!seat.occupant && !seat.occupant.standIn; label: seat.occupantLabel; phone: Model.isPhone(seat.occupantLabel); onAcl: seat.occupantOnAcl; deviceIndex: 0; address: seat.occupant ? seat.occupant.address || "" : "" }
+      Occupant { id: secondPerson; x: parent.width / 2 + iconStack.centerDistance / 2 - iconWidth / 2; channel: seat; visible: !!seat.occupantTwo && !seat.occupantTwo.standIn; label: seat.occupantTwo ? seat.occupantTwoLabel : (seat.incomingDevice ? String(seat.incomingDevice.label || "") : seat.holdPeerLabel); phone: Model.isPhone(seat.occupantTwoLabel); onAcl: seat.occupantTwo ? seat.occupantTwo.onAcl !== false : false; deviceIndex: 1; address: seat.occupantTwo ? seat.occupantTwo.address || "" : "" }
     }
 
     Item {
@@ -608,7 +647,7 @@ Item {
   component Glide: Item {
     id: motion; visible: false; readonly property alias shift: offset
     property real iconGrow: 1; property real labelGrow: 1; property int holdMs: 0; property bool leavingSeat: false; property bool slidingLeftInTray: false
-    readonly property int easing: leavingSeat ? Easing.InCubic : Easing.OutCubic; readonly property bool running: settle.running || horizontal.running
+    readonly property int easing: Easing.OutCubic; readonly property bool running: settle.running || horizontal.running
     required property Item icon; required property Item labelItem; property string address: ""; property bool seated: false
     required property var shouldRecenter; property bool suppressGlide: false; property bool pending: !seated; readonly property bool arriving: pending || (running && fromTray)
     property bool fromTray: false; property string lastAddress: ""; property var slotFrom: null; property real restX: NaN; property string restAddress: ""; property bool laidOut: false
@@ -616,7 +655,7 @@ Item {
 
     function paintedPoint() { return icon.mapToItem(root, icon.width / 2, icon.height) }
     function destination() { const pt = paintedPoint(); return Qt.point(pt.x - offset.x, pt.y - offset.y) }
-    function capture() { motionHistory.capture(address, paintedPoint(), seated, icon.scale, labelItem.font.pixelSize * labelItem.scale) }
+    function capture() { motionHistory.capture(address, paintedPoint(), seated, icon.scale, labelItem.font.pixelSize * labelItem.scale, !seated && icon.ringState > 0 ? icon.ringProgress : -1) }
     function recordRest() { if (seated && address && !running) motionHistory.rest(address, paintedPoint()) }
     function arrive() {
       pending = false; restAddress = address
@@ -629,6 +668,7 @@ Item {
       const here = destination(); if (Math.abs(from.x - here.x) < 1 && Math.abs(from.y - here.y) < 1) return
       leavingSeat = !seated && from.seated; slidingLeftInTray = !seated && !from.seated && from.x > here.x
       holdMs = from.seated === seated && shouldRecenter() ? root.moveMs : 0; fromTray = seated && !from.seated
+      if (fromTray && from.connectingProgress >= 0 && typeof icon.completeFrom === "function") icon.completeFrom(from.connectingProgress)
       if (leavingSeat) { rising(); iconGrow = 1 / 0.75; labelGrow = 11 / 9 } else if (fromTray) { iconGrow = from.iconScale; labelGrow = from.labelSize / 11 }
       offset.x = from.x - here.x; offset.y = from.y - here.y; horizontal.restart(); settle.restart()
     }
@@ -648,13 +688,14 @@ Item {
       lastAddress = address; slotFrom = address ? motionHistory.seatedOrigin(address) : null; Qt.callLater(recordRest)
       if (address) { pending = true; Qt.callLater(arrive) }
     }
-    Component.onCompleted: { if (seated) Qt.callLater(function () { laidOut = true; restAddress = address; recordRest() }); else Qt.callLater(arrive) }
+    function markLaidOut() { laidOut = true; restAddress = address; recordRest() }
+    Component.onCompleted: { if (seated) Qt.callLater(markLaidOut); else Qt.callLater(arrive) }
     Translate { id: offset }
     SequentialAnimation {
       id: horizontal; onFinished: if (!settle.running) motion.recordRest(); PauseAnimation { duration: motion.holdMs }
       NumberAnimation {
-        target: offset; property: "x"; to: 0; duration: motion.slidingLeftInTray ? root.moveMs - 25 : motion.leavingSeat ? 495 : root.moveMs
-        easing: motion.slidingLeftInTray ? { type: Easing.InOutCirc } : motion.leavingSeat ? { type: Easing.BezierSpline, bezierCurve: [0.12, 0.5, 0.6, 1.45, 0.82, 1.45, 0.9, 1.45, 0.93, 1, 1, 1] } : { type: Easing.OutCubic }
+        target: offset; property: "x"; to: 0; duration: motion.slidingLeftInTray ? root.moveMs - 25 : root.moveMs
+        easing.type: motion.slidingLeftInTray ? Easing.InOutCirc : motion.leavingSeat ? Easing.InOutCubic : Easing.OutCubic
       }
     }
     SequentialAnimation {
@@ -678,7 +719,7 @@ Item {
     opacity: motion.pending ? 0 : morphingIn ? person.channel.morphProgress : 1
     readonly property bool arriving: motion.arriving
     onXChanged: motion.relayout(x); transform: motion.shift
-    Glide { id: motion; icon: device; labelItem: name; address: person.shown; seated: true; suppressGlide: person.morphingIn; shouldRecenter: function () { return !person.channel.occupantTwo && !person.channel.pairIncoming } }
+    Glide { id: motion; icon: device; labelItem: name; address: person.shown; seated: true; suppressGlide: person.morphingIn; shouldRecenter: function () { return !person.channel.occupantTwo && !person.channel.holdRight } }
     width: iconWidth; height: iconSlot.height + labelGap + name.implicitHeight
     Item {
       id: iconSlot; width: person.iconWidth; height: person.channel.stackChipH

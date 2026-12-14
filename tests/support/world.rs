@@ -86,6 +86,10 @@ pub struct World {
     letters: Vec<(String, Address, Vec<u8>)>,
     dropped_fragments: usize,
     dropped_routes: BTreeMap<String, usize>,
+    drop_initial_letter_slots: BTreeMap<String, usize>,
+    seen_letter_slots: BTreeMap<(String, [u8; 8]), usize>,
+    rx_letter_keep_mod: BTreeMap<String, usize>,
+    rx_letter_count: BTreeMap<String, usize>,
     advertisements: Vec<(String, Vec<u8>)>,
 }
 
@@ -627,6 +631,25 @@ impl World {
     pub fn drop_route_frames(&mut self, host: &str, count: usize) {
         self.dropped_routes.insert(host.into(), count);
     }
+    /// Drop the first `slots` 500ms BLE TX slots of every `v1` letter received by `receiver`,
+    /// modeling A2DP BR/EDR BLE scan time-slicing where initial dwells miss and delivery depends
+    /// on fair `check_repeats` retransmissions.
+    pub fn drop_initial_letter_slots(&mut self, receiver: &str, slots: usize) {
+        if slots == 0 {
+            self.drop_initial_letter_slots.remove(receiver);
+        } else {
+            self.drop_initial_letter_slots.insert(receiver.into(), slots);
+        }
+    }
+    /// Deliver only 1 out of every `period` `v1` letter slots to `receiver` (e.g. `period = 3`
+    /// models 67% BLE scan loss from BR/EDR A2DP time-slicing).
+    pub fn keep_one_of_n_letter_slots(&mut self, receiver: &str, period: usize) {
+        if period <= 1 {
+            self.rx_letter_keep_mod.remove(receiver);
+        } else {
+            self.rx_letter_keep_mod.insert(receiver.into(), period);
+        }
+    }
     pub fn drop_letter(&mut self, host: &str, kind: &str) {
         self.dropped_letters.insert((host.into(), kind.into()));
     }
@@ -856,7 +879,29 @@ impl World {
                     self.dropped_fragments += 1;
                     return;
                 }
+                let msg_id = (bytes.first() == Some(&1)
+                    && bytes.len() > fleetpods::fleet::radio::HEADER)
+                    .then(|| <[u8; 8]>::try_from(&bytes[13..21]).unwrap());
                 for other in self.host_names().into_iter().filter(|o| o != name) {
+                    if let (Some(id), Some(&drop_slots)) =
+                        (msg_id, self.drop_initial_letter_slots.get(&other))
+                    {
+                        let entry = self.seen_letter_slots.entry((other.clone(), id)).or_insert(0);
+                        *entry += 1;
+                        if *entry <= drop_slots {
+                            self.dropped_fragments += 1;
+                            continue;
+                        }
+                    }
+                    if let (Some(_), Some(&period)) = (msg_id, self.rx_letter_keep_mod.get(&other))
+                    {
+                        let count = self.rx_letter_count.entry(other.clone()).or_insert(0);
+                        *count += 1;
+                        if !(*count).is_multiple_of(period) {
+                            self.dropped_fragments += 1;
+                            continue;
+                        }
+                    }
                     self.step_host(&other, Input::Advertisement(bytes.clone()));
                 }
             }

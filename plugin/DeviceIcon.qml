@@ -4,7 +4,26 @@ import Qt5Compat.GraphicalEffects
 
 Item {
   id: root
-  property bool phone: false; property bool unknown: false; property int level: 0; readonly property bool selected: level >= 2; property bool playing: false
+  property bool phone: false; property bool unknown: false; property int level: 0; readonly property bool selected: level >= 2; property bool playing: false; property bool connecting: false; property int spinDuration: 13000
+  property int ringState: 0; property real ringProgress: 0.025; property real ringOpacity: 0
+  onConnectingChanged: {
+    if (connecting && !unknown) { if (ringState !== 1) ringState = 1 }
+    else if (ringState === 1) ringState = 2
+  }
+  onUnknownChanged: if (unknown && ringState !== 0) ringState = 0
+  onRingStateChanged: {
+    ringSpin.stop(); ringComplete.stop()
+    if (ringState === 1) { ringProgress = 0.025; ringOpacity = 1; ringSpin.restart() }
+    else if (ringState === 2) { ringFill.from = ringProgress; ringOpacity = 1; ringComplete.restart() }
+    else { ringOpacity = 0 }
+  }
+  function completeFrom(progress) {
+    if (unknown) return
+    ringSpin.stop(); ringComplete.stop()
+    ringProgress = Math.max(0.025, Math.min(1, progress)); ringOpacity = 1
+    ringState = 2
+  }
+  Component.onCompleted: if (connecting && !unknown) ringState = 1
   required property color lineColor; required property color screenFill
   property string fontFamily: ""; property string markObjectName: ""
   readonly property color litColor: screenFill.hslLightness > 0.5 ? lineColor : Qt.lighter(lineColor, 1.16)
@@ -52,6 +71,43 @@ Item {
     TintedLayer { suffix: "-selected.png"; tint: root.litColor; overlayName: "halo"; layerOpacity: root.selected && root.playing ? 1 : 0 }
     TintedLayer { visible: !root.unknown; suffix: "-screen.png"; tint: root.fillColor }
     TintedLayer { visible: !root.unknown; suffix: "-unselected.png"; tint: root.strokeColor; overlayName: "outline" }
+  }
+  Item {
+    id: perimeterProgress; objectName: "connectingSpinner"
+    opacity: root.ringOpacity; visible: !root.unknown && opacity > 0
+    x: -4; y: -4; width: root.width + 8; height: root.height + 8
+    readonly property real x0: (root.phone ? 0.0 : 2.5) + 4
+    readonly property real x1: (root.phone ? 20.0 : 32.5) + 4
+    readonly property real y0: 4.0
+    readonly property real y1: (root.phone ? 32.5 : 17.5) + 4
+    readonly property real r: root.phone ? 3.0 : 1.75
+    readonly property real cx: (x0 + x1) / 2
+    Shape {
+      anchors.fill: parent; preferredRendererType: Shape.CurveRenderer
+      ShapePath {
+        objectName: "connectingTracePath"
+        strokeColor: root.litColor; strokeWidth: 1.5; capStyle: ShapePath.RoundCap; fillColor: "transparent"
+        trim.end: root.ringProgress
+        startX: perimeterProgress.cx; startY: perimeterProgress.y1
+        PathLine { x: perimeterProgress.x0 + perimeterProgress.r; y: perimeterProgress.y1 }
+        PathQuad { x: perimeterProgress.x0; y: perimeterProgress.y1 - perimeterProgress.r; controlX: perimeterProgress.x0; controlY: perimeterProgress.y1 }
+        PathLine { x: perimeterProgress.x0; y: perimeterProgress.y0 + perimeterProgress.r }
+        PathQuad { x: perimeterProgress.x0 + perimeterProgress.r; y: perimeterProgress.y0; controlX: perimeterProgress.x0; controlY: perimeterProgress.y0 }
+        PathLine { x: perimeterProgress.x1 - perimeterProgress.r; y: perimeterProgress.y0 }
+        PathQuad { x: perimeterProgress.x1; y: perimeterProgress.y0 + perimeterProgress.r; controlX: perimeterProgress.x1; controlY: perimeterProgress.y0 }
+        PathLine { x: perimeterProgress.x1; y: perimeterProgress.y1 - perimeterProgress.r }
+        PathQuad { x: perimeterProgress.x1 - perimeterProgress.r; y: perimeterProgress.y1; controlX: perimeterProgress.x1; controlY: perimeterProgress.y1 }
+        PathLine { x: perimeterProgress.cx; y: perimeterProgress.y1 }
+      }
+    }
+    NumberAnimation { id: ringSpin; target: root; property: "ringProgress"; from: 0.025; to: 1; duration: root.spinDuration; loops: Animation.Infinite; alwaysRunToEnd: false }
+    SequentialAnimation {
+      id: ringComplete
+      NumberAnimation { id: ringFill; target: root; property: "ringProgress"; to: 1; duration: 160 }
+      PauseAnimation { duration: 140 }
+      NumberAnimation { target: root; property: "ringOpacity"; to: 0; duration: 150 }
+      onFinished: if (root.ringState === 2) root.ringState = 0
+    }
   }
   Item {
     visible: root.unknown; anchors.fill: parent
