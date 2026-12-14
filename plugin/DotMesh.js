@@ -50,19 +50,8 @@ function renderFrame(geometry, state, lid, time, yaw, pitch, columns, rows, ink,
 }
 
 function renderScene(scene, view, ink, smoothSampling) {
-  var renderer = ink ? Light : Dark, columns = view.columns, rows = view.rows
-  if (!smoothSampling) return renderer.render(scene, view)
-  var values = new Float32Array(columns * rows), coverage = ink ? null : new Float32Array(values.length)
-  for (var y = -1; y <= 1; y += 2) for (var x = -1; x <= 1; x += 2) {
-    view.sampleX = x * 0.25; view.sampleY = y * 0.25
-    var sample = renderer.render(scene, view)
-    for (var i = 0; i < values.length; i++) {
-      values[i] += sample.values[i] * 0.25
-      if (coverage && sample.values[i] > 0) coverage[i] += 0.25
-    }
-  }
-  if (coverage) for (var i = 0; i < values.length; i++) if (coverage[i] > 0) values[i] /= coverage[i]
-  return { values: values, tonal: !!ink, coverage: coverage }
+  var renderer = ink ? Light : Dark
+  return smoothSampling ? renderer.renderSSAA(scene, view) : renderer.render(scene, view)
 }
 
 function dotStyle(tonal, pitch, background, foreground, shadow) {

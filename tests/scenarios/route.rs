@@ -426,3 +426,45 @@ fn active_accessory_syncs_across_two_laptops_without_ping_pong() {
     assert_eq!(w.selected_accessory("xps").as_deref(), Some(max.display().as_str()));
     assert_eq!(w.holder("xps"), "local");
 }
+
+#[test]
+fn three_node_play_upgrades_background_route_and_aborts_unanswered_play_on_pause_timeout() {
+    // 1. Upgrading an in-flight background route to Play completes and takes audio.
+    let mut w = World::joined_trio();
+    w.open_case_on("mbp");
+    w.connect("mbp", 6_000);
+    w.connect("gram", 6_000);
+    w.play("mbp");
+    w.run_for(6_000);
+    assert!(w.seat_up("mbp") && w.seat_up("gram") && !w.seat_up("xps"));
+    assert_eq!(w.holder("mbp"), "local");
+
+    w.drop_route_frames("gram", 1);
+    w.command("xps", "activity");
+    w.settle();
+    assert_eq!(w.status("xps")["fleet"]["routing"]["phase"], "waiting_admission");
+    w.play("xps");
+    w.run_for(12_000);
+    assert!(w.seat_up("xps") && w.seat_up("mbp") && !w.seat_up("gram"));
+    assert_eq!(w.holder("xps"), "local");
+
+    // 2. If Play starts a route and the peer never answers before connect_pause expires,
+    //    the abandoned WaitingAdmission route is aborted so the peer is not evicted later.
+    let mut w2 = World::joined_trio();
+    w2.open_case_on("mbp");
+    w2.connect("mbp", 6_000);
+    w2.connect("gram", 6_000);
+    w2.play("mbp");
+    w2.run_for(6_000);
+    w2.drop_route_frames("gram", 100);
+    w2.defer_input("xps", Input::Players(vec![]));
+    w2.defer_input(
+        "xps",
+        Input::Player { service: "org.mpris.MediaPlayer2.player".into(), playing: Some(true) },
+    );
+    w2.run_for(1_000);
+    assert_eq!(w2.status("xps")["fleet"]["routing"]["phase"], "waiting_admission");
+    w2.run_for(11_500);
+    assert_eq!(w2.status("xps")["fleet"]["routing"]["phase"], "failed");
+    assert_eq!(w2.status("xps")["fleet"]["routing"]["error"], "interrupted");
+}

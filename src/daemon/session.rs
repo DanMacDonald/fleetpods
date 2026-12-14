@@ -1069,6 +1069,7 @@ impl Daemon {
             return false;
         }
         self.session.speaker_return = SpeakerReturn::None;
+        self.outbound.prioritize_route();
         if claim_seat {
             self.claim_seat(now, true);
         } else {
@@ -1317,7 +1318,9 @@ impl Daemon {
         self.connection.cancel_apple_reconnect();
         self.hold.clear_displacement();
         self.claim_seat(now, user);
-        if !busy_unlinked && self.acquire_audio_link(now) {
+        if busy_unlinked {
+            self.outbound.prioritize_route();
+        } else if self.acquire_audio_link(now) {
             self.session.resume_output_on_grant = true;
         }
         self.seat.note_ownership_at_claim(self.accessory.ownership.at());
@@ -1820,6 +1823,11 @@ impl Daemon {
         // the router's own takeover timer started later.
         if self.session.connect_pause.as_ref().is_some_and(|p| now.mono >= p.until) {
             self.release_playback(Release::Speakers, now);
+            if !self.session.pending_join.is_background()
+                && self.routing.phase == Phase::WaitingAdmission
+            {
+                self.abort_routing();
+            }
         }
         let players = std::mem::take(&mut self.effects.pause_players);
         if !players.is_empty() {

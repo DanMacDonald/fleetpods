@@ -63,6 +63,8 @@ const MAX_DONE: usize = 64;
 const EXPIRE_MS: u64 = 15_000;
 
 const AIR_MS: u64 = 500;
+const ROUTE_DWELL_SLOTS: u8 = 4;
+const CHECK_DWELL_SLOTS: u8 = 2;
 const MAX_LETTERS: usize = 32;
 const CHECK_REPEAT_MS: u64 = 2_000;
 const REPEAT_MS: u64 = 120_000;
@@ -72,16 +74,20 @@ const ROSTER_SYNC_REPEAT_MS: u64 = 18_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepeatKind {
     Check,
+    CheckReply,
     Enrollment,
     Terminal,
     RosterSync,
 }
 
 impl RepeatKind {
+    fn is_check(self) -> bool {
+        matches!(self, Self::Check | Self::CheckReply)
+    }
     fn repeat_ms(self, current: Option<&RepeatSlot>) -> Option<u64> {
         match self {
-            Self::Check if current.is_some_and(|r| r.kind != Self::Check) => None,
-            Self::Check => Some(CHECK_REPEAT_MS),
+            Self::Check | Self::CheckReply if current.is_some_and(|r| !r.kind.is_check()) => None,
+            Self::Check | Self::CheckReply => Some(CHECK_REPEAT_MS),
             Self::Terminal if current.is_some_and(|r| r.kind == Self::RosterSync) => None,
             Self::Enrollment => Some(REPEAT_MS),
             Self::Terminal => Some(TERMINAL_REPEAT_MS),
@@ -217,6 +223,8 @@ struct QueuedLetter {
     to: Address,
     parts: Vec<Vec<u8>>,
     next: usize,
+    dwell: u8,
+    started: Option<MonoMs>,
     kind: RepeatKind,
 }
 
@@ -247,15 +255,10 @@ impl RosterSlot {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RoutePace {
-    Urgent,
-    Cycling(u8),
-}
-
 pub(crate) struct RouteSlot {
     frame: Vec<u8>,
-    pace: RoutePace,
+    burst: u8,
+    interleave: u8,
     pub(crate) until: MonoMs,
 }
 
@@ -288,7 +291,12 @@ impl Schedule {
         if let Some(existing) = self.route.as_mut().filter(|e| e.frame == frame) {
             existing.until = until;
         } else {
-            self.route = Some(RouteSlot { frame, pace: RoutePace::Urgent, until });
+            self.route = Some(RouteSlot { frame, burst: 0, interleave: 0, until });
+        }
+    }
+    pub fn prioritize_route(&mut self) {
+        if let Some(route) = self.route.as_mut() {
+            route.burst = 0;
         }
     }
     pub fn push(&mut self, to: Address, frame: Vec<u8>, kind: RepeatKind) {
@@ -306,6 +314,7 @@ impl Schedule {
         self.repeat = None;
     }
     pub fn stop_repeat_for(&mut self, peer: Address, kind: RepeatKind) {
+        self.parts.retain(|p| !(p.to == peer && p.kind == kind));
         self.repeat.take_if(|r| r.to == peer && r.kind == kind);
     }
     pub fn stop_enrollment_repeat(&mut self) {
@@ -334,23 +343,48 @@ impl Schedule {
             };
             let parts = fragments(&frame, source, to, id);
             if !parts.is_empty() {
-                if kind.repeat_ms(self.repeat.as_ref()).is_some() {
+                if !kind.is_check() && kind.repeat_ms(self.repeat.as_ref()).is_some() {
                     self.repeat = None;
                 }
-                self.parts.push_back(QueuedLetter { to, parts, next: 0, kind });
+                self.parts.push_back(QueuedLetter {
+                    to,
+                    parts,
+                    next: 0,
+                    dwell: 0,
+                    started: None,
+                    kind,
+                });
             }
         }
+    }
+    fn route_in_burst(&self) -> bool {
+        self.route.as_ref().is_some_and(|r| r.burst < ROUTE_DWELL_SLOTS)
     }
     pub fn due(&mut self, now: MonoMs) -> Duty {
         self.route.take_if(|r| now.0 > r.until.0);
         self.repeat.take_if(|r| now.0 > r.until.0);
+        while self.parts.front().is_some_and(|p| {
+            p.kind.is_check()
+                && p.started.is_some_and(|s| now.0 > s.0.saturating_add(CHECK_REPEAT_MS))
+        }) {
+            self.parts.pop_front();
+        }
         if self.on_air.is_some_and(|at| now.saturating_since(at) < AIR_MS) {
             return Duty::Hold;
         }
-        if let Some(item) = self.take_part(now) {
-            return Duty::Publish(item);
+        let urgent_part = self.parts.front().is_some_and(|p| !p.kind.is_check() || p.dwell > 0);
+        if (urgent_part || !self.route_in_burst()) && self.parts.front().is_some() {
+            let had_check = self.parts.front().is_some_and(|p| p.kind.is_check());
+            if let Some(item) = self.take_part(now) {
+                if had_check
+                    && !self.parts.front().is_some_and(|p| p.kind.is_check() && p.dwell > 0)
+                {
+                    self.prioritize_route();
+                }
+                return Duty::Publish(item);
+            }
         }
-        if !self.waiting.is_empty() {
+        if !self.waiting.is_empty() && !self.route_in_burst() {
             return Duty::Hold;
         }
         if let Some(item) = self.take_idle(now) {
@@ -367,16 +401,31 @@ impl Schedule {
     }
     fn take_part(&mut self, now: MonoMs) -> Option<Item> {
         let front = self.parts.front_mut()?;
-        let part = front.parts[front.next].clone();
-        front.next += 1;
-        if front.next >= front.parts.len() {
+        let dwell_check = front.kind.is_check()
+            && front.parts.len() == 1
+            && self.repeat.as_ref().is_none_or(|r| r.kind.is_check());
+        let (part, done, until) = if dwell_check {
+            let started = *front.started.get_or_insert(now);
+            front.dwell += 1;
+            let done = front.dwell >= CHECK_DWELL_SLOTS
+                || now.saturating_since(started) >= CHECK_REPEAT_MS;
+            let end = started.saturating_add(CHECK_REPEAT_MS);
+            (front.parts[0].clone(), done, (end.0 > now.0).then_some(end))
+        } else {
+            let part = front.parts[front.next].clone();
+            front.next += 1;
+            let done = front.next >= front.parts.len();
+            let end = front.kind.repeat_ms(self.repeat.as_ref()).map(|ttl| now.saturating_add(ttl));
+            (part, done, end)
+        };
+        if done {
             let letter = self.parts.pop_front()?;
-            if let Some(ttl) = letter.kind.repeat_ms(self.repeat.as_ref()) {
+            if let Some(until) = until {
                 self.repeat = Some(RepeatSlot {
                     to: letter.to,
                     parts: letter.parts,
                     next: 0,
-                    until: now.saturating_add(ttl),
+                    until,
                     kind: letter.kind,
                 });
             }
@@ -390,59 +439,70 @@ impl Schedule {
         self.emit(now, Item::Letter(part))
     }
     fn take_idle(&mut self, now: MonoMs) -> Option<Item> {
+        if self.route.is_some() {
+            return self.take_route_slot(now);
+        }
         if self.roster.as_ref().is_some_and(|r| r.is_urgent() && r.kind == RosterKind::Intent) {
             return self.take_roster(now);
-        }
-        if let Some(route) = self.route.as_mut().filter(|r| r.pace == RoutePace::Urgent) {
-            route.pace = RoutePace::Cycling(0);
-            let bytes = route.frame.clone();
-            return self.emit(now, Item::Route(bytes));
         }
         if self.roster.as_ref().is_some_and(RosterSlot::is_urgent) {
             return self.take_roster(now);
         }
-        if self.presence.as_ref().is_some_and(|(_, u)| *u) && self.route.is_none() {
+        if self.presence.as_ref().is_some_and(|(_, u)| *u) {
             return self.take_presence(now);
         }
         if self.activity.as_ref().is_some_and(|o| o.changed || !self.defer_routine) {
             let offer = self.activity.take().unwrap();
             return self.emit(now, Item::Activity(offer.frame));
         }
-        if self.defer_routine && self.route.is_none() {
+        if self.defer_routine {
             return if self.roster.as_ref().is_some_and(|r| r.kind != RosterKind::Routine) {
                 self.take_roster(now)
             } else {
                 self.take_repeat(now)
             };
         }
-        if self.route.is_none() {
-            if let Some(bytes) = self.pod_state.take() {
-                return self.emit(now, Item::PodState(bytes));
-            }
-            if self.repeat.is_some() {
-                let slot = self.letter_slot % 4;
-                self.letter_slot = self.letter_slot.wrapping_add(1);
-                if slot == 0 && self.presence.is_some() {
-                    return self.take_announcement(now);
-                }
-                if slot == 1 && self.roster.is_some() {
-                    return self.take_roster(now);
-                }
-                return self.take_repeat(now);
-            }
-            return self.take_announcement(now);
+        if let Some(bytes) = self.pod_state.take() {
+            return self.emit(now, Item::PodState(bytes));
         }
-        let route = self.route.as_mut().unwrap();
-        let RoutePace::Cycling(ref mut counter) = route.pace else {
-            unreachable!("urgent route handled above");
+        if self.repeat.is_some() {
+            let slot = self.letter_slot % 4;
+            self.letter_slot = self.letter_slot.wrapping_add(1);
+            if slot == 0 && self.presence.is_some() {
+                return self.take_announcement(now);
+            }
+            if slot == 1 && self.roster.is_some() {
+                return self.take_roster(now);
+            }
+            return self.take_repeat(now);
+        }
+        self.take_announcement(now)
+    }
+    fn take_route_slot(&mut self, now: MonoMs) -> Option<Item> {
+        let (in_burst, slot, bytes) = {
+            let route = self.route.as_mut()?;
+            let in_burst = route.burst < ROUTE_DWELL_SLOTS;
+            let slot = if in_burst {
+                route.burst += 1;
+                0
+            } else {
+                route.burst = 0;
+                let s = route.interleave % 3;
+                route.interleave = route.interleave.wrapping_add(1);
+                s
+            };
+            (in_burst, slot, route.frame.clone())
         };
-        let slot = *counter % 3;
-        *counter = counter.wrapping_add(1);
-        let bytes = route.frame.clone();
+        if in_burst {
+            return self.emit(now, Item::Route(bytes));
+        }
+        if self.roster.as_ref().is_some_and(|r| r.kind == RosterKind::Intent) {
+            return self.take_roster(now);
+        }
         match slot {
             0 => self.take_presence(now),
             1 => self.take_roster(now),
-            _ => None,
+            _ => self.activity.take().and_then(|o| self.emit(now, Item::Activity(o.frame))),
         }
         .or_else(|| self.emit(now, Item::Route(bytes)))
     }
@@ -621,5 +681,85 @@ mod tests {
         assert_eq!((got.source, got.payload), (addr(1), frame));
         inbox.confirm_done(got.source, got.msg_id);
         assert!(inbox.accept(&parts[1], Some(addr(2)), MonoMs(15)).is_none());
+    }
+
+    #[test]
+    fn route_holds_continuous_dwell_burst_before_interleaving_checks_and_intent() {
+        let mut sched = Schedule::default();
+        let route = vec![5, 1, 2, 3];
+        sched.offer_route(route.clone(), MonoMs(30_000));
+        sched.offer_activity(super::super::activity::Offer { frame: vec![9, 9], changed: true });
+        sched.presence = Some((vec![4, 4], true));
+        sched.offer_roster(vec![8, 8], RosterKind::Intent);
+        sched.push(addr(2), b"chk".to_vec(), RepeatKind::Check);
+        sched.note_source(addr(1), || Some([7; 8]));
+
+        // First 4 slots (2.0s) stay pinned on the exact Route payload without switching.
+        for tick in 0..u64::from(ROUTE_DWELL_SLOTS) {
+            assert_eq!(
+                sched.due(MonoMs(tick * AIR_MS)),
+                Duty::Publish(Item::Route(route.clone())),
+                "tick {tick}"
+            );
+        }
+        // Slot 4..5 dwell on the queued Check letter for 1.0s, then Route gets another 2.0s burst.
+        let first_check = sched.due(MonoMs(4 * AIR_MS));
+        assert!(matches!(first_check, Duty::Publish(Item::Letter(_))));
+        assert_eq!(sched.due(MonoMs(5 * AIR_MS)), first_check);
+        for tick in 6..10 {
+            assert_eq!(
+                sched.due(MonoMs(tick * AIR_MS)),
+                Duty::Publish(Item::Route(route.clone())),
+                "tick {tick}"
+            );
+        }
+        // Slot 10 interleaves RosterKind::Intent.
+        assert_eq!(sched.due(MonoMs(10 * AIR_MS)), Duty::Publish(Item::Roster(vec![8, 8])));
+
+        // prioritize_route restarts a fresh dwell burst, while Enrollment letters still preempt.
+        assert_eq!(sched.due(MonoMs(11 * AIR_MS)), Duty::Publish(Item::Route(route.clone())));
+        sched.prioritize_route();
+        for tick in 12..16 {
+            assert_eq!(
+                sched.due(MonoMs(tick * AIR_MS)),
+                Duty::Publish(Item::Route(route.clone())),
+                "tick {tick}"
+            );
+        }
+        sched.push(addr(2), b"enr".to_vec(), RepeatKind::Enrollment);
+        sched.note_source(addr(1), || Some([8; 8]));
+        assert!(matches!(sched.due(MonoMs(16 * AIR_MS)), Duty::Publish(Item::Letter(_))));
+    }
+
+    #[test]
+    fn two_peer_checks_dwell_uninterrupted_and_confirmation_cancels_only_challenge() {
+        let mut sched = Schedule::default();
+        sched.offer_activity(super::super::activity::Offer { frame: vec![9, 9], changed: true });
+        sched.presence = Some((vec![4, 4], true));
+        sched.offer_roster(vec![8, 8], RosterKind::Routine);
+        sched.pod_state = Some(vec![10, 10]);
+
+        sched.push(addr(2), b"chal-2".to_vec(), RepeatKind::Check);
+        sched.push(addr(3), b"chal-3".to_vec(), RepeatKind::Check);
+        sched.push(addr(2), b"reply-2".to_vec(), RepeatKind::CheckReply);
+        sched.note_source(addr(1), || Some([3; 8]));
+
+        // Peer 2's challenge starts, then confirmation cancels remaining dwell without dropping CheckReply.
+        let chal2 = sched.due(MonoMs(0));
+        assert!(matches!(chal2, Duty::Publish(Item::Letter(_))));
+        sched.stop_repeat_for(addr(2), RepeatKind::Check);
+
+        // Peer 3's challenge dwells 2 ticks (1.0s) uninterrupted by routine traffic.
+        let chal3 = sched.due(MonoMs(AIR_MS));
+        assert!(matches!(chal3, Duty::Publish(Item::Letter(_))));
+        assert_ne!(chal3, chal2);
+        assert_eq!(sched.due(MonoMs(2 * AIR_MS)), chal3);
+
+        // Outgoing CheckReply to peer 2 survived stop_repeat_for(Check) and dwells uninterrupted.
+        let reply2 = sched.due(MonoMs(3 * AIR_MS));
+        assert!(matches!(reply2, Duty::Publish(Item::Letter(_))));
+        assert_ne!(reply2, chal2);
+        assert_ne!(reply2, chal3);
+        assert_eq!(sched.due(MonoMs(4 * AIR_MS)), reply2);
     }
 }

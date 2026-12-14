@@ -1,12 +1,31 @@
 .import "Raster.js" as Raster
 .import "CoveredDeck.js" as CoveredDeck
 
+function finish(samples, view, cover) {
+  if (cover > 0) CoveredDeck.blend(samples.light, samples, view)
+  if (view.brightLidEdge) brightenLidEdge(samples, view)
+  return samples.light
+}
+
 function render(scene, view) {
   var cover = view.state === "" ? 0 : Math.max(0, 1 - view.lid / 0.15)
-  var samples = Raster.rasterize(scene, view, { vertexTone: artworkTone, surfaceData: cover > 0 })
-  CoveredDeck.blend(samples.light, samples, view)
-  if (view.brightLidEdge) brightenLidEdge(samples, view)
-  return { values: samples.light, tonal: false }
+  var samples = Raster.rasterize(scene, view, { toneMode: 1, surfaceData: cover > 0 })
+  return { values: finish(samples, view, cover), tonal: false }
+}
+
+function renderSSAA(scene, view) {
+  var cover = view.state === "" ? 0 : Math.max(0, 1 - view.lid / 0.15)
+  var bufs = Raster.rasterizeSSAA(scene, view, { toneMode: 1, surfaceData: cover > 0 })
+  var len = view.columns * view.rows, values = new Float32Array(len), coverage = new Float32Array(len)
+  for (var b = 0; b < 4; b++) {
+    var light = finish(bufs[b], view, cover)
+    for (var i = 0; i < len; i++) {
+      var v = light[i]
+      if (v > 0) { values[i] += v * 0.25; coverage[i] += 0.25 }
+    }
+  }
+  for (var i = 0; i < len; i++) if (coverage[i] > 0) values[i] /= coverage[i]
+  return { values: values, tonal: false, coverage: coverage }
 }
 
 function brightenLidEdge(samples, view) {
@@ -29,8 +48,9 @@ function artworkTone(n, shade, matte) {
 function vertexTone(n, shade, matte) {
   var diffuse = Math.max(0, -0.45 * n[0] + 0.65 * n[1] + 0.61 * n[2])
   if (matte) return shade * (0.24 + 0.40 * Math.min(1, diffuse))
-  var rim = Math.pow(1 - Math.abs(n[2]), 3) * 0.10
-  var highlight = Math.pow(Math.max(0, -0.25 * n[0] + 0.36 * n[1] + 0.90 * n[2]), 24)
+  var r = 1 - Math.abs(n[2]), rim = r * r * r * 0.10
+  var h = Math.max(0, -0.25 * n[0] + 0.36 * n[1] + 0.90 * n[2])
+  var h2 = h * h, h4 = h2 * h2, h8 = h4 * h4, highlight = h8 * h8 * h8
   return Math.min(1, (0.08 + 0.77 * diffuse + 0.28 * highlight + rim) * shade)
 }
 

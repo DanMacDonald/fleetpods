@@ -662,7 +662,14 @@ impl Daemon {
                 ) {
                     let repeat = match body {
                         // A later presence triggers a new challenge if the exchange is lost.
-                        Letter::RosterCheck { .. } => RepeatKind::Check,
+                        Letter::RosterCheck {
+                            kind: crate::fleet::revalidation::Check::Challenge,
+                            ..
+                        } => RepeatKind::Check,
+                        Letter::RosterCheck {
+                            kind: crate::fleet::revalidation::Check::Confirmation,
+                            ..
+                        } => RepeatKind::CheckReply,
                         Letter::RosterSync { .. } | Letter::Revoked(_) => RepeatKind::RosterSync,
                         _ if active => RepeatKind::Enrollment,
                         _ => RepeatKind::Terminal,

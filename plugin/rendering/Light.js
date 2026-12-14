@@ -4,20 +4,23 @@
 function zeroTone() { return 0 }
 function ndot(n, a, b) { return n[a * 3] * n[b * 3] + n[a * 3 + 1] * n[b * 3 + 1] + n[a * 3 + 2] * n[b * 3 + 2] }
 
-function render(scene, view) {
-  scene = scene.map(function(p) { return p.mesh.matte && p.shade < 0.95 ? Object.assign({}, p, { shade: 0.57 }) : p })
-  var cols = view.columns, rows = view.rows, scale = view.scale, state = view.state, lid = view.lid
-  var separatePods = state !== "" && lid > 0.03, dockedPods = {}, groups = [], openingSurfaces = {}
-  for (var p = 0; p < scene.length; p++) {
-    var part = scene[p]
+function prepareScene(scene, view) {
+  var mapped = scene.map(function(p) { return p.mesh.matte && p.shade < 0.95 ? Object.assign({}, p, { shade: 0.57 }) : p })
+  var separatePods = view.state !== "" && view.lid > 0.03, dockedPods = {}, groups = [], openingSurfaces = {}
+  for (var p = 0; p < mapped.length; p++) {
+    var part = mapped[p]
     if (part.dockedPod) dockedPods[part.surfaceId] = true
-    if (part.dockedPod || state === "") openingSurfaces[part.surfaceId] = true
+    if (part.dockedPod || view.state === "") openingSurfaces[part.surfaceId] = true
     if (separatePods) groups[part.surfaceId] = part.dockedPod ? part.surfaceId : 1
   }
-  var s = Raster.rasterize(scene, view, { vertexTone: zeroTone, surfaceData: true, groups: groups, openingSurfaces: openingSurfaces })
+  return { scene: mapped, separatePods: separatePods, dockedPods: dockedPods, groups: groups, openingSurfaces: openingSurfaces }
+}
+
+function shadeRaster(s, prep, view) {
+  var cols = view.columns, rows = view.rows, scale = view.scale, state = view.state
   var depth = s.depth, normals = s.normals, surfaces = s.surfaces, materials = s.materials
-  var edges = separatePods ? featureEdges(depth, normals, surfaces, cols, rows) : null
-  var shading = separatePods ? composeShading(s.layers, groups, surfaces, cols, rows, scale)
+  var edges = prep.separatePods ? featureEdges(depth, normals, surfaces, cols, rows) : null
+  var shading = prep.separatePods ? composeShading(s.layers, prep.groups, surfaces, cols, rows, scale)
     : surfaceShading(depth, normals, materials, cols, rows, scale)
   var boundary = silhouetteDistance(depth, cols, rows)
   var values = new Float32Array(shading.length)
@@ -31,17 +34,34 @@ function render(scene, view) {
     }
     values[i] = state === "" && materials[i] >= 0.85 ? 0.63 * shading[i] + Math.max(0, v - shading[i]) : v
   }
-  lidMaterialBoundaries(values, shading, s, scene, cols, rows, boundary)
-  if (separatePods) dockedPodContrast(values, shading, depth, surfaces, materials, dockedPods, cols, rows, edges, normals, s.cavities)
-  lidRimSeparation(values, s, scene, view, boundary)
+  lidMaterialBoundaries(values, shading, s, prep.scene, cols, rows, boundary)
+  if (prep.separatePods) dockedPodContrast(values, shading, depth, surfaces, materials, prep.dockedPods, cols, rows, edges, normals, s.cavities)
+  lidRimSeparation(values, s, prep.scene, view, boundary)
   for (var i = 0; i < values.length; i++) values[i] = Math.max(values[i], s.openingCoverage[i])
-  if (separatePods) dockedOpeningSeparation(values, s, dockedPods, cols, rows, boundary)
+  if (prep.separatePods) dockedOpeningSeparation(values, s, prep.dockedPods, cols, rows, boundary)
   for (var i = 0; i < values.length; i++) {
     if (materials[i] <= 0.2 && depth[i] !== -100 && boundary[i] !== 1) values[i] *= 0.8
     values[i] = Math.max(0, Math.min(1, values[i]))
   }
   CoveredDeck.blend(values, s, view)
-  return { values: values, tonal: true }
+  return values
+}
+
+function render(scene, view) {
+  var prep = prepareScene(scene, view)
+  var s = Raster.rasterize(prep.scene, view, { toneMode: 0, surfaceData: true, groups: prep.groups, openingSurfaces: prep.openingSurfaces })
+  return { values: shadeRaster(s, prep, view), tonal: true }
+}
+
+function renderSSAA(scene, view) {
+  var prep = prepareScene(scene, view)
+  var bufs = Raster.rasterizeSSAA(prep.scene, view, { toneMode: 0, surfaceData: true, groups: prep.groups, openingSurfaces: prep.openingSurfaces })
+  var len = view.columns * view.rows, values = new Float32Array(len)
+  for (var b = 0; b < 4; b++) {
+    var sample = shadeRaster(bufs[b], prep, view)
+    for (var i = 0; i < len; i++) values[i] += sample[i] * 0.25
+  }
+  return { values: values, tonal: true, coverage: null }
 }
 
 function lidMaterialBoundaries(values, shading, s, scene, cols, rows, boundary) {

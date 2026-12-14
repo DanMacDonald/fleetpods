@@ -2,13 +2,13 @@ import QtQuick
 import "Motion.js" as Motion
 import "DotMesh.js" as Mesh
 import "rendering/Max.js" as Max
-import "artwork/AirPodsMaxMesh.js" as Headset
+import "artwork/NotificationMesh.js" as NotifyMesh
 import qs.Commons as Commons
 
 Item {
   id: root
   required property var presentation
-  property real iconSize: Commons.Style.space(40)
+  property real iconSize: Commons.Style.space(48)
   readonly property bool volume: presentation.phase === "volume"
   readonly property bool invite: presentation.phase === "invite"
   readonly property bool chargeRing: volume && presentation.battery >= 0
@@ -21,22 +21,31 @@ Item {
     id: device; width: root.iconSize; height: width; y: (root.height - height) / 2
       DotPods {
         id: artwork; objectName: "notificationDotArtwork"; visible: !root.invite; anchors.centerIn: parent
-        anchors.verticalCenterOffset: root.presentation.variant === "max" ? -Commons.Style.space(2) : 0
-        width: parent.width * (root.presentation.variant === "max" ? 0.60 : 0.759); height: width
+        anchors.verticalCenterOffset: root.presentation.variant === "max" ? -Commons.Style.space(1) : 0
+        width: parent.width * (root.presentation.variant === "max" ? 0.70 : 0.79); height: width
         property string variant: root.presentation.variant; property real progress: root.presentation.artworkProgress
-        animatePodLifts: false; smoothSampling: true; dotPitch: 1.5
+        animatePodLifts: false; smoothSampling: true; dotPitch: 2.5; dotFill: 0.60
         foregroundColor: Commons.Color.notifications.text; backgroundColor: Commons.Color.notifications.background
         readonly property real tp: progress <= 0 ? 0 : progress >= 1 ? 1 : progress < 0.5 ? 4 * progress * progress * progress : 1 - Math.pow(2 * (1 - progress), 3) / 2
         yaw: variant === "max" ? Math.PI * (1 + tp) : 0; pitch: variant === "max" ? 0 : -0.24
         function renderFrame(cols, rows) {
-          if (variant === "max") return Max.frame(Headset.geometry, 0, yaw, pitch, cols, rows, lightBackground, 0)
-          var scene = Mesh.parts(geometry, "", 1, 0, 1, 1, 1), sep = 0.5 + 0.15 * tp, dist = 0.3 * tp
-          for (var i = 0; i < scene.length; i++) {
-            var side = scene[i].at[0] < 0 ? -1 : 1
-            scene[i].angle[1] = -side * (1.05 + (Math.PI - 1.05) * tp)
-            scene[i].at = [side * sep, -Math.sin(pitch) * dist, -Math.cos(pitch) * dist]
+          var step = Math.round(tp * 60), qtp = step / 60
+          var key = variant + "|" + (lightBackground ? 1 : 0) + "|" + cols + "|" + rows + "|" + step
+          var cached = NotifyMesh.getCached(key)
+          if (cached) return cached
+          var frame
+          if (variant === "max") {
+            frame = Max.frame(NotifyMesh.max, 0, Math.PI * (1 + qtp), 0, cols, rows, lightBackground, 0)
+          } else {
+            var scene = Mesh.parts(NotifyMesh.pro, "", 1, 0, 1, 1, 1), sep = 0.5 + 0.15 * qtp, dist = 0.3 * qtp
+            for (var i = 0; i < scene.length; i++) {
+              var side = scene[i].at[0] < 0 ? -1 : 1
+              scene[i].angle[1] = -side * (1.05 + (Math.PI - 1.05) * qtp)
+              scene[i].at = [side * sep, -Math.sin(pitch) * dist, -Math.cos(pitch) * dist]
+            }
+            frame = Mesh.renderScene(scene, { state: "", lid: 1, yaw: yaw, pitch: pitch, columns: cols, rows: rows, scale: Math.min(cols, rows) / 2.95 * 1.3 }, lightBackground, true)
           }
-          return Mesh.renderScene(scene, { state: "", lid: 1, yaw: yaw, pitch: pitch, columns: cols, rows: rows, scale: Math.min(cols, rows) / 2.95 * 1.3 }, lightBackground, true)
+          return NotifyMesh.putCached(key, frame)
         }
         onTpChanged: requestPaint(); onVariantChanged: requestPaint()
       }

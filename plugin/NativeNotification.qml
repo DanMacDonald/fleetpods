@@ -186,13 +186,13 @@ Item {
       objectName: "fleetpodsToastCard"
       readonly property real contentPadX: Style.space(12)
       readonly property real contentPadY: Style.space(10)
-      readonly property real iconExtent: Style.space(40)
+      readonly property real iconExtent: Style.space(48)
       anchors {
         top: parent.top; right: parent.right
         topMargin: root.topInset; rightMargin: root.rightInset
       }
       width: Style.space(380)
-      height: borderTop + borderBottom + contentPadY * 2 + (root.shownPresentation.phase === "invite" ? Style.space(48) : iconExtent)
+      height: borderTop + borderBottom + contentPadY * 2 + iconExtent
       radius: Style.cornerRadius
       color: Commons.Color.notifications.background
       borderSpec: Border.surfaceSpec("notifications", "border", Commons.Color.notifications.border, Math.max(1, Style.space(2)))

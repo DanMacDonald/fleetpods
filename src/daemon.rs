@@ -58,6 +58,7 @@ const ROSTER_PROBE_INTERVAL_MS: u64 = 15_000;
 const REJOIN_DELAY_MS: u64 = 2_000;
 const REJOIN_WINDOW_MS: u64 = 20_000;
 const JOIN_WITNESS_MS: u64 = 30_000;
+const ROUTE_REPLY_AIR_MS: u64 = 6_000;
 
 #[cfg(feature = "formal")]
 pub mod formal_reopen {
@@ -613,6 +614,7 @@ impl Daemon {
     pub(crate) fn abort_routing(&mut self) {
         self.routing.restart();
         self.route_air.pending_admission = None;
+        self.outbound.route = None;
     }
     pub(crate) fn queue_control(&mut self, bytes: Vec<u8>) {
         self.effects.control_out.push((self.connection.generation, bytes));
@@ -1726,7 +1728,7 @@ impl Daemon {
             Phase::WaitingCompletion if active.retry_due(now.mono) => {
                 if let Some((sent, frame)) = active.connection.clone() {
                     active.air_at = Some(now.mono);
-                    self.offer_route_frame(sent, frame, now);
+                    self.offer_route_frame(sent, frame, route_air::LIFETIME_MS, now);
                 }
                 return;
             }
@@ -1769,15 +1771,19 @@ impl Daemon {
                 Some((sent, frame.clone()));
             if !note || self.routing.note_connecting(tx) {
                 active.air_at = Some(now.mono);
-                self.offer_route_frame(sent, frame, now);
+                self.offer_route_frame(sent, frame, route_air::LIFETIME_MS, now);
             }
         }
     }
-    fn offer_route_frame(&mut self, sent: UnixMs, frame: Vec<u8>, now: Clock) {
+    fn offer_route_frame(&mut self, sent: UnixMs, frame: Vec<u8>, max_air_ms: u64, now: Clock) {
         if !route_air::fresh(sent, now.unix) {
             return;
         }
-        let remaining = sent.0.saturating_add(route_air::LIFETIME_MS).saturating_sub(now.unix.0);
+        let remaining = sent
+            .0
+            .saturating_add(route_air::LIFETIME_MS)
+            .saturating_sub(now.unix.0)
+            .min(max_air_ms);
         self.outbound.offer_route(frame, now.mono.saturating_add(remaining));
     }
     fn seated_members(&self) -> Vec<Address> {
@@ -2024,6 +2030,7 @@ impl Daemon {
                 if !self.routing.admit(tx, msg.retain) {
                     return;
                 }
+                self.outbound.route = None;
                 if self.seat.user_intent_fresh(now.mono) {
                     self.claim_seat(now, true);
                 }
@@ -2033,7 +2040,9 @@ impl Daemon {
                 let _ = self.routing.peer_busy(tx);
             }
             (RouteKind::Admission, other) => {
-                let _ = self.routing.fail(tx, other.text(), now.unix);
+                if self.routing.fail(tx, other.text(), now.unix) {
+                    self.outbound.route = None;
+                }
                 if other == Answer::Unavailable && self.output.wants_output() {
                     self.session.pending_join.clear_background();
                     self.begin_direct_open(now);
@@ -2057,8 +2066,9 @@ impl Daemon {
                     self.routing.complete(tx, self.routing.retain == Some(msg.target), now.unix);
             }
             (RouteKind::Complete, _) => {
-                let _ =
-                    self.routing.complete(tx, self.routing.retain == Some(msg.source), now.unix);
+                if self.routing.complete(tx, self.routing.retain == Some(msg.source), now.unix) {
+                    self.outbound.route = None;
+                }
             }
             (RouteKind::Request, _) => {}
         }
@@ -2070,7 +2080,9 @@ impl Daemon {
                     .then(|| timed.clone())
             })
         {
-            self.offer_route_frame(sent, pkt, now);
+            let max_air =
+                if self.routing.phase.busy() { route_air::LIFETIME_MS } else { ROUTE_REPLY_AIR_MS };
+            self.offer_route_frame(sent, pkt, max_air, now);
         }
     }
     fn admission_retain(&self, requester: Address, now: Clock) -> Option<Address> {
@@ -2207,7 +2219,13 @@ impl Daemon {
             incoming.sequence,
             (now.unix, pkt.clone()),
         ));
-        self.offer_route_frame(now.unix, pkt, now);
+        let max_air =
+            if kind == RouteKind::Admission && result == Answer::Ok && self.routing.phase.busy() {
+                route_air::LIFETIME_MS
+            } else {
+                ROUTE_REPLY_AIR_MS
+            };
+        self.offer_route_frame(now.unix, pkt, max_air, now);
         true
     }
     pub fn invite(

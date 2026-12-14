@@ -51,9 +51,28 @@ TestCase {
     verify(findChild(cover, "notificationVolume").visible)
     fuzzyCompare(findChild(cover, "notificationRing").doneSweep, Math.PI * 2 * 0.92, 0.001)
     var art = findChild(cover, "notificationDotArtwork")
-    verify(art.renderFrame(16, 16).values.some(function(v) { return v > 0 }))
+    // Verify terminal dot-matrix sizing with crisp physical gutters on 1x, 1.5x, and 2x displays.
+    compare(art.effectivePitchFor(1), 3)
+    compare(art.dotSizeFor(art.effectivePitchFor(1), 1, 1), 2)
+    fuzzyCompare(art.effectivePitchFor(1.5), 4 / 1.5, 0.001)
+    fuzzyCompare(art.dotSizeFor(art.effectivePitchFor(1.5), 1, 1.5), 2 / 1.5, 0.001)
+    compare(art.effectivePitchFor(2), 2.5)
+    compare(art.dotSizeFor(art.effectivePitchFor(2), 1, 2), 1.5)
+    verify(art.renderFrame(13, 13).values.some(function(v) { return v > 0 }))
+    // Frame cache must distinguish light/dark themes and animation progress while reusing identical frames.
+    var darkMax = art.renderFrame(13, 13)
+    compare(art.renderFrame(13, 13), darkMax)
+    art.backgroundColor = "#f5f5f5"; art.foregroundColor = "#1a1a1a"
+    var lightMax = art.renderFrame(13, 13)
+    verify(lightMax !== darkMax && lightMax.tonal === true && darkMax.tonal === false)
+    verify(lightMax.values.some(function(v) { return v > 0 }))
+    art.backgroundColor = "#1c1d26"; art.foregroundColor = "#e6e5df"
+    cover.presentation = { phase: "playing", artworkProgress: 0.5, variant: "max", name: "AirPods Max 2", battery: 92, volume: -1, text: { detail: "Playing" } }
+    var midMax = art.renderFrame(13, 13)
+    verify(midMax !== darkMax && midMax.values.some(function(v) { return v > 0 }))
     cover.presentation = { phase: "playing", artworkProgress: 1, variant: "pro", name: "AirPods Pro 3", battery: 80, volume: -1, text: { detail: "Playing" } }
-    verify(art.renderFrame(16, 16).values.some(function(v) { return v > 0 }))
+    verify(art.renderFrame(15, 15).values.some(function(v) { return v > 0 }))
+    verify(art.renderFrame(12, 12).values.some(function(v) { return v > 0 }))
     cover.presentation = invPres("invite:0", "omarchy-xps")
     verify(findChild(cover, "notificationFleetIcon").visible)
     verify(!findChild(cover, "notificationDotArtwork").visible && !findChild(cover, "notificationRing").visible)
