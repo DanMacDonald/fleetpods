@@ -46,7 +46,9 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         Holder::Remote { address: Some(a), .. } => Some(a),
         _ => roster.and_then(|r| r.audio_source),
     };
-    let pod_list = (d.link_up() && d.pod_peers_known()).then(|| d.pod_broadcast(now));
+    let pod_list = (d.link_up() && d.pod_peers_known())
+        .then(|| d.pod_broadcast(now))
+        .filter(|l| !l.is_empty());
     let peer_list_at = match &pod_list {
         Some(_) => d.pod_peers_at.map_or(0, |at| at.0),
         None if connected => 0,

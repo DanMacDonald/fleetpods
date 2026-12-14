@@ -582,11 +582,14 @@ function seatAudioOwner(s, fleet, prev, carried) {
   return { from: "live", apple: !!apO || apA, omarchy: omA, address: addr || "", playing: !docked && (audioOwner(s).playing === true || remPlay) }
 }
 
-function seatPresentation(s, taking, held, holdForRoster) {
+function seatPresentation(s, taking, held, holdForRoster, handedOverAddress) {
   var conn = s.connectionPresentation || {}, caseClosed = podsInClosedCase(s), docked = podsDocked(s) || caseClosed
   var local = normalizeAddress(s.localAddress), localConn = s.daemonReachable && localSeatConnected(s) && !holdForRoster
-  var r = s.fleet && s.fleet.routing
-  var giving = !!(r && r.busy && r.peer && (r.phase === "admitting" || r.phase === "waiting_connection") && normalizeAddress(r.retain) !== local)
+  var r = s.fleet && s.fleet.routing, handedOver = normalizeAddress(handedOverAddress)
+  var giving = !!(r && r.peer && normalizeAddress(r.retain) !== local && (
+    (r.busy && (r.phase === "admitting" || r.phase === "waiting_connection"))
+    || (!localConn && handedOver && handedOver === normalizeAddress(r.peer))
+  ))
   var localYielding = !!(giving && r.phase === "waiting_connection" && normalizeAddress(r.retain) && normalizeAddress(r.retain) !== local)
   var localSeated = localConn && !localYielding
   var fleet = s.daemonReachable && !s.connected && !bluetoothSetupPending(s) && !joinReleased(s) ? fleetRosterView(s) : null
@@ -634,11 +637,12 @@ function seatPresentation(s, taking, held, holdForRoster) {
   var incomingOmarchyAddress = giving ? normalizeAddress(r.peer)
     : peerHandover ? peerHandover.incoming
     : (prev && prev.handover && prev.peerAddress) ? prev.peerAddress
-    : (routeRequesting(r) || localWaiting || backgroundJoin(s) || taking || controlOpening(c)) ? local
+    : (routeRequesting(r) || localWaiting || backgroundJoin(s) || taking || controlOpening(c) || !!holdForRoster || (s.connected && !localSeated)) ? local
     : ""
   var attemptKind = caseClosed ? "none" : c.peer_reconnect ? "waiting"
     : !localSeated && !seats.omarchy.length ? (takingOver ? "switching" : localAttempt ? (c.recovering ? "reconnecting" : "connecting") : "none")
-    : switching ? (replacingOm ? "switching" : "connecting") : "none"
+    : switching ? (replacingOm ? "switching" : "connecting")
+    : (!localSeated && localAttempt) ? (c.recovering ? "reconnecting" : "connecting") : "none"
   var attemptLabel = { none: "", waiting: "Waiting…", switching: "Switching…", connecting: "Connecting…", reconnecting: "Reconnecting…" }[attemptKind]
   var availApple = fleet ? fleet.availableApple : availableDevices("apple", seated, names, s.localAddress, s.remoteSourceAddress)
   var appleOnAcl = seats.apple.some(function (d) { return d.onAcl === true })
@@ -968,7 +972,7 @@ function statusLogInputs(s, pods, now) {
     && (!(pods.peerListUpdated > 0) || (pods.bleElsewherePlaying === true && !hasApplePeer))
     && !pods.transportPlaybackConfirmed && (now - Number(s.connectedAtMs || 0) < 4000)
   s.rosterHoldUntil = awaitingDirectRoster ? Number(s.connectedAtMs || now) + 4000 : 0
-  var seat = seatPresentation(pods, taking, s.linuxHeld, awaitingDirectRoster)
+  var seat = seatPresentation(pods, taking, s.linuxHeld, awaitingDirectRoster, s.handedOverAddress)
   var fleetView = seat.fleetView, prev = seat.previousConnection
   var inCase = caseDocked(pods, pods.iconLidState), caseClosed = podsInClosedCase(pods)
   var c = pods.controlConnection

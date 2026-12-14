@@ -58,6 +58,7 @@ const ROSTER_PROBE_INTERVAL_MS: u64 = 15_000;
 const REJOIN_DELAY_MS: u64 = 2_000;
 const REJOIN_WINDOW_MS: u64 = 20_000;
 const JOIN_WITNESS_MS: u64 = 30_000;
+const SOLO_RETAIN_GRACE_MS: u64 = 5_000;
 const ROUTE_REPLY_AIR_MS: u64 = 6_000;
 const ROUTE_COMPLETE_AIR_MS: u64 = 3_000;
 
@@ -241,6 +242,7 @@ pub(crate) struct SelectedAccessory {
     pub(crate) pod_list_seen: bool,
     pub(crate) pod_order: Vec<Address>,
     pub(crate) pod_order_seen: bool,
+    pub(crate) pod_pair_seen: bool,
     pub(crate) acl_up_at: Option<UnixMs>,
     pub(crate) case_opened_at: Option<MonoMs>,
     pub(crate) introduced_peers: (Generation, Vec<Address>),
@@ -1018,7 +1020,8 @@ impl Daemon {
             return;
         }
         let due = self.membership.renewal_due_peers(now, |peer| {
-            self.discovery.hosts().iter().any(|h| h.address == peer && h.authenticated)
+            self.membership.peer_confirmed(peer)
+                || self.discovery.hosts().iter().any(|h| h.address == peer && h.authenticated)
         });
         for peer in due {
             self.challenge_roster_peer(peer, now);
@@ -1880,12 +1883,60 @@ impl Daemon {
             self.config.accessory.zip(self.selected.held_reporter).and_then(|(a, r)| {
                 self.peers.fresh_from(now, a, r).map(|rep| rep.peers.as_slice())
             });
-        crate::fleet::roster::complete_solo_list(
+        let list = crate::fleet::roster::complete_solo_list(
             &self.pod_peers,
             local,
             self.selected.held_reporter,
             report.unwrap_or(&[]),
-        )
+        );
+        if list.len() == 1 && list[0] == local {
+            if let Some(peer) = self.solo_list_companion(local, now) {
+                return vec![peer, local];
+            }
+        }
+        list
+    }
+    fn solo_list_companion(&self, local: Address, now: Clock) -> Option<Address> {
+        if self.selected.pod_pair_seen {
+            return None;
+        }
+        let still_present = |peer: Address| {
+            self.config
+                .accessory
+                .and_then(|a| self.peers.fresh_from(now, a, peer))
+                .is_none_or(|r| r.peers.contains(&peer))
+        };
+        if self.accessory.source.known().is_none_or(|s| !s.local)
+            && self.accessory.ownership.known() != Some(&true)
+        {
+            if let Some(&remote) = self
+                .accessory
+                .remote_address
+                .as_fresh()
+                .filter(|&&r| r != local && self.is_fleet_peer(r) && still_present(r))
+            {
+                return Some(remote);
+            }
+        }
+        if matches!(
+            self.routing.phase,
+            crate::fleet::route::Phase::Connecting
+                | crate::fleet::route::Phase::WaitingCompletion
+                | crate::fleet::route::Phase::Success
+        ) && self
+            .selected
+            .acl_up_at
+            .is_none_or(|at| now.unix.0.saturating_sub(at.0) <= SOLO_RETAIN_GRACE_MS)
+        {
+            if let Some(kept) = self
+                .routing
+                .retain
+                .filter(|&k| k != local && self.routing.peer != Some(k) && still_present(k))
+            {
+                return Some(kept);
+            }
+        }
+        None
     }
     pub(crate) fn note_pod_peers(&mut self, peers: Vec<Address>, now: UnixMs) {
         if self.pod_peers_known() && same_set(&self.pod_peers, &peers) {
@@ -1915,6 +1966,7 @@ impl Daemon {
         }
         (self.selected.pod_list_seen, self.pod_peers_at) = (true, Some(now));
         self.pod_peers.clone_from(&self.selected.pod_order);
+        self.selected.pod_pair_seen |= self.pod_peers.len() >= 2;
         self.peer_playback.retain(|p, _| self.pod_peers.contains(p));
         if self.route_air.observed_handover.is_some_and(|h| self.pod_peers.contains(&h.incoming)) {
             self.route_air.observed_handover = None;
@@ -6903,5 +6955,104 @@ mod tests {
             at(2_000),
         );
         assert!(obs.route_air.observed_handover.is_none());
+    }
+
+    #[test]
+    fn initial_solo_or_transient_pod_peers_never_ejects_retained_playing_peer() {
+        let (xps, mbp, gram, pods) = (addr(1), addr(2), addr(3), addr(9));
+        let mut d = make_daemon("xps", 1, None, Some(pods));
+        let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
+        d.restore_fleet(fleet_with(3, 0x11, &[(xps, "xps"), (mbp, "mbp"), (gram, "gram")]));
+        // MBP broadcasts [gram, mbp] with MBP playing audio; Gram admits XPS retaining MBP.
+        d.step(
+            Input::Advertisement(
+                presence::advertise_sealed(mbp, "mbp", at(1_000).unix, &keys, Some([5; 16]))
+                    .unwrap(),
+            ),
+            at(1_000),
+        );
+        d.step(
+            Input::Advertisement(roster_ad(
+                mbp,
+                [5; 16],
+                1,
+                at(1_000).unix,
+                pods,
+                vec![gram, mbp],
+                Some(mbp),
+                RosterFlag::Plain,
+                &keys,
+            )),
+            at(1_000),
+        );
+        d.step(Input::Bluez(false), at(1_100));
+        d.step(Input::Bluez(true), at(1_200));
+        connect_ready(&mut d, Model::AirPodsMax2, at(1_500));
+        let crate::fleet::route::Start::Sent { tx } = d.routing.start(gram) else {
+            panic!("expected route start");
+        };
+        assert!(d.routing.admit(tx, Some(mbp)));
+
+        // 1. Transient pod_peers missing local (or >2 peers) must not emit peer_list_updated_ms > 0
+        //    with an empty connected_peers list.
+        seat_peers(&mut d, vec![mbp], Some(mbp), at(1_600));
+        let st = crate::panel::status::project(&d, at(1_600));
+        assert_eq!(st["peer_list_updated_ms"], 0);
+        assert_eq!(st["connected_peers"], serde_json::json!([mbp.display()]));
+
+        // 2. Initial solo PodPeers([xps]) right after connect while MBP's BLE roster still lists
+        //    [gram, mbp] must preserve MBP via solo_list_companion instead of dropping MBP.
+        seat_peers(&mut d, vec![xps], None, at(1_700));
+        let st = crate::panel::status::project(&d, at(1_700));
+        assert!(st["peer_list_updated_ms"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(st["connected_peers"], serde_json::json!([mbp.display(), xps.display()]));
+
+        // 3. Once the real 2-peer list [mbp, xps] arrives, a later genuine disconnect of MBP
+        //    (PodPeers([xps])) drops MBP immediately.
+        seat_peers(&mut d, vec![mbp, xps], Some(mbp), at(1_900));
+        assert!(d.selected.pod_pair_seen);
+        seat_peers(&mut d, vec![xps], None, at(2_200));
+        let st = crate::panel::status::project(&d, at(2_200));
+        assert_eq!(st["connected_peers"], serde_json::json!([xps.display()]));
+    }
+
+    #[test]
+    fn confirmed_peer_renews_even_when_presence_aged_and_roster_check_refreshes_discovery() {
+        let (xps, gram, pods) = (addr(1), addr(2), addr(9));
+        let mut d = make_daemon("xps", 1, None, Some(pods));
+        let fleet = fleet_with(3, 0x11, &[(xps, "xps"), (gram, "gram")]);
+        d.restore_saved_fleet(fleet.clone(), None);
+        d.discovery.observe(gram, "gram", at(1_000).unix, true, Some([5; 16]));
+        d.challenge_roster_peer(gram, at(1_000).mono);
+        // Confirm gram at t=1_000 so its 30s lease runs to t=31_000.
+        let Some((_, Letter::RosterCheck { kind: Check::Challenge, sealed })) = d.outbox.pop()
+        else {
+            panic!("expected initial challenge");
+        };
+        let gram_ch = RosterChannel::new(&fleet, &dev_key_for(gram), gram, xps).unwrap();
+        let nonce = gram_ch.open(Check::Challenge, &sealed).unwrap();
+        let reply = gram_ch.seal(Check::Confirmation, &nonce).unwrap();
+        assert!(d.deliver_wire(
+            gram,
+            Letter::RosterCheck { kind: Check::Confirmation, sealed: reply },
+            None,
+            at(12_000),
+        ));
+        assert!(d.fleet_active());
+
+        // Discovery freshness was refreshed at t=12_000, so gram survives past 1_000 + 30_000.
+        d.discovery.expire(at(35_000).unix);
+        assert!(d.discovery.hosts().iter().any(|h| h.address == gram && h.authenticated));
+
+        // Even if discovery later expires before renewal fires, a still-confirmed peer must still
+        // be challenged proactively so deferred Presence never causes a lease-expiry pause.
+        d.discovery.forget(gram);
+        assert!(d.discovery.hosts().is_empty());
+        d.renew_due_peers(at(12_000).mono);
+        assert!(
+            d.outbox.iter().any(|(to, l)| *to == gram
+                && matches!(l, Letter::RosterCheck { kind: Check::Challenge, .. })),
+            "confirmed peer should still be challenged when renewal is due"
+        );
     }
 }

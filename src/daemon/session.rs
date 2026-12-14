@@ -1370,6 +1370,7 @@ impl Daemon {
         self.microphone.set_control_ready(false);
         self.accessory.drop_control_reports();
         self.peer_playback.clear();
+        self.selected.pod_pair_seen = false;
         self.pod_peers.clear();
     }
     pub fn interrupt(&mut self, reason: InterruptReason, now: Clock) {

@@ -30,7 +30,11 @@ impl Daemon {
             Letter::RosterSync { envelope } => self.apply_roster_sync(from, envelope, now),
             Letter::RosterAck(ack) => self.on_roster_ack(from, ack, now),
             Letter::RosterCheck { kind, sealed } => {
-                self.on_roster_check(from, kind, sealed, now.mono)
+                let ok = self.on_roster_check(from, kind, sealed, now.mono);
+                if ok {
+                    self.discovery.refresh_authenticated(from, now.unix);
+                }
+                ok
             }
             Letter::Revoked(notice) => self.apply_revoked(notice, now.mono),
             Letter::JoinRequest { id, name } => {

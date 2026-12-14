@@ -424,7 +424,7 @@ Panel {
             podsVariant: root.podsVariant; headsetWorn: pods.view.headset.worn
             nearbyAccessory: pods.view.daemonReachable ? Model.nearbyAccessory(pods.view.accessories, root.batteryNow) : null
             primaryAccessoryAddress: Model.selectedAccessoryAddress(pods.view.accessories)
-            connectionSpinVisible: connectionMark.spinVisible; connectionComplete: Model.localSeatConnected(pods.view); connectionSpinMs: root.connectionSpinMs
+            connectionSpinVisible: connectionMark.spinVisible; connectionComplete: Model.localSeatConnected(pods.view)
             caseState: root.barCaseState; animatePlacement: root.opened && pods.caseIconReady; pairingMode: pods.view.pairingMode && (!pods.view.bluetoothPaired || !pods.view.pairingKeysReady)
             function shownBattery(level) {
               return (!pods.view.bluetoothPaired || !pods.view.pairingKeysReady) ? Model.LEVEL_UNKNOWN

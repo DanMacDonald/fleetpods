@@ -319,6 +319,47 @@ check(
   ],
   [["omarchy-mbp"], ["lg-gram", "omarchy-xps"], peerAddr, true, "Switching…"]
 )
+const xpsAfterComplete = stepStatus(xpsAfterDrop, 5600, {
+  local_address: localAddr, local_name: "omarchy-xps", connected: false, bluez_connected: false,
+  devices: fleetDevs,
+  fleet_outcome: { at_ms: 5600, result: "admitted", peer: peerAddr, retain: mbpAddr },
+  fleet: {
+    enrolled: true, phase: "idle",
+    roster: { reporter: mbpAddr, peers: [mbpAddr], audio_source: mbpAddr, audio_idle: false, pending: false },
+    routing: { phase: "success", busy: false, peer: peerAddr, retain: mbpAddr }
+  }
+})
+check(
+  "evictee keeps switching and incoming peer after route success until BLE roster includes incoming peer",
+  [
+    xpsAfterComplete.seat.seats.omarchy.map((d) => d.label),
+    xpsAfterComplete.seat.availableOmarchy.map((d) => d.label).sort(),
+    xpsAfterComplete.seat.incomingOmarchyAddress,
+    xpsAfterComplete.seat.switching,
+    xpsAfterComplete.seat.omarchyTransitionLabel
+  ],
+  [["omarchy-mbp"], ["lg-gram", "omarchy-xps"], peerAddr, true, "Switching…"]
+)
+const xpsAfterGramJoined = stepStatus(xpsAfterComplete, 6200, {
+  local_address: localAddr, local_name: "omarchy-xps", connected: false, bluez_connected: false,
+  devices: fleetDevs,
+  fleet_outcome: { at_ms: 5600, result: "admitted", peer: peerAddr, retain: mbpAddr },
+  fleet: {
+    enrolled: true, phase: "idle",
+    roster: { reporter: mbpAddr, peers: [mbpAddr, peerAddr], audio_source: mbpAddr, audio_idle: false, pending: false },
+    routing: { phase: "success", busy: false, peer: peerAddr, retain: mbpAddr }
+  }
+})
+check(
+  "evictee clears switching once BLE roster confirms incoming peer joined",
+  [
+    xpsAfterGramJoined.seat.seats.omarchy.map((d) => d.label).sort(),
+    xpsAfterGramJoined.seat.switching,
+    xpsAfterGramJoined.seat.attempt.kind,
+    xpsAfterGramJoined.handedOverAddress
+  ],
+  [["lg-gram", "omarchy-mbp"], false, "none", ""]
+)
 // 5. Unseated 4th observer immediately moves outgoing peer to tray when handover is observed over BLE.
 const dev4Addr = "11:22:33:44:55:66"
 const dev4Obs = stepStatus(null, 5700, {

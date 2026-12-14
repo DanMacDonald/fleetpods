@@ -244,6 +244,14 @@ impl Discovery {
         h.fresh = h.fresh.max(sent);
         true
     }
+    pub fn refresh_authenticated(&mut self, address: Address, now: UnixMs) -> bool {
+        let Some(h) = self.hosts.iter_mut().find(|h| h.address == address && h.authenticated)
+        else {
+            return false;
+        };
+        h.fresh = h.fresh.max(now);
+        true
+    }
     pub fn clear_unjoined(&mut self, address: Address) {
         self.hosts.retain(|h| !(h.address == address && !h.authenticated));
     }

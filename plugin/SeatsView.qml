@@ -66,7 +66,7 @@ Item {
   property bool headsetCharging: false; property color lowBatteryColor: "#f7768e"
   readonly property bool caseNeedsDockedBud: leftBatteryLevel >= 0 && rightBatteryLevel >= 0 && caseBatteryLevel < 0
   readonly property bool showBattery: podsVariant === "max" ? headsetBatteryLevel >= 0 : leftBatteryLevel >= 0 || rightBatteryLevel >= 0 || caseBatteryLevel >= 0
-  property bool connectionSpinVisible: false; property bool connectionComplete: false; property int connectionSpinMs: 13000
+  property bool connectionSpinVisible: false; property bool connectionComplete: false
   readonly property string attemptKind: presentation && presentation.attempt ? presentation.attempt.kind : "none"
   property int connectorPhase: 0; property real connectorOpacity: 0; property real connectionProgress: 0
   readonly property bool connectionAnimating: connectorPhase !== 0
@@ -93,7 +93,7 @@ Item {
   QtObject {
     id: motionHistory
     property var placements: ({}); property var seatedSpots: ({}); property var departedAt: ({}); property int departures: 0
-    function capture(addr, pt, seated, iconScale, labelSize, connectingProgress) { if (addr) placements[addr] = { x: pt.x, y: pt.y, seated: seated, iconScale: iconScale, labelSize: labelSize, connectingProgress: connectingProgress === undefined ? -1 : connectingProgress, at: Date.now() } }
+    function capture(addr, pt, seated, iconScale, labelSize, connectingPulse) { if (addr) placements[addr] = { x: pt.x, y: pt.y, seated: seated, iconScale: iconScale, labelSize: labelSize, connectingPulse: connectingPulse === undefined ? -1 : connectingPulse, at: Date.now() } }
     function departure(addr, pt, iconScale, labelSize) {
       if (!addr) return
       var now = Date.now()
@@ -339,7 +339,14 @@ Item {
     property bool holdingRightSlot: false
     property string heldRightKey: ""
     property string holdPeerLabel: ""
-    Timer { id: pairHoldRightTimer; interval: 4000; onTriggered: seat.clearRightHold() }
+    Timer { id: pairHoldRightTimer; interval: 12000; onTriggered: if (!seat.pairIncoming) seat.clearRightHold() }
+    function holdRightSlotFor(key, label, ms) {
+      heldRightKey = key
+      if (label) holdPeerLabel = label
+      holdingRightSlot = true
+      pairHoldRightTimer.interval = ms
+      pairHoldRightTimer.restart()
+    }
     function clearRightHold() { pairHoldRightTimer.stop(); holdingRightSlot = false; heldRightKey = ""; holdPeerLabel = "" }
     readonly property var seated: {
       const list = rawSeated || []
@@ -364,10 +371,7 @@ Item {
             return k && k !== key && k !== departed && d.discovered !== true
           }) || null
           if (candidate) {
-            heldRightKey = key
-            holdPeerLabel = String(candidate.label || "")
-            holdingRightSlot = true
-            pairHoldRightTimer.restart()
+            holdRightSlotFor(key, String(candidate.label || ""), 12000)
           } else {
             clearRightHold()
           }
@@ -413,11 +417,15 @@ Item {
       if (!waiting || !waiting.length) return null
       const target = root.norm(incomingAddress)
       if (target) return waiting.find(function (d) { return root.norm(d) === target }) || null
-      if (!switching) return null
+      if (!switching && !connecting) return null
       const occ = root.norm(occupant), local = root.norm(root.localAddress)
       return (local && local !== occ && waiting.find(function (d) { return root.norm(d) === local })) || null
     }
-    readonly property bool pairIncoming: allowPairHold && switching && !occupantTwo && !!occupant && !!incomingDevice && root.norm(incomingDevice) !== root.norm(occupant)
+    readonly property bool pairIncoming: allowPairHold && (switching || connecting) && !occupantTwo && !!occupant && !!incomingDevice && root.norm(incomingDevice) !== root.norm(occupant)
+    onPairIncomingChanged: {
+      if (pairIncoming) holdRightSlotFor(root.norm(occupant), String(incomingDevice.label || ""), 12000)
+      else if (holdingRightSlot && allowPairHold && !occupantTwo && !!occupant && root.norm(occupant) === heldRightKey) holdRightSlotFor(heldRightKey, holdPeerLabel, 6000)
+    }
     readonly property bool holdRight: pairIncoming || (holdingRightSlot && allowPairHold && !occupantTwo && !!occupant && root.norm(occupant) === heldRightKey)
     readonly property string occupantLabel: occupant ? String(occupant.label) : "Empty"
     readonly property string occupantTwoLabel: occupantTwo ? String(occupantTwo.label) : ""
@@ -520,7 +528,7 @@ Item {
           onXChanged: motion.relayout(x); spacing: 6
           Item {
             width: parent.width; height: 32.5 * 0.75
-            DeviceIcon { id: waitingIcon; anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom } scale: 0.75 * motion.iconGrow; transformOrigin: Item.Bottom; phone: waitingDevice.phone; level: 1; connecting: waitingDevice.connecting; spinDuration: root.connectionSpinMs; lineColor: root.foreground; screenFill: root.screenFill }
+            DeviceIcon { id: waitingIcon; anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom } scale: 0.75 * motion.iconGrow; transformOrigin: Item.Bottom; phone: waitingDevice.phone; level: 1; connecting: waitingDevice.connecting; lineColor: root.foreground; screenFill: root.screenFill }
           }
           Text { id: waitingLabel; width: parent.width; textFormat: Text.PlainText; text: waitingDevice.label; color: waitingDevice.connecting ? root.foreground : waitingIcon.strokeColor; font { family: root.fontFamily; pixelSize: 9 } scale: motion.labelGrow; transformOrigin: Item.Top; horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight }
           Button {
@@ -655,7 +663,7 @@ Item {
 
     function paintedPoint() { return icon.mapToItem(root, icon.width / 2, icon.height) }
     function destination() { const pt = paintedPoint(); return Qt.point(pt.x - offset.x, pt.y - offset.y) }
-    function capture() { motionHistory.capture(address, paintedPoint(), seated, icon.scale, labelItem.font.pixelSize * labelItem.scale, !seated && icon.ringState > 0 ? icon.ringProgress : -1) }
+    function capture() { motionHistory.capture(address, paintedPoint(), seated, icon.scale, labelItem.font.pixelSize * labelItem.scale, !seated && icon.pulseState > 0 ? icon.pulseOpacity : -1) }
     function recordRest() { if (seated && address && !running) motionHistory.rest(address, paintedPoint()) }
     function arrive() {
       pending = false; restAddress = address
@@ -668,7 +676,7 @@ Item {
       const here = destination(); if (Math.abs(from.x - here.x) < 1 && Math.abs(from.y - here.y) < 1) return
       leavingSeat = !seated && from.seated; slidingLeftInTray = !seated && !from.seated && from.x > here.x
       holdMs = from.seated === seated && shouldRecenter() ? root.moveMs : 0; fromTray = seated && !from.seated
-      if (fromTray && from.connectingProgress >= 0 && typeof icon.completeFrom === "function") icon.completeFrom(from.connectingProgress)
+      if (fromTray && from.connectingPulse >= 0 && typeof icon.holdArrival === "function") icon.holdArrival(from.connectingPulse, root.moveMs)
       if (leavingSeat) { rising(); iconGrow = 1 / 0.75; labelGrow = 11 / 9 } else if (fromTray) { iconGrow = from.iconScale; labelGrow = from.labelSize / 11 }
       offset.x = from.x - here.x; offset.y = from.y - here.y; horizontal.restart(); settle.restart()
     }

@@ -328,6 +328,7 @@ impl Daemon {
                         self.selected.transport_active,
                         self.selected.pods_volume,
                         self.selected.pod_order_seen,
+                        self.selected.pod_pair_seen,
                         self.selected.acl_up_at,
                     ) = Default::default();
                 } else if self.connection.bluez == Some(false) {

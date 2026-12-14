@@ -214,7 +214,44 @@ TestCase {
     compare([mbpSeat.occupantLabel, mbpSeat.occupantTwoLabel], ["lg-gram", "omarchy-mbp"])
     verify(!mbpSeat.holdRight)
 
-    // 3. 2-laptop departure (no other waiting peer besides the departed one): does not hold right.
+    // 3. Connecting phase & brief transition gap: when [gram, mbp] hands over to xps,
+    //    mbp stays parked on the right across switching -> connecting -> brief none gap
+    //    before xps lands on the left (never slides to center).
+    var gapView = createTemporaryObject(view, this, {
+      presentation: pres({ seats: { apple: [], omarchy: [gram, mbp] }, availableOmarchy: [xps], connectedToOmarchy: false }),
+      localAddress: xps.address, animatePlacement: false
+    })
+    wait(30)
+    var gapSeat = findChild(gapView, "omarchySeat")
+    var gapFirst = findChild(gapSeat, "deviceOmarchy0").parent.parent
+    gapView.presentation = pres({
+      seats: { apple: [], omarchy: [mbp] }, availableOmarchy: [xps, gram], connectedToOmarchy: false,
+      attempt: { kind: "switching" }, incomingOmarchyAddress: xps.address
+    })
+    wait(30)
+    verify(gapSeat.holdRight && gapFirst.x > gapSeat.width / 2)
+    // Transition from switching -> connecting keeps pairIncoming and right slot held.
+    gapView.presentation = pres({
+      seats: { apple: [], omarchy: [mbp] }, availableOmarchy: [xps, gram], connectedToOmarchy: false,
+      attempt: { kind: "connecting" }, incomingOmarchyAddress: xps.address
+    })
+    wait(30)
+    verify(gapSeat.pairIncoming && gapSeat.holdRight && gapFirst.x > gapSeat.width / 2)
+    // Brief gap where attempt drops to none before the 2-device roster arrives still holds right.
+    gapView.presentation = pres({
+      seats: { apple: [], omarchy: [mbp] }, availableOmarchy: [xps, gram], connectedToOmarchy: false,
+      attempt: { kind: "none" }, incomingOmarchyAddress: ""
+    })
+    wait(600)
+    verify(gapSeat.holdRight && gapFirst.x > gapSeat.width / 2)
+    gapView.presentation = pres({
+      seats: { apple: [], omarchy: [xps, mbp] }, availableOmarchy: [gram], connectedToOmarchy: true
+    })
+    wait(30)
+    compare([gapSeat.occupantLabel, gapSeat.occupantTwoLabel], ["omarchy-xps", "omarchy-mbp"])
+    verify(!gapSeat.holdRight)
+
+    // 4. 2-laptop departure (no other waiting peer besides the departed one): does not hold right.
     var soloView = createTemporaryObject(view, this, {
       presentation: pres({ seats: { apple: [], omarchy: [xps, mbp] }, availableOmarchy: [] }),
       localAddress: mbp.address, animatePlacement: false
@@ -226,7 +263,7 @@ TestCase {
     verify(!soloSeat.holdRight)
   }
 
-  function test_connectingTrayDeviceShowsScreenSpinnerForLaptopAndPhone() {
+  function test_connectingTrayDevicePulsesThenHoldsThroughGlideAndFadesOnArrival() {
     var gram = { address: "D0:C6:37:2F:D0:9F", label: "lg-gram", onAcl: true }
     var xps = { address: "A8:72:4D:0C:7C:EE", label: "omarchy-xps", onAcl: true }
     var mbp = { address: "70:13:84:E6:89:84", label: "omarchy-mbp", onAcl: true }
@@ -242,27 +279,24 @@ TestCase {
       }, over)
     }
 
-    // 1. Omarchy tray during handover: only the connecting laptop (lg-gram) shows a screen spinner,
+    // 1. Omarchy tray during handover: only the connecting laptop (lg-gram) pulses its edge,
     //    not the displaced laptop (omarchy-xps) that just moved to the tray.
     var item = createTemporaryObject(view, this, {
       presentation: pres({}), localAddress: xps.address, animatePlacement: false
     })
-    wait(220)
+    wait(350)
     var w0 = findChild(item, "waitingOmarchy0"), w1 = findChild(item, "waitingOmarchy1")
     var gramTile = w0.label === "lg-gram" ? w0 : w1
     var xpsTile = w0.label === "omarchy-xps" ? w0 : w1
     verify(gramTile.connecting)
     verify(!xpsTile.connecting)
-    var gramSpinner = findChild(gramTile, "connectingSpinner")
-    var xpsSpinner = findChild(xpsTile, "connectingSpinner")
-    verify(gramSpinner.visible && gramSpinner.opacity > 0.9)
-    compare(gramSpinner.y1, 21.5) // traces laptop screen outline (y=0..17.5 + 4px pad)
-    compare(gramSpinner.parent.spinDuration, 13000)
-    verify(!xpsSpinner.visible)
+    var gramPulse = findChild(gramTile, "connectingPulse")
+    var xpsPulse = findChild(xpsTile, "connectingPulse")
+    verify(gramPulse.visible && gramPulse.opacity > 0.2)
+    verify(!xpsPulse.visible)
 
-    // Once lg-gram seats, no Omarchy tray device spins, while the seated lg-gram icon carries
-    // over the perimeter completion: snaps to 1.0 (160ms), holds (140ms), and fades out (150ms)
-    // so it is completely hidden when the 450ms glide arrives in the seat.
+    // Once lg-gram seats, it keeps its edge bright while gliding to the seat (450ms),
+    // then fades out after arriving in the seat.
     item.presentation = pres({
       seats: { apple: [], omarchy: [mbp, gram] }, availableOmarchy: [xps],
       omarchyTransitionLabel: "", attempt: { kind: "none" }, incomingOmarchyAddress: ""
@@ -270,37 +304,35 @@ TestCase {
     wait(200)
     var xpsOnly = findChild(item, "waitingOmarchy0")
     verify(!xpsOnly.connecting)
-    verify(!findChild(xpsOnly, "connectingSpinner").visible)
+    verify(!findChild(xpsOnly, "connectingPulse").visible)
     var gramSeatedIcon = findChild(item, "deviceOmarchy0")
-    compare(gramSeatedIcon.ringState, 2)
-    fuzzyCompare(gramSeatedIcon.ringProgress, 1, 0.01)
-    verify(findChild(gramSeatedIcon, "connectingSpinner").visible)
-    tryCompare(gramSeatedIcon, "ringState", 0, 400)
-    verify(!findChild(gramSeatedIcon, "connectingSpinner").visible)
+    compare(gramSeatedIcon.pulseState, 3)
+    fuzzyCompare(gramSeatedIcon.pulseOpacity, 1, 0.02)
+    verify(findChild(gramSeatedIcon, "connectingPulse").visible)
+    // Still bright near end of 450ms glide, then fades out upon arrival.
+    wait(150)
+    fuzzyCompare(gramSeatedIcon.pulseOpacity, 1, 0.02)
+    tryCompare(gramSeatedIcon, "pulseState", 0, 550)
+    verify(!findChild(gramSeatedIcon, "connectingPulse").visible)
 
-    // 2. Apple tray during Reconnect: phone (iPhone) and laptop (MacBook Pro) trace their outlines
-    //    while reconnectBusy is true, then snap to full and fade out when reconnect finishes.
+    // 2. Apple tray during Reconnect: phone (iPhone) and laptop (MacBook Pro) pulse their edges
+    //    while reconnectBusy is true, then fade out when reconnect finishes without seating.
     var a0 = findChild(item, "waitingApple0"), a1 = findChild(item, "waitingApple1")
     verify(!a0.connecting && !a1.connecting)
     item.reconnectBusy = true
-    wait(60)
+    wait(350)
     var phoneTile = a0.phone ? a0 : a1
     var macTile = a0.phone ? a1 : a0
     verify(phoneTile.connecting && macTile.connecting)
-    var phoneSpinner = findChild(phoneTile, "connectingSpinner")
-    var macSpinner = findChild(macTile, "connectingSpinner")
-    verify(phoneSpinner.visible && phoneSpinner.opacity > 0.9)
-    verify(macSpinner.visible && macSpinner.opacity > 0.9)
-    compare(phoneSpinner.y1, 36.5) // traces full phone bezel (y=0..32.5 + 4px pad)
-    compare(macSpinner.y1, 21.5)
+    var phonePulse = findChild(phoneTile, "connectingPulse")
+    var macPulse = findChild(macTile, "connectingPulse")
+    verify(phonePulse.visible && phonePulse.opacity > 0.2)
+    verify(macPulse.visible && macPulse.opacity > 0.2)
 
     item.reconnectBusy = false
-    wait(200)
+    wait(40)
     verify(!phoneTile.connecting && !macTile.connecting)
-    compare(phoneSpinner.parent.ringState, 2)
-    fuzzyCompare(phoneSpinner.parent.ringProgress, 1, 0.01)
-    verify(phoneSpinner.visible && macSpinner.visible) // holding briefly at full before fade
-    tryCompare(phoneSpinner.parent, "ringState", 0, 400)
-    verify(!phoneSpinner.visible && !macSpinner.visible)
+    tryCompare(phonePulse, "visible", false, 400)
+    tryCompare(macPulse, "visible", false, 400)
   }
 }
