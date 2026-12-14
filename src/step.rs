@@ -400,7 +400,7 @@ impl Daemon {
                 if self.ready() {
                     self.microphone.set_control_ready(true);
                 }
-                let available = self.microphone_available();
+                let available = self.microphone_available(now.mono);
                 match self.microphone.note_live(available && streaming && !muted) {
                     crate::audio::mic::Motion::Start => self.begin_capture(now.mono),
                     crate::audio::mic::Motion::Stop => self.end_capture(),

@@ -409,7 +409,7 @@ impl Daemon {
         self.apply_ear_action(ear_action);
         self.follow_insertion(now);
         let mut off_ear_resume = Vec::new();
-        if matches!(self.accessory.last_worn, Some((false, since)) if now.mono.saturating_since(since) >= 1_000)
+        if self.off_ear_settled(now.mono)
             && self.accessory.playback_blocked()
             && self.output.wants_output()
         {
@@ -1303,6 +1303,10 @@ impl Daemon {
         if self.config.accessory.is_none() {
             return;
         }
+        self.acquire_claimed_audio(now, false);
+        self.pause_until_connected(now.mono);
+    }
+    fn acquire_claimed_audio(&mut self, now: Clock, user: bool) {
         let busy_unlinked = self.routing.phase.busy() && !self.ready();
         self.session.resume_output_on_grant = busy_unlinked
             || (self.ready()
@@ -1312,7 +1316,7 @@ impl Daemon {
         self.session.pending_join.clear_apple_reconnect();
         self.connection.cancel_apple_reconnect();
         self.hold.clear_displacement();
-        self.claim_seat(now, false);
+        self.claim_seat(now, user);
         if !busy_unlinked && self.acquire_audio_link(now) {
             self.session.resume_output_on_grant = true;
         }
@@ -1320,7 +1324,6 @@ impl Daemon {
         if self.ready() {
             self.request_playback_ownership(now);
         }
-        self.pause_until_connected(now.mono);
     }
     fn pause_until_connected(&mut self, now: MonoMs) {
         if (self.ready() && self.owns_airpods())
@@ -1585,8 +1588,14 @@ impl Daemon {
                 {
                     self.claim_promoted(now);
                 }
-            } else if self.session.speaker_return.is_manual() && selected_pods {
-                self.claim_seat(now, true);
+            } else if selected_pods
+                && !own
+                && sink_existed
+                && !self.output.wants_output()
+                && !(self.off_ear_settled(now.mono) && self.accessory.playback_blocked())
+            {
+                self.remember_activity(now);
+                self.acquire_claimed_audio(now, true);
             } else if self.output.wants_output()
                 && self.audio.routed
                 && !self.output.recovering()
@@ -1835,7 +1844,7 @@ impl Daemon {
                 effects.push(Effect::Disconnect { accessory });
             }
         }
-        if let Some(effect) = self.pace_microphone() {
+        if let Some(effect) = self.pace_microphone(now.mono) {
             effects.push(effect);
         }
         let has_output = accessory.is_some_and(|a| {

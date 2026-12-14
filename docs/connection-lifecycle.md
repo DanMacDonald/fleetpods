@@ -60,9 +60,13 @@ both outputs remain present. Session records this manual output preference and
 uses the existing non-pausing release to retire routing, recovery and queued
 player work; the output picker owns its stream moves. Player starts, new streams,
 continued wear and desktop activity cannot automatically reclaim playback.
-Selecting the AirPods output again, an explicit FleetPods connection/takeover, or
-putting the AirPods back on after taking them off clears the preference; the
-last one also takes the output back even with nothing playing. It survives audio-server reconnection within the daemon session.
+Selecting an already-present AirPods output in the audio picker (whether or not
+`SpeakerReturn::Manual` was recorded, unless confirmed settled off-ear), an
+explicit FleetPods connection/takeover, or putting the AirPods back on after
+taking them off clears the preference; putting them back on clears
+`SpeakerReturn::Manual` on the wear edge itself (even across link drops or remote
+ownership) and takes the output back whenever this laptop holds local ownership,
+even with nothing playing. It survives audio-server reconnection within the daemon session.
 Initial acquisition, disappearing outputs and the router's own recovery parking
 are not interpreted as manual choices.
 
@@ -250,9 +254,14 @@ Non-selected accessories remain in inventory.
 
 Microphone support is selected by SKU in `audio::mic::format_for_sku`; Max 2
 uses the existing format, source and capture lifetime. `pace_microphone` offers
-one source only while the selected ready control link owns the accessory,
-stopping capture and hiding the source whenever ownership is remote or
-unconfirmed. The PipeWire adapter observes
+one source only while `microphone_available` holds: the selected ready control
+link owns the accessory, output has not returned to speakers (`SpeakerReturn`),
+and full removal is not settled off-ear/docked/stowed. Otherwise it stops capture
+and hides the source so PipeWire falls back to the local microphone, and cancels
+any pending default-source selection. When showing the source, the PipeWire
+worker uses a bounded `retry::Task` (woken by `SOURCE` events) so selecting
+`fleetpods.hires-microphone` as default source survives asynchronous PipeWire
+node registration. The PipeWire adapter observes
 links from that source and reports demand only while it is streaming and has
 a client, so `set_microphone` ends capture even if the playback graph is still
 running. Stream binding and link observations share one PipeWire core connection,

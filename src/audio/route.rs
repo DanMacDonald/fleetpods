@@ -703,6 +703,7 @@ impl Router {
             return Outcome::default();
         }
         self.state.asked_default = None;
+        self.asked_sink = None;
         let mut moving: Vec<_> = self
             .state
             .from
@@ -791,6 +792,7 @@ impl Router {
         };
         if !on_accessory && !had_restore && returning.is_empty() {
             self.state = RouteState::default();
+            self.asked_sink = None;
             return Outcome { failure, ..Outcome::default() };
         }
         if let Some(sink) = speakers
@@ -804,7 +806,7 @@ impl Router {
                 self.set_default_if_due(from, now, work);
             }
         } else {
-            (self.state.from, self.state.asked_default) = (None, None);
+            (self.state.from, self.state.asked_default, self.asked_sink) = (None, None, None);
         }
         Outcome { failure, ..Outcome::default() }
     }

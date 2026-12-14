@@ -691,7 +691,10 @@ impl Session {
                             }
                             ops.push(Op::DefaultSource(crate::audio::mic::SOURCE_NAME.into()));
                         }
-                        Effect::HideMicrophone => self.park_microphone(),
+                        Effect::HideMicrophone => {
+                            self.park_microphone();
+                            ops.push(Op::CancelDefaultSource);
+                        }
                         Effect::WriteControl { accessory, bytes, .. } => {
                             self.radio(Job::Write { address: *accessory, bytes: bytes.clone() })
                         }

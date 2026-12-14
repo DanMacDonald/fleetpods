@@ -1,7 +1,9 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::CStr;
 use std::os::raw::{c_ulong, c_void};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -21,7 +23,7 @@ use crate::audio::play::{AudibleStream, StreamSnap};
 use crate::audio::route::{Card, Graph, LiveStream, Output, Sink, SinkState, StreamTarget};
 use crate::linux::os::{MonoOrigin, Wake, Worker};
 use crate::pods::lifecycle::RequestId;
-use crate::retry::{Delay, Limit, Policy, Requests, Task};
+use crate::retry::{Delay, Limit, Policy, Requests, State as TaskState, Task};
 use crate::step::Input;
 use crate::types::{Address, Generation, MonoMs};
 
@@ -42,6 +44,7 @@ pub enum Op {
     Restore(StreamSnap),
     Suspend(String),
     DefaultSource(String),
+    CancelDefaultSource,
     Profile { id: RequestId, card: String, name: String },
     Refresh { card: String, name: String, restart: u64 },
     RecheckAudio,
@@ -57,6 +60,67 @@ const SOFT_MUTE_RELEASE_POLICY: Policy = Policy {
     request_timeout_ms: None,
     confirmation_timeout_ms: None,
 };
+
+const DEFAULT_SOURCE_POLICY: Policy = Policy {
+    delay: Delay::Staged(&[50, 150, 350, 750]),
+    limit: Limit::Attempts(6),
+    request_timeout_ms: Some(2_000),
+    confirmation_timeout_ms: None,
+};
+
+struct DefaultSourceSelection {
+    target: Option<String>,
+    task: Task,
+    requests: Requests,
+    reply: Rc<Cell<Option<(RequestId, bool)>>>,
+}
+
+impl Default for DefaultSourceSelection {
+    fn default() -> Self {
+        Self {
+            target: None,
+            task: Task::new(DEFAULT_SOURCE_POLICY),
+            requests: Requests::default(),
+            reply: Rc::new(Cell::new(None)),
+        }
+    }
+}
+
+impl DefaultSourceSelection {
+    fn request(&mut self, name: String) {
+        self.target = Some(name);
+        self.task.reset();
+        self.reply.set(None);
+    }
+    fn cancel(&mut self) {
+        self.target = None;
+        self.task.reset();
+        self.reply.set(None);
+    }
+    fn advance(&mut self, now: MonoMs) -> Option<(RequestId, String)> {
+        if let Some((id, ok)) = self.reply.take() {
+            self.task.reply(id, ok, now);
+        }
+        self.task.tick(now);
+        match self.task.state() {
+            TaskState::Succeeded { .. } => {
+                self.cancel();
+                return None;
+            }
+            TaskState::Exhausted => {
+                if let Some(name) = self.target.take() {
+                    eprintln!("fleetpodsd: default source {name} was not selected");
+                }
+                self.task.reset();
+                return None;
+            }
+            _ => {}
+        }
+        let target = self.target.as_ref()?;
+        let id = self.task.launch(&mut self.requests, Generation(0), now)?;
+        Some((id, target.clone()))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct TemporaryMute {
@@ -589,6 +653,7 @@ pub fn spawn(reports: Sender<Input>) -> Option<Handle> {
 struct PipeWireSession {
     query: Option<Query>,
     profile_op: Option<Operation<dyn FnMut(bool)>>,
+    source_op: Option<Operation<dyn FnMut(bool)>>,
     stream_meters: StreamMeters,
     context: Context,
     sinks: SinkContext,
@@ -617,6 +682,7 @@ impl PipeWireSession {
         Some(Self {
             query: None,
             profile_op: None,
+            source_op: None,
             stream_meters: StreamMeters::default(),
             context,
             sinks,
@@ -634,6 +700,7 @@ impl PipeWireSession {
 struct WorkerState {
     cached: HashMap<u32, StreamIdentity>,
     soft_mutes: TemporaryMutes,
+    default_source: DefaultSourceSelection,
     pw_cli: PwCli,
     output_starts: Vec<JoinHandle<()>>,
 }
@@ -643,6 +710,18 @@ impl WorkerState {
         self.soft_mutes.clean_up(&self.cached, self.soft_mutes.origin.ms(), |id, m| {
             self.pw_cli.set_soft_mute(id, m)
         });
+    }
+    fn advance_default_source(&mut self, pw: &mut PipeWireSession) {
+        if pw.context.get_state() != State::Ready {
+            return;
+        }
+        let now = self.soft_mutes.origin.ms();
+        if let Some((id, name)) = self.default_source.advance(now) {
+            let reply = Rc::clone(&self.default_source.reply);
+            pw.source_op = Some(pw.context.set_default_source(&name, move |ok| {
+                reply.set(Some((id, ok)));
+            }));
+        }
     }
 }
 
@@ -682,6 +761,7 @@ fn run(jobs: Receiver<Option<Vec<Op>>>, reports: Sender<Input>, wake: Wake) {
                 if !subscribed {
                     let _ = pw.context.subscribe(
                         InterestMaskSet::SINK
+                            | InterestMaskSet::SOURCE
                             | InterestMaskSet::SINK_INPUT
                             | InterestMaskSet::SERVER
                             | InterestMaskSet::CARD,
@@ -698,6 +778,7 @@ fn run(jobs: Receiver<Option<Vec<Op>>>, reports: Sender<Input>, wake: Wake) {
                 }
                 subscribed = false;
                 st.soft_mutes.release_all();
+                st.default_source.cancel();
                 st.pw_cli.reset();
                 st.cached.clear();
                 last_outputs.clear();
@@ -706,7 +787,7 @@ fn run(jobs: Receiver<Option<Vec<Op>>>, reports: Sender<Input>, wake: Wake) {
                     pw = next;
                     dirty.store(true, Ordering::Relaxed);
                 } else {
-                    (pw.query, pw.profile_op) = (None, None);
+                    (pw.query, pw.profile_op, pw.source_op) = (None, None, None);
                     pw.stream_meters.clear();
                     wake.wait(1_000);
                     continue;
@@ -748,6 +829,7 @@ fn run(jobs: Receiver<Option<Vec<Op>>>, reports: Sender<Input>, wake: Wake) {
         if pw.query.is_none() && pw.both_ready() && dirty.swap(false, Ordering::Relaxed) {
             pw.query = Some(Query::start(&pw.context, pw.sinks.raw));
         }
+        st.advance_default_source(&mut pw);
         if matches!(mainloop.iterate(true), IterateResult::Quit(_) | IterateResult::Err(_)) {
             break;
         }
@@ -811,6 +893,15 @@ fn apply(pw: &mut PipeWireSession, st: &mut WorkerState, reports: &Sender<Input>
                 }
             }
             Op::RecheckAudio => pw.stream_meters.recheck(),
+            Op::CancelDefaultSource => {
+                st.default_source.cancel();
+                pw.source_op = None;
+            }
+            Op::DefaultSource(name) => {
+                st.default_source.request(name.clone());
+                pw.source_op = None;
+                st.advance_default_source(pw);
+            }
             _ if !ready => {}
             Op::Default(_) => {}
             Op::StartOutput { id, name } => {
@@ -845,14 +936,6 @@ fn apply(pw: &mut PipeWireSession, st: &mut WorkerState, reports: &Sender<Input>
                 let mut intro = pw.context.introspect();
                 let _ = intro.suspend_sink_by_name(name, true, None);
                 let _ = intro.suspend_sink_by_name(name, false, None);
-            }
-            Op::DefaultSource(name) => {
-                let shown = name.clone();
-                let _ = pw.context.set_default_source(name, move |ok| {
-                    if !ok {
-                        eprintln!("fleetpodsd: default source {shown} was not selected");
-                    }
-                });
             }
             Op::Profile { id, card, name } => {
                 let (id, reports, card_name) = (*id, reports.clone(), card.clone());
@@ -1158,5 +1241,34 @@ mod tests {
         }
         meter.observe_peak(0.08, MonoMs(3_500));
         assert!(meter.audible && !meter.initial);
+    }
+
+    #[test]
+    fn default_source_selection_retries_with_backoff_and_cancels() {
+        let mut sel = DefaultSourceSelection::default();
+        sel.request("fleetpods.hires-microphone".into());
+        let (id1, name) = sel.advance(MonoMs(0)).expect("initial launch");
+        assert_eq!(name, "fleetpods.hires-microphone");
+        assert!(sel.advance(MonoMs(10)).is_none(), "in-flight request blocks duplicate launch");
+
+        // First attempt fails (node not registered yet): waits 50ms backoff before retry.
+        sel.reply.set(Some((id1, false)));
+        assert!(sel.advance(MonoMs(10)).is_none());
+        assert!(sel.advance(MonoMs(59)).is_none());
+        let (id2, _) = sel.advance(MonoMs(60)).expect("retry after 50ms backoff");
+        assert_ne!(id1, id2);
+
+        // Second attempt succeeds: task completes and stops launching.
+        sel.reply.set(Some((id2, true)));
+        assert!(sel.advance(MonoMs(70)).is_none());
+        assert!(sel.target.is_none());
+        assert!(sel.advance(MonoMs(5_000)).is_none());
+
+        // Cancellation clears pending retry cleanly.
+        sel.request("fleetpods.hires-microphone".into());
+        let (id3, _) = sel.advance(MonoMs(6_000)).expect("fresh request");
+        sel.cancel();
+        sel.reply.set(Some((id3, false)));
+        assert!(sel.advance(MonoMs(7_000)).is_none());
     }
 }

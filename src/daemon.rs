@@ -2789,6 +2789,9 @@ impl Daemon {
         self.activate_accessory(candidate, now);
         self.config.accessory == Some(candidate)
     }
+    pub(crate) fn off_ear_settled(&self, now: MonoMs) -> bool {
+        matches!(self.accessory.last_worn, Some((false, since)) if now.saturating_since(since) >= 1_000)
+    }
     pub(crate) fn note_ears(&mut self, now: MonoMs) {
         let (left, right) = self.accessory.wear_state();
         let action = self.audio.ears(
@@ -2805,6 +2808,9 @@ impl Daemon {
         }
         if self.accessory.observe_wear_edge(now) {
             self.selected.inserted_at = Some(now);
+            if self.session.speaker_return.is_manual() {
+                self.session.speaker_return = session::SpeakerReturn::None;
+            }
         }
     }
     pub(crate) fn apply_ear_action(&mut self, action: crate::audio::play::EarAction) {
@@ -2874,12 +2880,21 @@ impl Daemon {
         }
         true
     }
-    pub(crate) fn microphone_available(&self) -> bool {
-        self.link_up() && self.owns_airpods() && mic::format_for_sku(&self.accessory.sku).is_some()
+    pub(crate) fn microphone_available(&self, now: MonoMs) -> bool {
+        let wear_blocked = self.accessory.playback_blocked()
+            && (self.mic_source.is_none()
+                || self.accessory.stowed()
+                || self.accessory.both_docked()
+                || self.off_ear_settled(now));
+        self.link_up()
+            && self.owns_airpods()
+            && !self.session.speaker_return.is_returning()
+            && !wear_blocked
+            && mic::format_for_sku(&self.accessory.sku).is_some()
     }
-    pub(crate) fn pace_microphone(&mut self) -> Option<crate::step::Effect> {
+    pub(crate) fn pace_microphone(&mut self, now: MonoMs) -> Option<crate::step::Effect> {
         let next = match (
-            self.link_up() && self.owns_airpods(),
+            self.microphone_available(now),
             mic::format_for_sku(&self.accessory.sku),
             self.config.accessory,
         ) {
@@ -3267,8 +3282,7 @@ impl Daemon {
         }
         let Some(graph) = self.last_graph.as_ref() else { return };
         let ready = if !self.ready() {
-            !self.session.speaker_return.is_manual()
-                && self.audio.local_playing
+            self.audio.local_playing
                 && !self.radio_quiet()
                 && !self.disconnected()
                 && !self.pairing_elsewhere(now.mono)
@@ -3278,16 +3292,19 @@ impl Daemon {
                 && !self.remote_is_playing(now)
                 && !self.accessory.ble_streaming()
         } else {
-            (self.session.speaker_return.is_returning()
-                || crate::audio::route::playing_on_speakers(graph, self.output.source_sink()))
-                && match self.resolved(now).holder {
-                    Holder::Local { .. } => true,
-                    Holder::Remote { address: Some(peer), playing: false } => {
-                        self.audio.local_playing
-                            && matches!(self.remote_playback(peer, now), Some((false, _)))
-                    }
-                    _ => false,
+            match self.resolved(now).holder {
+                Holder::Local { .. } => true,
+                Holder::Remote { address: Some(peer), playing: false } => {
+                    (self.session.speaker_return.is_returning()
+                        || crate::audio::route::playing_on_speakers(
+                            graph,
+                            self.output.source_sink(),
+                        ))
+                        && self.audio.local_playing
+                        && matches!(self.remote_playback(peer, now), Some((false, _)))
                 }
+                _ => false,
+            }
         };
         if !ready || self.outside_device_playing(now) {
             return;
@@ -6224,5 +6241,244 @@ mod tests {
         d.step(Input::Resume, at(20_100));
         d.challenge_roster_peer(gram, at(20_100).mono);
         assert_eq!(d.outbox.len(), 1);
+    }
+
+    #[test]
+    fn airpods_max2_removal_hides_mic_and_rewear_restores_output_and_mic() {
+        const MIC_STOP: [u8; 12] =
+            [0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x01];
+        let pods = addr(9);
+        let spk = "omarchy_speaker_tuning";
+        let pods_sink = "bluez_output.09_02_03_04_05_06.1";
+        let sinks = || vec![sink(spk, None, None), sink(pods_sink, Some(pods), Some("a2dp-sink"))];
+        let mut d = make_daemon("xps", 1, None, Some(pods));
+        d.accessory.sku = "A3454".into();
+        connect_ready(&mut d, Model::AirPodsMax2, at(0));
+        d.step(
+            Input::Observation(Observation::HeadWear {
+                primary: Some(true),
+                secondary: Some(true),
+            }),
+            at(100),
+        );
+        let out = d.step(Input::Observation(Observation::Ownership(true)), at(200));
+        assert!(out.effects.iter().any(|e| matches!(e, Effect::ShowMicrophone { .. })));
+
+        // Active Google Meet output + mic capture on the AirPods Max 2.
+        d.step(
+            Input::Audio(graph(pods_sink, sinks(), vec![stream(10, pods_sink, "Brave", "brave")])),
+            at(300),
+        );
+        d.step(
+            Input::AudibleStreams(vec![AudibleStream {
+                target: StreamTarget { id: 10, generation: 10 },
+                initial: false,
+            }]),
+            at(400),
+        );
+        d.step(
+            Input::Audio(graph(pods_sink, sinks(), vec![stream(10, pods_sink, "Brave", "brave")])),
+            at(500),
+        );
+        d.step(Input::Microphone { streaming: true, muted: false }, at(500));
+        assert!(d.output.wants_output() && d.microphone.capturing());
+
+        // Lifting one cup keeps both output and microphone active.
+        let out = d.step(
+            Input::Observation(Observation::HeadWear {
+                primary: Some(false),
+                secondary: Some(true),
+            }),
+            at(1_000),
+        );
+        assert!(!out.effects.iter().any(|e| matches!(e, Effect::HideMicrophone)));
+        let out = d.step(Input::Tick, at(2_500));
+        assert!(d.output.wants_output() && d.microphone.capturing());
+        assert!(!out.effects.iter().any(|e| matches!(e, Effect::HideMicrophone)));
+
+        // Taking both cups off settles after 1s: output moves to PC speakers and mic hides + stops.
+        let out = d.step(
+            Input::Observation(Observation::HeadWear {
+                primary: Some(false),
+                secondary: Some(false),
+            }),
+            at(3_000),
+        );
+        assert!(!out.effects.iter().any(|e| matches!(e, Effect::HideMicrophone)));
+        let out = d.step(Input::Tick, at(3_500));
+        assert!(d.output.wants_output() && d.microphone.capturing());
+        assert!(!out.effects.iter().any(|e| matches!(e, Effect::HideMicrophone)));
+
+        let out = d.step(Input::Tick, at(4_000));
+        assert!(!d.output.wants_output());
+        assert!(!d.microphone.capturing());
+        assert!(out.effects.iter().any(|e| matches!(e, Effect::HideMicrophone)));
+        assert!(out.effects.iter().any(
+            |e| matches!(e, Effect::WriteControl { bytes, .. } if bytes.as_slice() == MIC_STOP)
+        ));
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::SetDefaultSink { name } if name == spk)));
+        assert!(out.effects.iter().any(|e| matches!(e, Effect::MoveStreams(m) if m.sink == spk)));
+
+        // Even after audio stops on PC speakers, putting AirPods Max 2 back on restores both output and mic.
+        d.step(Input::AudibleStreams(Vec::new()), at(4_500));
+        d.step(Input::Audio(graph(spk, sinks(), Vec::new())), at(4_500));
+        let out = d.step(
+            Input::Observation(Observation::HeadWear {
+                primary: Some(true),
+                secondary: Some(true),
+            }),
+            at(6_000),
+        );
+        assert!(d.output.wants_output());
+        assert!(out.effects.iter().any(|e| matches!(e, Effect::ShowMicrophone { .. })));
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::SetDefaultSink { name } if name == pods_sink)));
+    }
+
+    #[test]
+    fn manual_speaker_choice_survives_wear_but_rewear_overrides_even_across_link_drop() {
+        let pods = addr(9);
+        let spk = "omarchy_speaker_tuning";
+        let pods_sink = "bluez_output.09_02_03_04_05_06.1";
+        let sinks = || vec![sink(spk, None, None), sink(pods_sink, Some(pods), Some("a2dp-sink"))];
+        let mut d = make_daemon("xps", 1, None, Some(pods));
+        d.accessory.sku = "A3454".into();
+        connect_ready(&mut d, Model::AirPodsMax2, at(0));
+        d.step(
+            Input::Observation(Observation::HeadWear {
+                primary: Some(true),
+                secondary: Some(true),
+            }),
+            at(100),
+        );
+        d.step(Input::Observation(Observation::Ownership(true)), at(200));
+        d.step(
+            Input::Audio(graph(pods_sink, sinks(), vec![stream(1, pods_sink, "Brave", "brave")])),
+            at(300),
+        );
+        d.step(brave(true), at(350));
+        d.step(
+            Input::Audio(graph(pods_sink, sinks(), vec![stream(1, pods_sink, "Brave", "brave")])),
+            at(400),
+        );
+        assert!(d.output.wants_output() && d.audio.routed);
+
+        // User manually selects PC speakers in audio panel: releases route and hides AirPods mic.
+        let out = d.step(
+            Input::Audio(graph(spk, sinks(), vec![stream(1, spk, "Brave", "brave")])),
+            at(1_000),
+        );
+        assert!(d.session.speaker_return.is_manual());
+        assert!(!d.output.wants_output());
+        assert!(out.effects.iter().any(|e| matches!(e, Effect::HideMicrophone)));
+
+        // One-cup lift and new playback while still wearing keep the manual speaker choice.
+        d.step(
+            Input::Observation(Observation::HeadWear {
+                primary: Some(false),
+                secondary: Some(true),
+            }),
+            at(2_000),
+        );
+        d.step(
+            Input::Observation(Observation::HeadWear {
+                primary: Some(true),
+                secondary: Some(true),
+            }),
+            at(3_500),
+        );
+        d.step(brave(false), at(4_000));
+        d.step(brave(true), at(4_500));
+        assert!(d.session.speaker_return.is_manual());
+        assert!(!d.output.wants_output());
+
+        // Taking them fully off alone keeps Manual; link bounce + putting them back on overrides it!
+        d.step(brave(false), at(5_000));
+        d.step(Input::Audio(graph(spk, sinks(), Vec::new())), at(5_100));
+        d.step(
+            Input::Observation(Observation::HeadWear {
+                primary: Some(false),
+                secondary: Some(false),
+            }),
+            at(6_000),
+        );
+        d.step(Input::Tick, at(7_500));
+        assert!(d.session.speaker_return.is_manual());
+        assert!(!d.output.wants_output());
+
+        // Control link drops before the user puts the AirPods Max back on.
+        let gen = d.connection.generation;
+        d.step(Input::ControlSocket { up: false, generation: gen }, at(8_000));
+        d.accessory.note_head_worn(true, at(9_000).mono);
+        d.note_ears(at(9_000).mono);
+        assert!(!d.session.speaker_return.is_manual());
+
+        // Link reconnects within 15s and confirms local ownership: output + mic return to AirPods Max.
+        connect_ready(&mut d, Model::AirPodsMax2, at(11_000));
+        let out = d.step(Input::Observation(Observation::Ownership(true)), at(11_200));
+        assert!(d.output.wants_output());
+        assert!(out.effects.iter().any(|e| matches!(e, Effect::ShowMicrophone { .. })));
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::SetDefaultSink { name } if name == pods_sink)));
+    }
+
+    #[test]
+    fn manual_airpods_selection_in_audio_panel_claims_output_without_reverting_to_speakers() {
+        let pods = addr(9);
+        let spk = "omarchy_speaker_tuning";
+        let pods_sink = "bluez_output.09_02_03_04_05_06.1";
+        let sinks = || vec![sink(spk, None, None), sink(pods_sink, Some(pods), Some("a2dp-sink"))];
+        let mut d = make_daemon("xps", 1, None, Some(pods));
+        d.accessory.sku = "A3454".into();
+        connect_ready(&mut d, Model::AirPodsMax2, at(0));
+        d.step(
+            Input::Observation(Observation::HeadWear {
+                primary: Some(true),
+                secondary: Some(true),
+            }),
+            at(100),
+        );
+        d.step(Input::Observation(Observation::Ownership(true)), at(200));
+        // Simulate yielded/released idle state with speaker_return == None (e.g. after link bounce).
+        d.step_back(at(300));
+        assert!(
+            !d.output.wants_output() && d.audio.yielded && !d.session.speaker_return.is_manual()
+        );
+
+        // Initial graph: both sinks exist, default is PC speakers.
+        d.step(Input::Audio(graph(spk, sinks(), Vec::new())), at(400));
+
+        // User manually clicks AirPods Max in Omarchy audio panel -> must stay claimed, NOT revert!
+        let out = d.step(Input::Audio(graph(pods_sink, sinks(), Vec::new())), at(1_000));
+        assert!(d.output.wants_output());
+        assert!(!d.audio.yielded);
+        assert!(!out
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::SetDefaultSink { name } if name == spk)));
+        let tick = d.step(Input::Tick, at(2_000));
+        assert!(d.output.wants_output());
+        assert!(!tick
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::SetDefaultSink { name } if name == spk)));
+
+        // Contrast: a newly appearing AirPods sink (WirePlumber auto-switch, !sink_existed) while idle
+        // and unowned is still evicted back to speakers.
+        let mut d2 = make_daemon("xps", 1, None, Some(pods));
+        d2.step(Input::Audio(graph(spk, vec![sink(spk, None, None)], Vec::new())), at(0));
+        let out = d2.step(Input::Audio(graph(pods_sink, sinks(), Vec::new())), at(1_000));
+        assert!(!d2.output.wants_output());
+        assert!(out
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::SetDefaultSink { name } if name == spk)));
     }
 }
