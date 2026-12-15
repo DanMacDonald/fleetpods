@@ -187,8 +187,6 @@ pub const FLEET_SERVICE_UUID: &str = "bf3f771e-2938-4a3e-b227-746d5d706f64";
 pub const ENROLLMENT_CONTEXT: &str = "omnipods-fleet-v1";
 pub const KEYRING_SCHEMA: &str = "io.github.danmacdonald.omnipods.Pairing";
 pub const KEYRING_APP: &str = "omnipods";
-pub const PRESENCE_DOMAIN: &[u8] = b"omnipods-presence-v1";
-pub const ROSTER_DOMAIN: &[u8] = b"omnipods-roster-v1";
 pub const ROUTE_DOMAIN: &[u8] = b"omnipods-routing-v1";
 pub const ROSTER_ACK_DOMAIN: &[u8] = b"omnipods-roster-ack-v2";
 
@@ -665,8 +663,8 @@ mod tests {
     #[test]
     fn fleet_keys_bind_version_byte_into_aead() {
         let keys = FleetKeys { id: [7; 16], key: [0x42; 32] };
-        let packet = keys.seal(3, PRESENCE_DOMAIN, b"payload").unwrap();
-        assert_eq!(keys.open(3, PRESENCE_DOMAIN, &packet[1..]).as_deref(), Some(&b"payload"[..]));
-        assert!(keys.open(4, PRESENCE_DOMAIN, &packet[1..]).is_none());
+        let packet = keys.seal(3, ROUTE_DOMAIN, b"payload").unwrap();
+        assert_eq!(keys.open(3, ROUTE_DOMAIN, &packet[1..]).as_deref(), Some(&b"payload"[..]));
+        assert!(keys.open(4, ROUTE_DOMAIN, &packet[1..]).is_none());
     }
 }

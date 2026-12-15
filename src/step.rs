@@ -7,7 +7,7 @@ use crate::fleet::cppmsg::Letter;
 use crate::fleet::crypto::SecretBytes;
 use crate::fleet::envelope::AdminSession;
 use crate::fleet::members::{AccessoryKeys, Fleet};
-use crate::fleet::radio::{Duty, Item, RepeatKind};
+use crate::fleet::radio::{Duty, Item, PresenceMark, RepeatKind};
 use crate::linux::keyring::Load as KeyringLoad;
 use crate::panel::ipc::Command;
 use crate::pods::lifecycle::{Profiles, RequestId};
@@ -85,6 +85,7 @@ pub enum Input {
         revocations: Vec<crate::linux::keyring::StoredRevocation>,
     },
     Controller(Address),
+    AirChannels(u8),
     BluetoothConfig(BluetoothConfig),
     KnownAccessory {
         address: Address,
@@ -171,6 +172,10 @@ pub enum Effect {
     SelectAccessory { accessory: Option<Address> },
     Send { to: Address, bytes: Vec<u8> },
     Advertise(Vec<u8>),
+    AdvertiseControl(Vec<u8>),
+    ReleaseControl,
+    AdvertiseSetup(Vec<u8>),
+    ReleaseSetup,
     ReleaseAir,
     Listen,
     StopListen,
@@ -225,8 +230,11 @@ impl Daemon {
     fn apply(&mut self, input: Input, now: Clock) {
         match input {
             Input::Outputs(outputs) => self.output_health.observe(outputs),
-            Input::Transport { accessory, active } if self.config.accessory == Some(accessory) => {
-                self.selected.transport_active = active;
+            Input::Transport { accessory, active } => {
+                self.transport_states.insert(accessory, active);
+                if self.config.accessory == Some(accessory) {
+                    self.selected.transport_active = active;
+                }
             }
             Input::Volume { accessory, level } if self.config.accessory == Some(accessory) => {
                 let raw = level.min(127);
@@ -241,7 +249,7 @@ impl Daemon {
                     .or_else(|| self.selected.pods_volume.and_then(|(_, at)| at));
                 self.selected.pods_volume = Some((raw, adjusted));
             }
-            Input::Transport { .. } | Input::Volume { .. } | Input::Command(_) | Input::Tick => {}
+            Input::Volume { .. } | Input::Command(_) | Input::Tick => {}
             Input::OutputRestarted { id, ok } if self.output.finish_recovery(id, ok) => {
                 if ok {
                     self.session.output_recovery.note_restarted(now.mono.saturating_add(500));
@@ -258,6 +266,7 @@ impl Daemon {
             Input::Lid { open } => self.note_lid(open, now.mono),
             Input::LinkFailed { generation, busy } => self.link_failed(generation, busy, now),
             Input::Controller(address) => self.set_local_address(Some(address)),
+            Input::AirChannels(n) => self.air_channels = n.max(1),
             Input::BluetoothConfig(config) => self.bluetooth_config = config,
             Input::KnownAccessory { address, name, connected }
                 if self.config.accessory != Some(address) =>
@@ -268,6 +277,9 @@ impl Daemon {
                     report.name = name;
                 }
                 report.bluez_connected = connected;
+                if !connected {
+                    self.transport_states.remove(&address);
+                }
                 if connected && !was {
                     let playing = self.last_graph.as_ref().is_some_and(|g| {
                         g.sinks
@@ -323,6 +335,9 @@ impl Daemon {
             }
             Input::Bluez(up) => {
                 if !up {
+                    if let Some(accessory) = self.config.accessory {
+                        self.transport_states.insert(accessory, false);
+                    }
                     self.selected.pod_order.clear();
                     (
                         self.selected.transport_active,
@@ -420,6 +435,7 @@ impl Daemon {
                 self.note_link_returned(now.mono);
             }
             Input::BluezLost => {
+                self.transport_states.clear();
                 (self.selected.transport_active, self.selected.pods_volume) = (false, None);
                 self.interrupt(InterruptReason::Bluez, now);
             }
@@ -481,66 +497,18 @@ impl Daemon {
                     self.radio_inbox.confirm_done(frame.source, frame.msg_id);
                 }
             }
-        } else if let Some(sight) = crate::fleet::presence::observe(
-            bytes,
-            self.local_address,
-            now.unix,
-            self.revalidation_keys().as_ref(),
-        ) {
-            if sight.authenticated && self.membership.contains(sight.address) {
-                let new_session = sight
-                    .session
-                    .is_some_and(|s| !self.discovery.has_authenticated_session(sight.address, s));
-                self.challenge_roster_peer(sight.address, now.mono);
-                if new_session {
-                    self.presence_air.aired = None;
-                }
+        } else if bytes.first() == Some(&crate::fleet::beacon::VERSION) {
+            if !self.hear_beacon(bytes, now) {
+                self.check_stale_epoch_presence(bytes, now);
             }
-            if sight.authenticated || !self.membership.contains(sight.address) {
+        } else if let Some(sight) =
+            crate::fleet::presence::observe(bytes, self.local_address, now.unix)
+        {
+            if !self.membership.contains(sight.address) {
                 self.discovery.observe_presence(sight);
             }
-        } else if self.check_stale_epoch_presence(bytes, now) {
         } else if let Some(keys) = self.fleet_keys() {
-            let local = self.local_address;
-            if bytes.first() == Some(&crate::fleet::pod_state::VERSION)
-                && !self.membership.is_unavailable()
-            {
-                if let (Some(f), Some(a)) = (self.membership.fleet(), self.config.accessory) {
-                    let discovery = &self.discovery;
-                    self.pod_state.hear(
-                        bytes,
-                        &keys,
-                        a,
-                        now,
-                        |r| Some(r) != local && f.members.iter().any(|m| m.address == r),
-                        |r, s| discovery.has_authenticated_session(r, s),
-                    );
-                }
-            } else if bytes.first() == Some(&crate::fleet::activity::VERSION)
-                && !self.membership.is_unavailable()
-            {
-                if let Some(f) = self.membership.fleet() {
-                    let selected = self.config.accessory;
-                    let tracked = &self.tracked;
-                    let acc_keys = &self.membership.accessory_keys;
-                    let discovery = &self.discovery;
-                    self.activity_preference.hear(
-                        bytes,
-                        &keys,
-                        |pods| {
-                            selected == Some(pods)
-                                || tracked.contains_key(&pods)
-                                || acc_keys.contains_key(&pods)
-                        },
-                        local,
-                        now.unix,
-                        |addr| Some(addr) == local || f.members.iter().any(|m| m.address == addr),
-                        |r, s| discovery.has_authenticated_session(r, s),
-                    );
-                }
-            } else if let Some(s) = crate::fleet::roster::read(bytes, &keys) {
-                self.hear_roster(s, now);
-            } else if let Some(m) = crate::fleet::route::read(bytes, &keys) {
+            if let Some(m) = crate::fleet::route::read(bytes, &keys) {
                 self.hear_route(m, now);
             }
         }
@@ -644,13 +612,14 @@ impl Daemon {
         }
         if self.revocation_pending() {
             self.outbox.clear();
-            if self.outbound.retire_all() {
+            let was_beacon = std::mem::take(&mut self.beacon_air.on_air);
+            if self.outbound.retire_all() || was_beacon {
                 effects.push(Effect::ReleaseAir);
             }
+            self.release_aux_air(&mut effects);
             effects.append(&mut self.effects.queued);
             return effects;
         }
-        self.renew_due_peers(now.mono);
         let active = self.enrollment.phase().active();
         if let Some(from) = self.local_address {
             for (to, body) in std::mem::take(&mut self.outbox) {
@@ -662,15 +631,6 @@ impl Daemon {
                     self.enrollment.pake(),
                 ) {
                     let repeat = match body {
-                        // A later presence triggers a new challenge if the exchange is lost.
-                        Letter::RosterCheck {
-                            kind: crate::fleet::revalidation::Check::Challenge,
-                            ..
-                        } => RepeatKind::Check,
-                        Letter::RosterCheck {
-                            kind: crate::fleet::revalidation::Check::Confirmation,
-                            ..
-                        } => RepeatKind::CheckReply,
                         Letter::RosterSync { .. } | Letter::Revoked(_) => RepeatKind::RosterSync,
                         _ if active => RepeatKind::Enrollment,
                         _ => RepeatKind::Terminal,
@@ -696,40 +656,38 @@ impl Daemon {
         }
         if self.radio_quiet() {
             if !std::mem::replace(&mut self.radio_silenced, true) {
-                effects.push(Effect::ReleaseAir);
+                self.release_all_air(&mut effects);
             }
         } else {
             self.radio_silenced = false;
-            let connecting = self.connection.stage() == Stage::Connecting
-                && self.connection.may_open(now.mono)
-                && self.connection.bluez != Some(true)
-                && self.connection.socket != Some(true);
-            self.outbound.defer_routine = connecting || (active && self.outbound.has_repeat());
-            self.offer_presence(now);
-            self.offer_roster(now);
-            self.offer_activity(now);
-            self.offer_pod_state(now);
-            self.queue_outgoing_route(now);
-            match self.outbound.due(now.mono) {
-                Duty::Publish(Item::Presence(b)) => {
-                    if let Some(address) = self.local_address {
-                        let mark = self.presence_plan(address, now.mono);
-                        self.presence_public_next =
-                            mark.public_setup && !crate::fleet::presence::is_public(&b);
-                        (self.presence_air.aired, self.presence_air.mark) =
-                            (Some(now.mono), Some(mark));
+            if self.revalidation_keys().is_some() && self.local_address.is_some() {
+                self.collect_enrolled_air(now, &mut effects);
+            } else {
+                self.release_aux_air(&mut effects);
+                self.beacon_air.on_air = false;
+                self.beacon_air.last_snapshot = None;
+                self.beacon_air.last_sent = None;
+                let connecting = self.connection.stage() == Stage::Connecting
+                    && self.connection.may_open(now.mono)
+                    && self.connection.bluez != Some(true)
+                    && self.connection.socket != Some(true);
+                self.outbound.defer_routine = connecting || (active && self.outbound.has_repeat());
+                self.offer_presence(now);
+                match self.outbound.due(now.mono) {
+                    Duty::Publish(Item::Presence(b)) => {
+                        if let Some(address) = self.local_address {
+                            let mark = PresenceMark { address, name: self.local_name.clone() };
+                            (self.presence_air.aired, self.presence_air.mark) =
+                                (Some(now.mono), Some(mark));
+                        }
+                        effects.push(Effect::Advertise(b));
                     }
-                    effects.push(Effect::Advertise(b));
+                    Duty::Publish(Item::Letter(b) | Item::Route(b)) => {
+                        effects.push(Effect::Advertise(b));
+                    }
+                    Duty::Release => effects.push(Effect::ReleaseAir),
+                    Duty::Hold => {}
                 }
-                Duty::Publish(Item::Roster(b)) => {
-                    self.roster_air.stamp.aired = Some(now.mono);
-                    effects.push(Effect::Advertise(b));
-                }
-                Duty::Publish(
-                    Item::Activity(b) | Item::PodState(b) | Item::Letter(b) | Item::Route(b),
-                ) => effects.push(Effect::Advertise(b)),
-                Duty::Release => effects.push(Effect::ReleaseAir),
-                Duty::Hold => {}
             }
         }
         if let Some(bytes) = self.activity_preference.take_save() {

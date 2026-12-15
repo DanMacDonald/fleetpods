@@ -307,6 +307,7 @@ Item {
       drawnConnected = effectiveConnected
       if (seated && seated.length === 2) lastPairOrder = seated.map(root.norm)
       else if (rawSeated && rawSeated.length === 1 && !rawSeated[0].standIn) soloOccupant = root.norm(rawSeated[0])
+      syncSlots()
     }
     function holdTray() { waitingStack.captureHold() }
     function syncDrawn() { if (effectiveConnected && !arriving) drawnConnected = true }
@@ -351,6 +352,55 @@ Item {
     readonly property var seated: {
       const list = rawSeated || []
       return list.length === 2 ? Model.orderSeatedPair(list, activeAddress, soloOccupant, lastPairOrder) : list
+    }
+    property string slotZeroKey: ""
+    property string slotOneKey: ""
+    function syncSlots() {
+      const list = seated || []
+      const keys = list.map(root.norm)
+      if (keys.length === 0) { slotZeroKey = ""; slotOneKey = ""; return }
+      if (keys.length === 1) {
+        const k = keys[0]
+        if (slotOneKey === k) slotZeroKey = ""
+        else { slotZeroKey = k; slotOneKey = "" }
+        return
+      }
+      const k0 = keys[0], k1 = keys[1]
+      const z0 = slotZeroKey === k0, z1 = slotZeroKey === k1
+      const o0 = slotOneKey === k0, o1 = slotOneKey === k1
+      if ((z0 && o1) || (z1 && o0)) return
+      if (z0) { slotOneKey = k1; return }
+      if (z1) { slotOneKey = k0; return }
+      if (o0) { slotZeroKey = k1; return }
+      if (o1) { slotZeroKey = k0; return }
+      slotZeroKey = k0; slotOneKey = k1
+    }
+    onSeatedChanged: syncSlots()
+    function slotInfo(key, fallbackLabel) {
+      const list = seated || []
+      if (key) {
+        for (var i = 0; i < list.length; ++i) {
+          if (root.norm(list[i]) === key) {
+            const d = list[i], lbl = String(d.label || "")
+            return { device: d, visualIndex: i, label: lbl, phone: Model.isPhone(lbl), onAcl: d.onAcl !== false, address: d.address || "" }
+          }
+        }
+      }
+      const fb = fallbackLabel || ""
+      return { device: null, visualIndex: -1, label: fb, phone: Model.isPhone(fb), onAcl: false, address: "" }
+    }
+    readonly property string holdFallbackLabel: seat.incomingDevice ? String(seat.incomingDevice.label || "") : seat.holdPeerLabel
+    readonly property var slotZero: slotInfo(slotZeroKey, slotZeroKey === "" && slotOneKey !== "" ? holdFallbackLabel : "")
+    readonly property var slotOne: slotInfo(slotOneKey, slotOneKey === "" && slotZeroKey !== "" ? holdFallbackLabel : "")
+    function slotX(visualIndex, iconWidth) {
+      if (seat.occupantTwo) {
+        return visualIndex === 1
+          ? iconStack.width / 2 + iconStack.centerDistance / 2 - iconWidth / 2
+          : iconStack.width / 2 - iconStack.centerDistance / 2 - iconWidth / 2
+      }
+      return seat.holdRight
+        ? iconStack.width / 2 + iconStack.centerDistance / 2 - iconWidth / 2
+        : (iconStack.width - iconWidth) / 2
     }
     onLastPairOrderChanged: if (orderName && !root.sameOrder(lastPairOrder, savedOrder.pair || [])) root.orderDrawn(orderName, "pair", lastPairOrder.slice())
     function syncSeatedMemory() {
@@ -605,8 +655,26 @@ Item {
       readonly property real centerDistance: !(seat.occupantTwo || seat.holdRight) ? 0
         : Math.max(26 + firstPerson.iconWidth / 2 + secondPerson.iconWidth / 2, 16 + firstPerson.labelWidth / 2 + secondPerson.labelWidth / 2)
       height: Math.max(firstPerson.height, secondPerson.height); y: seat.ellipseTop - seat.stackChipH + 14
-      Occupant { id: firstPerson; x: seat.occupantTwo ? parent.width / 2 - iconStack.centerDistance / 2 - iconWidth / 2 : seat.holdRight ? parent.width / 2 + iconStack.centerDistance / 2 - iconWidth / 2 : (parent.width - iconWidth) / 2; channel: seat; visible: !!seat.occupant && !seat.occupant.standIn; label: seat.occupantLabel; phone: Model.isPhone(seat.occupantLabel); onAcl: seat.occupantOnAcl; deviceIndex: 0; address: seat.occupant ? seat.occupant.address || "" : "" }
-      Occupant { id: secondPerson; x: parent.width / 2 + iconStack.centerDistance / 2 - iconWidth / 2; channel: seat; visible: !!seat.occupantTwo && !seat.occupantTwo.standIn; label: seat.occupantTwo ? seat.occupantTwoLabel : (seat.incomingDevice ? String(seat.incomingDevice.label || "") : seat.holdPeerLabel); phone: Model.isPhone(seat.occupantTwoLabel); onAcl: seat.occupantTwo ? seat.occupantTwo.onAcl !== false : false; deviceIndex: 1; address: seat.occupantTwo ? seat.occupantTwo.address || "" : "" }
+      Occupant {
+        id: firstPerson
+        x: seat.slotX(seat.slotZero.visualIndex, iconWidth)
+        channel: seat
+        visible: !!seat.slotZero.device && !seat.slotZero.device.standIn
+        label: seat.slotZero.label; phone: seat.slotZero.phone; onAcl: seat.slotZero.onAcl
+        visualIndex: seat.slotZero.visualIndex
+        deviceIndex: seat.slotZero.visualIndex >= 0 ? seat.slotZero.visualIndex : (seat.slotOne.visualIndex === 0 ? 1 : 0)
+        address: seat.slotZero.address
+      }
+      Occupant {
+        id: secondPerson
+        x: seat.slotX(seat.slotOne.visualIndex, iconWidth)
+        channel: seat
+        visible: !!seat.slotOne.device && !seat.slotOne.device.standIn
+        label: seat.slotOne.label; phone: seat.slotOne.phone; onAcl: seat.slotOne.onAcl
+        visualIndex: seat.slotOne.visualIndex
+        deviceIndex: seat.slotOne.visualIndex >= 0 ? seat.slotOne.visualIndex : (seat.slotZero.visualIndex === 1 ? 0 : 1)
+        address: seat.slotOne.address
+      }
     }
 
     Item {
@@ -718,12 +786,12 @@ Item {
 
   component Occupant: Item {
     id: person; required property SeatChannel channel
-    property string label; property bool phone; property bool onAcl; property int deviceIndex; property string address
+    property string label; property bool phone; property bool onAcl; property int deviceIndex; property int visualIndex: -1; property string address
     readonly property real iconWidth: device.width; readonly property real labelWidth: name.implicitWidth
     readonly property bool lit: Model.seatDeviceLit({ address: person.address, onAcl: person.onAcl }, person.channel.layout, person.channel.ownsAudio)
     readonly property real labelGap: person.channel.padRy - 14 - name.implicitHeight / 2
     readonly property string shown: visible ? root.norm(address) : ""
-    readonly property bool morphingIn: person.deviceIndex === 0 && person.channel.unknownMorphing
+    readonly property bool morphingIn: person.visualIndex === 0 && person.channel.unknownMorphing
     opacity: motion.pending ? 0 : morphingIn ? person.channel.morphProgress : 1
     readonly property bool arriving: motion.arriving
     onXChanged: motion.relayout(x); transform: motion.shift

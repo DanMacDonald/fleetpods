@@ -139,7 +139,7 @@ TestCase {
     verify(apple.showWaiting)
   }
 
-  function test_ownerStaysRightAcrossFleetAndIncomingLandsLeft() {
+  function test_ownerStaysRightWithContinuousEffectsAcrossHandover() {
     var gram = { address: "D0:C6:37:2F:D0:9F", label: "lg-gram", onAcl: true }
     var xps = { address: "A8:72:4D:0C:7C:EE", label: "omarchy-xps", onAcl: true }
     var mbp = { address: "70:13:84:E6:89:84", label: "omarchy-mbp", onAcl: true }
@@ -148,119 +148,140 @@ TestCase {
         seats: { apple: [], omarchy: [] }, availableApple: [], availableOmarchy: [],
         appleElsewhere: false, appleElsewherePlaying: false, appleSeatUnknown: false, appleTrayAvailable: true, appleTrayRemembered: false,
         appleOwnsAudio: false, omarchyOwnsAudio: true, audioPlaying: true, connectedToOmarchy: true,
+        linuxHeld: true, viewOwnershipUnknown: false,
         audioDeviceAddress: mbp.address, omarchyTransitionLabel: "", attempt: { kind: "none" },
         incomingOmarchyAddress: ""
       }, over)
     }
 
-    // 1. Evictee perspective (XPS): mbp owns audio on the right, xps on the left.
-    // When xps leaves to admit gram, mbp stays parked on the right (never slides left or center)
-    // and gram lands in the open left slot.
-    var xpsView = createTemporaryObject(view, this, {
+    // 1. Animated stayer (MBP): solo [mbp] -> [xps, mbp] -> [mbp] (switching to gram) -> [gram, mbp]
+    //    keeps the exact same DeviceIcon instance, right-slot position, halo, and musicNotes
+    //    continuously active across arrival, departure, and 3-node handover without a single drop.
+    var live = createTemporaryObject(view, this, {
+      presentation: pres({
+        seats: { apple: [], omarchy: [mbp] }, availableOmarchy: [xps, gram],
+        attempt: { kind: "connecting" }, incomingOmarchyAddress: xps.address
+      }),
+      localAddress: mbp.address, animatePlacement: true
+    })
+    var liveSeat = findChild(live, "omarchySeat")
+    var mbpIcon = findChild(liveSeat, "deviceOmarchy0")
+    var mbpHalo = findChild(mbpIcon, "halo")
+    var mbpNotes = findChild(mbpIcon, "musicNotes")
+    tryVerify(function () { return mbpNotes.emitting && Math.abs(mbpHalo.opacity - 1) <= 0.02 }, 500)
+
+    var drops = 0
+    mbpNotes.emittingChanged.connect(function () { if (!mbpNotes.emitting) ++drops })
+
+    live.presentation = pres({
+      seats: { apple: [], omarchy: [xps, mbp] }, availableOmarchy: [gram]
+    })
+    for (var i = 0; i < 4; ++i) {
+      wait(30)
+      compare(findChild(liveSeat, "deviceOmarchy1"), mbpIcon)
+      verify(mbpNotes.emitting)
+      fuzzyCompare(mbpHalo.opacity, 1, 0.02)
+      compare(mbpIcon.parent.parent.opacity, 1)
+    }
+    compare([liveSeat.occupantLabel, liveSeat.occupantTwoLabel], ["omarchy-xps", "omarchy-mbp"])
+    verify(mbpIcon.parent.parent.x > liveSeat.width / 2)
+
+    live.presentation = pres({
+      seats: { apple: [], omarchy: [mbp] }, availableOmarchy: [gram, xps],
+      attempt: { kind: "switching" }, incomingOmarchyAddress: gram.address
+    })
+    wait(60)
+    compare(findChild(liveSeat, "deviceOmarchy0"), mbpIcon)
+    verify(liveSeat.holdRight && mbpIcon.parent.parent.x > liveSeat.width / 2)
+    verify(mbpNotes.emitting)
+    fuzzyCompare(mbpHalo.opacity, 1, 0.02)
+
+    live.presentation = pres({
+      seats: { apple: [], omarchy: [gram, mbp] }, availableOmarchy: [xps]
+    })
+    for (var j = 0; j < 4; ++j) {
+      wait(30)
+      compare(findChild(liveSeat, "deviceOmarchy1"), mbpIcon)
+      verify(mbpIcon.parent.parent.x > liveSeat.width / 2)
+      verify(mbpNotes.emitting)
+      fuzzyCompare(mbpHalo.opacity, 1, 0.02)
+      compare(mbpIcon.parent.parent.opacity, 1)
+    }
+    compare([liveSeat.occupantLabel, liveSeat.occupantTwoLabel], ["lg-gram", "omarchy-mbp"])
+    verify(!liveSeat.holdRight)
+    compare(drops, 0)
+
+    // 2. Non-animated handover edge cases on one reused SeatsView:
+    //    (a) Evictee perspective (XPS) with switching -> [mbp, gram]
+    //    (b) Connecting phase & brief none gap ([gram, mbp] -> switching -> connecting -> none -> [xps, mbp])
+    //    (c) Stayer without switching flag ([mbp, xps] -> [mbp] -> [gram, mbp])
+    //    (d) 2-laptop departure with no other waiting peer does not hold right.
+    var seatView = createTemporaryObject(view, this, {
       presentation: pres({ seats: { apple: [], omarchy: [mbp, xps] }, availableOmarchy: [gram] }),
       localAddress: xps.address, animatePlacement: false
     })
-    wait(30)
-    var xpsSeat = findChild(xpsView, "omarchySeat")
-    compare([xpsSeat.occupantLabel, xpsSeat.occupantTwoLabel], ["omarchy-xps", "omarchy-mbp"])
-    var xpsFirst = findChild(xpsSeat, "deviceOmarchy0").parent.parent
-    var xpsSecond = findChild(xpsSeat, "deviceOmarchy1").parent.parent
-    verify(xpsSecond.x > xpsSeat.width / 2)
+    wait(20)
+    var seat = findChild(seatView, "omarchySeat")
+    var first = findChild(seat, "deviceOmarchy0").parent.parent
+    var second = findChild(seat, "deviceOmarchy1").parent.parent
+    compare([seat.occupantLabel, seat.occupantTwoLabel], ["omarchy-xps", "omarchy-mbp"])
+    verify(second.x > seat.width / 2)
 
-    xpsView.presentation = pres({
-      seats: { apple: [], omarchy: [mbp] },
-      availableOmarchy: [gram, xps],
-      connectedToOmarchy: false,
-      attempt: { kind: "switching" },
-      incomingOmarchyAddress: gram.address
+    seatView.presentation = pres({
+      seats: { apple: [], omarchy: [mbp] }, availableOmarchy: [gram, xps],
+      connectedToOmarchy: false, attempt: { kind: "switching" }, incomingOmarchyAddress: gram.address
     })
-    wait(30)
-    verify(xpsSeat.pairIncoming)
-    verify(xpsSeat.holdRight)
-    verify(xpsFirst.x > xpsSeat.width / 2)
+    wait(20)
+    verify(seat.pairIncoming && seat.holdRight && first.x > seat.width / 2)
 
-    xpsView.presentation = pres({
-      seats: { apple: [], omarchy: [mbp, gram] },
-      availableOmarchy: [xps],
-      connectedToOmarchy: false
+    seatView.presentation = pres({
+      seats: { apple: [], omarchy: [mbp, gram] }, availableOmarchy: [xps], connectedToOmarchy: false
     })
-    wait(30)
-    compare([xpsSeat.occupantLabel, xpsSeat.occupantTwoLabel], ["lg-gram", "omarchy-mbp"])
+    wait(20)
+    compare([seat.occupantLabel, seat.occupantTwoLabel], ["lg-gram", "omarchy-mbp"])
 
-    // 2. Stayer perspective (MBP): xps disconnects while gram is waiting in tray.
-    // Even without switching=true, mbp holds the right slot until gram arrives on the left.
-    var mbpView = createTemporaryObject(view, this, {
-      presentation: pres({ seats: { apple: [], omarchy: [mbp, xps] }, availableOmarchy: [gram] }),
-      localAddress: mbp.address, animatePlacement: false
-    })
-    wait(30)
-    var mbpSeat = findChild(mbpView, "omarchySeat")
-    compare([mbpSeat.occupantLabel, mbpSeat.occupantTwoLabel], ["omarchy-xps", "omarchy-mbp"])
-    var mbpFirst = findChild(mbpSeat, "deviceOmarchy0").parent.parent
-
-    mbpView.presentation = pres({
-      seats: { apple: [], omarchy: [mbp] },
-      availableOmarchy: [gram, xps]
-    })
-    wait(30)
-    verify(mbpSeat.holdRight)
-    verify(mbpFirst.x > mbpSeat.width / 2)
-
-    mbpView.presentation = pres({
-      seats: { apple: [], omarchy: [gram, mbp] },
-      availableOmarchy: [xps]
-    })
-    wait(30)
-    compare([mbpSeat.occupantLabel, mbpSeat.occupantTwoLabel], ["lg-gram", "omarchy-mbp"])
-    verify(!mbpSeat.holdRight)
-
-    // 3. Connecting phase & brief transition gap: when [gram, mbp] hands over to xps,
-    //    mbp stays parked on the right across switching -> connecting -> brief none gap
-    //    before xps lands on the left (never slides to center).
-    var gapView = createTemporaryObject(view, this, {
-      presentation: pres({ seats: { apple: [], omarchy: [gram, mbp] }, availableOmarchy: [xps], connectedToOmarchy: false }),
-      localAddress: xps.address, animatePlacement: false
-    })
-    wait(30)
-    var gapSeat = findChild(gapView, "omarchySeat")
-    var gapFirst = findChild(gapSeat, "deviceOmarchy0").parent.parent
-    gapView.presentation = pres({
+    // (b) switching -> connecting -> brief none gap keeps mbp parked right until xps lands.
+    seatView.presentation = pres({
       seats: { apple: [], omarchy: [mbp] }, availableOmarchy: [xps, gram], connectedToOmarchy: false,
       attempt: { kind: "switching" }, incomingOmarchyAddress: xps.address
     })
-    wait(30)
-    verify(gapSeat.holdRight && gapFirst.x > gapSeat.width / 2)
-    // Transition from switching -> connecting keeps pairIncoming and right slot held.
-    gapView.presentation = pres({
+    wait(20)
+    verify(seat.holdRight && first.x > seat.width / 2)
+    seatView.presentation = pres({
       seats: { apple: [], omarchy: [mbp] }, availableOmarchy: [xps, gram], connectedToOmarchy: false,
       attempt: { kind: "connecting" }, incomingOmarchyAddress: xps.address
     })
-    wait(30)
-    verify(gapSeat.pairIncoming && gapSeat.holdRight && gapFirst.x > gapSeat.width / 2)
-    // Brief gap where attempt drops to none before the 2-device roster arrives still holds right.
-    gapView.presentation = pres({
+    wait(20)
+    verify(seat.pairIncoming && seat.holdRight && first.x > seat.width / 2)
+    seatView.presentation = pres({
       seats: { apple: [], omarchy: [mbp] }, availableOmarchy: [xps, gram], connectedToOmarchy: false,
       attempt: { kind: "none" }, incomingOmarchyAddress: ""
     })
-    wait(600)
-    verify(gapSeat.holdRight && gapFirst.x > gapSeat.width / 2)
-    gapView.presentation = pres({
+    wait(250)
+    verify(seat.holdRight && first.x > seat.width / 2)
+    seatView.presentation = pres({
       seats: { apple: [], omarchy: [xps, mbp] }, availableOmarchy: [gram], connectedToOmarchy: true
     })
-    wait(30)
-    compare([gapSeat.occupantLabel, gapSeat.occupantTwoLabel], ["omarchy-xps", "omarchy-mbp"])
-    verify(!gapSeat.holdRight)
+    wait(20)
+    compare([seat.occupantLabel, seat.occupantTwoLabel], ["omarchy-xps", "omarchy-mbp"])
+    verify(!seat.holdRight)
 
-    // 4. 2-laptop departure (no other waiting peer besides the departed one): does not hold right.
-    var soloView = createTemporaryObject(view, this, {
-      presentation: pres({ seats: { apple: [], omarchy: [xps, mbp] }, availableOmarchy: [] }),
-      localAddress: mbp.address, animatePlacement: false
-    })
-    wait(30)
-    var soloSeat = findChild(soloView, "omarchySeat")
-    soloView.presentation = pres({ seats: { apple: [], omarchy: [mbp] }, availableOmarchy: [xps] })
-    wait(30)
-    verify(!soloSeat.holdRight)
+    // (c) Stayer without switching=true still holds right while another waiting peer is in tray.
+    seatView.localAddress = mbp.address
+    seatView.presentation = pres({ seats: { apple: [], omarchy: [mbp] }, availableOmarchy: [gram, xps] })
+    wait(20)
+    verify(seat.holdRight && first.x > seat.width / 2)
+    seatView.presentation = pres({ seats: { apple: [], omarchy: [gram, mbp] }, availableOmarchy: [xps] })
+    wait(20)
+    compare([seat.occupantLabel, seat.occupantTwoLabel], ["lg-gram", "omarchy-mbp"])
+    verify(!seat.holdRight)
+
+    // (d) 2-laptop departure (no other waiting peer besides the departed one): does not hold right.
+    seatView.presentation = pres({ seats: { apple: [], omarchy: [xps, mbp] }, availableOmarchy: [] })
+    wait(20)
+    seatView.presentation = pres({ seats: { apple: [], omarchy: [mbp] }, availableOmarchy: [xps] })
+    wait(20)
+    verify(!seat.holdRight)
   }
 
   function test_connectingTrayDevicePulsesThenHoldsThroughGlideAndFadesOnArrival() {
@@ -284,7 +305,6 @@ TestCase {
     var item = createTemporaryObject(view, this, {
       presentation: pres({}), localAddress: xps.address, animatePlacement: false
     })
-    wait(350)
     var w0 = findChild(item, "waitingOmarchy0"), w1 = findChild(item, "waitingOmarchy1")
     var gramTile = w0.label === "lg-gram" ? w0 : w1
     var xpsTile = w0.label === "omarchy-xps" ? w0 : w1
@@ -292,7 +312,7 @@ TestCase {
     verify(!xpsTile.connecting)
     var gramPulse = findChild(gramTile, "connectingPulse")
     var xpsPulse = findChild(xpsTile, "connectingPulse")
-    verify(gramPulse.visible && gramPulse.opacity > 0.2)
+    tryVerify(function() { return gramPulse.visible && gramPulse.opacity > 0.2 }, 500)
     verify(!xpsPulse.visible)
 
     // Once lg-gram seats, it keeps its edge bright while gliding to the seat (450ms),
@@ -301,7 +321,7 @@ TestCase {
       seats: { apple: [], omarchy: [mbp, gram] }, availableOmarchy: [xps],
       omarchyTransitionLabel: "", attempt: { kind: "none" }, incomingOmarchyAddress: ""
     })
-    wait(200)
+    wait(150)
     var xpsOnly = findChild(item, "waitingOmarchy0")
     verify(!xpsOnly.connecting)
     verify(!findChild(xpsOnly, "connectingPulse").visible)
@@ -320,14 +340,12 @@ TestCase {
     var a0 = findChild(item, "waitingApple0"), a1 = findChild(item, "waitingApple1")
     verify(!a0.connecting && !a1.connecting)
     item.reconnectBusy = true
-    wait(350)
     var phoneTile = a0.phone ? a0 : a1
     var macTile = a0.phone ? a1 : a0
     verify(phoneTile.connecting && macTile.connecting)
     var phonePulse = findChild(phoneTile, "connectingPulse")
     var macPulse = findChild(macTile, "connectingPulse")
-    verify(phonePulse.visible && phonePulse.opacity > 0.2)
-    verify(macPulse.visible && macPulse.opacity > 0.2)
+    tryVerify(function() { return phonePulse.visible && phonePulse.opacity > 0.2 && macPulse.visible && macPulse.opacity > 0.2 }, 500)
 
     item.reconnectBusy = false
     wait(40)

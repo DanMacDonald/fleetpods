@@ -78,6 +78,7 @@ pub struct Bus {
 pub struct Inventory {
     pub adapters: HashMap<String, Address>,
     pub adapter_modalias: HashMap<String, String>,
+    pub adapter_adv_instances: HashMap<String, u8>,
     pub devices: Vec<Device>,
     pub transports: HashMap<Address, bool>,
 }
@@ -179,6 +180,18 @@ impl Bus {
                 Some((p.to_string(), prop_text(ifaces.get("org.bluez.Adapter1")?, "Modalias")?))
             })
             .collect();
+        let adapter_adv_instances: HashMap<_, _> = objects
+            .iter()
+            .filter_map(|(p, ifaces)| {
+                let mgr = ifaces.get("org.bluez.LEAdvertisingManager1")?;
+                let supported =
+                    mgr.get("SupportedInstances")?.0.as_u64()?.min(u8::MAX as u64) as u8;
+                let active = mgr.get("ActiveInstances").and_then(|v| v.0.as_u64()).unwrap_or(0);
+                // Total capacity is supported (available) + active (already registered).
+                let total = (supported as u64 + active).min(u8::MAX as u64) as u8;
+                Some((p.to_string(), total.max(1)))
+            })
+            .collect();
         let devices = objects
             .iter()
             .filter_map(|(p, ifaces)| device_from(p, ifaces.get("org.bluez.Device1")?, &adapters))
@@ -191,7 +204,7 @@ impl Bus {
                 *transports.entry(d).or_insert(false) |= active;
             }
         }
-        Ok(Inventory { adapters, adapter_modalias, devices, transports })
+        Ok(Inventory { adapters, adapter_modalias, adapter_adv_instances, devices, transports })
     }
     pub(crate) fn get_bool(&self, path: &str, iface: &str, prop: &str) -> Result<bool, String> {
         self.proxy(path).get(iface, prop).map_err(|e| e.to_string())

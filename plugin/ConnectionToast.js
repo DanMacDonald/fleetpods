@@ -99,10 +99,10 @@ function project(status, reachable, now, panelOpen) {
   var taker = phase === "cancelled" && Model.playingOn(s, "remote") ? Model.peerInfo(s.remoteSourceAddress, s.localAddress, s.localName, s.devices) : null
   var levels = (s.isHeadset ? [s.headset] : [s.left, s.right]).filter(function(p) { return p && typeof p.level === "number" && p.level >= 0 && p.level <= 100 }).map(function(p) { return p.level })
   var fresh = s.connected || (Number(s.lastAdvertisementMs) > 0 && now - s.lastAdvertisementMs < 300000)
-  var target = reachable && state ? (opensToast(phase) && (busy || (s.ownershipIntent === "claim" && success)) ? key : "") : null
+  var target = reachable && state ? ((opensToast(phase) && (busy || (s.ownershipIntent === "claim" && success))) || s.audioTransportActive === true ? key : "") : null
   var vol = s.volume || {}, inviteId = reachable && fleet.phase === "incoming" ? String(fleet.id || "") : ""
   var invitePeer = inviteId ? label(fleet.peer_name || fleet.peer_address || "A nearby machine") : ""
-  return { key: key, target: target, busy: busy, phase: phase, name: label(s.modelName || s.deviceName),
+  return { key: key, target: target, busy: busy, phase: phase, transportActive: s.audioTransportActive === true, name: label(s.modelName || s.deviceName),
     takenBy: taker && taker.kind !== "unknown" ? label(taker.label) : "",
     volume: typeof vol.percent === "number" ? vol.percent : -1, volumeAt: vol.adjustedMs || 0,
     inviteId: inviteId, invitePeer: invitePeer, panelOpen: panelOpen === true,
@@ -111,8 +111,9 @@ function project(status, reachable, now, panelOpen) {
 function step(previous, input, now, observed, duration, enabled) {
   observed = observed || {}; duration = duration === undefined ? 1000 : duration
   var busy = enabled !== false && input.busy, s = Object.assign({}, previous)
+  var alreadyStreaming = input.transportActive === true && (s.target === null || s.target === input.key)
   var acquired = input.target && s.target !== null && input.target !== s.target && opensToast(input.phase)
-  var progressing = busy && opensToast(input.phase) && (!s.busy || s.key !== input.key || !s.started)
+  var progressing = busy && !alreadyStreaming && opensToast(input.phase) && (!s.busy || s.key !== input.key || !s.started)
   if ((!s.visible || s.key !== input.key) && (acquired || progressing)) s = Object.assign(initial(), { key: input.key, started: now, visible: true })
   s.busy = busy; s.target = input.target === undefined ? null : input.target; s.input = input; s.phase = input.phase
   var current = observed.episode === undefined || observed.episode === s.started

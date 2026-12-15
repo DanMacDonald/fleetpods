@@ -616,7 +616,7 @@ impl Daemon {
             Advance::Fail(reason) => {
                 self.session.pending_join.clear_background();
                 self.seat.note_failure(reason, now);
-                if self.background_connection_allowed(now.mono)
+                if self.background_connection_allowed(now)
                     && !self.accessory.playback_blocked()
                     && self.enforce_connection_admission(now.mono)
                     && matches!(self.connection.reopen_background(now.mono), Claim::Started(_))
@@ -828,7 +828,13 @@ impl Daemon {
             self.idle_claim.pending = Some(input);
             return if self.claim_idle_on_activity(now) { "accepted" } else { "ignored" };
         }
-        if self.outside_device_playing(now)
+        let target = self.activity_target(now);
+        let fleet_peer_seated = matches!(
+            target,
+            ActivityTarget::One(peer)
+                if self.fresh_active_roster(now).is_some_and(|r| r.peers.contains(&peer))
+        );
+        if (self.outside_device_playing(now) && !fleet_peer_seated)
             || self.hold.outside_playing_blocks_input(now.mono)
             || self.hold.slot_held(now.mono)
             || (self.accessory.model == Model::AirPodsMax2
@@ -837,7 +843,6 @@ impl Daemon {
         {
             return "ignored";
         }
-        let target = self.activity_target(now);
         if matches!(target, ActivityTarget::One(_)) {
             self.hold.owner_landed();
         } else if self.hold.owner_blocked(now.mono) {
@@ -869,15 +874,16 @@ impl Daemon {
             }
         }
     }
-    fn background_connection_allowed(&self, now: MonoMs) -> bool {
+    fn background_connection_allowed(&self, now: Clock) -> bool {
         self.preferred_connection_allowed()
             && self.config.accessory.is_some()
             && !self.radio_quiet()
             && !self.disconnected()
-            && self.accessory_available(now)
+            && !self.outside_device_playing(now)
+            && self.accessory_available(now.mono)
     }
     pub(super) fn open_background_connection(&mut self, now: Clock) {
-        if self.background_connection_allowed(now.mono) {
+        if self.background_connection_allowed(now) {
             self.session.pending_join = PendingJoin::Background;
             self.begin_direct_open(now);
         } else {

@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod beacon;
 pub mod cppmsg;
 pub mod crypto;
 pub mod enroll;

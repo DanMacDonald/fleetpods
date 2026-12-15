@@ -28,6 +28,27 @@ eq(T.step(s, p(playing), 5000).visible, false, 'Completion dismisses')
 eq(T.step(T.initial(), p(playing), 1000).visible, false, 'Startup during playback stays quiet')
 eq(T.step(T.initial(), p(waiting), 1000).visible, false, 'Initial paused route stays quiet')
 
+// Redeploy / restart while audio transport is already active must never show a connecting/routing toast.
+const redeployRouting = {...linking, connectionLifecycle: {state: 'routing', waiting_for: 'stream_route'}, audioTransportActive: true}
+s = T.step(T.initial(), p(redeployRouting), 1000)
+eq([s.visible, s.target], [false, 'AirPods Max 2'], 'QML startup with already-active transport stays quiet during transient routing')
+s = T.step(s, p(playing), 1200)
+eq(s.visible, false, 'Transition from startup active transport into streaming stays quiet')
+// Even if first poll after daemon restart arrives before PipeWire claims playback (ownershipIntent: none):
+const redeployPreClaim = {...idle, ownershipIntent: 'none', connectionLifecycle: {state: 'control_ready'}, audioTransportActive: true}
+s = T.step(T.initial(), p(redeployPreClaim), 2000)
+eq(s.visible, false, 'Pre-claim startup with active transport stays quiet')
+s = T.step(s, p(redeployRouting), 2050)
+eq(s.visible, false, 'Subsequent transient routing while transport stays active remains quiet')
+s = T.step(s, p(playing), 2100)
+eq(s.visible, false, 'Settling into streaming after daemon restart remains quiet')
+// Daemon restart while QML stayed running (offline poll followed by active transport):
+s = T.step(s, T.project(playing, false, 3000), 3000)
+s = T.step(s, p(redeployRouting), 3500)
+eq(s.visible, false, 'Daemon reconnect with active transport stays quiet')
+s = T.step(s, p(playing), 3700)
+eq(s.visible, false, 'Daemon reconnect settling into streaming stays quiet')
+
 s = T.step(T.step(T.initial(), p(linking), 1000), p(linking), 2000, {dismissed: true})
 eq(T.step(s, p(linking), 3000).visible, false, 'Dismissed attempt stays closed')
 eq(T.step(T.step(s, p(playing), 4000), p(linking), 5000).visible, true, 'Next attempt can notify')

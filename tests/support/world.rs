@@ -41,6 +41,7 @@ struct Host {
     effects: Vec<Effect>,
     watermark: Option<Vec<u8>>,
     activity: Option<Vec<u8>>,
+    active_beacon: Option<(Vec<u8>, u64)>,
 }
 
 impl Host {
@@ -53,6 +54,7 @@ impl Host {
         let mut daemon = Daemon::new(name);
         daemon.set_device_key(Self::dev_key(address));
         daemon.set_local_address(Some(address));
+        daemon.set_air_channels(3);
         daemon.select_accessory(Some(pods));
         daemon.set_identity("AirPods Pro", "A3064");
         Self { name: name.into(), daemon, address: Some(address), ..Self::default() }
@@ -91,6 +93,11 @@ pub struct World {
     rx_letter_keep_mod: BTreeMap<String, usize>,
     rx_letter_count: BTreeMap<String, usize>,
     advertisements: Vec<(String, Vec<u8>)>,
+    delivered_beacons: BTreeMap<(String, String), Vec<u8>>,
+    beacon_tx_counts: BTreeMap<String, usize>,
+    control_tx_counts: BTreeMap<String, usize>,
+    beacon_proofs_sent: BTreeMap<(String, Address), usize>,
+    beacon_proof_frames: Vec<(String, Vec<u8>)>,
 }
 
 impl World {
@@ -130,7 +137,16 @@ impl World {
         w.enroll("gram", "xps");
         w.unlock_admin("xps", "secret");
         w.enroll("xps", "mbp");
-        w.run_for(12_000);
+        w.run_until(12_000, |w| {
+            w.enrolled("gram")
+                && w.enrolled("xps")
+                && w.enrolled("mbp")
+                && w.saved_fleet("gram").is_some_and(|f| f.members.len() == 3)
+                && w.saved_fleet("gram").map(|f| f.envelope_hash())
+                    == w.saved_fleet("xps").map(|f| f.envelope_hash())
+                && w.saved_fleet("mbp").map(|f| f.envelope_hash())
+                    == w.saved_fleet("xps").map(|f| f.envelope_hash())
+        });
         assert!(w.enrolled("gram") && w.enrolled("xps") && w.enrolled("mbp"));
         w
     }
@@ -193,10 +209,17 @@ impl World {
 
     pub fn enroll(&mut self, from: &str, to: &str) {
         self.invite(from, to);
-        self.run_for(12_000);
+        self.run_until(12_000, |w| {
+            w.fleet_str(from, "code").is_some() && w.phase(to) == "incoming"
+        });
         if let Some(code) = self.fleet_str(from, "code") {
             self.submit(to, from, &code);
-            self.run_for(12_000);
+            self.run_until(12_000, |w| {
+                w.phase(from) == "success"
+                    && w.phase(to) == "success"
+                    && w.enrolled(from)
+                    && w.enrolled(to)
+            });
         }
     }
 
@@ -237,6 +260,8 @@ impl World {
             op(self);
         }
         self.drain();
+        self.rebroadcast_hardware_beacons();
+        self.drain();
         for name in self.host_names() {
             self.step_host(&name, Input::Tick);
         }
@@ -248,12 +273,77 @@ impl World {
         self.faults.clear();
     }
 
+    /// Model real BlueZ BLE hardware periodic advertising (250–400ms interval) combined with
+    /// receiver `PropertiesChanged("ServiceData")` deduplication: each host's active beacon
+    /// keeps repeating over RF every 300ms, and any peer that has not yet received that exact
+    /// payload (e.g. missed an earlier RF packet due to loss or was offline) receives it once.
+    fn rebroadcast_hardware_beacons(&mut self) {
+        let mut due = Vec::new();
+        for (name, host) in &mut self.hosts {
+            if let Some((bytes, last_rf)) = host.active_beacon.as_mut() {
+                if self.mono.saturating_sub(*last_rf) >= 300 {
+                    *last_rf = self.mono;
+                    due.push((name.clone(), bytes.clone()));
+                }
+            }
+        }
+        for (sender, bytes) in due {
+            self.deliver_beacon_rf(&sender, &bytes);
+        }
+    }
+
+    fn deliver_beacon_rf(&mut self, sender: &str, bytes: &[u8]) {
+        let id: [u8; 8] = Sha256::digest(bytes)[..8].try_into().unwrap();
+        for other in self.host_names().into_iter().filter(|o| o != sender) {
+            if self
+                .delivered_beacons
+                .get(&(sender.to_owned(), other.clone()))
+                .is_some_and(|prev| prev == bytes)
+            {
+                continue;
+            }
+            if let Some(&drop_slots) = self.drop_initial_letter_slots.get(&other) {
+                let entry = self.seen_letter_slots.entry((other.clone(), id)).or_insert(0);
+                *entry += 1;
+                if *entry <= drop_slots {
+                    self.dropped_fragments += 1;
+                    continue;
+                }
+            }
+            if let Some(&period) = self.rx_letter_keep_mod.get(&other) {
+                let count = self.rx_letter_count.entry(other.clone()).or_insert(0);
+                *count += 1;
+                if !(*count).is_multiple_of(period) {
+                    self.dropped_fragments += 1;
+                    continue;
+                }
+            }
+            self.delivered_beacons.insert((sender.to_owned(), other.clone()), bytes.to_vec());
+            self.step_host(&other, Input::Advertisement(bytes.to_vec()));
+        }
+    }
+
     pub fn run_for(&mut self, ms: u64) {
         self.settle();
         let end = self.mono + ms;
         while self.mono < end {
             self.step_ms((end - self.mono).min(100));
         }
+    }
+
+    pub fn run_until(&mut self, max_ms: u64, pred: impl Fn(&Self) -> bool) -> bool {
+        self.settle();
+        if pred(self) {
+            return true;
+        }
+        let end = self.mono + max_ms;
+        while self.mono < end {
+            self.step_ms((end - self.mono).min(100));
+            if pred(self) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn command(&mut self, host: &str, line: &str) -> String {
@@ -334,15 +424,6 @@ impl World {
     }
     pub fn clear_revocation_persist_failure(&mut self, host: &str) {
         self.fail_revocation_persist.remove(host);
-    }
-    pub fn remove_member(
-        &mut self,
-        admin_host: &str,
-        target_host: &str,
-        passphrase: &str,
-        new_passphrase: Option<&str>,
-    ) -> bool {
-        self.remove_member_inner(admin_host, target_host, passphrase, new_passphrase, false)
     }
     pub fn remove_member_revoking(
         &mut self,
@@ -588,6 +669,7 @@ impl World {
     pub fn resume(&mut self, host: &str) {
         let h = host.to_string();
         self.defer(move |w| {
+            w.delivered_beacons.retain(|(_, r), _| r != &h);
             w.step_host(&h, Input::Resume);
         });
     }
@@ -597,7 +679,9 @@ impl World {
             if let Some(h) = self.hosts.remove(host) {
                 self.offline.insert(host.into(), h);
             }
+            self.delivered_beacons.retain(|(s, r), _| s != host && r != host);
         } else if let Some(h) = self.offline.remove(host) {
+            self.delivered_beacons.retain(|(s, r), _| s != host && r != host);
             self.hosts.insert(host.into(), h);
         }
     }
@@ -628,6 +712,19 @@ impl World {
     pub fn advertisements(&self, host: &str) -> Vec<Vec<u8>> {
         self.advertisements.iter().filter(|(n, _)| n == host).map(|(_, b)| b.clone()).collect()
     }
+    pub fn set_air_channels(&mut self, host: &str, channels: u8) {
+        self.hosts.get_mut(host).expect("host").daemon.set_air_channels(channels);
+    }
+    pub fn beacon_tx_count(&self, host: &str) -> usize {
+        self.beacon_tx_counts.get(host).copied().unwrap_or(0)
+    }
+    pub fn control_tx_count(&self, host: &str) -> usize {
+        self.control_tx_counts.get(host).copied().unwrap_or(0)
+    }
+    pub fn reset_tx_counts(&mut self) {
+        self.beacon_tx_counts.clear();
+        self.control_tx_counts.clear();
+    }
     pub fn drop_route_frames(&mut self, host: &str, count: usize) {
         self.dropped_routes.insert(host.into(), count);
     }
@@ -652,6 +749,15 @@ impl World {
     }
     pub fn drop_letter(&mut self, host: &str, kind: &str) {
         self.dropped_letters.insert((host.into(), kind.into()));
+        for (src, _, bytes) in &self.letters {
+            if src == host && letter_kind(bytes) == Some(kind) {
+                self.blocked_frames.insert((
+                    host.to_owned(),
+                    kind.to_owned(),
+                    Sha256::digest(bytes)[..8].try_into().unwrap(),
+                ));
+            }
+        }
     }
     pub fn allow_letter(&mut self, host: &str, kind: &str) {
         self.dropped_letters.remove(&(host.into(), kind.into()));
@@ -668,25 +774,45 @@ impl World {
     }
     pub fn sent_letter_count(&self, from: &str, to: &str, kind: &str) -> usize {
         let target = self.host_address(to);
-        self.letters
+        let letters = self
+            .letters
             .iter()
             .filter(|(src, dst, bytes)| {
                 src == from && *dst == target && letter_kind(bytes) == Some(kind)
             })
-            .count()
+            .count();
+        let beacon_proofs = if kind == "roster_confirmation" {
+            self.beacon_proofs_sent.get(&(from.to_owned(), target)).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        letters + beacon_proofs
     }
 
     pub fn replay_letter(&mut self, host: &str, kind: &str) {
-        let (_, to, bytes) = self
+        if let Some((_, to, bytes)) = self
             .letters
             .iter()
             .find(|(from, _, bytes)| from == host && letter_kind(bytes) == Some(kind))
-            .expect("captured enrollment letter");
-        for frame in
-            fleetpods::fleet::radio::fragments(bytes, self.hosts[host].addr(), *to, [0xfe; 8])
         {
-            self.inject(&frame);
+            let to = *to;
+            let bytes = bytes.clone();
+            for frame in
+                fleetpods::fleet::radio::fragments(&bytes, self.hosts[host].addr(), to, [0xfe; 8])
+            {
+                self.inject(&frame);
+            }
+            return;
         }
+        if kind == "roster_confirmation" {
+            if let Some((_, frame)) =
+                self.beacon_proof_frames.iter().find(|(from, _)| from == host).cloned()
+            {
+                self.inject(&frame);
+                return;
+            }
+        }
+        panic!("captured {kind} letter for {host}");
     }
 
     pub fn build_same_epoch_roster(&self, signer: &str, member_names: &[&str]) -> Fleet {
@@ -862,48 +988,29 @@ impl World {
             }
             Effect::Advertise(bytes) => {
                 self.advertisements.push((name.to_owned(), bytes.clone()));
-                if bytes.first() == Some(&fleetpods::fleet::route::VERSION) {
-                    if let Some(left) = self.dropped_routes.get_mut(name).filter(|l| **l > 0) {
-                        *left -= 1;
-                        self.dropped_fragments += 1;
-                        return;
-                    }
-                }
-                if bytes.first() == Some(&1)
-                    && bytes.len() > fleetpods::fleet::radio::HEADER
-                    && self
-                        .blocked_frames
-                        .iter()
-                        .any(|(h, _, hash)| h == name && hash == &bytes[23..31])
-                {
-                    self.dropped_fragments += 1;
+                if bytes.first() == Some(&fleetpods::fleet::beacon::VERSION) {
+                    *self.beacon_tx_counts.entry(name.to_owned()).or_insert(0) += 1;
+                    let wire = self.observe_and_filter_beacon(name, bytes);
+                    self.hosts.get_mut(name).unwrap().active_beacon =
+                        Some((wire.clone(), self.mono));
+                    self.delivered_beacons.retain(|(s, _), _| s != name);
+                    self.deliver_beacon_rf(name, &wire);
                     return;
                 }
-                let msg_id = (bytes.first() == Some(&1)
-                    && bytes.len() > fleetpods::fleet::radio::HEADER)
-                    .then(|| <[u8; 8]>::try_from(&bytes[13..21]).unwrap());
-                for other in self.host_names().into_iter().filter(|o| o != name) {
-                    if let (Some(id), Some(&drop_slots)) =
-                        (msg_id, self.drop_initial_letter_slots.get(&other))
-                    {
-                        let entry = self.seen_letter_slots.entry((other.clone(), id)).or_insert(0);
-                        *entry += 1;
-                        if *entry <= drop_slots {
-                            self.dropped_fragments += 1;
-                            continue;
-                        }
-                    }
-                    if let (Some(_), Some(&period)) = (msg_id, self.rx_letter_keep_mod.get(&other))
-                    {
-                        let count = self.rx_letter_count.entry(other.clone()).or_insert(0);
-                        *count += 1;
-                        if !(*count).is_multiple_of(period) {
-                            self.dropped_fragments += 1;
-                            continue;
-                        }
-                    }
-                    self.step_host(&other, Input::Advertisement(bytes.clone()));
-                }
+                self.deliver_ephemeral_adv(name, bytes);
+            }
+            Effect::AdvertiseControl(bytes) => {
+                *self.control_tx_counts.entry(name.to_owned()).or_insert(0) += 1;
+                self.advertisements.push((name.to_owned(), bytes.clone()));
+                self.deliver_ephemeral_adv(name, bytes);
+            }
+            Effect::AdvertiseSetup(bytes) => {
+                self.advertisements.push((name.to_owned(), bytes.clone()));
+                self.deliver_ephemeral_adv(name, bytes);
+            }
+            Effect::ReleaseAir => {
+                self.hosts.get_mut(name).unwrap().active_beacon = None;
+                self.delivered_beacons.retain(|(s, _), _| s != name);
             }
             Effect::Restore(s) => self.hosts.get_mut(name).unwrap().restorations.extend(s),
             Effect::ClearAdminKey { id } => {
@@ -982,6 +1089,80 @@ impl World {
             Effect::StoreWatermark(b) => self.hosts.get_mut(name).unwrap().watermark = Some(b),
             Effect::StoreActivity(b) => self.hosts.get_mut(name).unwrap().activity = Some(b),
             _ => {}
+        }
+    }
+
+    fn observe_and_filter_beacon(&mut self, sender: &str, bytes: Vec<u8>) -> Vec<u8> {
+        let Some(fleet) = self.saved.get(sender).cloned() else { return bytes };
+        let keys = fleetpods::fleet::crypto::FleetKeys {
+            id: fleet.id.bytes(),
+            key: *fleet.key.as_bytes(),
+        };
+        let Some(mut decoded) = fleetpods::fleet::beacon::FleetBeacon::decode(
+            &bytes,
+            &keys,
+            None,
+            fleetpods::types::UnixMs(self.unix),
+        ) else {
+            return bytes;
+        };
+        if decoded.proofs.is_empty() {
+            return bytes;
+        }
+        for entry in &decoded.proofs {
+            if let Some(member) = fleet.member_at(entry.target_idx) {
+                *self.beacon_proofs_sent.entry((sender.to_owned(), member.address)).or_insert(0) +=
+                    1;
+            }
+        }
+        self.beacon_proof_frames.push((sender.to_owned(), bytes.clone()));
+        if self.dropped_letters.contains(&(sender.to_owned(), "roster_confirmation".to_owned())) {
+            self.dropped_fragments += decoded.proofs.len();
+            decoded.proofs.clear();
+            if let Some(stripped) = decoded.encode(&keys) {
+                return stripped;
+            }
+        }
+        bytes
+    }
+
+    fn deliver_ephemeral_adv(&mut self, name: &str, bytes: Vec<u8>) {
+        if bytes.first() == Some(&fleetpods::fleet::route::VERSION) {
+            if let Some(left) = self.dropped_routes.get_mut(name).filter(|l| **l > 0) {
+                *left -= 1;
+                self.dropped_fragments += 1;
+                return;
+            }
+        }
+        if bytes.first() == Some(&1)
+            && bytes.len() > fleetpods::fleet::radio::HEADER
+            && self.blocked_frames.iter().any(|(h, _, hash)| h == name && hash == &bytes[23..31])
+        {
+            self.dropped_fragments += 1;
+            return;
+        }
+        let msg_id = (bytes.first() == Some(&1) && bytes.len() > fleetpods::fleet::radio::HEADER)
+            .then(|| <[u8; 8]>::try_from(&bytes[13..21]).unwrap());
+        for other in self.host_names().into_iter().filter(|o| o != name) {
+            if let (Some(id), Some(&drop_slots)) =
+                (msg_id, self.drop_initial_letter_slots.get(&other))
+            {
+                let entry = self.seen_letter_slots.entry((other.clone(), id)).or_insert(0);
+                *entry += 1;
+                if *entry <= drop_slots {
+                    self.dropped_fragments += 1;
+                    continue;
+                }
+            }
+            if let (Some(_), Some(&period)) = (msg_id, self.rx_letter_keep_mod.get(&other)) {
+                let count = self.rx_letter_count.entry(other.clone()).or_insert(0);
+                *count += 1;
+                if !(*count).is_multiple_of(period) {
+                    self.dropped_fragments += 1;
+                    continue;
+                }
+            }
+            self.step_host(&other, Input::Advertisement(bytes.clone()));
         }
     }
 
@@ -1076,6 +1257,7 @@ impl World {
 
     fn restart_host(&mut self, name: &str) {
         let Some(prev) = self.hosts.remove(name) else { return };
+        self.delivered_beacons.retain(|(s, r), _| s != name && r != name);
         let mut next = Host::new(&prev.name, prev.addr(), self.pods.unwrap());
         let revocations = self.revocations.get(name).cloned().unwrap_or_default();
         next.daemon.restore_revocations(revocations.clone());

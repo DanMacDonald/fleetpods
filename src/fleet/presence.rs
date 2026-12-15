@@ -1,13 +1,10 @@
 use std::collections::BTreeMap;
 
-pub use super::crypto::FleetKeys;
-use super::crypto::{fresh_within, Reader, PRESENCE_DOMAIN};
+use super::crypto::{fresh_within, Reader};
 use crate::types::{valid_name, Address, UnixMs};
 
 pub const VERSION: u8 = 2;
 pub const SETUP: u8 = 5;
-pub const SEALED: u8 = 3;
-pub const SEALED_SESSION: u8 = 4;
 pub const MAX_NAME: usize = 64;
 pub const MAX_ADVERTISEMENT: usize = 123;
 pub const SKEW_MS: u64 = 5_000;
@@ -35,39 +32,13 @@ pub fn advertise_setup(
         Some(false) => 1,
         Some(true) => 2,
     };
-    Some([&[SETUP, flag][..], &clear_body(address, name, sent, None, false)?].concat())
+    Some([&[SETUP, flag][..], &clear_body(address, name, sent)?].concat())
 }
 
-pub fn is_public(data: &[u8]) -> bool {
-    matches!(data.first(), Some(&VERSION | &SETUP))
-}
-
-pub fn advertise_sealed(
-    address: Address,
-    name: &str,
-    sent: UnixMs,
-    keys: &FleetKeys,
-    session: Option<[u8; 16]>,
-) -> Option<Vec<u8>> {
-    if session == Some([0; 16]) {
-        return None;
-    }
-    let body = clear_body(address, name, sent, session, true)?;
-    let frame =
-        keys.seal(if session.is_some() { SEALED_SESSION } else { SEALED }, PRESENCE_DOMAIN, &body)?;
-    (frame.len() <= MAX_ADVERTISEMENT).then_some(frame)
-}
-
-pub fn observe(
-    data: &[u8],
-    local: Option<Address>,
-    now: UnixMs,
-    keys: Option<&FleetKeys>,
-) -> Option<Sight> {
-    let &version = data.first().filter(|&&v| {
-        data.len() <= MAX_ADVERTISEMENT && matches!(v, VERSION | SEALED | SEALED_SESSION | SETUP)
-    })?;
-    let authenticated = !is_public(data);
+pub fn observe(data: &[u8], local: Option<Address>, now: UnixMs) -> Option<Sight> {
+    let &version = data
+        .first()
+        .filter(|&&v| data.len() <= MAX_ADVERTISEMENT && matches!(v, VERSION | SETUP))?;
     let enrolled = match version {
         SETUP => match *data.get(1)? {
             0 => None,
@@ -75,16 +46,9 @@ pub fn observe(
             2 => Some(true),
             _ => return None,
         },
-        _ if authenticated => Some(true),
         _ => None,
     };
-    let owned;
-    let body = if authenticated {
-        owned = keys?.open(version, PRESENCE_DOMAIN, &data[1..])?;
-        owned.as_slice()
-    } else {
-        &data[if version == SETUP { 2 } else { 1 }..]
-    };
+    let body = &data[if version == SETUP { 2 } else { 1 }..];
     let mut r = Reader::new(body);
     let sent = r.unix()?;
     if !fresh_within(sent, now, SKEW_MS, FRESH_MS, true) {
@@ -94,55 +58,30 @@ pub fn observe(
     if local == Some(address) {
         return None;
     }
-    let session = if version == SEALED_SESSION {
-        let s = r.take::<16>()?;
-        if s == [0; 16] {
-            return None;
-        }
-        Some(s)
-    } else {
-        None
-    };
     let tail = r.rest();
     if tail.is_empty() || tail.len() > MAX_NAME {
         return None;
     }
-    let name_bytes = if authenticated {
-        let trimmed = tail.strip_suffix(&[]).unwrap_or(tail);
-        let end = trimmed.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        &trimmed[..end]
-    } else {
-        tail
-    };
-    if name_bytes.is_empty() {
-        return None;
-    }
-    let name = std::str::from_utf8(name_bytes).ok().filter(|n| valid_name(n))?;
-    Some(Sight { address, name: name.to_string(), sent, authenticated, session, enrolled })
+    let name = std::str::from_utf8(tail).ok().filter(|n| valid_name(n))?;
+    Some(Sight {
+        address,
+        name: name.to_string(),
+        sent,
+        authenticated: false,
+        session: None,
+        enrolled,
+    })
 }
 
-fn clear_body(
-    address: Address,
-    name: &str,
-    sent: UnixMs,
-    session: Option<[u8; 16]>,
-    pad_name: bool,
-) -> Option<Vec<u8>> {
+fn clear_body(address: Address, name: &str, sent: UnixMs) -> Option<Vec<u8>> {
     let encoded = name.as_bytes();
     if !valid_name(name) || encoded.is_empty() || encoded.len() > MAX_NAME {
         return None;
     }
-    let name_cap = if pad_name { MAX_NAME } else { encoded.len() };
-    let mut body = Vec::with_capacity(30 + name_cap);
+    let mut body = Vec::with_capacity(14 + encoded.len());
     body.extend(sent.0.to_be_bytes());
     body.extend(address.bytes());
-    if let Some(session) = session {
-        body.extend(session);
-    }
     body.extend(encoded);
-    if pad_name {
-        body.resize(body.len() + (MAX_NAME - encoded.len()), 0);
-    }
     Some(body)
 }
 
@@ -272,57 +211,38 @@ mod tests {
         Address::new([b, 0, 0, 0, 0, 1]).unwrap()
     }
     fn advertise(address: Address, name: &str, sent: UnixMs) -> Option<Vec<u8>> {
-        Some([&[VERSION][..], &clear_body(address, name, sent, None, false)?].concat())
+        Some([&[VERSION][..], &clear_body(address, name, sent)?].concat())
     }
 
     #[test]
-    fn presence_public_setup_and_sealed_security() {
+    fn presence_public_setup_validation() {
         let now = UnixMs(1_700_000_000_000);
         for enrolled in [None, Some(false), Some(true)] {
             let bytes = advertise_setup(addr(2), "gram", now, enrolled).unwrap();
-            let s = observe(&bytes, Some(addr(1)), now, None).unwrap();
+            let s = observe(&bytes, Some(addr(1)), now).unwrap();
             assert_eq!(
                 (s.enrolled, s.authenticated, s.session, s.name.as_str()),
                 (enrolled, false, None, "gram")
             );
-            assert!(observe(&bytes, Some(addr(1)), UnixMs(now.0 + FRESH_MS + 1), None).is_none());
+            assert!(observe(&bytes, Some(addr(1)), UnixMs(now.0 + FRESH_MS + 1)).is_none());
         }
-        assert!(observe(&[SETUP], None, now, None).is_none());
+        assert!(observe(&[SETUP], None, now).is_none());
         let mut bad_setup = advertise_setup(addr(2), "gram", now, Some(true)).unwrap();
         bad_setup[1] = 255;
-        assert!(observe(&bad_setup, None, now, None).is_none());
+        assert!(observe(&bad_setup, None, now).is_none());
 
         let frame = advertise(addr(2), "xps", now).unwrap();
-        let s = observe(&frame, Some(addr(1)), now, None).unwrap();
+        let s = observe(&frame, Some(addr(1)), now).unwrap();
         assert_eq!(
             (s.address, s.name.as_str(), s.sent, s.authenticated),
             (addr(2), "xps", now, false)
         );
-        assert!(observe(&frame, Some(addr(2)), now, None).is_none());
-        assert!(observe(&frame, Some(addr(1)), UnixMs(now.0 + FRESH_MS + 1), None).is_none());
-        assert!(observe(&frame, Some(addr(1)), UnixMs(now.0 - SKEW_MS - 1), None).is_none());
+        assert!(observe(&frame, Some(addr(2)), now).is_none());
+        assert!(observe(&frame, Some(addr(1)), UnixMs(now.0 + FRESH_MS + 1)).is_none());
+        assert!(observe(&frame, Some(addr(1)), UnixMs(now.0 - SKEW_MS - 1)).is_none());
         assert!(
             advertise(addr(2), "", now).is_none()
                 && advertise(addr(2), &"n".repeat(MAX_NAME + 1), now).is_none()
-        );
-
-        let (keys, other) = (
-            FleetKeys { id: [3; 16], key: [0x11; 32] },
-            FleetKeys { id: [3; 16], key: [0x22; 32] },
-        );
-        let frame = advertise_sealed(addr(2), "xps", now, &keys, None).unwrap();
-        assert_eq!(frame[0], SEALED);
-        let s = observe(&frame, Some(addr(1)), now, Some(&keys)).unwrap();
-        assert!(s.authenticated && s.name == "xps" && s.session.is_none());
-        assert!(observe(&frame, Some(addr(1)), now, Some(&other)).is_none());
-        assert!(observe(&frame, Some(addr(1)), now, None).is_none());
-        let mut tampered = frame.clone();
-        *tampered.last_mut().unwrap() ^= 1;
-        assert!(observe(&tampered, Some(addr(1)), now, Some(&keys)).is_none());
-        let with_session = advertise_sealed(addr(2), "xps", now, &keys, Some([9; 16])).unwrap();
-        assert_eq!(
-            observe(&with_session, Some(addr(1)), now, Some(&keys)).unwrap().session,
-            Some([9; 16])
         );
     }
 
@@ -354,14 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn sealed_presence_rejects_version_flip_and_post_expiry_replay() {
-        let now = UnixMs(1_700_000_000_000);
-        let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
-        let mut with_session = advertise_sealed(addr(2), "xps", now, &keys, Some([9; 16])).unwrap();
-        assert_eq!(with_session[0], SEALED_SESSION);
-        with_session[0] = SEALED;
-        assert!(observe(&with_session, Some(addr(1)), now, Some(&keys)).is_none());
-
+    fn discovery_rejects_post_expiry_replay() {
         let mut d = Discovery::default();
         assert!(d.observe(addr(2), "fresh", UnixMs(5_000), true, Some([1; 16])));
         d.expire(UnixMs(5_000 + FRESH_MS + 1));

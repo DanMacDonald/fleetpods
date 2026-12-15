@@ -1,16 +1,15 @@
 use std::collections::HashMap;
 
-use super::crypto::{fresh_within, FleetKeys, Reader};
+use super::crypto::{fresh_within, Reader};
 use super::presence::SKEW_MS;
 use crate::pods::reports::{Accessory, Placement, Pod, REPORT_TTL_MS};
 use crate::types::{Address, Battery, Clock, Evidence, LidState, MonoMs, UnixMs};
 
-pub const VERSION: u8 = 10;
-pub const TTL_MS: u64 = 10_000;
-const REFRESH_MS: u64 = 3_000;
-const CHANGE_MS: u64 = 1_000;
-const DOMAIN: &[u8] = b"fleetpods-pod-state-v1";
-const BODY_LEN: usize = 104;
+pub const TTL_MS: u64 = 15_000;
+pub(crate) const CHANGE_MS: u64 = 1_000;
+pub(crate) const COMPACT_STATE_LEN: usize = 24;
+const COMPACT_ABSENT: u16 = u16::MAX;
+const COMPACT_AGE_UNIT_MS: u64 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Reading<T> {
@@ -33,7 +32,7 @@ fn reading<T: Copy>(evidence: &Evidence<T>, now: Clock) -> Option<Reading<T>> {
 }
 
 impl State {
-    fn capture(direct: &Accessory, now: Clock) -> Self {
+    pub(crate) fn capture(direct: &Accessory, now: Clock) -> Self {
         let battery = |pod: &Evidence<Pod>| {
             reading(pod, now).map(|r| Reading { value: r.value.battery, observed: r.observed })
         };
@@ -47,13 +46,81 @@ impl State {
                 .filter(|r| now.unix.0.saturating_sub(r.observed.0) <= REPORT_TTL_MS),
         }
     }
-    fn same_values(&self, other: &Self) -> bool {
+    pub(crate) fn same_values(&self, other: &Self) -> bool {
         self.left.map(|r| r.value) == other.left.map(|r| r.value)
             && self.right.map(|r| r.value) == other.right.map(|r| r.value)
             && self.left_place.map(|r| r.value) == other.left_place.map(|r| r.value)
             && self.right_place.map(|r| r.value) == other.right_place.map(|r| r.value)
             && self.case.map(|r| r.value) == other.case.map(|r| r.value)
             && self.lid.map(|r| r.value) == other.lid.map(|r| r.value)
+    }
+    pub(crate) fn encode_compact(&self, sent: UnixMs, out: &mut Vec<u8>) {
+        fn push_compact<T>(
+            bytes: &mut Vec<u8>,
+            sent: UnixMs,
+            r: Option<Reading<T>>,
+            encode: impl Fn(T) -> [u8; 2],
+        ) {
+            let encoded = r.and_then(|r| {
+                let age_ms = sent.0.saturating_sub(r.observed.0);
+                let age_units = age_ms / COMPACT_AGE_UNIT_MS;
+                let age = u16::try_from(age_units).ok().filter(|&u| u < COMPACT_ABSENT)?;
+                Some((encode(r.value), age))
+            });
+            let (value, age) = encoded.unwrap_or(([255; 2], COMPACT_ABSENT));
+            bytes.extend(value);
+            bytes.extend(age.to_be_bytes());
+        }
+        let bat = |v: Battery| [v.level(), u8::from(v.charging)];
+        let plc = |v: Placement| [v.in_ear.map_or(255, u8::from), v.in_case.map_or(255, u8::from)];
+        push_compact(out, sent, self.left, bat);
+        push_compact(out, sent, self.right, bat);
+        push_compact(out, sent, self.left_place, plc);
+        push_compact(out, sent, self.right_place, plc);
+        push_compact(out, sent, self.case, bat);
+        push_compact(out, sent, self.lid, |v| [v.wire() as u8, 255]);
+    }
+    pub(crate) fn decode_compact(r: &mut Reader<'_>, sent: UnixMs, now: UnixMs) -> Option<Self> {
+        fn parse_compact<T>(
+            r: &mut Reader<'_>,
+            sent: UnixMs,
+            now: UnixMs,
+            decode: impl Fn([u8; 2]) -> Option<T>,
+        ) -> Option<Option<Reading<T>>> {
+            let value = r.take::<2>()?;
+            let age = u16::from_be_bytes(r.take::<2>()?);
+            if age == COMPACT_ABSENT {
+                return (value == [255; 2]).then_some(None);
+            }
+            let at = sent.0.saturating_sub(u64::from(age) * COMPACT_AGE_UNIT_MS);
+            if at == 0 || at > now.0.saturating_add(SKEW_MS) {
+                return None;
+            }
+            Some(Some(Reading { value: decode(value)?, observed: UnixMs(at) }))
+        }
+        let cell = |v: [u8; 2]| (v[1] <= 1).then(|| Battery::new(v[0], v[1] == 1)).flatten();
+        let bit = |v| match v {
+            0 => Some(Some(false)),
+            1 => Some(Some(true)),
+            255 => Some(None),
+            _ => None,
+        };
+        let place = |v: [u8; 2]| {
+            Some(Placement { in_ear: bit(v[0])?, in_case: bit(v[1])?, from_control: false })
+        };
+        let lid = |v: [u8; 2]| match v {
+            [0, 255] => Some(LidState::Open),
+            [1, 255] => Some(LidState::Closed),
+            _ => None,
+        };
+        Some(Self {
+            left: parse_compact(r, sent, now, cell)?,
+            right: parse_compact(r, sent, now, cell)?,
+            left_place: parse_compact(r, sent, now, place)?,
+            right_place: parse_compact(r, sent, now, place)?,
+            case: parse_compact(r, sent, now, cell)?,
+            lid: parse_compact(r, sent, now, lid)?,
+        })
     }
     fn apply(&self, direct: &mut Accessory, linked: bool, now: Clock) -> Vec<&'static str> {
         let mut used = Vec::new();
@@ -133,92 +200,7 @@ pub struct Packet {
     pub identity: Identity,
     pub sequence: u64,
     pub sent: UnixMs,
-    state: State,
-}
-
-fn push<T>(bytes: &mut Vec<u8>, r: Option<Reading<T>>, encode: impl Fn(T) -> [u8; 2]) {
-    let (value, at) = r.map(|r| (encode(r.value), r.observed.0)).unwrap_or(([255; 2], 0));
-    bytes.extend(value);
-    bytes.extend(at.to_be_bytes());
-}
-
-fn seal(packet: &Packet, keys: &FleetKeys) -> Option<Vec<u8>> {
-    let mut body = Vec::with_capacity(BODY_LEN);
-    body.extend(packet.identity.reporter.bytes());
-    body.extend(packet.identity.accessory.bytes());
-    body.extend(packet.identity.session);
-    body.extend(packet.sequence.to_be_bytes());
-    body.extend(packet.sent.0.to_be_bytes());
-    let s = packet.state;
-    let bat = |v: Battery| [v.level(), u8::from(v.charging)];
-    let plc = |v: Placement| [v.in_ear.map_or(255, u8::from), v.in_case.map_or(255, u8::from)];
-    push(&mut body, s.left, bat);
-    push(&mut body, s.right, bat);
-    push(&mut body, s.left_place, plc);
-    push(&mut body, s.right_place, plc);
-    push(&mut body, s.case, bat);
-    push(&mut body, s.lid, |v| [v.wire() as u8, 255]);
-    keys.seal(VERSION, DOMAIN, &body)
-}
-
-fn parse_reading<T>(
-    r: &mut Reader<'_>,
-    sent: UnixMs,
-    now: UnixMs,
-    decode: impl Fn([u8; 2]) -> Option<T>,
-) -> Option<Option<Reading<T>>> {
-    let value = r.take::<2>()?;
-    let at = r.u64()?;
-    if at == 0 {
-        return (value == [255; 2]).then_some(None);
-    }
-    if at > sent.0.saturating_add(SKEW_MS) || at > now.0.saturating_add(SKEW_MS) {
-        return None;
-    }
-    Some(Some(Reading { value: decode(value)?, observed: UnixMs(at) }))
-}
-
-fn read(bytes: &[u8], keys: &FleetKeys, now: UnixMs) -> Option<Packet> {
-    let b = keys.open_fixed(VERSION, BODY_LEN, DOMAIN, bytes)?;
-    let mut r = Reader::new(&b);
-    let identity = Identity { reporter: r.addr()?, accessory: r.addr()?, session: r.take::<16>()? };
-    let sequence = r.u64()?;
-    let sent = r.unix()?;
-    if identity.reporter == identity.accessory
-        || identity.session == [0; 16]
-        || sequence == 0
-        || !fresh_within(sent, now, SKEW_MS, TTL_MS, false)
-    {
-        return None;
-    }
-    let cell = |v: [u8; 2]| (v[1] <= 1).then(|| Battery::new(v[0], v[1] == 1)).flatten();
-    let bit = |v| match v {
-        0 => Some(Some(false)),
-        1 => Some(Some(true)),
-        255 => Some(None),
-        _ => None,
-    };
-    let place = |v: [u8; 2]| {
-        Some(Placement { in_ear: bit(v[0])?, in_case: bit(v[1])?, from_control: false })
-    };
-    let lid = |v: [u8; 2]| match v {
-        [0, 255] => Some(LidState::Open),
-        [1, 255] => Some(LidState::Closed),
-        _ => None,
-    };
-    Some(Packet {
-        identity,
-        sequence,
-        sent,
-        state: State {
-            left: parse_reading(&mut r, sent, now, cell)?,
-            right: parse_reading(&mut r, sent, now, cell)?,
-            left_place: parse_reading(&mut r, sent, now, place)?,
-            right_place: parse_reading(&mut r, sent, now, place)?,
-            case: parse_reading(&mut r, sent, now, cell)?,
-            lid: parse_reading(&mut r, sent, now, lid)?,
-        },
-    })
+    pub(crate) state: State,
 }
 
 const MAX_WATER: usize = 64;
@@ -228,8 +210,6 @@ type WaterMark = ([u8; 16], u64, UnixMs);
 #[derive(Default)]
 pub struct Sharing {
     scope: Option<([u8; 16], Address)>,
-    pub(crate) offered: Option<(Identity, State, MonoMs)>,
-    sequence: u64,
     received: HashMap<Address, (Packet, MonoMs)>,
     water: std::collections::BTreeMap<WaterKey, WaterMark>,
 }
@@ -238,54 +218,32 @@ impl Sharing {
     pub fn scope(&mut self, scope: Option<([u8; 16], Address)>) {
         if self.scope != scope {
             self.scope = scope;
-            self.offered = None;
             self.received.clear();
         }
     }
-    pub fn offer(
+    pub(crate) fn hear_packet(
         &mut self,
-        identity: Identity,
-        direct: &Accessory,
-        now: Clock,
-        keys: &FleetKeys,
-    ) -> Option<Vec<u8>> {
-        self.scope(Some((keys.id, identity.accessory)));
-        let state = State::capture(direct, now);
-        if state == State::default() && self.offered.is_none() {
-            return None;
-        }
-        if let Some((old_id, old, at)) = self.offered {
-            let elapsed = now.mono.saturating_since(at);
-            if elapsed < CHANGE_MS
-                || (old_id == identity && old.same_values(&state) && elapsed < REFRESH_MS)
-            {
-                return None;
-            }
-        }
-        self.sequence = self.sequence.saturating_add(1);
-        let packet = Packet { identity, sequence: self.sequence, sent: now.unix, state };
-        let frame = seal(&packet, keys)?;
-        self.offered = Some((identity, state, now.mono));
-        Some(frame)
-    }
-    pub fn hear(
-        &mut self,
-        bytes: &[u8],
-        keys: &FleetKeys,
+        packet: Packet,
+        fleet_id: [u8; 16],
         accessory: Address,
         now: Clock,
         member: impl Fn(Address) -> bool,
         session_ok: impl Fn(Address, [u8; 16]) -> bool,
     ) -> Option<Address> {
-        self.scope(Some((keys.id, accessory)));
+        self.scope(Some((fleet_id, accessory)));
         self.received.retain(|reporter, _| member(*reporter));
-        let packet = read(bytes, keys, now.unix)?;
         let id = packet.identity;
-        if id.accessory != accessory || !member(id.reporter) || !session_ok(id.reporter, id.session)
+        if id.accessory != accessory
+            || id.reporter == id.accessory
+            || id.session == [0; 16]
+            || packet.sequence == 0
+            || !fresh_within(packet.sent, now.unix, SKEW_MS, TTL_MS, false)
+            || !member(id.reporter)
+            || !session_ok(id.reporter, id.session)
         {
             return None;
         }
-        let water_key = (keys.id, accessory, id.reporter);
+        let water_key = (fleet_id, accessory, id.reporter);
         if let Some(&(old_session, old_seq, old_sent)) = self.water.get(&water_key) {
             let stale = packet.sent < old_sent
                 || if id.session == old_session {
@@ -331,8 +289,8 @@ mod tests {
     fn addr(n: u8) -> Address {
         Address::new([2, 0, 0, 0, 0, n]).unwrap()
     }
-    fn keys() -> FleetKeys {
-        FleetKeys { id: [3; 16], key: [7; 32] }
+    fn fleet_id() -> [u8; 16] {
+        [3; 16]
     }
     fn identity() -> Identity {
         Identity { reporter: addr(1), accessory: addr(9), session: [2; 16] }
@@ -366,56 +324,60 @@ mod tests {
     }
 
     #[test]
-    fn rejects_tampering_invalid_values_expiry_and_future_envelopes() {
+    fn compact_state_rejects_invalid_values_and_future_readings() {
         let now = clock(1000);
-        let frame = seal(&packet(now), &keys()).unwrap();
-        assert_eq!(frame.len(), 133);
-        for i in [0, 12, frame.len() - 1] {
-            let mut altered = frame.clone();
-            altered[i] ^= 1;
-            assert!(read(&altered, &keys(), now.unix).is_none());
-        }
-        assert!(read(&frame, &keys(), clock(1000 + TTL_MS).unix).is_none());
-        assert!(read(&frame, &keys(), UnixMs(now.unix.0 - SKEW_MS - 1)).is_none());
-        let body = keys().open(VERSION, DOMAIN, &frame[1..]).unwrap();
-        for (offset, value) in [(44, 101), (45, 2), (64, 3), (94, 2), (95, 0)] {
-            let mut invalid = body.clone();
+        let state = State::capture(&direct(now), now);
+        let mut buf = Vec::new();
+        state.encode_compact(now.unix, &mut buf);
+        assert_eq!(buf.len(), COMPACT_STATE_LEN);
+        let decoded = State::decode_compact(&mut Reader::new(&buf), now.unix, now.unix).unwrap();
+        let mut reencoded = Vec::new();
+        decoded.encode_compact(now.unix, &mut reencoded);
+        assert_eq!(reencoded, buf);
+        for (offset, value) in [(0, 101), (1, 2), (8, 3), (20, 2), (21, 0)] {
+            let mut invalid = buf.clone();
             invalid[offset] = value;
-            let f = keys().seal(VERSION, DOMAIN, &invalid).unwrap();
-            assert!(read(&f, &keys(), now.unix).is_none(), "offset {offset}");
+            assert!(
+                State::decode_compact(&mut Reader::new(&invalid), now.unix, now.unix).is_none(),
+                "offset {offset}"
+            );
         }
+        assert!(State::decode_compact(
+            &mut Reader::new(&buf),
+            UnixMs(now.unix.0 + SKEW_MS + 1),
+            now.unix
+        )
+        .is_none());
     }
 
     #[test]
     fn membership_scope_replay_and_session_bound_the_cache() {
         let now = clock(1000);
         let p = packet(now);
-        let frame = seal(&p, &keys()).unwrap();
         let mut sharing = Sharing::default();
-        let hear = |s: &mut Sharing, f: &[u8], at: Clock| {
-            s.hear(f, &keys(), addr(9), at, |_| true, |_, _| true)
+        let hear = |s: &mut Sharing, pkt: Packet, at: Clock| {
+            s.hear_packet(pkt, fleet_id(), addr(9), at, |_| true, |_, _| true)
         };
-        assert!(sharing.hear(&frame, &keys(), addr(8), now, |_| true, |_, _| true).is_none());
-        assert!(sharing.hear(&frame, &keys(), addr(9), now, |_| false, |_, _| true).is_none());
-        assert!(sharing.hear(&frame, &keys(), addr(9), now, |_| true, |_, _| false).is_none());
-        assert_eq!(hear(&mut sharing, &frame, now), Some(addr(1)));
-        assert!(hear(&mut sharing, &frame, clock(1100)).is_none());
-        assert!(sharing.current(keys().id, identity(), now).is_some());
+        assert!(sharing
+            .hear_packet(p.clone(), fleet_id(), addr(8), now, |_| true, |_, _| true)
+            .is_none());
+        assert!(sharing
+            .hear_packet(p.clone(), fleet_id(), addr(9), now, |_| false, |_, _| true)
+            .is_none());
+        assert!(sharing
+            .hear_packet(p.clone(), fleet_id(), addr(9), now, |_| true, |_, _| false)
+            .is_none());
+        assert_eq!(hear(&mut sharing, p.clone(), now), Some(addr(1)));
+        assert!(hear(&mut sharing, p.clone(), clock(1100)).is_none());
+        assert!(sharing.current(fleet_id(), identity(), now).is_some());
         let id = Identity { session: [4; 16], ..identity() };
-        assert!(sharing.current(keys().id, id, now).is_none());
-        let newer = Packet { identity: id, sent: clock(1500).unix, ..p };
-        assert!(hear(&mut sharing, &seal(&newer, &keys()).unwrap(), clock(1500)).is_some());
-        assert!(hear(&mut sharing, &frame, clock(1600)).is_none());
-        assert!(sharing.current(keys().id, id, clock(1500 + TTL_MS)).is_none());
+        assert!(sharing.current(fleet_id(), id, now).is_none());
+        let newer = Packet { identity: id, sent: clock(1500).unix, ..p.clone() };
+        assert!(hear(&mut sharing, newer.clone(), clock(1500)).is_some());
+        assert!(hear(&mut sharing, p, clock(1600)).is_none());
+        assert!(sharing.current(fleet_id(), id, clock(1500 + TTL_MS)).is_none());
         sharing.scope(None);
-        assert!(sharing.current(keys().id, id, clock(1600)).is_none());
-
-        // Switching accessory back preserves replay watermarks and monotonic sequence.
-        assert!(hear(&mut sharing, &seal(&newer, &keys()).unwrap(), clock(1700)).is_none());
-        // Readings more than SKEW_MS ahead of `now` (even if within SKEW_MS of `sent`) are rejected.
-        let mut future_reading = packet(clock(1000 + SKEW_MS));
-        future_reading.state.left.as_mut().unwrap().observed =
-            UnixMs(clock(1000).unix.0 + SKEW_MS + 1);
-        assert!(read(&seal(&future_reading, &keys()).unwrap(), &keys(), clock(1000).unix).is_none());
+        assert!(sharing.current(fleet_id(), id, clock(1600)).is_none());
+        assert!(hear(&mut sharing, newer, clock(1700)).is_none());
     }
 }

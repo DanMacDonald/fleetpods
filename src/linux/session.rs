@@ -32,8 +32,16 @@ use super::pipewire::{self, Op};
 use super::players;
 
 const ADVERTISEMENT: &str = "/org/fleetpods/advertisement";
-const ADV_MIN_MS: u32 = 100;
-const ADV_MAX_MS: u32 = 150;
+const ADVERTISEMENT_CONTROL: &str = "/org/fleetpods/advertisement/control";
+const ADVERTISEMENT_SETUP: &str = "/org/fleetpods/advertisement/setup";
+// Fast enough for A2DP-busy receivers (Broadcom/Apple) to catch extended
+// ADV_EXT_IND + AUX_ADV_IND reliably while costing zero extra D-Bus/HCI updates.
+const BEACON_ADV_MIN_MS: u32 = 100;
+const BEACON_ADV_MAX_MS: u32 = 150;
+const CONTROL_ADV_MIN_MS: u32 = 60;
+const CONTROL_ADV_MAX_MS: u32 = 100;
+const SETUP_ADV_MIN_MS: u32 = 250;
+const SETUP_ADV_MAX_MS: u32 = 400;
 const SCAN_CHECK: Duration = Duration::from_secs(30);
 const EXTERNAL_PAUSE: Duration = Duration::from_secs(120);
 const DEFAULT_SCAN_ON: Duration = Duration::from_secs(10);
@@ -58,11 +66,44 @@ const ADVERTISEMENT_XML: &str = "<node>\
 <interface name=\"org.bluez.LEAdvertisement1\"><method name=\"Release\"/>\
 <property name=\"Type\" type=\"s\" access=\"read\"/><property name=\"SecondaryChannel\" type=\"s\" access=\"read\"/>\
 <property name=\"MinInterval\" type=\"u\" access=\"read\"/><property name=\"MaxInterval\" type=\"u\" access=\"read\"/>\
-<property name=\"ServiceUUIDs\" type=\"as\" access=\"read\"/><property name=\"ServiceData\" type=\"a{sv}\" access=\"read\"/></interface>\
+<property name=\"ServiceData\" type=\"a{sv}\" access=\"read\"/></interface>\
 <interface name=\"org.freedesktop.DBus.Properties\">\
 <method name=\"Get\"><arg name=\"interface\" type=\"s\" direction=\"in\"/><arg name=\"name\" type=\"s\" direction=\"in\"/><arg name=\"value\" type=\"v\" direction=\"out\"/></method>\
 <method name=\"Set\"><arg name=\"interface\" type=\"s\" direction=\"in\"/><arg name=\"name\" type=\"s\" direction=\"in\"/><arg name=\"value\" type=\"v\" direction=\"in\"/></method>\
 <method name=\"GetAll\"><arg name=\"interface\" type=\"s\" direction=\"in\"/><arg name=\"properties\" type=\"a{sv}\" direction=\"out\"/></method></interface></node>";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AdvChannel {
+    Beacon,
+    Control,
+    Setup,
+}
+
+impl AdvChannel {
+    const ALL: [Self; 3] = [Self::Beacon, Self::Control, Self::Setup];
+    fn path(self) -> &'static str {
+        match self {
+            Self::Beacon => ADVERTISEMENT,
+            Self::Control => ADVERTISEMENT_CONTROL,
+            Self::Setup => ADVERTISEMENT_SETUP,
+        }
+    }
+    fn from_path(path: Option<&str>) -> Option<Self> {
+        match path? {
+            ADVERTISEMENT => Some(Self::Beacon),
+            ADVERTISEMENT_CONTROL => Some(Self::Control),
+            ADVERTISEMENT_SETUP => Some(Self::Setup),
+            _ => None,
+        }
+    }
+    fn intervals(self) -> (u32, u32) {
+        match self {
+            Self::Beacon => (BEACON_ADV_MIN_MS, BEACON_ADV_MAX_MS),
+            Self::Control => (CONTROL_ADV_MIN_MS, CONTROL_ADV_MAX_MS),
+            Self::Setup => (SETUP_ADV_MIN_MS, SETUP_ADV_MAX_MS),
+        }
+    }
+}
 
 enum Job {
     Open { generation: Generation },
@@ -71,7 +112,8 @@ enum Job {
     RestartOutput { id: u64, address: Address },
     Disconnect { address: Address },
     Remove { address: Address },
-    Air(Option<Vec<u8>>),
+    Air { channel: AdvChannel, bytes: Option<Vec<u8>> },
+    ReleaseAllAir,
     Scan(bool),
     ScanPause(bool),
     PairingPause,
@@ -358,7 +400,7 @@ impl Session {
         let after = Self::advance_clock(now, started);
         self.daemon.reset_fleet(cleared);
         self.keyring_retry.reset();
-        self.radio(Job::Air(None));
+        self.radio(Job::ReleaseAllAir);
         self.drain_prior_keyring_reports(after);
         self.step_and_perform(Input::Tick, after);
         Ok("Fleet reset on this machine. AirPods pairing preserved.\n".into())
@@ -540,6 +582,21 @@ impl Session {
     }
     pub fn wake_fd(&self) -> Option<std::os::fd::RawFd> {
         self.reports_wake.as_ref().map(Wake::raw)
+    }
+    /// Compute the poll timeout for the daemon main loop so active control/connection work wakes
+    /// promptly without 200ms quantization drift while idle sessions sleep longer.
+    pub fn next_wake_ms(&self, _now: Clock) -> i32 {
+        if self.daemon.outbound.has_control_work()
+            || self.daemon.routing.phase.busy()
+            || self.daemon.enrollment.phase().active()
+            || self.daemon.connection.stage() == crate::pods::link::Stage::Connecting
+        {
+            50
+        } else if self.daemon.membership.needs_revalidation() {
+            150
+        } else {
+            500
+        }
     }
     pub fn poll(&mut self, now: Clock) {
         if let Some(wake) = &self.reports_wake {
@@ -751,8 +808,25 @@ impl Session {
                                 entry: entry.clone(),
                             });
                         }
-                        Effect::Advertise(bytes) => self.radio(Job::Air(Some(bytes.clone()))),
-                        Effect::ReleaseAir => self.radio(Job::Air(None)),
+                        Effect::Advertise(bytes) => self.radio(Job::Air {
+                            channel: AdvChannel::Beacon,
+                            bytes: Some(bytes.clone()),
+                        }),
+                        Effect::AdvertiseControl(bytes) => self.radio(Job::Air {
+                            channel: AdvChannel::Control,
+                            bytes: Some(bytes.clone()),
+                        }),
+                        Effect::ReleaseControl => {
+                            self.radio(Job::Air { channel: AdvChannel::Control, bytes: None })
+                        }
+                        Effect::AdvertiseSetup(bytes) => self.radio(Job::Air {
+                            channel: AdvChannel::Setup,
+                            bytes: Some(bytes.clone()),
+                        }),
+                        Effect::ReleaseSetup => {
+                            self.radio(Job::Air { channel: AdvChannel::Setup, bytes: None })
+                        }
+                        Effect::ReleaseAir => self.radio(Job::ReleaseAllAir),
                         Effect::Listen => self.radio(Job::Scan(true)),
                         Effect::StopListen => self.radio(Job::Scan(false)),
                         Effect::PauseForPairing => self.radio(Job::PairingPause),
@@ -890,8 +964,8 @@ enum CallKind {
     Disconnect { address: Address, generation: Generation },
     Profile { id: RequestId },
     Handsfree { id: RequestId },
-    Advertise { id: RequestId },
-    Unadvertise { id: RequestId },
+    Advertise { channel: AdvChannel, id: RequestId },
+    Unadvertise { channel: AdvChannel, id: RequestId },
     Remove,
     RestartDisconnect { id: u64, address: Address },
     RestartConnect { id: u64 },
@@ -1442,9 +1516,16 @@ impl Radio {
                 cap(1_000);
             }
         }
-        if self.live.adapter.is_some() && !self.live.has_adv_call() {
-            if let Some(at) = self.live.air.advertisement_wake(now) {
-                cap(at.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32);
+        if self.live.adapter.is_some() {
+            for ch in AdvChannel::ALL {
+                if !self.live.has_adv_call(ch) {
+                    if let Some(at) = self.live.air.channel_wake(ch, now) {
+                        cap(
+                            at.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128)
+                                as i32,
+                        );
+                    }
+                }
             }
         }
         timeout.unwrap_or(-1)
@@ -1537,13 +1618,17 @@ impl Radio {
                     );
                 }
             }
-            Job::Air(Some(bytes)) => {
-                self.live.air.request_advertisement(bytes);
+            Job::Air { channel, bytes: Some(bytes) } => {
+                self.live.air.request_channel(channel, bytes);
                 self.service_advertisement();
                 self.ensure_scan();
             }
-            Job::Air(None) => {
-                self.live.air.release_advertisement();
+            Job::Air { channel, bytes: None } => {
+                self.live.air.release_channel(channel);
+                self.service_advertisement();
+            }
+            Job::ReleaseAllAir => {
+                self.live.air.release_all();
                 self.service_advertisement();
             }
             Job::Scan(true) => {
@@ -1679,20 +1764,23 @@ impl Radio {
                     self.set_scan_filter(None);
                 }
             }
-            (CallKind::Advertise { id }, out @ (CallOutcome::Reply(_) | CallOutcome::TimedOut)) => {
+            (
+                CallKind::Advertise { channel, id },
+                out @ (CallOutcome::Reply(_) | CallOutcome::TimedOut),
+            ) => {
                 let timed_out = matches!(out, CallOutcome::TimedOut);
                 let ok = matches!(&out, CallOutcome::Reply(r) if ok_or(r, "AlreadyExists"));
-                self.live.air.advertisement_reply(id, ok, now);
+                self.live.air.channel_reply(channel, id, ok, now);
                 if timed_out {
-                    self.live.air.retire_advertisement();
+                    self.live.air.retire_channel(channel);
                 }
             }
             (
-                CallKind::Unadvertise { id },
+                CallKind::Unadvertise { channel, id },
                 out @ (CallOutcome::Reply(_) | CallOutcome::TimedOut),
             ) => {
                 let ok = matches!(&out, CallOutcome::Reply(r) if ok_or(r, "DoesNotExist"));
-                self.live.air.advertisement_removal_reply(id, ok, now);
+                self.live.air.channel_removal_reply(channel, id, ok, now);
             }
             (CallKind::RestartDisconnect { id, address }, CallOutcome::Reply(_)) => {
                 let kind = CallKind::RestartConnect { id };
@@ -1821,9 +1909,7 @@ impl Radio {
                 self.live.air.scan_result(false, Instant::now());
             }
             Notice::AdapterPower { .. } | Notice::DiscoveryStopped(_) => {}
-            Notice::Transport { device: Some(accessory), active }
-                if Some(accessory) == self.live.accessory || Some(accessory) == self.configured =>
-            {
+            Notice::Transport { device: Some(accessory), active } => {
                 self.emit(Input::Transport { accessory, active });
             }
             Notice::Volume { device: Some(accessory), level }
@@ -1879,8 +1965,7 @@ impl Radio {
         for call in std::mem::take(&mut self.live.calls) {
             self.finish_call(call.kind, CallOutcome::Aborted, now);
         }
-        self.live.air.advertisement_removed();
-        self.live.air.reset_advertisement();
+        self.live.air.reset_all_channels();
         self.live.air.scan_result(false, now);
         (self.live.air.scan_transport, self.live.reported_profiles) = (None, None);
         self.live.air.hold.clear_foreign();
@@ -1937,16 +2022,22 @@ impl Radio {
                     );
                 }
             }
+            let instances = inventory.adapter_adv_instances.get(&path).copied().unwrap_or(1);
             let changed = self.live.adapter_address() != Some(address);
             self.live.adapter = Some((address, path));
+            self.emit(Input::AirChannels(instances));
             if changed {
                 self.emit(Input::Controller(address));
             }
         }
         self.emit(Input::BluetoothConfig(BluetoothConfig { privacy_mode, apple_vendor_id }));
+        for (&accessory, &active) in &inventory.transports {
+            self.emit(Input::Transport { accessory, active });
+        }
         if let Some(dev) = bluez::select(&self.live.devices, self.configured) {
-            let active = inventory.transports.get(&dev.address).copied().unwrap_or(false);
-            self.emit(Input::Transport { accessory: dev.address, active });
+            if !inventory.transports.contains_key(&dev.address) {
+                self.emit(Input::Transport { accessory: dev.address, active: false });
+            }
         }
     }
     fn report_known_accessories(&mut self, selected: Option<Address>) {
@@ -2111,41 +2202,47 @@ impl Radio {
         if self.live.adapter.is_none() {
             return;
         }
-        let Some(action) =
-            self.live.air.advance_advertisement(Instant::now(), self.live.has_adv_call())
-        else {
-            return;
-        };
-        match action {
-            AdvertisementAction::Update => {
-                emit_advertisement_update(&self.bus, &self.live.air.current);
-            }
-            AdvertisementAction::Register(id) => {
-                let Ok(obj) = dbus::Path::new(ADVERTISEMENT) else { return };
-                if self
-                    .adapter_call(
-                        "org.bluez.LEAdvertisingManager1",
-                        "RegisterAdvertisement",
-                        |m| m.append2(obj, Props::new()),
-                        CallKind::Advertise { id },
-                    )
-                    .is_err()
-                {
-                    self.live.air.advertisement_reply(id, false, Instant::now());
+        let now = Instant::now();
+        for ch in AdvChannel::ALL {
+            let Some(action) = self.live.air.advance_channel(ch, now, self.live.has_adv_call(ch))
+            else {
+                continue;
+            };
+            match action {
+                AdvertisementAction::Update => {
+                    emit_advertisement_update(
+                        &self.bus,
+                        ch.path(),
+                        self.live.air.channel_payload(ch),
+                    );
                 }
-            }
-            AdvertisementAction::Unregister(id) => {
-                let Ok(obj) = dbus::Path::new(ADVERTISEMENT) else { return };
-                if self
-                    .adapter_call(
-                        "org.bluez.LEAdvertisingManager1",
-                        "UnregisterAdvertisement",
-                        |m| m.append1(obj),
-                        CallKind::Unadvertise { id },
-                    )
-                    .is_err()
-                {
-                    self.live.air.advertisement_removal_reply(id, false, Instant::now());
+                AdvertisementAction::Register(id) => {
+                    let Ok(obj) = dbus::Path::new(ch.path()) else { continue };
+                    if self
+                        .adapter_call(
+                            "org.bluez.LEAdvertisingManager1",
+                            "RegisterAdvertisement",
+                            |m| m.append2(obj, Props::new()),
+                            CallKind::Advertise { channel: ch, id },
+                        )
+                        .is_err()
+                    {
+                        self.live.air.channel_reply(ch, id, false, Instant::now());
+                    }
+                }
+                AdvertisementAction::Unregister(id) => {
+                    let Ok(obj) = dbus::Path::new(ch.path()) else { continue };
+                    if self
+                        .adapter_call(
+                            "org.bluez.LEAdvertisingManager1",
+                            "UnregisterAdvertisement",
+                            |m| m.append1(obj),
+                            CallKind::Unadvertise { channel: ch, id },
+                        )
+                        .is_err()
+                    {
+                        self.live.air.channel_removal_reply(ch, id, false, Instant::now());
+                    }
                 }
             }
         }
@@ -2193,7 +2290,7 @@ impl Radio {
     }
     fn release_air(&mut self) {
         self.restore_pairable();
-        self.live.air.release_advertisement();
+        self.live.air.release_all();
         self.service_advertisement();
         self.live.air.set_want_scan(false);
         if self.live.air.scanning() {
@@ -2291,15 +2388,16 @@ impl Radio {
         }
     }
     fn serve_advertisement(&mut self, msg: &dbus::Message) -> bool {
-        if msg.path().as_deref() != Some(ADVERTISEMENT)
-            || msg.msg_type() != dbus::message::MessageType::MethodCall
-        {
+        let Some(ch) = AdvChannel::from_path(msg.path().as_deref()) else {
+            return false;
+        };
+        if msg.msg_type() != dbus::message::MessageType::MethodCall {
             return false;
         }
         let iface = msg.interface();
         let member = msg.member();
         if member.as_deref() == Some("Release") {
-            self.live.air.advertisement_removed();
+            self.live.air.channel_removed(ch);
         }
         let err = |code: &str, text: &str| {
             msg.error(
@@ -2309,11 +2407,13 @@ impl Radio {
             )
         };
         let adv_iface = "org.bluez.LEAdvertisement1";
-        let props = || adv_props(&self.live.air.current);
+        let (min_ms, max_ms) = ch.intervals();
+        let payload = self.live.air.channel_payload(ch);
+        let props = || adv_props(payload, min_ms, max_ms);
         let reply = match (iface.as_deref().unwrap_or(""), member.as_deref().unwrap_or("")) {
             ("org.freedesktop.DBus.ObjectManager", "GetManagedObjects") => {
                 let objs = HashMap::from([(
-                    dbus::Path::new(ADVERTISEMENT).unwrap(),
+                    dbus::Path::new(ch.path()).unwrap(),
                     HashMap::from([(adv_iface.to_string(), props())]),
                 )]);
                 msg.method_return().append1(objs)
@@ -2325,7 +2425,7 @@ impl Radio {
                 Err(_) => err("InvalidArgs", "Expected interface name"),
             },
             ("org.freedesktop.DBus.Properties", "Get") => match msg.read2::<String, String>() {
-                Ok((n, p)) if n == adv_iface => adv_prop(&p, &self.live.air.current).map_or_else(
+                Ok((n, p)) if n == adv_iface => adv_prop(&p, payload, min_ms, max_ms).map_or_else(
                     || err("UnknownProperty", "Unknown property"),
                     |v| msg.method_return().append1(v),
                 ),
@@ -2335,7 +2435,7 @@ impl Radio {
             ("org.freedesktop.DBus.Properties", "Set") => {
                 if let Ok((n, p, _)) = msg.read3::<String, String, Variant<Box<dyn RefArg>>>() {
                     if n == adv_iface && p == "TxPower" {
-                        self.live.air.note_refresh_settled();
+                        self.live.air.note_channel_settled(ch);
                     }
                 }
                 msg.method_return()
@@ -2399,8 +2499,14 @@ impl Live {
     fn push_call(&mut self, serial: u32, kind: CallKind) {
         self.calls.push(PendingCall { serial, kind, sent: Instant::now() });
     }
-    fn has_adv_call(&self) -> bool {
-        self.has_call(|k| matches!(k, CallKind::Advertise { .. } | CallKind::Unadvertise { .. }))
+    fn has_adv_call(&self, channel: AdvChannel) -> bool {
+        self.has_call(|k| {
+            matches!(
+                k,
+                CallKind::Advertise { channel: c, .. } | CallKind::Unadvertise { channel: c, .. }
+                    if *c == channel
+            )
+        })
     }
     fn has_scan_call(&self) -> bool {
         self.has_call(|k| {
@@ -2576,11 +2682,209 @@ impl Default for AdvSlot {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Air {
-    pub current: Vec<u8>,
+struct SlotChannel {
+    current: Vec<u8>,
     slot: AdvSlot,
-    pub tx_power_reported: bool,
-    pub wanted: bool,
+    tx_power_reported: bool,
+    wanted: bool,
+}
+
+impl SlotChannel {
+    fn settle_at(&self, settle_since: Option<Instant>, now: Instant) -> Option<Instant> {
+        let settle = if self.tx_power_reported { TX_POWER_SETTLE } else { UPDATE_SETTLE };
+        settle_since.map(|at| at + settle).filter(|u| now < *u)
+    }
+    fn request(&mut self, bytes: Vec<u8>) {
+        if !self.wanted {
+            if let AdvSlot::Idle { reg, .. } | AdvSlot::Cleaning { reg, .. } = &mut self.slot {
+                reg.0.reset();
+            }
+        }
+        if let AdvSlot::Retiring { task, pending_update, settle_since } = &self.slot {
+            if matches!(task.state(), TaskState::Idle) {
+                self.slot = AdvSlot::Registered {
+                    pending_update: *pending_update,
+                    settle_since: *settle_since,
+                };
+            }
+        }
+        if self.current != bytes {
+            match &mut self.slot {
+                AdvSlot::Idle { dirty, .. } => *dirty = true,
+                AdvSlot::Registered { pending_update, .. }
+                | AdvSlot::Retiring { pending_update, .. } => *pending_update = true,
+                AdvSlot::Cleaning { .. } => {}
+            }
+        }
+        (self.current, self.wanted) = (bytes, true);
+    }
+    fn release(&mut self) {
+        self.wanted = false;
+        match &mut self.slot {
+            AdvSlot::Idle { reg, dirty } => {
+                reg.0.reset();
+                *dirty = false;
+            }
+            AdvSlot::Registered { pending_update, .. }
+            | AdvSlot::Retiring { pending_update, .. } => *pending_update = false,
+            AdvSlot::Cleaning { reg, .. } => reg.0.reset(),
+        }
+    }
+    fn retire(&mut self) {
+        self.slot = match std::mem::take(&mut self.slot) {
+            AdvSlot::Registered { pending_update, settle_since } => AdvSlot::Retiring {
+                task: Task::new(ADVERTISEMENT_POLICY),
+                pending_update,
+                settle_since,
+            },
+            AdvSlot::Idle { reg, .. } => {
+                AdvSlot::Cleaning { task: Task::new(ADVERTISEMENT_POLICY), reg }
+            }
+            already @ (AdvSlot::Retiring { .. } | AdvSlot::Cleaning { .. }) => already,
+        };
+    }
+    fn removed(&mut self) {
+        self.slot = match std::mem::take(&mut self.slot) {
+            AdvSlot::Cleaning { mut reg, .. } | AdvSlot::Idle { mut reg, .. } => {
+                if matches!(reg.0.state(), TaskState::Succeeded { .. } | TaskState::Running { .. })
+                {
+                    reg.0.reset();
+                }
+                AdvSlot::Idle { reg, dirty: false }
+            }
+            AdvSlot::Registered { .. } | AdvSlot::Retiring { .. } => AdvSlot::default(),
+        };
+    }
+    fn reset(&mut self) {
+        if let AdvSlot::Idle { reg, .. } | AdvSlot::Cleaning { reg, .. } = &mut self.slot {
+            reg.0.reset();
+        }
+        self.tx_power_reported = false;
+    }
+    fn settled(&mut self) {
+        self.tx_power_reported = true;
+        if let AdvSlot::Registered { settle_since, .. } | AdvSlot::Retiring { settle_since, .. } =
+            &mut self.slot
+        {
+            *settle_since = None;
+        }
+    }
+    fn advance(
+        &mut self,
+        blocked_global: bool,
+        now: Instant,
+        at: MonoMs,
+        in_flight: bool,
+        requests: &mut Requests,
+    ) -> Option<AdvertisementAction> {
+        if in_flight {
+            return None;
+        }
+        let blocked = !self.wanted || blocked_global;
+        if blocked && matches!(self.slot, AdvSlot::Registered { .. }) {
+            self.retire();
+        }
+        let settle = if self.tx_power_reported { TX_POWER_SETTLE } else { UPDATE_SETTLE };
+        match &mut self.slot {
+            AdvSlot::Retiring { task, settle_since, .. } => {
+                if settle_since.is_some_and(|s| now < s + settle) {
+                    return None;
+                }
+                task.launch(requests, Generation(0), at).map(AdvertisementAction::Unregister)
+            }
+            AdvSlot::Cleaning { task, .. } => {
+                task.launch(requests, Generation(0), at).map(AdvertisementAction::Unregister)
+            }
+            AdvSlot::Registered { .. } | AdvSlot::Idle { .. } if blocked => None,
+            AdvSlot::Registered { pending_update, settle_since } => {
+                if *pending_update && !settle_since.is_some_and(|s| now < s + settle) {
+                    *pending_update = false;
+                    *settle_since = Some(now);
+                    return Some(AdvertisementAction::Update);
+                }
+                None
+            }
+            AdvSlot::Idle { reg, dirty } => reg.0.launch(requests, Generation(0), at).map(|id| {
+                *dirty = false;
+                AdvertisementAction::Register(id)
+            }),
+        }
+    }
+    fn reply(&mut self, id: RequestId, accepted: bool, at: MonoMs) {
+        let AdvSlot::Idle { reg, dirty } = &mut self.slot else { return };
+        let current = reg.0.reply(id, accepted, at);
+        if accepted {
+            let pending_update = *dirty;
+            self.slot = if current {
+                AdvSlot::Registered { pending_update, settle_since: None }
+            } else {
+                AdvSlot::Retiring {
+                    task: Task::new(ADVERTISEMENT_POLICY),
+                    pending_update,
+                    settle_since: None,
+                }
+            };
+        }
+    }
+    fn removal_reply(&mut self, id: RequestId, removed: bool, at: MonoMs) {
+        let matched = match &mut self.slot {
+            AdvSlot::Retiring { task, .. } | AdvSlot::Cleaning { task, .. } => {
+                task.reply(id, removed, at)
+            }
+            AdvSlot::Idle { .. } | AdvSlot::Registered { .. } => false,
+        };
+        if matched && removed {
+            self.removed();
+        }
+    }
+    fn wake(
+        &self,
+        adv_blocked: bool,
+        hold: &RadioHold,
+        clock_origin: &MonoOrigin,
+        now: Instant,
+    ) -> Option<Instant> {
+        let retry_due = |t: &Task| match t.state() {
+            TaskState::Backoff { until } | TaskState::Deferred { until } => {
+                Some(clock_origin.instant(until))
+            }
+            _ => None,
+        };
+        match &self.slot {
+            AdvSlot::Retiring { task, settle_since, .. } => {
+                let due = match task.state() {
+                    TaskState::Idle => now,
+                    _ => retry_due(task)?,
+                };
+                return Some(self.settle_at(*settle_since, now).map_or(due, |s| due.max(s)));
+            }
+            AdvSlot::Cleaning { task, .. } => {
+                return match task.state() {
+                    TaskState::Idle => Some(now),
+                    _ => retry_due(task),
+                };
+            }
+            AdvSlot::Idle { .. } | AdvSlot::Registered { .. } => {}
+        }
+        if !self.wanted || adv_blocked {
+            return None;
+        }
+        if let Some(until) = hold.ends_at(now) {
+            return Some(until);
+        }
+        match &self.slot {
+            AdvSlot::Registered { pending_update, settle_since } => {
+                pending_update.then(|| self.settle_at(*settle_since, now)).flatten()
+            }
+            AdvSlot::Idle { reg, .. } => retry_due(&reg.0),
+            AdvSlot::Retiring { .. } | AdvSlot::Cleaning { .. } => unreachable!(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Air {
+    channels: [SlotChannel; 3],
     pub adv_blocked: bool,
     want_scan: bool,
     scan: ScanPhase,
@@ -2595,10 +2899,18 @@ pub struct Air {
 
 #[cfg(feature = "formal")]
 pub mod formal_air {
-    pub use super::{AdvertisementAction as Action, Air, RadioHold, ScanDuty, ScanPhase};
+    pub use super::{
+        AdvChannel as Channel, AdvertisementAction as Action, Air, RadioHold, ScanDuty, ScanPhase,
+    };
 }
 
 impl Air {
+    fn channel(&self, ch: AdvChannel) -> &SlotChannel {
+        &self.channels[ch as usize]
+    }
+    fn channel_mut(&mut self, ch: AdvChannel) -> &mut SlotChannel {
+        &mut self.channels[ch as usize]
+    }
     pub fn pairing_paused(&self, now: Instant) -> bool {
         self.hold.active(now)
     }
@@ -2632,13 +2944,25 @@ impl Air {
     pub fn hold(&self) -> &RadioHold {
         &self.hold
     }
-    pub fn registered(&self) -> bool {
-        matches!(self.slot, AdvSlot::Registered { .. } | AdvSlot::Retiring { .. })
+    pub fn channel_registered(&self, ch: AdvChannel) -> bool {
+        matches!(self.channel(ch).slot, AdvSlot::Registered { .. } | AdvSlot::Retiring { .. })
+    }
+    pub fn channel_payload(&self, ch: AdvChannel) -> &[u8] {
+        &self.channel(ch).current
+    }
+    #[cfg(feature = "formal")]
+    pub fn channel_wanted(&self, ch: AdvChannel) -> bool {
+        self.channel(ch).wanted
+    }
+    #[cfg(feature = "formal")]
+    pub fn channel_tx_power_reported(&self, ch: AdvChannel) -> bool {
+        self.channel(ch).tx_power_reported
     }
     #[cfg(feature = "formal")]
     pub fn force_update_at(&mut self, at: Instant) {
         if let AdvSlot::Registered { pending_update, settle_since }
-        | AdvSlot::Retiring { pending_update, settle_since, .. } = &mut self.slot
+        | AdvSlot::Retiring { pending_update, settle_since, .. } =
+            &mut self.channel_mut(AdvChannel::Beacon).slot
         {
             *pending_update = false;
             *settle_since = Some(at);
@@ -2648,207 +2972,69 @@ impl Air {
         self.clock_origin.instant(now)
     }
     pub fn budget(&self) -> u32 {
-        match &self.slot {
+        match &self.channel(AdvChannel::Beacon).slot {
             AdvSlot::Idle { reg, .. } | AdvSlot::Cleaning { reg, .. } => reg.0.budget().0,
             AdvSlot::Registered { .. } | AdvSlot::Retiring { .. } => 0,
         }
     }
     pub fn reset_advertisement(&mut self) {
-        if let AdvSlot::Idle { reg, .. } | AdvSlot::Cleaning { reg, .. } = &mut self.slot {
-            reg.0.reset();
-        }
-        self.tx_power_reported = false;
+        self.channel_mut(AdvChannel::Beacon).reset();
     }
     fn monotonic(&self, now: Instant) -> MonoMs {
         self.clock_origin.monotonic(now)
     }
-    pub fn request_advertisement(&mut self, bytes: Vec<u8>) {
-        if !self.wanted {
-            if let AdvSlot::Idle { reg, .. } | AdvSlot::Cleaning { reg, .. } = &mut self.slot {
-                reg.0.reset();
-            }
-        }
-        if let AdvSlot::Retiring { task, pending_update, settle_since } = &self.slot {
-            if matches!(task.state(), TaskState::Idle) {
-                self.slot = AdvSlot::Registered {
-                    pending_update: *pending_update,
-                    settle_since: *settle_since,
-                };
-            }
-        }
-        if self.current != bytes {
-            match &mut self.slot {
-                AdvSlot::Idle { dirty, .. } => *dirty = true,
-                AdvSlot::Registered { pending_update, .. }
-                | AdvSlot::Retiring { pending_update, .. } => *pending_update = true,
-                AdvSlot::Cleaning { .. } => {}
-            }
-        }
-        (self.current, self.wanted) = (bytes, true);
+    pub fn request_channel(&mut self, ch: AdvChannel, bytes: Vec<u8>) {
+        self.channel_mut(ch).request(bytes);
     }
-    pub fn note_refresh_settled(&mut self) {
-        self.tx_power_reported = true;
-        if let AdvSlot::Registered { settle_since, .. } | AdvSlot::Retiring { settle_since, .. } =
-            &mut self.slot
-        {
-            *settle_since = None;
+    pub fn release_channel(&mut self, ch: AdvChannel) {
+        self.channel_mut(ch).release();
+    }
+    pub fn release_all(&mut self) {
+        for slot in &mut self.channels {
+            slot.release();
         }
     }
-    fn settle_at(&self, settle_since: Option<Instant>, now: Instant) -> Option<Instant> {
-        let settle = if self.tx_power_reported { TX_POWER_SETTLE } else { UPDATE_SETTLE };
-        settle_since.map(|at| at + settle).filter(|u| now < *u)
-    }
-    pub fn release_advertisement(&mut self) {
-        self.wanted = false;
-        match &mut self.slot {
-            AdvSlot::Idle { reg, dirty } => {
-                reg.0.reset();
-                *dirty = false;
-            }
-            AdvSlot::Registered { pending_update, .. }
-            | AdvSlot::Retiring { pending_update, .. } => *pending_update = false,
-            AdvSlot::Cleaning { reg, .. } => reg.0.reset(),
+    pub fn reset_all_channels(&mut self) {
+        for slot in &mut self.channels {
+            slot.removed();
+            slot.reset();
         }
     }
-    pub fn advance_advertisement(
+    pub fn note_channel_settled(&mut self, ch: AdvChannel) {
+        self.channel_mut(ch).settled();
+    }
+    pub fn advance_channel(
         &mut self,
+        ch: AdvChannel,
         now: Instant,
         in_flight: bool,
     ) -> Option<AdvertisementAction> {
-        if in_flight {
-            return None;
-        }
-        let blocked = !self.wanted || self.adv_blocked || self.pairing_paused(now);
-        if blocked && matches!(self.slot, AdvSlot::Registered { .. }) {
-            self.retire_advertisement();
-        }
+        let blocked_global = self.adv_blocked || self.pairing_paused(now);
         let at = self.monotonic(now);
-        let settle = if self.tx_power_reported { TX_POWER_SETTLE } else { UPDATE_SETTLE };
-        match &mut self.slot {
-            AdvSlot::Retiring { task, settle_since, .. } => {
-                if settle_since.is_some_and(|s| now < s + settle) {
-                    return None;
-                }
-                task.launch(&mut self.requests, Generation(0), at)
-                    .map(AdvertisementAction::Unregister)
-            }
-            AdvSlot::Cleaning { task, .. } => task
-                .launch(&mut self.requests, Generation(0), at)
-                .map(AdvertisementAction::Unregister),
-            AdvSlot::Registered { .. } | AdvSlot::Idle { .. } if blocked => None,
-            AdvSlot::Registered { pending_update, settle_since } => {
-                if *pending_update && !settle_since.is_some_and(|s| now < s + settle) {
-                    *pending_update = false;
-                    *settle_since = Some(now);
-                    return Some(AdvertisementAction::Update);
-                }
-                None
-            }
-            AdvSlot::Idle { reg, dirty } => {
-                reg.0.launch(&mut self.requests, Generation(0), at).map(|id| {
-                    *dirty = false;
-                    AdvertisementAction::Register(id)
-                })
-            }
-        }
+        self.channels[ch as usize].advance(blocked_global, now, at, in_flight, &mut self.requests)
     }
-    pub fn advertisement_reply(&mut self, id: RequestId, accepted: bool, now: Instant) {
+    pub fn channel_reply(&mut self, ch: AdvChannel, id: RequestId, accepted: bool, now: Instant) {
         let at = self.monotonic(now);
-        let AdvSlot::Idle { reg, dirty } = &mut self.slot else { return };
-        let current = reg.0.reply(id, accepted, at);
-        if accepted {
-            let pending_update = *dirty;
-            self.slot = if current {
-                AdvSlot::Registered { pending_update, settle_since: None }
-            } else {
-                AdvSlot::Retiring {
-                    task: Task::new(ADVERTISEMENT_POLICY),
-                    pending_update,
-                    settle_since: None,
-                }
-            };
-        }
+        self.channel_mut(ch).reply(id, accepted, at);
     }
-    pub fn retire_advertisement(&mut self) {
-        self.slot = match std::mem::take(&mut self.slot) {
-            AdvSlot::Registered { pending_update, settle_since } => AdvSlot::Retiring {
-                task: Task::new(ADVERTISEMENT_POLICY),
-                pending_update,
-                settle_since,
-            },
-            AdvSlot::Idle { reg, .. } => {
-                AdvSlot::Cleaning { task: Task::new(ADVERTISEMENT_POLICY), reg }
-            }
-            already @ (AdvSlot::Retiring { .. } | AdvSlot::Cleaning { .. }) => already,
-        };
+    pub fn retire_channel(&mut self, ch: AdvChannel) {
+        self.channel_mut(ch).retire();
     }
-    pub fn advertisement_removal_reply(&mut self, id: RequestId, removed: bool, now: Instant) {
+    pub fn channel_removal_reply(
+        &mut self,
+        ch: AdvChannel,
+        id: RequestId,
+        removed: bool,
+        now: Instant,
+    ) {
         let at = self.monotonic(now);
-        let matched = match &mut self.slot {
-            AdvSlot::Retiring { task, .. } | AdvSlot::Cleaning { task, .. } => {
-                task.reply(id, removed, at)
-            }
-            AdvSlot::Idle { .. } | AdvSlot::Registered { .. } => false,
-        };
-        if matched && removed {
-            self.advertisement_removed();
-        }
+        self.channel_mut(ch).removal_reply(id, removed, at);
     }
-    pub fn advertisement_removed(&mut self) {
-        self.slot = match std::mem::take(&mut self.slot) {
-            AdvSlot::Cleaning { mut reg, .. } => {
-                if matches!(reg.0.state(), TaskState::Succeeded { .. } | TaskState::Running { .. })
-                {
-                    reg.0.reset();
-                }
-                AdvSlot::Idle { reg, dirty: false }
-            }
-            AdvSlot::Idle { mut reg, .. } => {
-                if matches!(reg.0.state(), TaskState::Succeeded { .. } | TaskState::Running { .. })
-                {
-                    reg.0.reset();
-                }
-                AdvSlot::Idle { reg, dirty: false }
-            }
-            AdvSlot::Registered { .. } | AdvSlot::Retiring { .. } => AdvSlot::default(),
-        };
+    pub fn channel_removed(&mut self, ch: AdvChannel) {
+        self.channel_mut(ch).removed();
     }
-    pub fn advertisement_wake(&self, now: Instant) -> Option<Instant> {
-        let retry_due = |t: &Task| match t.state() {
-            TaskState::Backoff { until } | TaskState::Deferred { until } => {
-                Some(self.instant(until))
-            }
-            _ => None,
-        };
-        match &self.slot {
-            AdvSlot::Retiring { task, settle_since, .. } => {
-                let due = match task.state() {
-                    TaskState::Idle => now,
-                    _ => retry_due(task)?,
-                };
-                return Some(self.settle_at(*settle_since, now).map_or(due, |s| due.max(s)));
-            }
-            AdvSlot::Cleaning { task, .. } => {
-                return match task.state() {
-                    TaskState::Idle => Some(now),
-                    _ => retry_due(task),
-                };
-            }
-            AdvSlot::Idle { .. } | AdvSlot::Registered { .. } => {}
-        }
-        if !self.wanted || self.adv_blocked {
-            return None;
-        }
-        if let Some(until) = self.hold.ends_at(now) {
-            return Some(until);
-        }
-        match &self.slot {
-            AdvSlot::Registered { pending_update, settle_since } => {
-                pending_update.then(|| self.settle_at(*settle_since, now)).flatten()
-            }
-            AdvSlot::Idle { reg, .. } => retry_due(&reg.0),
-            AdvSlot::Retiring { .. } | AdvSlot::Cleaning { .. } => unreachable!(),
-        }
+    pub fn channel_wake(&self, ch: AdvChannel, now: Instant) -> Option<Instant> {
+        self.channel(ch).wake(self.adv_blocked, &self.hold, &self.clock_origin, now)
     }
     pub fn duty_stop_due(&self, now: Instant) -> bool {
         matches!(self.scan, ScanPhase::Active { duty_until: Some(u), .. } if now >= u)
@@ -2898,13 +3084,11 @@ impl Air {
     }
 }
 
-fn emit_advertisement_update(bus: &Bus, payload: &[u8]) {
+fn emit_advertisement_update(bus: &Bus, path: &str, payload: &[u8]) {
     let changed: Props = HashMap::from([("ServiceData".into(), adv_service_data(payload))]);
-    if let Ok(msg) = dbus::Message::new_signal(
-        ADVERTISEMENT,
-        "org.freedesktop.DBus.Properties",
-        "PropertiesChanged",
-    ) {
+    if let Ok(msg) =
+        dbus::Message::new_signal(path, "org.freedesktop.DBus.Properties", "PropertiesChanged")
+    {
         let _ =
             bus.submit(msg.append3("org.bluez.LEAdvertisement1", changed, Vec::<String>::new()));
     }
@@ -2915,21 +3099,24 @@ fn adv_service_data(payload: &[u8]) -> Variant<Box<dyn RefArg>> {
     Variant(Box::new(HashMap::from([(uuid, Variant(payload.to_vec()))])))
 }
 
-fn adv_props(payload: &[u8]) -> Props {
-    ["Type", "SecondaryChannel", "MinInterval", "MaxInterval", "ServiceUUIDs", "ServiceData"]
+fn adv_props(payload: &[u8], min_ms: u32, max_ms: u32) -> Props {
+    ["Type", "SecondaryChannel", "MinInterval", "MaxInterval", "ServiceData"]
         .into_iter()
-        .filter_map(|n| Some((n.into(), adv_prop(n, payload)?)))
+        .filter_map(|n| Some((n.into(), adv_prop(n, payload, min_ms, max_ms)?)))
         .collect()
 }
 
-fn adv_prop(name: &str, payload: &[u8]) -> Option<Variant<Box<dyn RefArg>>> {
-    let uuid = crate::fleet::crypto::FLEET_SERVICE_UUID.to_string();
+fn adv_prop(
+    name: &str,
+    payload: &[u8],
+    min_ms: u32,
+    max_ms: u32,
+) -> Option<Variant<Box<dyn RefArg>>> {
     match name {
         "Type" => Some(Variant(Box::new("broadcast".to_string()))),
         "SecondaryChannel" => Some(Variant(Box::new("1M".to_string()))),
-        "MinInterval" => Some(Variant(Box::new(ADV_MIN_MS))),
-        "MaxInterval" => Some(Variant(Box::new(ADV_MAX_MS))),
-        "ServiceUUIDs" => Some(Variant(Box::new(vec![uuid]))),
+        "MinInterval" => Some(Variant(Box::new(min_ms))),
+        "MaxInterval" => Some(Variant(Box::new(max_ms))),
         "ServiceData" => Some(adv_service_data(payload)),
         _ => None,
     }
@@ -3064,14 +3251,16 @@ mod fleet_reset_tests {
         Duration::from_millis(n)
     }
     fn register_adv(air: &mut Air, t0: Instant, settle: bool) {
-        air.request_advertisement(vec![1]);
-        let Some(AdvertisementAction::Register(id)) = air.advance_advertisement(t0, false) else {
+        air.request_channel(AdvChannel::Beacon, vec![1]);
+        let Some(AdvertisementAction::Register(id)) =
+            air.advance_channel(AdvChannel::Beacon, t0, false)
+        else {
             panic!("expected Register");
         };
         if settle {
-            air.note_refresh_settled();
+            air.note_channel_settled(AdvChannel::Beacon);
         }
-        air.advertisement_reply(id, true, t0);
+        air.channel_reply(AdvChannel::Beacon, id, true, t0);
     }
 
     #[test]
@@ -3079,27 +3268,30 @@ mod fleet_reset_tests {
         let mut air = Air::default();
         let t0 = air.instant(MonoMs(0));
         register_adv(&mut air, t0, true);
-        assert_eq!(air.advance_advertisement(t0, false), None);
+        assert_eq!(air.advance_channel(AdvChannel::Beacon, t0, false), None);
 
-        air.request_advertisement(vec![2]);
-        assert_eq!(air.advance_advertisement(t0, false), Some(AdvertisementAction::Update));
-        air.request_advertisement(vec![3]);
-        assert_eq!(air.advance_advertisement(t0 + ms(500), false), None);
-
-        air.release_advertisement();
-        assert_eq!(air.advance_advertisement(t0 + ms(600), false), None);
-        air.request_advertisement(vec![4]);
-        assert_eq!(air.advance_advertisement(t0 + sec(2), false), None);
-
-        air.note_refresh_settled();
+        air.request_channel(AdvChannel::Beacon, vec![2]);
         assert_eq!(
-            air.advance_advertisement(t0 + sec(2), false),
+            air.advance_channel(AdvChannel::Beacon, t0, false),
             Some(AdvertisementAction::Update)
         );
-        air.release_advertisement();
-        assert_eq!(air.advance_advertisement(t0 + sec(5), false), None);
+        air.request_channel(AdvChannel::Beacon, vec![3]);
+        assert_eq!(air.advance_channel(AdvChannel::Beacon, t0 + ms(500), false), None);
+
+        air.release_channel(AdvChannel::Beacon);
+        assert_eq!(air.advance_channel(AdvChannel::Beacon, t0 + ms(600), false), None);
+        air.request_channel(AdvChannel::Beacon, vec![4]);
+        assert_eq!(air.advance_channel(AdvChannel::Beacon, t0 + sec(2), false), None);
+
+        air.note_channel_settled(AdvChannel::Beacon);
+        assert_eq!(
+            air.advance_channel(AdvChannel::Beacon, t0 + sec(2), false),
+            Some(AdvertisementAction::Update)
+        );
+        air.release_channel(AdvChannel::Beacon);
+        assert_eq!(air.advance_channel(AdvChannel::Beacon, t0 + sec(5), false), None);
         assert!(matches!(
-            air.advance_advertisement(t0 + sec(7), false),
+            air.advance_channel(AdvChannel::Beacon, t0 + sec(7), false),
             Some(AdvertisementAction::Unregister(_))
         ));
     }
@@ -3162,7 +3354,7 @@ mod fleet_reset_tests {
         air.hold.set_external(true, t0);
         assert!(air.pairing_paused(t0) && !air.hold.pairing_active(t0));
         assert!(matches!(
-            air.advance_advertisement(t0, false),
+            air.advance_channel(AdvChannel::Beacon, t0, false),
             Some(AdvertisementAction::Unregister(_))
         ));
         assert!(air.pairing_paused(t0 + EXTERNAL_PAUSE - sec(1)));
@@ -3229,15 +3421,15 @@ mod fleet_reset_tests {
         let mut air = Air::default();
         let t0 = air.instant(MonoMs(0));
         air.adv_blocked = true;
-        air.request_advertisement(vec![1]);
-        assert!(air.advance_advertisement(t0, false).is_none());
-        assert!(air.advertisement_wake(t0).is_none());
+        air.request_channel(AdvChannel::Beacon, vec![1]);
+        assert!(air.advance_channel(AdvChannel::Beacon, t0, false).is_none());
+        assert!(air.channel_wake(AdvChannel::Beacon, t0).is_none());
 
         air.adv_blocked = false;
         register_adv(&mut air, t0, false);
         air.adv_blocked = true;
         assert!(matches!(
-            air.advance_advertisement(t0, false),
+            air.advance_channel(AdvChannel::Beacon, t0, false),
             Some(AdvertisementAction::Unregister(_))
         ));
     }
@@ -3357,5 +3549,56 @@ mod fleet_reset_tests {
         s.secret_thread = Some(handle);
         s.shutdown();
         assert!(joined.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn multi_channel_air_keeps_beacon_control_and_setup_independent() {
+        let mut air = Air::default();
+        let t0 = Instant::now();
+
+        // Register Beacon on primary path.
+        air.request_channel(AdvChannel::Beacon, vec![11, 1, 2, 3]);
+        let reg_b = air.advance_channel(AdvChannel::Beacon, t0, false);
+        let Some(AdvertisementAction::Register(id_b)) = reg_b else {
+            panic!("expected beacon register")
+        };
+        air.channel_reply(AdvChannel::Beacon, id_b, true, t0);
+        assert_eq!(air.channel_payload(AdvChannel::Beacon), &[11, 1, 2, 3]);
+
+        // Even while Beacon is in its update settle window, Control registers and updates
+        // independently on its own D-Bus path without touching Beacon!
+        air.request_channel(AdvChannel::Beacon, vec![11, 4, 5, 6]);
+        assert_eq!(
+            air.advance_channel(AdvChannel::Beacon, t0, false),
+            Some(AdvertisementAction::Update)
+        );
+
+        air.request_channel(AdvChannel::Control, vec![8, 9, 9]);
+        let reg_c = air.advance_channel(AdvChannel::Control, t0, false);
+        let Some(AdvertisementAction::Register(id_c)) = reg_c else {
+            panic!("expected control register")
+        };
+        air.channel_reply(AdvChannel::Control, id_c, true, t0);
+        assert_eq!(air.channel_payload(AdvChannel::Control), &[8, 9, 9]);
+        assert_eq!(air.channel_payload(AdvChannel::Beacon), &[11, 4, 5, 6]);
+
+        // Setup channel also registers independently.
+        air.request_channel(AdvChannel::Setup, vec![5, 2, 1]);
+        let reg_s = air.advance_channel(AdvChannel::Setup, t0, false);
+        let Some(AdvertisementAction::Register(id_s)) = reg_s else {
+            panic!("expected setup register")
+        };
+        air.channel_reply(AdvChannel::Setup, id_s, true, t0);
+
+        // Releasing Control unregisters ONLY Control, leaving Beacon & Setup registered.
+        air.release_channel(AdvChannel::Control);
+        let unreg_c = air.advance_channel(AdvChannel::Control, t0, false);
+        let Some(AdvertisementAction::Unregister(uid_c)) = unreg_c else {
+            panic!("expected control unregister")
+        };
+        air.channel_removal_reply(AdvChannel::Control, uid_c, true, t0);
+        assert!(!air.channel_registered(AdvChannel::Control));
+        assert!(air.channel_registered(AdvChannel::Beacon));
+        assert!(air.channel_registered(AdvChannel::Setup));
     }
 }

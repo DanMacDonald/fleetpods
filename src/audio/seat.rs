@@ -125,8 +125,26 @@ impl Seat {
         let mut resolved = if let Some(mut holder) =
             from_evidence(i.ownership, i.source_report, i.remote, true)
         {
-            if let Holder::Local { playing } = &mut holder {
-                *playing |= i.local_playing && i.routed_here;
+            match &mut holder {
+                Holder::Local { playing } => {
+                    *playing |= i.local_playing && i.routed_here;
+                }
+                Holder::Remote { address, playing }
+                    if !*playing && i.source_report.as_fresh().is_none() =>
+                {
+                    if let Some(r) =
+                        i.fleet.filter(|r| !r.flag.is_pending() && r.audio_source.is_some())
+                    {
+                        let peer = r.audio_source.unwrap();
+                        if Some(peer) != i.local_address
+                            && (address.is_none() || *address == Some(peer))
+                        {
+                            *address = Some(peer);
+                            *playing = !r.flag.is_audio_idle();
+                        }
+                    }
+                }
+                _ => {}
             }
             Resolved { holder, source: Source::Direct }
         } else if let Some(r) = i.fleet.filter(|r| !r.flag.is_pending() && r.audio_source.is_some())
@@ -201,4 +219,115 @@ fn from_evidence(
         true => Holder::Local { playing: false },
         false => Holder::Remote { address: addr, playing: false },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet::roster::RosterFlag;
+    use crate::pods::reports::SourceKind;
+
+    fn addr(b: u8) -> Address {
+        Address::new([b, 2, 3, 4, 5, 6]).unwrap()
+    }
+
+    fn fleet_report(
+        reporter_address: Address,
+        audio_source: Option<Address>,
+        flag: RosterFlag,
+    ) -> RosterReport {
+        RosterReport {
+            reporter_address,
+            accessory: addr(9),
+            seq: 1,
+            at: MonoMs(1_000),
+            sent: UnixMs(1_000),
+            peers: vec![reporter_address],
+            audio_source,
+            flag,
+            air_session: [0u8; 16],
+        }
+    }
+
+    #[test]
+    fn ownership_false_before_source_report_keeps_playing_fleet_peer() {
+        let (xps, mbp) = (addr(1), addr(2));
+        let seat = Seat::default();
+        let fleet = fleet_report(mbp, Some(mbp), RosterFlag::Plain);
+        let ownership = Evidence::fresh(false, MonoMs(1_100));
+        let source_report = Evidence::Unknown;
+
+        // Before PodPeers sets remote_address:
+        let res = seat.resolve(
+            Inputs {
+                ownership: &ownership,
+                source_report: &source_report,
+                remote: &Evidence::Unknown,
+                fleet: Some(&fleet),
+                local_address: Some(xps),
+                local_playing: false,
+                routed_here: false,
+                observed_local: None,
+                playback_blocked: false,
+            },
+            &|_| None,
+        );
+        assert_eq!(res.holder, Holder::Remote { address: Some(mbp), playing: true });
+
+        // After PodPeers sets remote_address = mbp, still before SourceReport:
+        let remote = Evidence::fresh(mbp, MonoMs(1_150));
+        let res2 = seat.resolve(
+            Inputs {
+                ownership: &ownership,
+                source_report: &source_report,
+                remote: &remote,
+                fleet: Some(&fleet),
+                local_address: Some(xps),
+                local_playing: false,
+                routed_here: false,
+                observed_local: None,
+                playback_blocked: false,
+            },
+            &|_| None,
+        );
+        assert_eq!(res2.holder, Holder::Remote { address: Some(mbp), playing: true });
+
+        // Direct PeerPlaying(mbp, false) still overrides fleet beacon:
+        let res3 = seat.resolve(
+            Inputs {
+                ownership: &ownership,
+                source_report: &source_report,
+                remote: &remote,
+                fleet: Some(&fleet),
+                local_address: Some(xps),
+                local_playing: false,
+                routed_here: false,
+                observed_local: None,
+                playback_blocked: false,
+            },
+            &|peer| (peer == mbp).then_some(false),
+        );
+        assert_eq!(res3.holder, Holder::Remote { address: Some(mbp), playing: false });
+
+        // Once a fresh idle SourceReport arrives, fleet does not resurrect playing=true:
+        let idle_src = Evidence::fresh(
+            SourceReport { local: false, kind: SourceKind::Inactive },
+            MonoMs(1_200),
+        );
+        let res4 = seat.resolve(
+            Inputs {
+                ownership: &ownership,
+                source_report: &idle_src,
+                remote: &remote,
+                fleet: Some(&fleet),
+                local_address: Some(xps),
+                local_playing: false,
+                routed_here: false,
+                observed_local: None,
+                playback_blocked: false,
+            },
+            &|_| None,
+        );
+        assert_eq!(res4.holder, Holder::Remote { address: Some(mbp), playing: false });
+    }
 }

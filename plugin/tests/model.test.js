@@ -383,5 +383,90 @@ check(
   [["omarchy-mbp"], ["lg-gram", "omarchy-four", "omarchy-xps"], peerAddr, true, "Switching…"]
 )
 
+// 6. Connecting Omarchy host with unknown Apple seat (before direct PodPeers arrives) must NOT
+//    clear the playing Omarchy peer's glow and music effects when fleet roster drops out.
+const xpsJoiningMidConnect = stepStatus(null, 7000, {
+  local_address: localAddr, local_name: "omarchy-xps",
+  connected: true, bluez_connected: true,
+  control_connection: { stage: "ready" },
+  connected_peers: [localAddr, mbpAddr],
+  peer_list_updated_ms: 0,
+  audio_owner: { holder: "remote", playing: true },
+  remote_playing: true,
+  roster_audio_owner: mbpAddr,
+  devices: fleetDevs.concat([{ address: iphoneAddr, label: "iPhone", kind: "apple", model: "iPhone16,1" }]),
+  fleet: {
+    enrolled: true, phase: "idle",
+    roster: { reporter: mbpAddr, peers: [mbpAddr, localAddr], audio_source: mbpAddr, audio_idle: false, pending: false },
+    routing: { phase: "idle", busy: false }
+  }
+})
+check(
+  "unknown Apple seat during direct connect keeps playing Omarchy peer glow and effects",
+  [
+    xpsJoiningMidConnect.seat.omarchyOwnsAudio,
+    xpsJoiningMidConnect.seat.audioPlaying,
+    xpsJoiningMidConnect.seat.audioDeviceAddress
+  ],
+  [true, true, mbpAddr]
+)
+
+// 7. Apple tray devices stay visible on both incoming and outgoing Omarchy hosts while
+//    the left Omarchy seat is vacated during a background handover and MBP stays seated right.
+const fleetWithApple = fleetDevs.concat([{ address: iphoneAddr, label: "iPhone", kind: "apple", model: "iPhone16,1" }])
+const xpsBeforeJoin = stepStatus(null, 8000, {
+  local_address: localAddr, local_name: "omarchy-xps", connected: false, bluez_connected: false,
+  devices: fleetWithApple,
+  audio_owner: { holder: "remote", playing: true },
+  fleet: {
+    enrolled: true, phase: "idle",
+    roster: { reporter: mbpAddr, peers: [mbpAddr, peerAddr], audio_source: mbpAddr, audio_idle: false, pending: false },
+    routing: { phase: "idle", busy: false }
+  }
+})
+const xpsDuringJoin = stepStatus(xpsBeforeJoin, 8200, {
+  local_address: localAddr, local_name: "omarchy-xps", connected: false, bluez_connected: false,
+  devices: fleetWithApple,
+  audio_owner: { holder: "remote", playing: true },
+  fleet: {
+    enrolled: true, phase: "idle",
+    roster: { reporter: mbpAddr, peers: [mbpAddr, peerAddr], audio_source: mbpAddr, audio_idle: false, pending: false },
+    routing: { phase: "waiting_admission", busy: true, peer: peerAddr, retain: mbpAddr }
+  }
+})
+const xpsAppleTray = Model.appleSeat(
+  xpsDuringJoin.seat.seats.apple, xpsDuringJoin.seat.availableApple, xpsDuringJoin.seat.audioDeviceAddress,
+  { busy: false, connected: false, enabled: false }, xpsDuringJoin.seat.appleTrayAvailable, xpsDuringJoin.seat.appleTrayRemembered
+)
+check(
+  "incoming host keeps Apple tray visible while peer vacates left Omarchy seat",
+  [xpsDuringJoin.seat.appleTrayAvailable, xpsAppleTray.waiting.map((d) => d.label)],
+  [true, ["iPhone"]]
+)
+
+const gramBeforeVacate = stepStatus(null, 9000, {
+  local_address: peerAddr, local_name: "lg-gram", connected: true, bluez_connected: true,
+  control_connection: { stage: "ready" }, connected_peers: [peerAddr, mbpAddr], peer_list_updated_ms: 9000,
+  audio_owner: { holder: "remote", playing: true }, remote_source_address: mbpAddr, roster_audio_owner: mbpAddr,
+  devices: fleetWithApple,
+  fleet: { enrolled: true, phase: "idle", routing: { phase: "idle", busy: false } }
+})
+const gramDuringHandover = stepStatus(gramBeforeVacate, 9200, {
+  local_address: peerAddr, local_name: "lg-gram", connected: false, bluez_connected: false,
+  control_connection: { stage: "idle" }, connected_peers: [], peer_list_updated_ms: 0,
+  audio_owner: { holder: "remote", playing: true }, remote_source_address: mbpAddr, roster_audio_owner: mbpAddr,
+  devices: fleetWithApple,
+  fleet: { enrolled: true, phase: "idle", routing: { phase: "waiting_connection", busy: true, peer: localAddr, retain: mbpAddr } }
+})
+const gramAppleTray = Model.appleSeat(
+  gramDuringHandover.seat.seats.apple, gramDuringHandover.seat.availableApple, gramDuringHandover.seat.audioDeviceAddress,
+  { busy: false, connected: false, enabled: false }, gramDuringHandover.seat.appleTrayAvailable, gramDuringHandover.seat.appleTrayRemembered
+)
+check(
+  "outgoing host keeps Apple tray visible while vacating left Omarchy seat during handover",
+  [gramDuringHandover.seat.appleTrayAvailable, gramAppleTray.waiting.map((d) => d.label)],
+  [true, ["iPhone"]]
+)
+
 if (failures > 0) Deno.exit(1)
 console.log("model.test.js: all checks passed")

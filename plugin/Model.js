@@ -461,7 +461,8 @@ function localAudio(state, failure, worn, confirmed, device, idleReady) {
 
 function remoteOmarchyAudio(s) {
   if (!playingOn(s, "remote")) return false
-  var peer = s.devices && s.devices[normalizeAddress(s.remoteSourceAddress)]
+  var addr = normalizeAddress(s.remoteSourceAddress) || normalizeAddress(s.rosterAudioOwner)
+  var peer = addr && s.devices && s.devices[addr]
   return !!peer && peer.kind === "omarchy"
 }
 function rosterOwnerOfKind(s, kind) {
@@ -577,7 +578,7 @@ function seatAudioOwner(s, fleet, prev, carried) {
   if (carried) return mk("carried", carried.appleOwnsAudio, carried.sourceAddress, carried.playing)
   var omO = rosterOwnerOfKind(s, "omarchy"), apO = rosterOwnerOfKind(s, "apple"), apA = appleOwnsAudio(s)
   var omA = !!(s.audioHere || s.remoteOmarchyAudio || omO || (s.idleAudioReady && !apA))
-  var addr = s.localPlaybackConfirmed ? s.localAddress : apO || (s.remoteOmarchyAudio || apA ? s.remoteSourceAddress : omO || (omA ? s.localAddress : ""))
+  var addr = s.localPlaybackConfirmed ? s.localAddress : apO || (s.remoteOmarchyAudio ? (normalizeAddress(s.remoteSourceAddress) || normalizeAddress(s.rosterAudioOwner)) : apA ? s.remoteSourceAddress : omO || (omA ? s.localAddress : ""))
   var remPlay = s.remotePlaying === true && (!!apO || (!!omO && omO !== normalizeAddress(s.localAddress)))
   return { from: "live", apple: !!apO || apA, omarchy: omA, address: addr || "", playing: !docked && (audioOwner(s).playing === true || remPlay) }
 }
@@ -618,7 +619,7 @@ function seatPresentation(s, taking, held, holdForRoster, handedOverAddress) {
   var appleSeatUnknown = !!s.daemonReachable && !transportPlaybackConfirmed(s) && !directRoster && (!localConn || conn.rosterUnknown) && !fleet
     && !(prev && (prev.handover || prev.fromFleet)) && !docked
     && (seats.apple.length > 0 || remApple.length > 0 || Object.keys(s.devices || {}).some(function (a) { return s.devices[a].kind === "apple" }))
-  if (appleSeatUnknown) { seats = { apple: [], omarchy: seats.omarchy }; owner = emptyOwner; carriedApple = null }
+  if (appleSeatUnknown) { seats = { apple: [], omarchy: seats.omarchy }; if (!owner.omarchy) owner = emptyOwner; carriedApple = null }
   var peer = carriedApple || (owner.address ? peerInfo(owner.address, s.localAddress, s.localName, s.devices) : { label: "", kind: "" })
   var seated = seats.apple.concat(seats.omarchy).map(function (d) { return d.address })
   var givingWaiting = giving && (!fleet || !fleet.seats.omarchy.some(function (d) { return d.address === normalizeAddress(r.peer) }))
@@ -646,8 +647,9 @@ function seatPresentation(s, taking, held, holdForRoster, handedOverAddress) {
   var attemptLabel = { none: "", waiting: "Waiting…", switching: "Switching…", connecting: "Connecting…", reconnecting: "Reconnecting…" }[attemptKind]
   var availApple = fleet ? fleet.availableApple : availableDevices("apple", seated, names, s.localAddress, s.remoteSourceAddress)
   var appleOnAcl = seats.apple.some(function (d) { return d.onAcl === true })
+  var omarchyHolding = localConn === true || !!fleet || !!(prev && (prev.handover || prev.fromFleet))
   var trayAvail = (appleOnAcl && (owner.apple || (!(owner.apple && owner.playing) && availApple.length > 0)))
-    || ((localConn === true || !!(fleet && !fleet.pending)) && !appleOnAcl && seats.omarchy.some(function (d) { return d.onAcl === true }) && availApple.length > 0)
+    || (omarchyHolding && !appleOnAcl && seats.omarchy.some(function (d) { return d.onAcl === true }) && availApple.length > 0)
   var fSub = fleet && !fleet.pending ? (!fleet.omarchyOwnsAudio && !fleet.appleOwnsAudio ? "Connected nearby"
     : (fleet.sourcePlaying ? playingLabel : function (m, fl) { return fleetLabel(fl, m) })(fleet.sourceLabel, fleet.omarchyOwnsAudio ? "Omarchy" : "Apple")) : ""
   return {

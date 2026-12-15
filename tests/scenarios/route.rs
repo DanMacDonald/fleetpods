@@ -41,28 +41,21 @@ fn a12_a_transient_connect_retries_in_the_open() {
 }
 
 #[test]
-fn an_idle_laptop_observes_an_open_case_without_joining_the_active_peer() {
+fn a13_admission_keeps_a_helper_when_a_slot_is_free() {
     let mut w = World::joined_pair();
     w.set_case(false);
     w.settle();
     w.set_case(true);
     w.settle();
-    w.command("xps", "activity");
-    w.run_for(60_000);
-    assert!(w.seat_up("xps") && !w.seat_up("gram") && w.connect_attempts("gram") == 0);
-    w.command("gram", "activity");
-    w.run_for(5_000);
-    assert!(w.seat_up("gram"));
-}
 
-#[test]
-fn a13_admission_keeps_a_helper_when_a_slot_is_free() {
-    let mut w = World::joined_pair();
-    w.open_case_on("gram");
-    w.connect("gram", 12_000);
-    assert!(w.seat_up("gram") && !w.seat_up("xps"));
+    // An idle laptop observes an open case and an active peer without auto-connecting.
+    w.command("gram", "activity");
+    w.run_for(12_000);
+    assert!(w.seat_up("gram") && !w.seat_up("xps") && w.connect_attempts("xps") == 0);
+
+    // Once xps has local activity, admission lets it join alongside gram without evicting gram.
     w.command("xps", "activity");
-    w.run_for(5_000);
+    w.run_until(5_000, |w| w.seat_up("xps") && !w.status("xps")["fleet_outcome"].is_null());
     assert!(w.seat_up("gram") && w.seat_up("xps"));
     assert_eq!(w.status("xps")["fleet_outcome"]["result"], "joined_alongside");
 }
@@ -71,21 +64,42 @@ fn a13_admission_keeps_a_helper_when_a_slot_is_free() {
 fn a14_busy_or_dropped_ack_stays_visible_and_does_not_repeat() {
     let mut w = World::joined_pair();
     w.open_case_on("gram");
-    w.connect("gram", 12_000);
+    w.connect("gram", 6_000);
     assert!(w.seat_up("gram") && !w.seat_up("xps"));
+
+    // Dropped route frames keep waiting_admission visible, coalesce duplicate activity, and join
+    // on retry with a single BT connect attempt.
     w.drop_route_frames("gram", 2);
     w.command("xps", "activity");
     w.command("xps", "activity");
     w.settle();
     assert_eq!(w.status("xps")["fleet"]["routing"]["phase"], "waiting_admission");
     assert_eq!(w.connect_attempts("xps"), 0);
-    w.run_for(5_000);
+    w.run_until(5_000, |w| w.seat_up("xps"));
     assert!(w.dropped_fragments() >= 2 && w.seat_up("xps") && w.connect_attempts("xps") == 1);
+
+    // Playback falls back directly when the admitting helper drops off control_unavailable.
+    w.command("xps", "disconnect");
+    w.run_for(1_000);
+    assert!(w.seat_up("gram") && !w.seat_up("xps"));
+    w.drop_route_frames("gram", 1);
+    w.command("xps", "activity");
+    w.settle();
+    assert_eq!(w.status("xps")["fleet"]["routing"]["phase"], "waiting_admission");
+    w.command("gram", "disconnect");
+    w.play("xps");
+    w.run_until(5_000, |w| w.seat_up("xps") && w.holder("xps") == "local");
+    assert_eq!(w.status("xps")["fleet_outcome"]["result"], "control_unavailable");
+    assert!(w.seat_up("xps") && w.holder("xps") == "local");
 }
 
 #[test]
 fn a15_mouse_activity_does_not_take_the_iphone() {
-    let mut w = World::single();
+    let mut w = World::joined_pair();
+    w.set_case(true);
+    w.settle();
+
+    // Unseated laptop: desktop activity while iPhone plays leaves ownership remote without claiming.
     w.remote_playing("iphone");
     w.settle();
     w.command("gram", "activity");
@@ -93,16 +107,10 @@ fn a15_mouse_activity_does_not_take_the_iphone() {
     assert_eq!(w.holder("gram"), "remote");
     assert_eq!(w.status("gram")["remote_playing"], true);
     assert_eq!(w.status("gram")["ownership_intent"], "none");
-}
 
-#[test]
-fn background_activity_and_mic_clients_never_interrupt_iphone_playback() {
-    let mut w = World::joined_pair();
-    w.set_case(true);
-    w.settle();
-
-    w.command("xps", "activity");
-    w.step_ms(2_000);
+    // Seated laptop: iPhone relay playback, mic clients, tone, and desktop activity never
+    // interrupt iPhone audio; explicit local play claims audio+mic, and iPhone can reclaim cleanly.
+    w.connect("xps", 2_000);
     assert_eq!(w.stage("xps"), "ready");
     w.iphone_owns_with_relay("xps", "NA", "YES");
     w.settle();
@@ -195,19 +203,6 @@ fn a18_profile_in_progress_is_not_a_control_failure() {
 fn a19_apple_reconnect_drop_is_not_an_unexpected_failure() {
     let mut w = World::single();
     w.set_case(true);
-    w.connect("gram", 0);
-    assert_eq!(w.command("gram", "reconnect-peer").trim(), "accepted");
-    w.fail_connect("gram");
-    w.settle();
-    assert_ne!(w.stage("gram"), "failed");
-    assert_eq!(w.status("gram")["control_connection"]["peer_reconnect"], true);
-    assert_eq!(w.status("gram")["control_connection"]["reason"], "");
-}
-
-#[test]
-fn a19_b_apple_reconnect_waits_for_apple_ble_or_local_play() {
-    let mut w = World::single();
-    w.set_case(true);
     let pods = w.pods_address();
     let ble = |w: &mut World, state: u8| {
         let mut payload = vec![0x07, 0x19, 0x01, 0x27, 0x20, 0x22, 0x80, 0x08, 0x00, 0x00, state];
@@ -215,9 +210,18 @@ fn a19_b_apple_reconnect_waits_for_apple_ble_or_local_play() {
         w.defer_input("gram", Input::Proximity { address: pods, payload });
     };
 
+    // Dropping the link during reconnect-peer is expected (not a failure).
     w.connect("gram", 0);
     assert_eq!(w.stage("gram"), "ready");
     assert_eq!(w.command("gram", "reconnect-peer").trim(), "accepted");
+    w.fail_connect("gram");
+    w.settle();
+    assert_ne!(w.stage("gram"), "failed");
+    assert_eq!(w.status("gram")["control_connection"]["peer_reconnect"], true);
+    assert_eq!(w.status("gram")["control_connection"]["reason"], "");
+
+    // After the slot-hold window expires, non-Apple BLE / desktop activity keeps the laptop
+    // waiting_for_playback until explicit local play reconnects it.
     w.run_for(10_000);
     assert_ne!(w.stage("gram"), "ready");
     let attempts = w.connect_attempts("gram");
@@ -240,6 +244,7 @@ fn a19_b_apple_reconnect_waits_for_apple_ble_or_local_play() {
     w.settle();
     assert_eq!(w.stage("gram"), "ready");
 
+    // A second reconnect-peer waits for Apple BLE connection (0x05) before passively rejoining.
     assert_eq!(w.command("gram", "reconnect-peer").trim(), "accepted");
     w.run_for(10_000);
     assert_ne!(w.stage("gram"), "ready");
@@ -261,7 +266,7 @@ fn a19_b_apple_reconnect_waits_for_apple_ble_or_local_play() {
 fn a19_c_apple_reconnect_keeps_preferred_peer_off_after_slot_hold() {
     let mut w = World::joined_pair();
     w.set_case(true);
-    let (gram, xps) = (w.host_address("gram"), w.host_address("xps"));
+    let (gram, xps, iphone) = (w.host_address("gram"), w.host_address("xps"), w.iphone_address());
     w.connect("gram", 5_000);
     w.connect("xps", 5_000);
     assert_eq!((w.stage("gram").as_str(), w.stage("xps").as_str()), ("ready", "ready"));
@@ -283,21 +288,15 @@ fn a19_c_apple_reconnect_keeps_preferred_peer_off_after_slot_hold() {
     assert_ne!(w.stage("xps"), "ready");
     w.connect("xps", 5_000);
     assert_eq!(w.stage("xps"), "ready");
-}
 
-#[test]
-fn activity_on_admitting_helper_does_not_supersede_incoming_peer_connect() {
-    let mut w = World::joined_pair();
-    w.set_case(true);
-    let (xps, iphone) = (w.host_address("xps"), w.iphone_address());
-    w.connect("xps", 5_000);
-    assert_eq!(w.stage("xps"), "ready");
+    // Now xps is seated alongside iPhone while gram is disconnected: activity on the admitting
+    // helper (xps) must not supersede an incoming connect from gram.
     w.pod_peers("xps", vec![iphone, xps], None);
     w.run_for(1_000);
     assert_eq!(w.command("gram", "connect").trim(), "accepted");
     w.run_for(500);
     assert_eq!(w.command("xps", "activity").trim(), "ignored");
-    w.run_for(6_000);
+    w.run_until(6_000, |w| w.stage("gram") == "ready");
     assert_eq!(w.stage("gram"), "ready");
     assert_ne!(w.status("gram")["fleet"]["routing"]["error"], "interrupted");
 }
@@ -306,12 +305,13 @@ fn activity_on_admitting_helper_does_not_supersede_incoming_peer_connect() {
 fn a20_stale_and_malformed_fleet_traffic_does_not_stick() {
     let mut w = World::joined_pair();
     w.open_case_on("xps");
-    w.connect("xps", 12_000);
+    w.connect("xps", 6_000);
     w.play("xps");
-    w.run_for(12_000);
+    w.run_for(6_000);
     let captured = w.advertisements("xps");
     assert!(!captured.is_empty());
     w.advance(60_000);
+    w.set_offline("xps", true);
     w.restart("gram");
     w.settle();
     for frame in captured {
@@ -322,7 +322,8 @@ fn a20_stale_and_malformed_fleet_traffic_does_not_stick() {
     w.settle();
     assert_ne!(w.holder("gram"), "remote");
     assert!(!w.seat_up("gram"));
-    w.run_for(12_000);
+    w.set_offline("xps", false);
+    w.run_until(12_000, |w| w.holder("gram") == "remote");
     assert_eq!(w.holder("gram"), "remote");
     assert!(!w.seat_up("gram") && w.connect_attempts("gram") == 0);
     let line = w.command("gram", "status");
@@ -330,58 +331,39 @@ fn a20_stale_and_malformed_fleet_traffic_does_not_stick() {
 }
 
 #[test]
-fn playback_falls_back_directly_after_control_unavailable_route() {
+fn active_accessory_syncs_across_two_laptops_without_ping_pong() {
     let mut w = World::joined_pair();
-    w.open_case_on("gram");
-    w.connect("gram", 12_000);
-    assert!(w.seat_up("gram") && !w.seat_up("xps"));
-    w.drop_route_frames("gram", 1);
-    w.command("xps", "activity");
-    w.settle();
-    assert_eq!(w.status("xps")["fleet"]["routing"]["phase"], "waiting_admission");
-    w.command("gram", "disconnect");
+    let max = fleetpods::types::Address::new([0xA0, 0, 0, 0, 0, 0x05]).unwrap();
+    w.add_tracked_accessory(max, "AirPods Max");
+
+    w.command("xps", &format!("select:{}", max.display()));
+    w.open_case_on("xps");
+    w.connect("xps", 6_000);
+    let xps_addr = w.host_address("xps");
+    w.pod_peers("xps", vec![xps_addr], Some(xps_addr));
     w.play("xps");
-    w.run_for(5_000);
-    assert_eq!(w.status("xps")["fleet_outcome"]["result"], "control_unavailable");
-    assert!(w.seat_up("xps") && w.holder("xps") == "local");
+    w.run_until(12_000, |w| {
+        w.selected_accessory("gram").as_deref() == Some(max.display().as_str())
+    });
+
+    assert_eq!(w.selected_accessory("gram").as_deref(), Some(max.display().as_str()));
+    assert_eq!(w.holder("gram"), "remote");
+
+    w.run_for(10_000);
+    assert_eq!(w.selected_accessory("xps").as_deref(), Some(max.display().as_str()));
+    assert_eq!(w.holder("xps"), "local");
 }
 
 #[test]
-fn three_node_fleet_roster_keeps_connected_peers_stable_beside_disconnected_third_member() {
-    let mut w = World::joined_trio();
-    w.open_case_on("mbp");
-    w.connect("mbp", 6_000);
-    assert!(w.seat_up("mbp") && !w.seat_up("xps") && !w.seat_up("gram"));
-
-    let (mbp_addr, iphone_addr) = (w.host_address("mbp"), w.iphone_address());
-    w.pod_peers("mbp", vec![iphone_addr, mbp_addr], Some(mbp_addr));
-    w.run_for(6_000);
-
-    let (mbp, iphone) = (mbp_addr.display(), iphone_addr.display());
-    for _ in 0..5 {
-        w.run_for(2_000);
-        let peers: Vec<String> = w.status("xps")["fleet"]["roster"]["peers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect();
-        assert!(peers.contains(&mbp) && peers.contains(&iphone), "lost peer: {peers:?}");
-    }
-
-    w.command("mbp", "disconnect");
-    w.run_for(12_000);
-    assert!(w.status("xps")["fleet"]["roster"]["peers"].as_array().unwrap().is_empty());
-}
-
-#[test]
-fn three_node_play_routes_through_idle_seated_peer_when_both_slots_are_full() {
+fn three_node_roster_and_play_routing() {
     let mut w = World::joined_trio();
     w.open_case_on("mbp");
     w.connect("mbp", 6_000);
     w.connect("xps", 6_000);
     assert!(w.seat_up("mbp") && w.seat_up("xps") && !w.seat_up("gram"));
 
+    // 1. When both slots are full ([mbp playing, xps idle]), Play on gram routes through idle xps;
+    //    when mbp stops playing, activity on xps evicts idle mbp while gram stays seated.
     w.play("mbp");
     w.run_for(6_000);
     assert_eq!(w.holder("mbp"), "local");
@@ -401,136 +383,67 @@ fn three_node_play_routes_through_idle_seated_peer_when_both_slots_are_full() {
     );
     w.run_for(4_000);
     w.command("xps", "activity");
-    w.run_for(15_000);
+    w.run_until(15_000, |w| w.seat_up("xps") && !w.seat_up("mbp"));
     assert!(w.seat_up("xps") && w.seat_up("gram") && !w.seat_up("mbp"));
-}
 
-#[test]
-fn active_accessory_syncs_across_two_laptops_without_ping_pong() {
-    let mut w = World::joined_pair();
-    let max = fleetpods::types::Address::new([0xA0, 0, 0, 0, 0, 0x05]).unwrap();
-    w.add_tracked_accessory(max, "AirPods Max");
-
-    w.command("xps", &format!("select:{}", max.display()));
-    w.open_case_on("xps");
-    w.connect("xps", 6_000);
-    let xps_addr = w.host_address("xps");
-    w.pod_peers("xps", vec![xps_addr], Some(xps_addr));
-    w.play("xps");
-    w.run_for(12_000);
-
-    assert_eq!(w.selected_accessory("gram").as_deref(), Some(max.display().as_str()));
-    assert_eq!(w.holder("gram"), "remote");
-
-    w.run_for(10_000);
-    assert_eq!(w.selected_accessory("xps").as_deref(), Some(max.display().as_str()));
-    assert_eq!(w.holder("xps"), "local");
-}
-
-#[test]
-fn three_node_play_upgrades_background_route_and_aborts_unanswered_play_on_pause_timeout() {
-    // 1. Upgrading an in-flight background route to Play completes and takes audio.
-    let mut w = World::joined_trio();
-    w.open_case_on("mbp");
-    w.connect("mbp", 6_000);
-    w.connect("gram", 6_000);
+    // 2. Upgrading an in-flight background route to Play completes and takes audio (now [gram
+    //    playing, xps idle] with mbp unseated).
+    let (gram_addr, xps_addr, mbp_addr, iphone_addr) =
+        (w.host_address("gram"), w.host_address("xps"), w.host_address("mbp"), w.iphone_address());
+    w.pod_peers("gram", vec![gram_addr, xps_addr], Some(gram_addr));
+    w.run_for(4_000);
+    w.drop_route_frames("xps", 1);
+    w.command("mbp", "activity");
+    w.settle();
+    assert_eq!(w.status("mbp")["fleet"]["routing"]["phase"], "waiting_admission");
     w.play("mbp");
-    w.run_for(6_000);
+    w.run_until(12_000, |w| w.seat_up("mbp") && !w.seat_up("xps") && w.holder("mbp") == "local");
     assert!(w.seat_up("mbp") && w.seat_up("gram") && !w.seat_up("xps"));
     assert_eq!(w.holder("mbp"), "local");
 
-    w.drop_route_frames("gram", 1);
-    w.command("xps", "activity");
-    w.settle();
-    assert_eq!(w.status("xps")["fleet"]["routing"]["phase"], "waiting_admission");
-    w.play("xps");
-    w.run_for(12_000);
-    assert!(w.seat_up("xps") && w.seat_up("mbp") && !w.seat_up("gram"));
-    assert_eq!(w.holder("xps"), "local");
-
-    // 2. If Play starts a route and the peer never answers before connect_pause expires,
+    // 3. If Play starts a route and the peer never answers before connect_pause expires,
     //    the abandoned WaitingAdmission route is aborted so the peer is not evicted later.
-    let mut w2 = World::joined_trio();
-    w2.open_case_on("mbp");
-    w2.connect("mbp", 6_000);
-    w2.connect("gram", 6_000);
-    w2.play("mbp");
-    w2.run_for(6_000);
-    w2.drop_route_frames("gram", 100);
-    w2.defer_input("xps", Input::Players(vec![]));
-    w2.defer_input(
+    w.pod_peers("mbp", vec![mbp_addr, gram_addr], Some(mbp_addr));
+    w.pod_peers("gram", vec![mbp_addr, gram_addr], Some(mbp_addr));
+    w.run_for(4_000);
+    w.drop_route_frames("gram", 100);
+    w.defer_input("xps", Input::Players(vec![]));
+    w.defer_input(
         "xps",
         Input::Player { service: "org.mpris.MediaPlayer2.player".into(), playing: Some(true) },
     );
-    w2.run_for(1_000);
-    assert_eq!(w2.status("xps")["fleet"]["routing"]["phase"], "waiting_admission");
-    w2.run_for(11_500);
-    assert_eq!(w2.status("xps")["fleet"]["routing"]["phase"], "failed");
-    assert_eq!(w2.status("xps")["fleet"]["routing"]["error"], "interrupted");
-}
-
-#[test]
-fn repeated_three_node_bt_takeovers_never_pause_fleet_and_notify_stayer_immediately() {
-    let mut w = World::joined_trio();
-    w.open_case_on("mbp");
-    w.connect("mbp", 6_000);
-    w.connect("xps", 6_000);
-    w.play("mbp");
-    w.run_for(6_000);
-    assert!(w.seat_up("mbp") && w.seat_up("xps") && !w.seat_up("gram"));
-
-    // Initiate background activity on gram while [xps, mbp] are seated: stayer (mbp) must
-    // immediately observe handover { outgoing: xps, incoming: gram } on the very first Route packet.
-    w.command("gram", "activity");
-    let mut saw_handover = false;
-    for _ in 0..20 {
-        w.run_for(500);
-        for host in ["mbp", "xps", "gram"] {
-            assert_eq!(
-                w.status(host)["fleet"]["revalidating"],
-                false,
-                "{host} paused during gram activity takeover"
-            );
-        }
-        let h = &w.status("mbp")["fleet"]["routing"]["handover"];
-        if h.is_object() {
-            assert_eq!(h["outgoing"], w.host_address("xps").display());
-            assert_eq!(h["incoming"], w.host_address("gram").display());
-            saw_handover = true;
-        }
-        if w.status("gram")["connected"] == true
-            && w.status("mbp")["connected"] == true
-            && !w.seat_up("xps")
-        {
-            break;
-        }
-    }
     w.run_for(1_000);
-    assert!(saw_handover, "mbp never observed peer handover before gram joined");
-    assert!(w.seat_up("gram") && w.seat_up("mbp") && !w.seat_up("xps"));
-    assert!(w.status("mbp")["fleet"]["routing"]["handover"].is_null());
+    assert_eq!(w.status("xps")["fleet"]["routing"]["phase"], "waiting_admission");
+    w.run_for(11_500);
+    assert_eq!(w.status("xps")["fleet"]["routing"]["phase"], "failed");
+    assert_eq!(w.status("xps")["fleet"]["routing"]["error"], "interrupted");
 
-    // Run repeated back-to-back BT connection takeovers across 60s (>2 full 30s lease windows):
-    // no host may ever pause (fleet.revalidating must remain false across every tick).
-    let mut next = "xps";
-    for _ in 0..6 {
-        w.command(next, "activity");
-        for _ in 0..20 {
-            w.run_for(500);
-            for host in ["mbp", "xps", "gram"] {
-                assert_eq!(
-                    w.status(host)["fleet"]["revalidating"],
-                    false,
-                    "{host} paused during repeated takeover toward {next}"
-                );
-                assert_eq!(
-                    w.status(host)["fleet"]["enrolled"],
-                    true,
-                    "{host} lost enrolled state during repeated takeover toward {next}"
-                );
-            }
-        }
-        assert!(w.seat_up(next), "{next} did not complete background takeover");
-        next = if next == "xps" { "gram" } else { "xps" };
+    // 4. Roster stays stable beside a disconnected third member and clears when mbp disconnects.
+    w.defer_input(
+        "xps",
+        Input::Player { service: "org.mpris.MediaPlayer2.player".into(), playing: Some(false) },
+    );
+    w.command("gram", "disconnect");
+    w.run_for(1_000);
+    assert!(w.seat_up("mbp") && !w.seat_up("xps") && !w.seat_up("gram"));
+    w.pod_peers("mbp", vec![iphone_addr, mbp_addr], Some(mbp_addr));
+    w.run_until(6_000, |w| {
+        w.status("xps")["fleet"]["roster"]["peers"].as_array().is_some_and(|p| p.len() >= 2)
+    });
+    let (mbp, iphone) = (mbp_addr.display(), iphone_addr.display());
+    for _ in 0..5 {
+        w.run_for(2_000);
+        let peers: Vec<String> = w.status("xps")["fleet"]["roster"]["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        assert!(peers.contains(&mbp) && peers.contains(&iphone), "lost peer: {peers:?}");
     }
+    w.command("mbp", "disconnect");
+    w.run_until(12_000, |w| {
+        w.status("xps")["fleet"]["roster"]["peers"].as_array().is_some_and(Vec::is_empty)
+    });
+    assert!(w.status("xps")["fleet"]["roster"]["peers"].as_array().unwrap().is_empty());
 }

@@ -47,7 +47,11 @@ fn main() {
         if let Err(err) = publish(&paths.status, &session.status(boot.clock()), &mut published) {
             eprintln!("fleetpodsd: {err}");
         }
-        match os::poll_in_or_wake(listener.as_raw_fd(), session.wake_fd(), 200) {
+        match os::poll_in_or_wake(
+            listener.as_raw_fd(),
+            session.wake_fd(),
+            session.next_wake_ms(boot.clock()),
+        ) {
             Ok(false) => continue,
             Ok(true) => {}
             Err(err) => {

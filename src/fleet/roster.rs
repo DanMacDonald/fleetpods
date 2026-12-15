@@ -1,12 +1,9 @@
 use std::collections::BTreeMap;
 
-use super::crypto::{fresh_within, FleetKeys, Reader, ROSTER_DOMAIN};
+use super::crypto::fresh_within;
 use super::presence::SKEW_MS;
 use crate::types::{Address, Clock, MonoMs, UnixMs};
 
-pub const VERSION: u8 = 7;
-pub const FLAGGED: u8 = 8;
-pub const LEGACY: u8 = 6;
 pub const LIFETIME_MS: u64 = 15_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -43,86 +40,11 @@ pub struct Snapshot {
     pub flag: RosterFlag,
 }
 
-pub fn advertise(s: &Snapshot, keys: &FleetKeys) -> Option<Vec<u8>> {
-    if !valid_snapshot(s) {
-        return None;
-    }
-    let mut body = Vec::with_capacity(72);
-    body.extend(s.reporter.bytes());
-    body.extend(s.session);
-    body.extend(s.sequence.to_be_bytes());
-    body.extend(s.sent.0.to_be_bytes());
-    body.extend(s.accessory.bytes());
-    body.push(s.peers.len() as u8);
-    for slot in 0..2 {
-        body.extend(s.peers.get(slot).map_or([0; 6], |p| p.bytes()));
-    }
-    body.extend(s.audio_source.map_or([0; 6], |a| a.bytes()));
-    body.extend(s.last_use.0.to_be_bytes());
-    body.push(s.flag as u8);
-    keys.seal(FLAGGED, ROSTER_DOMAIN, &body)
-}
-
-pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Snapshot> {
-    let &version = packet.first()?;
-    let body_len = match version {
-        LEGACY => 63,
-        VERSION => 71,
-        FLAGGED => 72,
-        _ => return None,
-    };
-    let body = keys.open_fixed(version, body_len, ROSTER_DOMAIN, packet)?;
-    let mut r = Reader::new(&body);
-    let reporter = r.addr()?;
-    let session = r.take::<16>()?;
-    let sequence = r.u64()?;
-    let sent = r.unix()?;
-    let accessory = r.addr()?;
-    let count = r.u8()? as usize;
-    if count > 2 {
-        return None;
-    }
-    let mut peers = Vec::with_capacity(count);
-    for slot in 0..2 {
-        let bytes = r.take::<6>()?;
-        if slot < count {
-            peers.push(Address::new(bytes)?);
-        } else if bytes != [0; 6] {
-            return None;
-        }
-    }
-    let audio_source = r.opt_addr()?;
-    let last_use = if version == LEGACY { UnixMs(0) } else { r.unix()? };
-    let flag = if version == FLAGGED {
-        match r.u8()? {
-            0 => RosterFlag::Plain,
-            1 => RosterFlag::Pending,
-            2 => RosterFlag::AudioIdle,
-            3 => RosterFlag::Intent,
-            _ => return None,
-        }
-    } else {
-        RosterFlag::Plain
-    };
-    let snapshot = Snapshot {
-        reporter,
-        session,
-        sequence,
-        sent,
-        accessory,
-        peers,
-        audio_source,
-        last_use,
-        flag,
-    };
-    valid_snapshot(&snapshot).then_some(snapshot)
-}
-
 pub fn fresh(sent: UnixMs, now: UnixMs) -> bool {
     fresh_within(sent, now, SKEW_MS, LIFETIME_MS, false)
 }
 
-fn valid_snapshot(s: &Snapshot) -> bool {
+pub(crate) fn valid_snapshot(s: &Snapshot) -> bool {
     let flag_ok = match s.flag {
         RosterFlag::Plain => true,
         RosterFlag::Pending => s.peers.len() == 2 && s.audio_source.is_none(),
@@ -216,7 +138,12 @@ impl Peers {
             return Ingest::Replay;
         }
         if self.air_seen.get(&report.reporter_address).is_some_and(|old| {
-            report.sent <= old.sent || (report.air_session == old.session && report.seq <= old.seq)
+            report.sent < old.sent
+                || if report.air_session == old.session {
+                    report.seq <= old.seq
+                } else {
+                    report.sent == old.sent
+                }
         }) {
             return Ingest::Replay;
         }
@@ -315,43 +242,24 @@ mod tests {
     }
 
     #[test]
-    fn roster_aead_tampering_flag_invariants_and_replay_guards() {
-        let (keys, other) = (
-            FleetKeys { id: [3; 16], key: [0x11; 32] },
-            FleetKeys { id: [3; 16], key: [0x22; 32] },
-        );
-        let frame = advertise(&sample(RosterFlag::AudioIdle), &keys).unwrap();
-        assert_eq!((frame[0], frame.len()), (FLAGGED, 101));
-        let got = read(&frame, &keys).unwrap();
-        assert_eq!((got.reporter, got.sequence, got.flag), (addr(1), 4, RosterFlag::AudioIdle));
-        assert!(read(&frame, &other).is_none());
-        let mut bad = frame.clone();
-        *bad.last_mut().unwrap() ^= 1;
-        assert!(read(&bad, &keys).is_none());
-        assert_eq!(
-            read(&advertise(&sample(RosterFlag::Pending), &keys).unwrap(), &keys).unwrap().flag,
-            RosterFlag::Pending
-        );
+    fn roster_flag_invariants_and_replay_guards() {
+        assert!(valid_snapshot(&sample(RosterFlag::AudioIdle)));
+        assert!(valid_snapshot(&sample(RosterFlag::Pending)));
 
         let mut intent = sample(RosterFlag::Plain);
         (intent.peers, intent.audio_source, intent.flag) =
             (vec![addr(1), addr(2)], Some(addr(2)), RosterFlag::Intent);
-        assert_eq!(
-            read(&advertise(&intent, &keys).unwrap(), &keys).unwrap().flag,
-            RosterFlag::Intent
-        );
+        assert!(valid_snapshot(&intent));
         intent.audio_source = Some(addr(1));
-        assert!(advertise(&intent, &keys).is_none());
+        assert!(!valid_snapshot(&intent));
 
         let mut plain = sample(RosterFlag::Plain);
         plain.audio_source = None;
-        let pf = advertise(&plain, &keys).unwrap();
-        assert_eq!((pf[0], pf.len()), (FLAGGED, 101));
-        assert_eq!(read(&pf, &keys).unwrap().flag, RosterFlag::Plain);
+        assert!(valid_snapshot(&plain));
         plain.sequence = 0;
-        assert!(advertise(&plain, &keys).is_none());
+        assert!(!valid_snapshot(&plain));
         (plain.sequence, plain.peers) = (4, vec![addr(2)]);
-        assert!(advertise(&plain, &keys).is_none());
+        assert!(!valid_snapshot(&plain));
 
         let (pods, foreign) = (
             Address::parse("AA:AA:AA:AA:AA:AA").unwrap(),

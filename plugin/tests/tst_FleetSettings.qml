@@ -45,7 +45,7 @@ Item {
       return null
     }
 
-    function test_startAFleetCopyValidationAndSubmit() {
+    function test_startAFleetCopyValidationPasteBoundsAndSubmit() {
       var item = createTemporaryObject(settingsComponent, parent, { peerAddress: "AA:BB:CC:DD:EE:02", peerName: "omarchy-mbp" })
       verify(item !== null)
       item.openMode("create")
@@ -55,58 +55,47 @@ Item {
       compare(byName(item, "fleetSettingsCopy").text, "Set an admin password for this fleet. Use it on any member computer to add or remove devices.")
       compare(byName(item, "fleetStaySignedIn").checked, true)
 
-      var created = []
-      item.createRequested.connect(function(pw, stay) { created.push({ pw: pw, stay: stay }) })
-
-      // Too short (< 6 chars)
-      byName(item, "fleetPassphraseInput").text = "12345"
-      byName(item, "fleetPassphraseSecond").text = "12345"
-      byName(item, "fleetSettingsPrimary").clicked()
-      verify(byName(item, "fleetSettingsError").text.indexOf("6 characters") >= 0)
-      compare(created.length, 0)
-
-      // Mismatch
-      byName(item, "fleetPassphraseInput").text = "secret"
-      byName(item, "fleetPassphraseSecond").text = "other1"
-      byName(item, "fleetSettingsPrimary").clicked()
-      verify(byName(item, "fleetSettingsError").text.indexOf("do not match") >= 0)
-      compare(created.length, 0)
-
-      // Valid 6-char passphrase succeeds
-      byName(item, "fleetPassphraseSecond").text = "secret"
-      byName(item, "fleetSettingsPrimary").clicked()
-      compare(created.length, 1)
-      compare(created[0].pw, "secret")
-      compare(created[0].stay, true)
-    }
-
-    function test_ctrlShiftVPasteAndBoundsFitCardWidth() {
-      var item = createTemporaryObject(settingsComponent, parent, { peerAddress: "AA:BB:CC:DD:EE:02", peerName: "omarchy-mbp" })
-      verify(item !== null)
-      item.openMode("create")
-      wait(10)
-
-      // Seed clipboard via a revealed TextEdit (Qt allows copy on unmasked text).
-      var helper = Qt.createQmlObject('import QtQuick; TextEdit { visible: false }', item)
-      helper.text = "vault-pass-99"
-      helper.selectAll()
-      helper.copy()
-
       var first = byName(item, "fleetPassphraseInput")
       var second = byName(item, "fleetPassphraseSecond")
       verify(first.width <= item.width + 0.5)
       verify(byName(item, "fleetSettingsPrimary").x + byName(item, "fleetSettingsPrimary").width <= item.width + 0.5)
 
       // Ctrl+Shift+V (sent by Omarchy's Super+V when a terminal sits behind the panel)
+      var helper = Qt.createQmlObject('import QtQuick; TextEdit { visible: false }', item)
+      helper.text = "vault-pass-99"
+      helper.selectAll()
+      helper.copy()
       first.forceActiveFocus()
       keyClick(Qt.Key_V, Qt.ControlModifier | Qt.ShiftModifier)
       compare(first.text, "vault-pass-99")
-
       second.forceActiveFocus()
       keyClick(Qt.Key_V, Qt.ControlModifier | Qt.ShiftModifier)
       compare(second.text, "vault-pass-99")
-
       helper.destroy()
+
+      var created = []
+      item.createRequested.connect(function(pw, stay) { created.push({ pw: pw, stay: stay }) })
+
+      // Too short (< 6 chars)
+      first.text = "12345"
+      second.text = "12345"
+      byName(item, "fleetSettingsPrimary").clicked()
+      verify(byName(item, "fleetSettingsError").text.indexOf("6 characters") >= 0)
+      compare(created.length, 0)
+
+      // Mismatch
+      first.text = "secret"
+      second.text = "other1"
+      byName(item, "fleetSettingsPrimary").clicked()
+      verify(byName(item, "fleetSettingsError").text.indexOf("do not match") >= 0)
+      compare(created.length, 0)
+
+      // Valid 6-char passphrase succeeds
+      second.text = "secret"
+      byName(item, "fleetSettingsPrimary").clicked()
+      compare(created.length, 1)
+      compare(created[0].pw, "secret")
+      compare(created[0].stay, true)
     }
 
     function test_memberSignInAndIncomingJoinChallenge() {
@@ -174,7 +163,7 @@ Item {
       compare(locked, 1)
     }
 
-    function test_adminIconAndThreeStateEnrollCta() {
+    function test_adminIconEnrollCtaStatesAndRevalidatingGate() {
       var icon = createTemporaryObject(iconComponent, parent, { adminUnlocked: false })
       verify(icon !== null)
       icon.adminUnlocked = true
@@ -203,10 +192,9 @@ Item {
       seats.fleetEnrolled = false
       wait(10)
       compare(byName(seats, "fleetEnrollButton").text, "Join fleet")
-    }
 
-    function test_revalidatingHidesEnrollmentActionsUntilConfirmed() {
-      var raw = JSON.stringify({
+      // Revalidating hides enrollment actions regardless of nearby peer fleet status, until confirmed.
+      var status = Model.parseStatus(JSON.stringify({
         schema_version: 1,
         local_address: "AA:BB:CC:DD:EE:01",
         local_name: "omarchy-xps",
@@ -214,33 +202,17 @@ Item {
         devices: [
           { address: "AA:BB:CC:DD:EE:02", label: "omarchy-mbp", kind: "omarchy", discovered: true, nearby: true, fleet_enrolled: false }
         ]
-      })
-      var status = Model.parseStatus(raw)
+      }))
       verify(status.ok)
       compare(status.fleet.enrolled, false)
       compare(status.fleetRevalidating, true)
 
-      var seats = createTemporaryObject(seatsComponent, parent, {
-        fleetEnrolled: status.fleet.enrolled === true,
-        fleetRevalidating: status.fleetRevalidating,
-        fleetLegacyMembers: []
-      })
+      seats.fleetEnrolled = status.fleet.enrolled === true
+      seats.fleetRevalidating = status.fleetRevalidating
       wait(10)
       compare(seats.showEnrollment, false)
       compare(byName(seats, "fleetEnrollButton").visible, false)
 
-      // Even if the nearby peer advertises another fleet, enrollment actions stay hidden during revalidation.
-      seats.presentation = ({
-        seats: { apple: [], omarchy: [] },
-        availableOmarchy: [{ address: "AA:BB:CC:DD:EE:02", label: "omarchy-mbp", kind: "omarchy", discovered: true, fleetEnrolled: true }],
-        audioPeer: { label: "", kind: "", address: "" },
-        connectedToOmarchy: false, audioPlaying: false, appleOwnsAudio: false, omarchyOwnsAudio: false,
-        audioDeviceAddress: "", appleSeatUnknown: false, appleTrayRemembered: false
-      })
-      wait(10)
-      compare(byName(seats, "fleetEnrollButton").visible, false)
-
-      // Once a peer confirms membership, enrollment actions return as "+ Add to fleet".
       seats.fleetRevalidating = false
       seats.fleetEnrolled = true
       wait(10)

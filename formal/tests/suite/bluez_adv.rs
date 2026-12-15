@@ -1,4 +1,4 @@
-use fleetpods::linux::session::formal_air::{Action, Air};
+use fleetpods::linux::session::formal_air::{Action, Air, Channel};
 use fleetpods::pods::lifecycle::RequestId;
 use fleetpods::types::MonoMs;
 use stateright::{Model, Property};
@@ -69,13 +69,14 @@ impl Model for BluezAdvModel {
             actions.extend([Act::Tick(500), Act::Tick(1_000), Act::Tick(5_000)]);
         }
         if s.req_ops < 3 {
-            if s.adv.current != [1] {
+            let cur = s.adv.channel_payload(Channel::Beacon);
+            if cur != [1] {
                 actions.push(Act::Request(1));
             }
-            if s.adv.current != [2] && !s.adv.current.is_empty() {
+            if cur != [2] && !cur.is_empty() {
                 actions.push(Act::Request(2));
             }
-            if s.adv.wanted {
+            if s.adv.channel_wanted(Channel::Beacon) {
                 actions.push(Act::Release);
             }
         }
@@ -106,19 +107,20 @@ impl Model for BluezAdvModel {
     fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
         let mut next = state.clone();
         let at = next.adv.instant(next.now);
-        let settle_ms = if next.adv.tx_power_reported { 5_000 } else { 1_000 };
+        let settle_ms =
+            if next.adv.channel_tx_power_reported(Channel::Beacon) { 5_000 } else { 1_000 };
         match action {
             Act::Request(p) => {
                 next.req_ops += 1;
-                next.adv.request_advertisement(vec![p]);
+                next.adv.request_channel(Channel::Beacon, vec![p]);
                 if self.0 == Bug::MutateInFlight
-                    && (next.adv.registered() || next.in_flight.is_some())
+                    && (next.adv.channel_registered(Channel::Beacon) || next.in_flight.is_some())
                 {
                     next.mutated_in_flight |= next.in_flight.is_some();
                     next.adv.force_update_at(at);
                     next.last_prop_change = Some(next.now);
                 } else if self.0 == Bug::OverlapUpdate
-                    && next.adv.registered()
+                    && next.adv.channel_registered(Channel::Beacon)
                     && next.in_flight.is_none()
                 {
                     next.overlapped_update |= next.in_settle(settle_ms);
@@ -128,14 +130,16 @@ impl Model for BluezAdvModel {
             }
             Act::Release => {
                 next.req_ops += 1;
-                next.adv.release_advertisement();
+                next.adv.release_channel(Channel::Beacon);
                 next.withdrew_before_settle |= self.0 == Bug::SkipUpdateSettle
                     && next.in_flight.is_none()
-                    && next.adv.registered()
+                    && next.adv.channel_registered(Channel::Beacon)
                     && next.in_settle(settle_ms);
             }
             Act::Advance => {
-                if let Some(op) = next.adv.advance_advertisement(at, next.in_flight.is_some()) {
+                if let Some(op) =
+                    next.adv.advance_channel(Channel::Beacon, at, next.in_flight.is_some())
+                {
                     next.mutated_in_flight |= next.in_flight.is_some();
                     match op {
                         Action::Register(id) => {
@@ -156,14 +160,14 @@ impl Model for BluezAdvModel {
             Act::RegisterReply(accepted) => {
                 let Some(InFlight::Register(id)) = next.in_flight.take() else { return None };
                 next.bluez_has_slot |= accepted;
-                next.adv.advertisement_reply(id, accepted, at);
+                next.adv.channel_reply(Channel::Beacon, id, accepted, at);
             }
             Act::RegisterTimeout(kept) => {
                 let Some(InFlight::Register(id)) = next.in_flight.take() else { return None };
                 next.bluez_has_slot |= kept;
-                next.adv.advertisement_reply(id, false, at);
+                next.adv.channel_reply(Channel::Beacon, id, false, at);
                 if self.0 != Bug::SkipTimeoutCleanup {
-                    next.adv.retire_advertisement();
+                    next.adv.retire_channel(Channel::Beacon);
                 }
             }
             Act::UnregisterReply(removed) => {
@@ -172,22 +176,22 @@ impl Model for BluezAdvModel {
                     next.bluez_has_slot = false;
                     next.last_prop_change = None;
                 }
-                next.adv.advertisement_removal_reply(id, removed, at);
+                next.adv.channel_removal_reply(Channel::Beacon, id, removed, at);
             }
             Act::TxPowerSet => {
-                next.adv.note_refresh_settled();
+                next.adv.note_channel_settled(Channel::Beacon);
                 next.last_prop_change = None;
             }
             Act::BluezRelease => {
                 next.restarts += 1;
                 next.bluez_has_slot = false;
                 next.last_prop_change = None;
-                next.adv.advertisement_removed();
+                next.adv.channel_removed(Channel::Beacon);
             }
             Act::BluezRestart => {
                 next.restarts += 1;
                 (next.bluez_has_slot, next.in_flight, next.last_prop_change) = (false, None, None);
-                next.adv.advertisement_removed();
+                next.adv.channel_removed(Channel::Beacon);
                 next.adv.reset_advertisement();
             }
             Act::Tick(ms) => {
@@ -228,7 +232,7 @@ mod radio {
     use stateright::{Model, Property};
 
     use super::super::addr;
-    use super::InFlight;
+    use super::{Channel, InFlight};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Bug {
@@ -282,7 +286,7 @@ mod radio {
     impl BluezRadioModel {
         fn should_stop_scan(&self, air: &Air, at: std::time::Instant) -> bool {
             if self.0 == Bug::WantedKeepsScanRunningWhenWantScanFalse {
-                (!air.want_scan() && !air.wanted) || air.pairing_paused(at)
+                (!air.want_scan() && !air.channel_wanted(Channel::Beacon)) || air.pairing_paused(at)
             } else {
                 air.should_stop_scan(at)
             }
@@ -312,7 +316,11 @@ mod radio {
             actions.extend([
                 Act::ServiceRadio,
                 Act::SetWantScan(!s.air.want_scan()),
-                if !s.air.wanted { Act::RequestAdv } else { Act::ReleaseAdv },
+                if !s.air.channel_wanted(Channel::Beacon) {
+                    Act::RequestAdv
+                } else {
+                    Act::ReleaseAdv
+                },
                 Act::SetAdvBlocked(!s.air.adv_blocked),
             ]);
             let at = s.air.instant(s.now);
@@ -350,8 +358,8 @@ mod radio {
             let at = next.air.instant(next.now);
             match action {
                 Act::SetWantScan(want) => next.air.set_want_scan(want),
-                Act::RequestAdv => next.air.request_advertisement(vec![1]),
-                Act::ReleaseAdv => next.air.release_advertisement(),
+                Act::RequestAdv => next.air.request_channel(Channel::Beacon, vec![1]),
+                Act::ReleaseAdv => next.air.release_channel(Channel::Beacon),
                 Act::SetAdvBlocked(blocked) => next.air.adv_blocked = blocked,
                 Act::StartPairingHold => next.air.hold_mut().pause_pairing(at),
                 Act::SetExternalPause(paused) => next.air.hold_mut().set_external(paused, at),
@@ -388,7 +396,9 @@ mod radio {
                         next.scan_call = Some(ScanCall::Start);
                     }
                     // Advertisement service.
-                    if let Some(op) = next.air.advance_advertisement(at, next.adv_call.is_some()) {
+                    if let Some(op) =
+                        next.air.advance_channel(Channel::Beacon, at, next.adv_call.is_some())
+                    {
                         match op {
                             Action::Register(_) | Action::Update => {
                                 next.launched_during_hold |= hold_active;
@@ -419,13 +429,13 @@ mod radio {
                     let adv_wake = if self.0 == Bug::OmitHoldFromWake {
                         None
                     } else {
-                        next.air.advertisement_wake(at)
+                        next.air.channel_wake(Channel::Beacon, at)
                     };
                     if hold_active && next.air.want_scan() && scan_wake.is_none() {
                         next.missed_wake = true;
                     }
                     if hold_active
-                        && next.air.wanted
+                        && next.air.channel_wanted(Channel::Beacon)
                         && !next.air.adv_blocked
                         && next.adv_call.is_none()
                         && adv_wake.is_none()
@@ -454,11 +464,11 @@ mod radio {
                 }
                 Act::AdvReply(accepted) => {
                     let Some(InFlight::Register(id)) = next.adv_call.take() else { return None };
-                    next.air.advertisement_reply(id, accepted, at);
+                    next.air.channel_reply(Channel::Beacon, id, accepted, at);
                 }
                 Act::UnadvReply(removed) => {
                     let Some(InFlight::Unregister(id)) = next.adv_call.take() else { return None };
-                    next.air.advertisement_removal_reply(id, removed, at);
+                    next.air.channel_removal_reply(Channel::Beacon, id, removed, at);
                 }
                 Act::Tick(ms) => {
                     next.now = next.now.saturating_add(ms);
@@ -503,5 +513,196 @@ mod radio {
                 "wake deadline exists whenever radio waits on hold, duty, or backoff",
             ),
         ]
+    );
+}
+
+mod dual_channel {
+    use fleetpods::linux::session::formal_air::{Action, Air, Channel};
+    use fleetpods::pods::lifecycle::RequestId;
+    use fleetpods::types::MonoMs;
+    use stateright::{Model, Property};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Bug {
+        None,
+        ShareControlPayloadIntoBeacon,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Call {
+        Register(RequestId),
+        Unregister(RequestId),
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+    struct State {
+        air: Air,
+        now: MonoMs,
+        beacon_call: Option<Call>,
+        control_call: Option<Call>,
+        control_wanted: bool,
+        control_failed: bool,
+        ops: u8,
+        ticks: u8,
+        beacon_stomped: bool,
+        control_stomped: bool,
+        control_blocked_by_beacon: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    enum Act {
+        ReqBeacon(u8),
+        ReqControl(u8),
+        RelControl,
+        AdvBeacon,
+        AdvControl,
+        BeaconReply(bool),
+        ControlReply(bool),
+        ControlUnregReply(bool),
+        Tick(u64),
+    }
+
+    struct DualChannelModel(Bug);
+
+    impl Model for DualChannelModel {
+        type State = State;
+        type Action = Act;
+
+        fn init_states(&self) -> Vec<Self::State> {
+            vec![State::default()]
+        }
+
+        fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
+            if s.ticks < 2 {
+                actions.push(Act::Tick(1_000));
+            }
+            if s.ops < 3 {
+                if s.air.channel_payload(Channel::Beacon) != [11, 1] {
+                    actions.push(Act::ReqBeacon(1));
+                }
+                if s.air.channel_payload(Channel::Beacon) == [11, 1] {
+                    actions.push(Act::ReqBeacon(2));
+                }
+                if s.air.channel_payload(Channel::Control) != [8, 1] {
+                    actions.push(Act::ReqControl(1));
+                }
+                if s.air.channel_registered(Channel::Control) {
+                    actions.push(Act::RelControl);
+                }
+            }
+            actions.push(Act::AdvBeacon);
+            actions.push(Act::AdvControl);
+            if let Some(Call::Register(_)) = s.beacon_call {
+                actions.push(Act::BeaconReply(true));
+            }
+            match s.control_call {
+                Some(Call::Register(_)) => {
+                    actions.extend([Act::ControlReply(true), Act::ControlReply(false)]);
+                }
+                Some(Call::Unregister(_)) => actions.push(Act::ControlUnregReply(true)),
+                None => {}
+            }
+        }
+
+        fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
+            let mut next = state.clone();
+            let at = next.air.instant(next.now);
+            match action {
+                Act::ReqBeacon(v) => {
+                    next.ops += 1;
+                    next.air.request_channel(Channel::Beacon, vec![11, v]);
+                }
+                Act::ReqControl(v) => {
+                    next.ops += 1;
+                    next.control_wanted = true;
+                    if self.0 == Bug::ShareControlPayloadIntoBeacon {
+                        next.air.request_channel(Channel::Beacon, vec![8, v]);
+                    } else {
+                        next.air.request_channel(Channel::Control, vec![8, v]);
+                    }
+                }
+                Act::RelControl => {
+                    next.ops += 1;
+                    next.control_wanted = false;
+                    next.air.release_channel(Channel::Control);
+                }
+                Act::AdvBeacon => {
+                    if let Some(op) =
+                        next.air.advance_channel(Channel::Beacon, at, next.beacon_call.is_some())
+                    {
+                        match op {
+                            Action::Register(id) => next.beacon_call = Some(Call::Register(id)),
+                            Action::Update => {}
+                            Action::Unregister(id) => next.beacon_call = Some(Call::Unregister(id)),
+                        }
+                    }
+                }
+                Act::AdvControl => {
+                    let should_register = next.control_wanted
+                        && !next.control_failed
+                        && !next.air.channel_registered(Channel::Control)
+                        && self.0 == Bug::None;
+                    let op =
+                        next.air.advance_channel(Channel::Control, at, next.control_call.is_some());
+                    if should_register
+                        && next.control_call.is_none()
+                        && next.beacon_call.is_some()
+                        && op.is_none()
+                    {
+                        next.control_blocked_by_beacon = true;
+                    }
+                    if let Some(op) = op {
+                        match op {
+                            Action::Register(id) => next.control_call = Some(Call::Register(id)),
+                            Action::Update => {}
+                            Action::Unregister(id) => {
+                                next.control_call = Some(Call::Unregister(id))
+                            }
+                        }
+                    }
+                }
+                Act::BeaconReply(ok) => {
+                    let Some(Call::Register(id)) = next.beacon_call.take() else { return None };
+                    next.air.channel_reply(Channel::Beacon, id, ok, at);
+                }
+                Act::ControlReply(ok) => {
+                    let Some(Call::Register(id)) = next.control_call.take() else { return None };
+                    next.control_failed = !ok;
+                    next.air.channel_reply(Channel::Control, id, ok, at);
+                }
+                Act::ControlUnregReply(ok) => {
+                    let Some(Call::Unregister(id)) = next.control_call.take() else { return None };
+                    next.air.channel_removal_reply(Channel::Control, id, ok, at);
+                }
+                Act::Tick(ms) => {
+                    next.ticks += 1;
+                    next.now = next.now.saturating_add(ms);
+                }
+            }
+            let b = next.air.channel_payload(Channel::Beacon);
+            let c = next.air.channel_payload(Channel::Control);
+            next.beacon_stomped |= !b.is_empty() && b[0] != 11;
+            next.control_stomped |= !c.is_empty() && c[0] != 8;
+            Some(next)
+        }
+
+        fn properties(&self) -> Vec<Property<Self>> {
+            vec![
+                prop!("beacon payload is never stomped by control channel", |s| !s.beacon_stomped),
+                prop!("control payload is never stomped by beacon channel", |s| !s.control_stomped),
+                prop!("in-flight beacon register never blocks control channel", |s| {
+                    !s.control_blocked_by_beacon
+                }),
+            ]
+        }
+    }
+
+    suite_tests!(
+        "bluez_dual_channel",
+        DualChannelModel,
+        [(
+            Bug::ShareControlPayloadIntoBeacon,
+            "beacon payload is never stomped by control channel",
+        )]
     );
 }

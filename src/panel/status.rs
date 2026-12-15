@@ -143,7 +143,11 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
     if let Some(level) = acc.adaptive.known() {
         status.insert("adaptive_noise_level".into(), json!(level));
     }
-    if let Some(address) = acc.remote_address.known() {
+    let remote_source = match resolved.holder {
+        Holder::Remote { address: Some(a), .. } => Some(a),
+        _ => acc.remote_address.known().copied(),
+    };
+    if let Some(address) = remote_source {
         status.insert("remote_source_address".into(), json!(address.display()));
     }
     let devs = devices(d);

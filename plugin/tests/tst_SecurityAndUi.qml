@@ -21,14 +21,10 @@ TestCase {
       text: { summary: "Fleet invitation", body: peer + " is inviting you to join their fleet", detail: peer + " is inviting you to join their fleet" } }
   }
 
-  function test_peerNameIsPlainText() {
-    var item = createTemporaryObject(choice, this, { peerName: "<img src='bad'>" })
+  function test_fleetChoicePlainTextTransitionsAndBusyGuard() {
+    var item = createTemporaryObject(choice, this, { peerName: "<img src='bad'>" }), ev = []
     compare(findChild(item, "fleetChoiceMessage").textFormat, Text.PlainText)
     verify(findChild(item, "fleetChoiceMessage").text.indexOf("<img") >= 0)
-  }
-
-  function test_fleetChoiceTransitionsAndBusyGuard() {
-    var item = createTemporaryObject(choice, this), ev = []
     item.leaveAndJoin.connect(function() { ev.push("leave") })
     item.inviteInstead.connect(function() { ev.push("invite") })
     item.dismiss.connect(function() { ev.push("dismiss") })
@@ -132,13 +128,19 @@ TestCase {
   }
 
   function test_deviceGlowFollowsPlayback() {
-    [false, true].forEach(function(unknown) {
-      var item = createTemporaryObject(icon, test, { unknown: unknown, level: 2, playing: true })
-      tryCompare(findChild(item, "halo"), "opacity", 1, 800)
-      tryCompare(findChild(item, "musicNotes"), "opacity", 1, 800)
-      item.playing = false
-      tryCompare(findChild(item, "halo"), "opacity", 0, 800)
-    })
+    var known = createTemporaryObject(icon, test, { unknown: false, level: 2, playing: true })
+    var unknown = createTemporaryObject(icon, test, { unknown: true, level: 2, playing: true })
+    tryVerify(function() {
+      return findChild(known, "halo").opacity === 1
+        && findChild(known, "musicNotes").opacity === 1
+        && findChild(unknown, "halo").opacity === 1
+        && findChild(unknown, "musicNotes").opacity === 1
+    }, 800)
+    known.playing = false
+    unknown.playing = false
+    tryVerify(function() {
+      return findChild(known, "halo").opacity === 0 && findChild(unknown, "halo").opacity === 0
+    }, 800)
   }
 
   Component { id: podsIcon; Pods.AirPodsIcon { iconSize: 128; pixelArt: true } }

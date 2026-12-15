@@ -9,22 +9,27 @@ use crate::audio::play::{Audio, PlayReply};
 use crate::audio::route::{Graph, Health, Router};
 use crate::audio::seat::{Holder, Inputs as SeatInputs, Resolved, Seat};
 use crate::fleet::activity::{Preference as ActivityPref, Record as ActivityRecord};
+use crate::fleet::beacon::{
+    self, ActivitySection, ChallengeSection, FleetBeacon, PodStateSection, ProofEntry,
+    RosterSection,
+};
 use crate::fleet::cppmsg::Letter;
 use crate::fleet::crypto::{
-    fresh_within, upgrade_hello_mac, verify_upgrade_hello_mac, RosterAckProof, SealedRosterAck,
+    fresh_within, upgrade_hello_mac, verify_upgrade_hello_mac, FleetKeys, RosterAckProof,
+    SealedRosterAck,
 };
 use crate::fleet::enroll::{Enrollment, Exchange, Phase as EnrollPhase};
 use crate::fleet::envelope::{
     open_envelope, validate_passphrase_for_set, AdminKeybox, AdminSession, DeviceKeypair,
     SealedEnvelope, SealedRevocation,
 };
-use crate::fleet::members::{AccessoryKeys, Fleet, Membership, Reject, UnlockedAdmin};
-use crate::fleet::pod_state::{Identity as PodStateId, Packet as PodStatePacket, Sharing};
-use crate::fleet::presence::{self, Discovery, FleetKeys};
-use crate::fleet::radio::{
-    Inbox, PresenceAir, PresenceMark, RepeatKind, RosterAir, RosterKind, RosterMark, Schedule,
+use crate::fleet::members::{
+    AccessoryKeys, Fleet, Membership, Reject, UnlockedAdmin, CONFIRMATION_LEASE_MS,
 };
-use crate::fleet::revalidation::{Check, RosterChannel, SealedCheck};
+use crate::fleet::pod_state::{self, Identity as PodStateId, Packet as PodStatePacket, Sharing};
+use crate::fleet::presence::{self, Discovery};
+use crate::fleet::radio::{Inbox, PresenceAir, PresenceMark, RepeatKind, Schedule};
+use crate::fleet::revalidation::RosterChannel;
 use crate::fleet::roster::{
     self as roster_air, Ingest, Peers, RosterFlag, RosterReport, Snapshot as RosterSnapshot,
 };
@@ -389,6 +394,52 @@ struct ActiveCapture {
     restore_conversation: bool,
 }
 
+const BEACON_ACTIVE_HEARTBEAT_MS: u64 = 10_000;
+const BEACON_IDLE_HEARTBEAT_MS: u64 = 12_000;
+const BEACON_PROOF_COALESCE_MS: u64 = 500;
+const BEACON_OVERFLOW_RETRY_MS: u64 = 1_000;
+const SETUP_REFRESH_MS: u64 = 10_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PeerChallenge {
+    pub(crate) challenge_id: u8,
+    pub(crate) nonce: [u8; 16],
+    pub(crate) proof: [u8; 16],
+    pub(crate) seen_at: MonoMs,
+    pub(crate) acked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BeaconSnapshot {
+    pub(crate) fleet: FleetId,
+    pub(crate) active: bool,
+    pub(crate) session: [u8; 16],
+    pub(crate) roster_mark: Option<(Address, Vec<Address>, Option<Address>, RosterFlag)>,
+    pub(crate) activity: Option<ActivitySection>,
+    pub(crate) pod_state: Option<(Address, pod_state::State)>,
+    pub(crate) challenge_id: Option<u8>,
+    pub(crate) unacked_proofs: Vec<(u8, u8)>,
+}
+
+#[derive(Default)]
+pub(crate) struct BeaconAir {
+    pub(crate) seq: u64,
+    pub(crate) last_sent: Option<MonoMs>,
+    pub(crate) last_pod_state_change: Option<MonoMs>,
+    pub(crate) last_snapshot: Option<BeaconSnapshot>,
+    pub(crate) had_nonempty_roster: bool,
+    pub(crate) on_air: bool,
+    pub(crate) control_on_air: bool,
+    pub(crate) setup_on_air: bool,
+    pub(crate) setup_on_control: bool,
+    pub(crate) setup_aired: Option<MonoMs>,
+    pub(crate) interrupted_by_control: bool,
+    pub(crate) single_slot_counter: u8,
+    pub(crate) proof_cursor: usize,
+    pub(crate) seen: BTreeMap<Address, ([u8; 16], u64, UnixMs)>,
+    pub(crate) peer_challenges: BTreeMap<Address, PeerChallenge>,
+}
+
 #[derive(Default)]
 pub struct Daemon {
     pub(crate) session: session::Session,
@@ -417,6 +468,7 @@ pub struct Daemon {
     pub(crate) hold: ReopenHold,
     pub(crate) lifecycle: Lifecycle,
     pub(crate) selected: SelectedAccessory,
+    pub(crate) transport_states: HashMap<Address, bool>,
     pub(crate) output: Router,
     pub(crate) last_graph: Option<Graph>,
     pub(crate) output_health: Health,
@@ -427,9 +479,10 @@ pub struct Daemon {
     pub(crate) suspending: bool,
     pub(crate) adapter_down: bool,
     pub(crate) radio_silenced: bool,
+    pub(crate) air_channels: u8,
+    pub(crate) beacon_air: BeaconAir,
     air_session: [u8; 16],
     session_fleet: Option<FleetId>,
-    pub(crate) roster_air: RosterAir,
     pub(crate) roster_dirty: bool,
     local_use: Option<UnixMs>,
     pub(crate) pod_peers: Vec<Address>,
@@ -448,7 +501,6 @@ pub struct Daemon {
     pub(crate) pod_state: Sharing,
     pub(crate) route_air: RouteAirState,
     pub(crate) panel_open_until: Option<MonoMs>,
-    pub(crate) presence_public_next: bool,
     pub(crate) device_key: DeviceKeypair,
     admin_fail_until: Option<MonoMs>,
     roster_sync_sent: BTreeMap<Address, (MonoMs, u8)>,
@@ -479,6 +531,7 @@ impl Daemon {
     pub fn new(local_name: impl Into<String>) -> Self {
         Self {
             local_name: local_name.into(),
+            air_channels: 1,
             air_session: os::random_array().unwrap_or([0; 16]),
             ..Self::default()
         }
@@ -549,20 +602,51 @@ impl Daemon {
         self.selected.held_peers.clear();
         self.selected.held_reporter = None;
         self.session.handoff = session::HandoffGuard::None;
-        self.roster_air.stamp = Default::default();
         self.presence_air = Default::default();
+        self.beacon_air.last_snapshot = None;
+        self.beacon_air.last_sent = None;
+        self.beacon_air.had_nonempty_roster = false;
+        self.beacon_air.setup_aired = None;
+    }
+    pub(crate) fn release_aux_air(&mut self, effects: &mut Vec<crate::step::Effect>) {
+        if self.beacon_air.control_on_air || self.beacon_air.setup_on_control {
+            self.beacon_air.control_on_air = false;
+            self.beacon_air.setup_on_control = false;
+            effects.push(crate::step::Effect::ReleaseControl);
+        }
+        if self.beacon_air.setup_on_air {
+            self.beacon_air.setup_on_air = false;
+            effects.push(crate::step::Effect::ReleaseSetup);
+        }
+        self.beacon_air.setup_aired = None;
+    }
+    pub(crate) fn release_all_air(&mut self, effects: &mut Vec<crate::step::Effect>) {
+        self.release_aux_air(effects);
+        self.beacon_air.on_air = false;
+        self.beacon_air.interrupted_by_control = false;
+        effects.push(crate::step::Effect::ReleaseAir);
     }
     fn retire_fleet_traffic(&mut self) {
         self.retire_fleet_operational_state();
+        self.beacon_air.peer_challenges.clear();
         self.outbox.clear();
-        if self.outbound.retire_all() {
+        let was_beacon = std::mem::take(&mut self.beacon_air.on_air);
+        self.beacon_air.interrupted_by_control = false;
+        let mut aux = Vec::new();
+        self.release_aux_air(&mut aux);
+        if self.outbound.retire_all() || was_beacon {
             self.effects.queued.push(crate::step::Effect::ReleaseAir);
         }
+        self.effects.queued.extend(aux);
     }
     fn retire_fleet_operational_traffic(&mut self) {
         self.retire_fleet_operational_state();
-        self.outbox.retain(|(_, letter)| matches!(letter, Letter::RosterCheck { .. }));
-        if self.outbound.retire_operational() {
+        self.outbox.clear();
+        let mut aux = Vec::new();
+        self.release_aux_air(&mut aux);
+        let was_control = !aux.is_empty();
+        self.effects.queued.extend(aux);
+        if self.outbound.retire_all() && !was_control && !self.beacon_air.on_air {
             self.effects.queued.push(crate::step::Effect::ReleaseAir);
         }
     }
@@ -616,7 +700,8 @@ impl Daemon {
             self.bluetooth_bonded = None;
             self.activity_preference.select_accessory(address);
             self.pod_state.scope(None);
-            self.outbound.pod_state = None;
+            self.selected.transport_active =
+                address.and_then(|a| self.transport_states.get(&a).copied()).unwrap_or(false);
             self.effects.queued.push(crate::step::Effect::SelectAccessory { accessory: address });
         }
         self.config.accessory = address;
@@ -733,6 +818,9 @@ impl Daemon {
         if let Some(source) = address {
             self.outbound.note_source(source, os::random_array);
         }
+    }
+    pub fn set_air_channels(&mut self, channels: u8) {
+        self.air_channels = channels.max(1);
     }
     pub(crate) fn next_write_id(&mut self) -> crate::step::WriteId {
         self.next_write_seq = self.next_write_seq.wrapping_add(1).max(1);
@@ -889,6 +977,9 @@ impl Daemon {
             if old_hash.is_some() {
                 self.retire_fleet_traffic();
             }
+            self.beacon_air.peer_challenges.clear();
+            self.beacon_air.last_snapshot = None;
+            self.beacon_air.last_sent = None;
             self.peer_current_epoch_seen.clear();
             self.roster_sync_sent.clear();
         }
@@ -1014,63 +1105,6 @@ impl Daemon {
             return None;
         }
         RosterChannel::new(self.membership.fleet()?, &self.device_key, self.local_address?, peer)
-    }
-    pub(crate) fn renew_due_peers(&mut self, now: MonoMs) {
-        if self.radio_quiet() {
-            return;
-        }
-        let due = self.membership.renewal_due_peers(now, |peer| {
-            self.membership.peer_confirmed(peer)
-                || self.discovery.hosts().iter().any(|h| h.address == peer && h.authenticated)
-        });
-        for peer in due {
-            self.challenge_roster_peer(peer, now);
-        }
-    }
-    pub(crate) fn challenge_roster_peer(&mut self, peer: Address, now: MonoMs) {
-        if self.radio_quiet() || self.roster_channel(peer).is_none() {
-            return;
-        }
-        let Some(nonce) = self.membership.challenge_peer(peer, now) else { return };
-        let kind = Check::Challenge;
-        if let Some(sealed) = self.roster_channel(peer).and_then(|ch| ch.seal(kind, &nonce)) {
-            self.send(peer, Letter::RosterCheck { kind, sealed });
-        }
-    }
-    pub(crate) fn on_roster_check(
-        &mut self,
-        from: Address,
-        kind: Check,
-        sealed: SealedCheck,
-        now: MonoMs,
-    ) -> bool {
-        let Some(channel) = self.roster_channel(from) else { return false };
-        let Some(nonce) = channel.open(kind, &sealed) else { return false };
-        match kind {
-            Check::Challenge => {
-                // Two restarting peers may attest to the same signed roster. Answering
-                // never activates this host. Each side needs fresh replies from all other members.
-                let kind = Check::Confirmation;
-                let Some(sealed) = channel.seal(kind, &nonce) else { return false };
-                if !self.membership.peer_confirmed(from) {
-                    self.challenge_roster_peer(from, now);
-                }
-                self.send(from, Letter::RosterCheck { kind, sealed });
-            }
-            Check::Confirmation => {
-                let waiting = self.membership.needs_revalidation();
-                if !self.membership.confirm_peer(from, nonce, now) {
-                    return false;
-                }
-                self.outbound.stop_repeat_for(from, RepeatKind::Check);
-                self.peer_current_epoch_seen.insert(from, now);
-                if waiting && self.fleet_active() {
-                    self.presence_air.aired = None;
-                    eprintln!("fleetpodsd: fleet active (all peers confirmed)");
-                }
-            }
-        }
-        true
     }
     fn sign_sealed_roster_ack(
         &self,
@@ -1290,7 +1324,7 @@ impl Daemon {
     pub(crate) fn check_stale_epoch_presence(&mut self, bytes: &[u8], now: Clock) -> bool {
         if self.membership.is_unavailable()
             || self.revocation_pending()
-            || !matches!(bytes.first(), Some(&presence::SEALED | &presence::SEALED_SESSION))
+            || bytes.first() != Some(&beacon::VERSION)
         {
             return false;
         }
@@ -1301,9 +1335,8 @@ impl Daemon {
         let fleet_id = fleet.id.bytes();
         let matched = fleet.old_keys.iter().find_map(|old_key| {
             let keys = FleetKeys { id: fleet_id, key: *old_key.as_bytes() };
-            presence::observe(bytes, self.local_address, now.unix, Some(&keys))
-                .filter(|s| s.authenticated)
-                .map(|s| (s.address, s.sent))
+            FleetBeacon::decode(bytes, &keys, self.local_address, now.unix)
+                .map(|b| (b.reporter, b.sent))
         });
         let Some((peer, sent)) = matched else { return false };
         let revoked = fleet.revoked_proofs.get(&peer);
@@ -1542,53 +1575,12 @@ impl Daemon {
             self.presence_air = Default::default();
             return;
         }
-        let mark = self.presence_plan(address, now.mono);
+        let mark = PresenceMark { address, name: self.local_name.clone() };
         if !self.presence_air.due(&mark, now.mono, presence::REFRESH_MS) {
             return;
         }
-        let frame = match self.revalidation_keys().filter(|_| mark.fleet.is_some()) {
-            Some(keys) => {
-                self.presence_public_next = self.fleet_active()
-                    && mark.public_setup
-                    && (self.presence_public_next
-                        || self.presence_air.mark.as_ref().is_none_or(|m| !m.public_setup));
-                if self.presence_public_next {
-                    presence::advertise_setup(address, &self.local_name, now.unix, Some(true))
-                } else {
-                    presence::advertise_sealed(
-                        address,
-                        &self.local_name,
-                        now.unix,
-                        &keys,
-                        mark.session,
-                    )
-                }
-            }
-            None => {
-                self.presence_public_next = false;
-                presence::advertise_setup(address, &self.local_name, now.unix, Some(false))
-            }
-        };
-        self.outbound.presence = frame.map(|f| (f, mark.urgent));
-    }
-    pub(crate) fn presence_plan(&mut self, address: Address, now: MonoMs) -> PresenceMark {
-        let fleet = self.membership.fleet().map(|f| f.id);
-        let session = fleet.map(|id| self.routing_session(Some(id)));
-        // Leave airtime for lease renewal and paused revalidation even while connecting
-        // or repeating a lost Commit.
-        let urgent = self.routing.phase.busy()
-            || self.membership.needs_revalidation()
-            || (fleet.is_some() && self.enrollment.phase().active())
-            || self.outbound.route.as_ref().is_some_and(|r| now <= r.until);
-        let public_setup = fleet.is_some() && !urgent && self.panel_open(now);
-        PresenceMark {
-            address,
-            name: self.local_name.clone(),
-            fleet,
-            session,
-            urgent,
-            public_setup,
-        }
+        self.outbound.presence =
+            presence::advertise_setup(address, &self.local_name, now.unix, Some(false));
     }
     fn routing_session(&mut self, fleet: Option<FleetId>) -> [u8; 16] {
         if self.session_fleet != fleet {
@@ -1597,23 +1589,17 @@ impl Daemon {
         }
         self.air_session
     }
-    pub(crate) fn offer_roster(&mut self, now: Clock) {
-        let (Some(reporter), Some(fleet), Some(accessory)) =
-            (self.local_address, self.active_fleet().map(|f| f.id), self.config.accessory)
-        else {
-            self.outbound.roster = None;
-            return;
-        };
-        let session = self.routing_session(Some(fleet));
-        if session == [0; 16] || now.unix.0 == 0 {
-            self.outbound.roster = None;
-            return;
-        }
+    fn build_roster_section(&mut self, reporter: Address, now: Clock) -> Option<RosterSection> {
+        let accessory = self.config.accessory?;
         let peers = if self.selected.pod_list_seen || self.pod_peers_known() {
             self.pod_broadcast(now)
         } else {
             self.seated_members()
         };
+        let peers = if peers.contains(&reporter) { peers } else { Vec::new() };
+        if peers.is_empty() && !self.beacon_air.had_nonempty_roster {
+            return None;
+        }
         let (audio_source, audio_idle) = self.roster_audio(now);
         let audio_source = audio_source.filter(|owner| peers.contains(owner));
         if let (Some(r), Some(at)) = (self.accessory.source.known(), self.accessory.source.at()) {
@@ -1630,36 +1616,479 @@ impl Daemon {
         } else {
             RosterFlag::Plain
         };
-        let mark =
-            RosterMark { fleet, session, accessory, peers: peers.clone(), audio_source, flag };
-        let changed = self.roster_air.stamp.mark.as_ref() != Some(&mark);
-        let aged = self.roster_air.stamp.aged(now.mono, presence::REFRESH_MS);
-        if !changed && (peers.is_empty() || !aged || self.outbound.roster.is_some()) {
-            return;
+        Some(RosterSection { accessory, peers, audio_source, last_use, flag })
+    }
+    pub(crate) fn build_due_beacon(&mut self, now: Clock, force: bool) -> Option<Vec<u8>> {
+        let (Some(reporter), Some(keys)) = (self.local_address, self.revalidation_keys()) else {
+            return None;
+        };
+        let fleet_id = FleetId::new(keys.id);
+        let session = self.routing_session(Some(fleet_id));
+        if session == [0; 16] || now.unix.0 == 0 {
+            return None;
         }
-        self.roster_air.seq = self.roster_air.seq.saturating_add(1);
-        let air = RosterSnapshot {
+        let active = self.fleet_active();
+        let scope = self.active_fleet().zip(self.config.accessory).map(|(f, a)| (f.id.bytes(), a));
+        self.pod_state.scope(scope);
+
+        let (roster, activity, pod_state) = if active {
+            let roster = self.build_roster_section(reporter, now);
+            let activity = self.preferred_connector().map(|r| ActivitySection {
+                accessory: r.accessory,
+                owner: r.owner,
+                at: r.at,
+            });
+            let pod_state = if !self.membership.is_unavailable()
+                && self.ready()
+                && self.roster_audio(now).0 == Some(reporter)
+            {
+                self.config.accessory.and_then(|accessory| {
+                    let state = pod_state::State::capture(&self.accessory, now);
+                    (state != pod_state::State::default())
+                        .then_some(PodStateSection { accessory, state })
+                })
+            } else {
+                None
+            };
+            (roster, activity, pod_state)
+        } else {
+            (None, None, None)
+        };
+
+        let fleet = self.membership.fleet()?;
+        let has_challenge = fleet.members.len() >= 2;
+        self.beacon_air.peer_challenges.retain(|peer, pc| {
+            now.mono.saturating_since(pc.seen_at) < CONFIRMATION_LEASE_MS
+                && fleet.members.iter().any(|m| m.address == *peer)
+        });
+        let mut unacked: Vec<ProofEntry> = self
+            .beacon_air
+            .peer_challenges
+            .iter()
+            .filter(|(_, pc)| !pc.acked)
+            .filter_map(|(&peer, pc)| {
+                Some(ProofEntry {
+                    target_idx: fleet.member_index(peer)?,
+                    challenge_id: pc.challenge_id,
+                    tag: pc.proof,
+                })
+            })
+            .collect();
+        unacked.sort_by_key(|p| p.target_idx);
+        let max_fit = beacon::max_proofs_for(
+            roster.is_some(),
+            activity.is_some(),
+            pod_state.is_some(),
+            has_challenge,
+        );
+        let overflow = unacked.len() > max_fit && max_fit > 0;
+        let proofs: Vec<ProofEntry> = if unacked.len() <= max_fit {
+            unacked
+        } else if max_fit == 0 {
+            Vec::new()
+        } else {
+            let start = self.beacon_air.proof_cursor % unacked.len();
+            (0..max_fit).map(|i| unacked[(start + i) % unacked.len()]).collect()
+        };
+
+        let roster_mark =
+            roster.as_ref().map(|r| (r.accessory, r.peers.clone(), r.audio_source, r.flag));
+        let pod_mark = pod_state.map(|p| (p.accessory, p.state));
+        let unacked_ids: Vec<(u8, u8)> =
+            proofs.iter().map(|p| (p.target_idx, p.challenge_id)).collect();
+        let current_challenge_id = self.membership.current_broadcast_challenge().map(|c| c.id);
+
+        let heartbeat_ms =
+            if pod_state.is_some() || roster.as_ref().is_some_and(|r| !r.peers.is_empty()) {
+                BEACON_ACTIVE_HEARTBEAT_MS
+            } else {
+                BEACON_IDLE_HEARTBEAT_MS
+            };
+        let heartbeat_due = self
+            .beacon_air
+            .last_sent
+            .is_none_or(|at| now.mono.saturating_since(at) >= heartbeat_ms);
+        let overflow_due = overflow
+            && self
+                .beacon_air
+                .last_sent
+                .is_none_or(|at| now.mono.saturating_since(at) >= BEACON_OVERFLOW_RETRY_MS);
+
+        let (core_changed, pod_changed, new_unacked_proof) = match &self.beacon_air.last_snapshot {
+            None => (true, pod_mark.is_some(), !unacked_ids.is_empty()),
+            Some(prev) => {
+                let core = prev.fleet != fleet_id
+                    || prev.active != active
+                    || prev.session != session
+                    || prev.roster_mark != roster_mark
+                    || prev.activity != activity
+                    || prev.challenge_id != current_challenge_id;
+                let pod = match (prev.pod_state, pod_mark) {
+                    (None, None) => false,
+                    (Some((a1, s1)), Some((a2, s2))) => a1 != a2 || !s1.same_values(&s2),
+                    _ => true,
+                };
+                let new_proof = unacked_ids.iter().any(|id| !prev.unacked_proofs.contains(id));
+                (core, pod, new_proof)
+            }
+        };
+        let pod_change_due = pod_changed
+            && self
+                .beacon_air
+                .last_pod_state_change
+                .is_none_or(|at| now.mono.saturating_since(at) >= pod_state::CHANGE_MS);
+        let proof_due = new_unacked_proof
+            && (!active
+                || self
+                    .beacon_air
+                    .last_sent
+                    .is_none_or(|at| now.mono.saturating_since(at) >= BEACON_PROOF_COALESCE_MS));
+        let piggyback =
+            force || core_changed || pod_change_due || proof_due || heartbeat_due || overflow_due;
+        let challenge_due =
+            has_challenge && self.membership.broadcast_challenge_due(now.mono, piggyback);
+
+        if !(piggyback || challenge_due) {
+            return None;
+        }
+
+        let challenge = if has_challenge {
+            self.membership.ensure_broadcast_challenge(now.mono, piggyback).map(|(c, _)| {
+                ChallengeSection { id: c.id, nonce: c.nonce, confirmed_mask: c.confirmed }
+            })
+        } else {
+            None
+        };
+
+        self.beacon_air.seq = self.beacon_air.seq.saturating_add(1);
+        let packet = FleetBeacon {
+            sent: now.unix,
             reporter,
             session,
-            sequence: self.roster_air.seq,
-            sent: now.unix,
-            accessory,
-            peers,
-            audio_source,
-            last_use,
-            flag,
+            seq: self.beacon_air.seq,
+            roster: roster.clone(),
+            activity,
+            pod_state,
+            challenge,
+            proofs,
         };
-        let Some(frame) = self.fleet_keys().and_then(|k| roster_air::advertise(&air, &k)) else {
-            self.outbound.roster = None;
-            return;
+        let frame = packet.encode(&keys)?;
+
+        if overflow {
+            self.beacon_air.proof_cursor = self.beacon_air.proof_cursor.wrapping_add(max_fit);
+        }
+        if pod_changed {
+            self.beacon_air.last_pod_state_change = Some(now.mono);
+        }
+        self.beacon_air.had_nonempty_roster = roster.as_ref().is_some_and(|r| !r.peers.is_empty());
+        self.beacon_air.last_sent = Some(now.mono);
+        self.beacon_air.last_snapshot = Some(BeaconSnapshot {
+            fleet: fleet_id,
+            active,
+            session,
+            roster_mark,
+            activity,
+            pod_state: pod_mark,
+            challenge_id: challenge.map(|c| c.id),
+            unacked_proofs: unacked_ids,
+        });
+        Some(frame)
+    }
+    fn due_setup_frame(&mut self, now: Clock, active_slot: bool) -> Option<Vec<u8>> {
+        let refresh = self
+            .beacon_air
+            .setup_aired
+            .is_none_or(|at| now.mono.saturating_since(at) >= SETUP_REFRESH_MS);
+        if active_slot && !refresh {
+            return None;
+        }
+        let frame =
+            presence::advertise_setup(self.local_address?, &self.local_name, now.unix, Some(true))?;
+        self.beacon_air.setup_aired = Some(now.mono);
+        Some(frame)
+    }
+    pub(crate) fn collect_enrolled_air(
+        &mut self,
+        now: Clock,
+        effects: &mut Vec<crate::step::Effect>,
+    ) {
+        use crate::fleet::radio::Duty;
+        use crate::step::Effect;
+
+        self.outbound.presence = None;
+        self.queue_outgoing_route(now);
+
+        let want_setup = self.fleet_active()
+            && self.panel_open(now.mono)
+            && !self.enrollment.phase().active()
+            && self.outbound.route.is_none();
+
+        if self.air_channels >= 2 {
+            if let Some(bytes) = self.build_due_beacon(now, !self.beacon_air.on_air) {
+                self.beacon_air.on_air = true;
+                effects.push(Effect::Advertise(bytes));
+            }
+            match self.outbound.due_control(now.mono) {
+                Duty::Publish(item) => {
+                    self.beacon_air.control_on_air = true;
+                    self.beacon_air.setup_on_control = false;
+                    effects.push(Effect::AdvertiseControl(item.into_bytes()));
+                }
+                Duty::Release if std::mem::take(&mut self.beacon_air.control_on_air) => {
+                    effects.push(Effect::ReleaseControl);
+                }
+                Duty::Release | Duty::Hold => {}
+            }
+            if self.air_channels >= 3 {
+                if want_setup {
+                    if let Some(frame) = self.due_setup_frame(now, self.beacon_air.setup_on_air) {
+                        self.beacon_air.setup_on_air = true;
+                        effects.push(Effect::AdvertiseSetup(frame));
+                    }
+                } else if std::mem::take(&mut self.beacon_air.setup_on_air) {
+                    self.beacon_air.setup_aired = None;
+                    effects.push(Effect::ReleaseSetup);
+                }
+            } else {
+                if std::mem::take(&mut self.beacon_air.setup_on_air) {
+                    effects.push(Effect::ReleaseSetup);
+                }
+                if !self.outbound.has_control_work() && !self.beacon_air.control_on_air {
+                    if want_setup {
+                        if let Some(frame) =
+                            self.due_setup_frame(now, self.beacon_air.setup_on_control)
+                        {
+                            self.beacon_air.setup_on_control = true;
+                            effects.push(Effect::AdvertiseControl(frame));
+                        }
+                    } else if std::mem::take(&mut self.beacon_air.setup_on_control) {
+                        self.beacon_air.setup_aired = None;
+                        effects.push(Effect::ReleaseControl);
+                    }
+                }
+            }
+        } else {
+            self.release_aux_air(effects);
+            if self.outbound.has_control_work() {
+                let slot = self.beacon_air.single_slot_counter;
+                self.beacon_air.single_slot_counter = slot.wrapping_add(1);
+                if slot.is_multiple_of(4)
+                    && self
+                        .beacon_air
+                        .last_sent
+                        .is_none_or(|at| now.mono.saturating_since(at) >= 2_000)
+                {
+                    if let Some(bytes) = self.build_due_beacon(now, false) {
+                        self.beacon_air.on_air = true;
+                        self.beacon_air.interrupted_by_control = false;
+                        effects.push(Effect::Advertise(bytes));
+                        return;
+                    }
+                }
+                match self.outbound.due_control(now.mono) {
+                    Duty::Publish(item) => {
+                        self.beacon_air.interrupted_by_control = true;
+                        effects.push(Effect::Advertise(item.into_bytes()));
+                    }
+                    Duty::Release => {
+                        self.beacon_air.interrupted_by_control = true;
+                        if let Some(bytes) = self.build_due_beacon(now, true) {
+                            self.beacon_air.on_air = true;
+                            self.beacon_air.interrupted_by_control = false;
+                            effects.push(Effect::Advertise(bytes));
+                        }
+                    }
+                    Duty::Hold => {}
+                }
+            } else if want_setup
+                && self
+                    .beacon_air
+                    .setup_aired
+                    .is_none_or(|at| now.mono.saturating_since(at) >= SETUP_REFRESH_MS)
+            {
+                if let Some(frame) = self.due_setup_frame(now, false) {
+                    self.beacon_air.interrupted_by_control = true;
+                    effects.push(Effect::Advertise(frame));
+                }
+            } else {
+                let restore = self.beacon_air.interrupted_by_control
+                    && self
+                        .beacon_air
+                        .setup_aired
+                        .is_none_or(|at| now.mono.saturating_since(at) >= 500);
+                if let Some(bytes) = self.build_due_beacon(now, restore || !self.beacon_air.on_air)
+                {
+                    self.beacon_air.on_air = true;
+                    self.beacon_air.interrupted_by_control = false;
+                    effects.push(Effect::Advertise(bytes));
+                }
+            }
+        }
+    }
+    pub(crate) fn hear_beacon(&mut self, bytes: &[u8], now: Clock) -> bool {
+        let (Some(keys), Some(local)) = (self.revalidation_keys(), self.local_address) else {
+            return false;
         };
-        let kind = match (changed && self.roster_air.stamp.mark.is_some(), flag.is_intent()) {
-            (true, true) => RosterKind::Intent,
-            (true, false) => RosterKind::Change,
-            (false, _) => RosterKind::Routine,
+        let Some(b) = FleetBeacon::decode(bytes, &keys, Some(local), now.unix) else {
+            return false;
         };
-        self.outbound.offer_roster(frame, kind);
-        self.roster_air.stamp.mark = Some(mark);
+        let (reporter_label, local_idx) = {
+            let Some(fleet) = self.membership.fleet() else { return false };
+            let Some(member) = fleet.members.iter().find(|m| m.address == b.reporter) else {
+                return false;
+            };
+            (member.label.clone(), fleet.member_index(local))
+        };
+
+        if let Some(&(old_session, old_seq, old_sent)) = self.beacon_air.seen.get(&b.reporter) {
+            let stale = b.sent < old_sent
+                || if b.session == old_session { b.seq <= old_seq } else { b.sent == old_sent };
+            if stale {
+                return true;
+            }
+        }
+        let new_session = self
+            .beacon_air
+            .seen
+            .get(&b.reporter)
+            .is_none_or(|&(old_session, _, _)| old_session != b.session);
+        self.beacon_air.seen.insert(b.reporter, (b.session, b.seq, b.sent));
+
+        self.discovery.observe_presence(presence::Sight {
+            address: b.reporter,
+            name: reporter_label,
+            sent: b.sent,
+            authenticated: true,
+            session: Some(b.session),
+            enrolled: Some(true),
+        });
+        if new_session {
+            self.beacon_air.last_sent = None;
+        }
+
+        // Always process broadcast challenges and proofs (even while paused) so peers can re-confirm.
+        if let (Some(ch), Some(my_idx)) = (b.challenge, local_idx) {
+            let my_bit = 1u32.checked_shl(u32::from(my_idx)).unwrap_or(0);
+            let acked = (ch.confirmed_mask & my_bit) != 0;
+            let same = self
+                .beacon_air
+                .peer_challenges
+                .get(&b.reporter)
+                .is_some_and(|pc| pc.challenge_id == ch.id && pc.nonce == ch.nonce);
+            if same {
+                if let Some(pc) = self.beacon_air.peer_challenges.get_mut(&b.reporter) {
+                    pc.seen_at = now.mono;
+                    pc.acked |= acked;
+                }
+            } else if let Some(proof) =
+                self.roster_channel(b.reporter).and_then(|rc| rc.proof(&ch.nonce))
+            {
+                self.beacon_air.peer_challenges.insert(
+                    b.reporter,
+                    PeerChallenge {
+                        challenge_id: ch.id,
+                        nonce: ch.nonce,
+                        proof,
+                        seen_at: now.mono,
+                        acked,
+                    },
+                );
+            }
+        }
+
+        if let Some(my_idx) = local_idx {
+            for entry in &b.proofs {
+                if entry.target_idx != my_idx {
+                    continue;
+                }
+                let Some(challenge_nonce) = self
+                    .membership
+                    .find_broadcast_challenge(entry.challenge_id, now.mono)
+                    .map(|c| c.nonce)
+                else {
+                    continue;
+                };
+                if !self
+                    .roster_channel(b.reporter)
+                    .is_some_and(|rc| rc.verify_proof(&challenge_nonce, &entry.tag))
+                {
+                    continue;
+                }
+                let waiting = self.membership.needs_revalidation();
+                if self
+                    .membership
+                    .confirm_peer_broadcast(b.reporter, entry.challenge_id, now.mono)
+                    .is_some()
+                {
+                    self.peer_current_epoch_seen.insert(b.reporter, now.mono);
+                    if waiting && self.fleet_active() {
+                        eprintln!("fleetpodsd: fleet active (all peers confirmed)");
+                    }
+                }
+            }
+        }
+
+        // Fail-closed gate: reject operational sections unless fleet is fully revalidated & active.
+        if !self.fleet_active() {
+            return true;
+        }
+
+        if let Some(r) = b.roster {
+            let snap = r.into_snapshot(b.reporter, b.session, b.seq, b.sent);
+            self.hear_roster(snap, now);
+        }
+        if let Some(a) = b.activity {
+            if let Some(fleet) = self.membership.fleet() {
+                let selected = self.config.accessory;
+                let tracked = &self.tracked;
+                let acc_keys = &self.membership.accessory_keys;
+                let discovery = &self.discovery;
+                self.activity_preference.hear_beacon(
+                    b.reporter,
+                    b.session,
+                    b.sent,
+                    ActivityRecord {
+                        fleet: keys.id,
+                        accessory: a.accessory,
+                        owner: a.owner,
+                        at: a.at,
+                    },
+                    |pods| {
+                        selected == Some(pods)
+                            || tracked.contains_key(&pods)
+                            || acc_keys.contains_key(&pods)
+                    },
+                    Some(local),
+                    now.unix,
+                    |addr| addr == local || fleet.members.iter().any(|m| m.address == addr),
+                    |r, s| discovery.has_authenticated_session(r, s),
+                );
+            }
+        }
+        if let (Some(p), Some(fleet), Some(selected)) =
+            (b.pod_state, self.membership.fleet(), self.config.accessory)
+        {
+            let discovery = &self.discovery;
+            let packet = PodStatePacket {
+                identity: PodStateId {
+                    reporter: b.reporter,
+                    accessory: p.accessory,
+                    session: b.session,
+                },
+                sequence: b.seq,
+                sent: b.sent,
+                state: p.state,
+            };
+            self.pod_state.hear_packet(
+                packet,
+                keys.id,
+                selected,
+                now,
+                |r| r != local && fleet.members.iter().any(|m| m.address == r),
+                |r, s| discovery.has_authenticated_session(r, s),
+            );
+        }
+        true
     }
     fn should_follow_peer_accessory(&self, report: &RosterReport, now: Clock) -> bool {
         let peer_owns = report.audio_source == Some(report.reporter_address);
@@ -2796,6 +3225,8 @@ impl Daemon {
         }
         self.peer_playback.remove(&peer);
         self.selected.peer_media_sent.remove(&peer);
+        self.beacon_air.peer_challenges.remove(&peer);
+        self.beacon_air.seen.remove(&peer);
         self.roster_dirty = true;
     }
     pub(crate) fn take_invitation(&mut self, id: InvitationId) -> Result<Enrollment, &'static str> {
@@ -2833,8 +3264,15 @@ impl Daemon {
         self.peer_current_epoch_seen.clear();
         self.stale_presence_seen.clear();
         self.membership.clear_to_empty();
-        if self.outbound.retire_all() {
+        let was_beacon = std::mem::take(&mut self.beacon_air.on_air);
+        if self.outbound.retire_all() || was_beacon {
             self.effects.queued.push(crate::step::Effect::ReleaseAir);
+        }
+        if self.beacon_air.control_on_air || self.beacon_air.setup_on_control {
+            self.effects.queued.push(crate::step::Effect::ReleaseControl);
+        }
+        if self.beacon_air.setup_on_air {
+            self.effects.queued.push(crate::step::Effect::ReleaseSetup);
         }
         (
             self.enrollment,
@@ -2843,8 +3281,8 @@ impl Daemon {
             self.discovery,
             self.routing,
             self.route_air,
-            self.roster_air,
             self.presence_air,
+            self.beacon_air,
         ) = Default::default();
         self.outbox.clear();
         self.activity_preference.clear();
@@ -3189,39 +3627,6 @@ impl Daemon {
         !self.membership.is_unavailable()
             && (self.active_fleet().is_none()
                 || self.preferred_connector().is_some_and(|r| Some(r.owner) == self.local_address))
-    }
-    pub(crate) fn offer_activity(&mut self, now: Clock) {
-        let (Some(record), Some(local), Some(keys)) =
-            (self.preferred_connector(), self.local_address, self.fleet_keys())
-        else {
-            self.outbound.activity = None;
-            return;
-        };
-        let session = self.routing_session(Some(FleetId::new(keys.id)));
-        if let Some(offer) = self.activity_preference.offer(record, local, session, now, &keys) {
-            self.outbound.offer_activity(offer);
-        }
-    }
-    pub(crate) fn offer_pod_state(&mut self, now: Clock) {
-        let scope = self.active_fleet().zip(self.config.accessory).map(|(f, a)| (f.id.bytes(), a));
-        self.pod_state.scope(scope);
-        let eligible = !self.membership.is_unavailable()
-            && self.ready()
-            && self.local_address.is_some()
-            && self.roster_audio(now).0 == self.local_address;
-        let (true, Some((_, accessory)), Some(local), Some(keys)) =
-            (eligible, scope, self.local_address, self.fleet_keys())
-        else {
-            (self.pod_state.offered, self.outbound.pod_state) = (None, None);
-            return;
-        };
-        let session = self.routing_session(self.active_fleet().map(|f| f.id));
-        if session != [0; 16] {
-            let id = PodStateId { reporter: local, accessory, session };
-            if let Some(frame) = self.pod_state.offer(id, &self.accessory, now, &keys) {
-                self.outbound.pod_state = Some(frame);
-            }
-        }
     }
     pub(crate) fn fleet_pod_state(&self, now: Clock) -> Option<&PodStatePacket> {
         let (fleet, accessory) = (self.active_fleet()?, self.config.accessory?);
@@ -3582,6 +3987,7 @@ impl Daemon {
     }
     pub(crate) fn unpaired(&mut self, address: Address, now: Clock) {
         self.tracked.remove(&address);
+        self.transport_states.remove(&address);
         self.config.saved_prefs.remove(&address);
         if self.membership.accessory_keys.remove(&address).is_some() {
             self.effects.queued.push(crate::step::Effect::WriteSecret {
@@ -3843,29 +4249,88 @@ mod tests {
         flag: RosterFlag,
         keys: &FleetKeys,
     ) -> Vec<u8> {
-        roster_air::advertise(
-            &RosterSnapshot {
-                reporter,
-                session,
-                sequence,
-                sent,
-                accessory,
-                peers,
-                audio_source,
-                last_use: sent,
-                flag,
-            },
-            keys,
-        )
+        FleetBeacon {
+            sent,
+            reporter,
+            session,
+            seq: sequence,
+            roster: Some(RosterSection { accessory, peers, audio_source, last_use: sent, flag }),
+            activity: None,
+            pod_state: None,
+            challenge: None,
+            proofs: Vec::new(),
+        }
+        .encode(keys)
+        .unwrap()
+    }
+    fn beacon_ad(
+        reporter: Address,
+        session: [u8; 16],
+        seq: u64,
+        sent: UnixMs,
+        keys: &FleetKeys,
+    ) -> Vec<u8> {
+        FleetBeacon {
+            sent,
+            reporter,
+            session,
+            seq,
+            roster: None,
+            activity: None,
+            pod_state: None,
+            challenge: None,
+            proofs: Vec::new(),
+        }
+        .encode(keys)
+        .unwrap()
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn proof_beacon(
+        fleet: &Fleet,
+        reporter: Address,
+        target: Address,
+        challenge_id: u8,
+        nonce: &[u8; 16],
+        session: [u8; 16],
+        seq: u64,
+        sent: UnixMs,
+    ) -> Vec<u8> {
+        let keys = FleetKeys { id: fleet.id.bytes(), key: *fleet.key.as_bytes() };
+        let tag = RosterChannel::new(fleet, &dev_key_for(reporter), reporter, target)
+            .unwrap()
+            .proof(nonce)
+            .unwrap();
+        FleetBeacon {
+            sent,
+            reporter,
+            session,
+            seq,
+            roster: None,
+            activity: None,
+            pod_state: None,
+            challenge: None,
+            proofs: vec![ProofEntry {
+                target_idx: fleet.member_index(target).unwrap(),
+                challenge_id,
+                tag,
+            }],
+        }
+        .encode(&keys)
         .unwrap()
     }
     impl Daemon {
         pub(crate) fn confirm_roster(&mut self, now: MonoMs) {
-            for member in self.saved_fleet().unwrap().members {
-                let peer = member.address;
-                if Some(peer) != self.local_address {
-                    let nonce = self.membership.challenge_peer(peer, now).unwrap();
-                    assert!(self.membership.confirm_peer(peer, nonce, now));
+            let members = self.saved_fleet().unwrap().members;
+            if members.iter().any(|m| Some(m.address) != self.local_address) {
+                let (ch, _) = self.membership.ensure_broadcast_challenge(now, true).unwrap();
+                let id = ch.id;
+                for member in members {
+                    if Some(member.address) != self.local_address {
+                        assert!(self
+                            .membership
+                            .confirm_peer_broadcast(member.address, id, now)
+                            .is_some());
+                    }
                 }
             }
             assert!(self.fleet_active());
@@ -4156,7 +4621,7 @@ mod tests {
 
         let out = sender.step(Input::Tick, now);
         let frame = advertised(&out.effects);
-        assert!(!presence::is_public(frame) && frame[0] == presence::SEALED_SESSION);
+        assert_eq!(frame[0], beacon::VERSION);
         unenrolled.step(Input::Advertisement(frame.to_vec()), now);
         member.step(Input::Advertisement(frame.to_vec()), now);
         assert!(unenrolled.saved_fleet().is_none() && unenrolled.discovery.hosts().is_empty());
@@ -4168,8 +4633,8 @@ mod tests {
         let frame2 = advertised(&next.effects);
         let old = FleetKeys { id: [3; 16], key: [0x11; 32] };
         let new = FleetKeys { id: [4; 16], key: [0x22; 32] };
-        assert!(presence::observe(frame2, Some(addr(2)), now.unix, Some(&new)).is_some());
-        assert!(presence::observe(frame2, Some(addr(2)), now.unix, Some(&old)).is_none());
+        assert!(FleetBeacon::decode(frame2, &new, Some(addr(2)), now.unix).is_some());
+        assert!(FleetBeacon::decode(frame2, &old, Some(addr(2)), now.unix).is_none());
     }
 
     #[test]
@@ -4179,8 +4644,7 @@ mod tests {
         let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
         let session = [9u8; 16];
         let mut daemon = make_daemon("gram", 1, Some((3, 0x11)), Some(pods));
-        let seen =
-            presence::advertise_sealed(addr(2), "xps", now.unix, &keys, Some(session)).unwrap();
+        let seen = beacon_ad(addr(2), session, 1, now.unix, &keys);
         daemon.step(Input::Advertisement(seen.clone()), now);
         let packet = roster_ad(
             addr(2),
@@ -4244,7 +4708,7 @@ mod tests {
         );
         let unlocked = locked.step(Input::Tick, Clock::new(now.mono.0 + 100, now.unix.0 + 100));
         let frame = advertised(&unlocked.effects);
-        assert!(!presence::is_public(frame) && frame[0] == presence::SEALED_SESSION);
+        assert_eq!(frame[0], beacon::VERSION);
 
         let mut water = RouteAirState::default();
         water.record_water(addr(2), [2; 16], 5);
@@ -4477,13 +4941,7 @@ mod tests {
         let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
         let mut xps = make_daemon("xps", 1, Some((3, 0x11)), Some(addr(9)));
         xps.accessory.model = Model::AirPodsMax2;
-        xps.step(
-            Input::Advertisement(
-                presence::advertise_sealed(addr(2), "gram", now.unix, &keys, Some([7; 16]))
-                    .unwrap(),
-            ),
-            now,
-        );
+        xps.step(Input::Advertisement(beacon_ad(addr(2), [7; 16], 1, now.unix, &keys)), now);
         for (dt, worn, reply, phase) in [
             (0, None, "ignored\n", Phase::Idle),
             (1_000, Some(false), "ignored\n", Phase::Idle),
@@ -4644,12 +5102,7 @@ mod tests {
         assert_eq!(xps.accessory.lid.last_known, Some(crate::types::LidState::Closed));
         assert!(!xps.accessory.connection_available(t1.mono));
 
-        xps.step(
-            Input::Advertisement(
-                presence::advertise_sealed(gram, "gram", t1.unix, &keys, Some([7; 16])).unwrap(),
-            ),
-            t1,
-        );
+        xps.step(Input::Advertisement(beacon_ad(gram, [7; 16], 1, t1.unix, &keys)), t1);
         let r = xps.step(Input::Command(Command::Activity), t1);
         assert_eq!(r.reply.as_deref(), Some("ignored\n"));
         assert_eq!(xps.routing.phase, Phase::Idle);
@@ -4658,7 +5111,7 @@ mod tests {
         let frame = roster_ad(
             gram,
             [7; 16],
-            1,
+            2,
             t1.unix,
             pods,
             vec![gram],
@@ -4797,18 +5250,13 @@ mod tests {
             .insert(pro, AccessoryKeys { irk: [1; 16], encryption: [2; 16] });
         daemon.tracked.insert(pro, Accessory::default());
         let keys = daemon.fleet_keys().unwrap();
-        daemon.step(
-            Input::Advertisement(
-                presence::advertise_sealed(xps, "xps", at(0).unix, &keys, Some([7; 16])).unwrap(),
-            ),
-            at(0),
-        );
+        daemon.step(Input::Advertisement(beacon_ad(xps, [7; 16], 1, at(0).unix, &keys)), at(0));
         daemon.effects.queued.clear();
 
         let frame = roster_ad(
             xps,
             [7; 16],
-            1,
+            2,
             at(0).unix,
             pro,
             vec![iphone, xps],
@@ -4863,9 +5311,7 @@ mod tests {
         assert!(!gram.membership.contains(mbp));
         assert!(!out.effects.iter().any(|e| matches!(e, Effect::WriteKeyring { .. })));
 
-        let sealed_unknown =
-            presence::advertise_sealed(mbp, "omarchy-mbp", at(1_000).unix, &keys, Some([8; 16]))
-                .unwrap();
+        let sealed_unknown = beacon_ad(mbp, [8; 16], 1, at(1_000).unix, &keys);
         let out = gram.step(Input::Advertisement(sealed_unknown), at(1_000));
         assert!(!gram.membership.contains(mbp));
         assert!(!out.effects.iter().any(|e| matches!(e, Effect::WriteKeyring { .. })));
@@ -5051,29 +5497,21 @@ mod tests {
         // Once gram has proven epoch 3, spoofed epoch-2 presence (even >30s later) must NOT
         // trigger RosterSync amplification from a revoked member holding an old key.
         let old_keys = FleetKeys { id: [5; 16], key: [7; 32] };
-        let stale_gram_early =
-            presence::advertise_sealed(addr(2), "gram", at(10_000).unix, &old_keys, Some([4; 16]))
-                .unwrap();
+        let stale_gram_early = beacon_ad(addr(2), [4; 16], 1, at(10_000).unix, &old_keys);
         xps.step(Input::Advertisement(stale_gram_early), at(10_000));
         assert!(!xps.roster_sync_sent.contains_key(&addr(2)));
-        let stale_gram_late =
-            presence::advertise_sealed(addr(2), "gram", at(45_000).unix, &old_keys, Some([4; 16]))
-                .unwrap();
+        let stale_gram_late = beacon_ad(addr(2), [4; 16], 2, at(45_000).unix, &old_keys);
         xps.step(Input::Advertisement(stale_gram_late), at(45_000));
         assert!(!xps.roster_sync_sent.contains_key(&addr(2)));
 
         // A genuinely sleeping peer (not yet seen at epoch 3) DOES trigger RosterSync on old presence.
         xps.peer_current_epoch_seen.remove(&addr(2));
-        let stale_gram_sleeping =
-            presence::advertise_sealed(addr(2), "gram", at(50_000).unix, &old_keys, Some([4; 16]))
-                .unwrap();
+        let stale_gram_sleeping = beacon_ad(addr(2), [4; 16], 3, at(50_000).unix, &old_keys);
         xps.step(Input::Advertisement(stale_gram_sleeping), at(50_000));
         assert!(xps.roster_sync_sent.contains_key(&addr(2)));
 
         // When revoked mbp wakes up with stale epoch-2 presence, xps re-sends Letter::Revoked.
-        let stale_mbp =
-            presence::advertise_sealed(mbp, "mbp", at(10_000).unix, &old_keys, Some([4; 16]))
-                .unwrap();
+        let stale_mbp = beacon_ad(mbp, [4; 16], 1, at(10_000).unix, &old_keys);
         let wake_out = xps.step(Input::Advertisement(stale_mbp), at(10_000));
         assert!(wake_out
             .effects
@@ -5187,11 +5625,8 @@ mod tests {
         let mut daemon = make_daemon("xps", 1, None, Some(pods_a));
         daemon.restore_fleet(fleet_with(1, 9, &[(local, "xps"), (peer, "gram-new")]));
         let keys = daemon.fleet_keys().unwrap();
-        let old_frame =
-            presence::advertise_sealed(peer, "gram-old", at(0).unix, &keys, Some([5; 16])).unwrap();
-        let new_frame =
-            presence::advertise_sealed(peer, "gram-new", at(1_000).unix, &keys, Some([5; 16]))
-                .unwrap();
+        let old_frame = beacon_ad(peer, [5; 16], 1, at(0).unix, &keys);
+        let new_frame = beacon_ad(peer, [5; 16], 2, at(1_000).unix, &keys);
 
         daemon.step(Input::Advertisement(new_frame), at(1_000));
         let out = daemon.step(Input::Advertisement(old_frame), at(1_000));
@@ -5278,13 +5713,10 @@ mod tests {
         daemon.accessory.note_head_worn(false, at(0).mono);
         daemon.note_ears(at(0).mono);
         daemon.activity_preference.note_local(keys.id, max, xps, at(0).unix);
-        let see_xps = |d: &mut Daemon, t: Clock| {
-            d.step(
-                Input::Advertisement(
-                    presence::advertise_sealed(xps, "xps", t.unix, &keys, Some([7; 16])).unwrap(),
-                ),
-                t,
-            );
+        let mut xps_seq = 0u64;
+        let mut see_xps = |d: &mut Daemon, t: Clock| {
+            xps_seq += 1;
+            d.step(Input::Advertisement(beacon_ad(xps, [7; 16], xps_seq, t.unix, &keys)), t);
         };
         see_xps(&mut daemon, at(0));
         let speakers = "audio_effect.j316-convolver";
@@ -5303,7 +5735,7 @@ mod tests {
         let busy = roster_ad(
             xps,
             [7; 16],
-            1,
+            3,
             at(35_000).unix,
             max,
             vec![iphone, xps],
@@ -5321,7 +5753,7 @@ mod tests {
         let idle = roster_ad(
             xps,
             [7; 16],
-            2,
+            4,
             at(37_000).unix,
             max,
             vec![iphone, xps],
@@ -5889,9 +6321,7 @@ mod tests {
         saved.old_keys.push_back(GroupKey::new([6; 32]));
         let old = FleetKeys { id: saved.id.bytes(), key: [6; 32] };
         let now = at(1_000);
-        let presence = |address| {
-            presence::advertise_sealed(address, "peer", now.unix, &old, Some([4; 16])).unwrap()
-        };
+        let presence = |address| beacon_ad(address, [4; 16], 1, now.unix, &old);
         let mut d = make_daemon("xps", 1, None, None);
         d.restore_saved_fleet(saved.clone(), None);
         assert!(!d.check_stale_epoch_presence(&presence(addr(3)), now));
@@ -5932,24 +6362,15 @@ mod tests {
         assert!(d.apply_roster_sync(xps, envelope, at(1_200)));
         assert!(d.outbox.is_empty(), "un-revalidated host must not send same-epoch RosterAck");
 
-        let peer_presence =
-            presence::advertise_sealed(xps, "xps", at(1_500).unix, &keys, Some([9; 16])).unwrap();
-        let out = d.step(Input::Advertisement(peer_presence), at(1_500));
+        let peer_beacon = beacon_ad(xps, [9; 16], 1, at(1_500).unix, &keys);
+        let out = d.step(Input::Advertisement(peer_beacon), at(1_500));
         assert!(d.membership.needs_revalidation());
         assert!(d.fleet_keys().is_none());
         assert!(!d.peer_current_epoch_seen.contains_key(&xps));
-        assert_eq!(out.effects.iter().filter(|e| matches!(e, Effect::Send { .. })).count(), 1);
-        let challenge = out
-            .effects
-            .iter()
-            .find_map(|effect| match effect {
-                Effect::Send { to, bytes } if *to == xps => {
-                    crate::fleet::cppmsg::decode(bytes, None)
-                }
-                _ => None,
-            })
-            .unwrap()
-            .0;
+        let mbp_beacon = advertised(&out.effects).to_vec();
+        let dec = FleetBeacon::decode(&mbp_beacon, &keys, Some(xps), at(1_500).unix).unwrap();
+        let ch = dec.challenge.expect("paused beacon must emit broadcast challenge");
+
         let mut peer = make_daemon("xps", 1, None, None);
         let saved = d.saved_fleet().unwrap();
         peer.restore_saved_fleet(saved.clone(), None);
@@ -5965,20 +6386,41 @@ mod tests {
             .unwrap();
         assert!(!d.on_roster_ack(xps, receipt, at(1_550)));
         assert!(d.fleet_keys().is_none());
-        assert!(peer.deliver_wire(mbp, challenge, None, at(1_600)));
+        let peer_out = peer.step(Input::Advertisement(mbp_beacon), at(1_600));
         assert!(peer.fleet_keys().is_none(), "answering cannot activate the responder");
-        let (to, response) = peer.outbox.pop().unwrap();
-        assert_eq!(to, mbp);
-        let Letter::RosterCheck { kind: Check::Confirmation, sealed } = response else { panic!() };
-        assert!(!d.on_roster_check(xps, Check::Challenge, sealed, MonoMs(1_700)));
-        assert!(d.on_roster_check(xps, Check::Confirmation, sealed, MonoMs(1_700)));
+        let peer_reply = advertised(&peer_out.effects).to_vec();
+        d.step(Input::Advertisement(peer_reply.clone()), at(1_700));
         assert!(d.fleet_keys().is_some());
         assert_eq!(d.status_value(at(1_700))["fleet"]["enrolled"], true);
-        assert!(!d.on_roster_check(xps, Check::Confirmation, sealed, MonoMs(1_701)));
 
+        // Restoring saved fleet clears challenges so a prior startup proof cannot reactivate.
         d.restore_saved_fleet(saved, None);
-        d.challenge_roster_peer(xps, MonoMs(1_800));
-        assert!(!d.on_roster_check(xps, Check::Confirmation, sealed, MonoMs(1_900)));
+        let _ = d.step(Input::Tick, at(1_800));
+        d.step(
+            Input::Advertisement(
+                FleetBeacon {
+                    sent: at(1_900).unix,
+                    reporter: xps,
+                    session: [9; 16],
+                    seq: 99,
+                    roster: None,
+                    activity: None,
+                    pod_state: None,
+                    challenge: None,
+                    proofs: vec![ProofEntry {
+                        target_idx: 1,
+                        challenge_id: ch.id,
+                        tag: FleetBeacon::decode(&peer_reply, &keys, Some(mbp), at(1_600).unix)
+                            .unwrap()
+                            .proofs[0]
+                            .tag,
+                    }],
+                }
+                .encode(&keys)
+                .unwrap(),
+            ),
+            at(1_900),
+        );
         assert!(d.fleet_keys().is_none(), "a prior startup response was accepted");
     }
 
@@ -5988,29 +6430,63 @@ mod tests {
         let (peer, local, other) = (addr(1), addr(2), addr(3));
         let members = &[(peer, "xps"), (local, "gram"), (other, "mbp")];
         let saved = fleet_with(5, 6, members);
+        let keys = FleetKeys { id: saved.id.bytes(), key: *saved.key.as_bytes() };
         d.restore_saved_fleet(saved.clone(), None);
-        d.challenge_roster_peer(peer, MonoMs(100));
-        d.challenge_roster_peer(peer, MonoMs(101));
-        assert_eq!(d.outbox.len(), 1);
-        let (_, Letter::RosterCheck { kind, sealed }) = d.outbox.pop().unwrap() else { panic!() };
-        let channel = RosterChannel::new(&saved, &dev_key_for(peer), peer, local).unwrap();
-        let nonce = channel.open(kind, &sealed).unwrap();
-        let reply = Check::Confirmation;
-        let wrong_peer = RosterChannel::new(&saved, &dev_key_for(other), other, local)
+        let (ch, _) = d.membership.ensure_broadcast_challenge(MonoMs(100), true).unwrap();
+        let (cid, nonce) = (ch.id, ch.nonce);
+        let my_idx = saved.member_index(local).unwrap();
+
+        // Proof computed by `other` claiming to be `peer` (or sent by `other` with `peer`'s tag) fails.
+        let wrong_tag = RosterChannel::new(&saved, &dev_key_for(other), other, local)
             .unwrap()
-            .seal(reply, &nonce)
+            .proof(&nonce)
             .unwrap();
-        assert!(!d.on_roster_check(other, reply, wrong_peer, MonoMs(200)));
-        assert!(!d.on_roster_check(peer, reply, wrong_peer, MonoMs(200)));
+        let forged = FleetBeacon {
+            sent: at(200).unix,
+            reporter: peer,
+            session: [4; 16],
+            seq: 1,
+            roster: None,
+            activity: None,
+            pod_state: None,
+            challenge: None,
+            proofs: vec![ProofEntry { target_idx: my_idx, challenge_id: cid, tag: wrong_tag }],
+        }
+        .encode(&keys)
+        .unwrap();
+        d.step(Input::Advertisement(forged), at(200));
+        assert!(d.fleet_keys().is_none());
+
+        // Proof computed under a different roster hash fails.
         let different = fleet_with(5, 6, members);
         assert_ne!(different.envelope_hash(), saved.envelope_hash());
-        let different_peer =
-            RosterChannel::new(&different, &dev_key_for(peer), peer, local).unwrap();
-        assert!(different_peer.open(kind, &sealed).is_none());
-        let wrong_roster = different_peer.seal(reply, &nonce).unwrap();
-        assert!(!d.on_roster_check(peer, reply, wrong_roster, MonoMs(300)));
-        let correct = channel.seal(reply, &nonce).unwrap();
-        assert!(!d.on_roster_check(peer, reply, correct, MonoMs(60_000)));
+        let wrong_roster_tag = RosterChannel::new(&different, &dev_key_for(peer), peer, local)
+            .unwrap()
+            .proof(&nonce)
+            .unwrap();
+        let wrong_roster = FleetBeacon {
+            sent: at(300).unix,
+            reporter: peer,
+            session: [4; 16],
+            seq: 2,
+            roster: None,
+            activity: None,
+            pod_state: None,
+            challenge: None,
+            proofs: vec![ProofEntry {
+                target_idx: my_idx,
+                challenge_id: cid,
+                tag: wrong_roster_tag,
+            }],
+        }
+        .encode(&keys)
+        .unwrap();
+        d.step(Input::Advertisement(wrong_roster), at(300));
+        assert!(d.fleet_keys().is_none());
+
+        // Expired challenge (>30s) fails even with a valid proof.
+        let late = proof_beacon(&saved, peer, local, cid, &nonce, [4; 16], 3, at(60_000).unix);
+        d.step(Input::Advertisement(late), at(60_000));
         assert!(d.fleet_keys().is_none());
     }
 
@@ -6022,45 +6498,56 @@ mod tests {
         let saved = fleet_with(5, 6, members);
         d.restore_saved_fleet(saved.clone(), None);
 
-        // Confirming only one surviving peer (e.g. a lagging offline member) leaves mbp suspended.
-        d.challenge_roster_peer(gram, MonoMs(100));
-        let (_, Letter::RosterCheck { kind, sealed }) = d.outbox.pop().unwrap() else { panic!() };
-        let gram_ch = RosterChannel::new(&saved, &dev_key_for(gram), gram, mbp).unwrap();
-        let gram_nonce = gram_ch.open(kind, &sealed).unwrap();
-        let gram_reply = gram_ch.seal(Check::Confirmation, &gram_nonce).unwrap();
-        assert!(d.on_roster_check(gram, Check::Confirmation, gram_reply, MonoMs(200)));
+        // Confirming only one surviving peer leaves mbp suspended.
+        let (ch1, _) = d.membership.ensure_broadcast_challenge(at(100).mono, true).unwrap();
+        let (cid1, nonce1) = (ch1.id, ch1.nonce);
+        d.step(
+            Input::Advertisement(proof_beacon(
+                &saved,
+                gram,
+                mbp,
+                cid1,
+                &nonce1,
+                [2; 16],
+                1,
+                at(200).unix,
+            )),
+            at(200),
+        );
         assert!(!d.fleet_active(), "single peer in a 3-member roster must not activate");
         assert!(d.fleet_keys().is_none());
         assert_eq!(d.status_value(at(200))["fleet"]["enrolled"], false);
         assert_eq!(d.status_value(at(200))["fleet"]["revalidating"], true);
-        // Replaying gram's confirmation fails; already-confirmed gram is not re-challenged inside window.
-        assert!(!d.on_roster_check(gram, Check::Confirmation, gram_reply, MonoMs(250)));
-        d.challenge_roster_peer(gram, MonoMs(10_000));
-        assert!(d.outbox.is_empty());
 
         // If gram's confirmation expires before xps confirms, confirming xps alone still stays suspended.
-        let after_window = MonoMs(200 + crate::fleet::members::CONFIRMATION_LEASE_MS + 1);
-        d.expire_fleet(after_window);
-        d.challenge_roster_peer(xps, after_window);
-        let (_, Letter::RosterCheck { kind, sealed }) = d.outbox.pop().unwrap() else { panic!() };
-        let xps_ch = RosterChannel::new(&saved, &dev_key_for(xps), xps, mbp).unwrap();
-        let xps_nonce = xps_ch.open(kind, &sealed).unwrap();
-        let xps_reply = xps_ch.seal(Check::Confirmation, &xps_nonce).unwrap();
-        assert!(d.on_roster_check(
-            xps,
-            Check::Confirmation,
-            xps_reply,
-            MonoMs(after_window.0 + 100)
-        ));
+        let after_window = at(200 + crate::fleet::members::CONFIRMATION_LEASE_MS + 1);
+        d.expire_fleet(after_window.mono);
+        let (ch2, _) = d.membership.ensure_broadcast_challenge(after_window.mono, true).unwrap();
+        let (cid2, nonce2) = (ch2.id, ch2.nonce);
+        let t_xps = at(after_window.mono.0 - T0_MONO + 100);
+        d.step(
+            Input::Advertisement(proof_beacon(
+                &saved, xps, mbp, cid2, &nonce2, [1; 16], 1, t_xps.unix,
+            )),
+            t_xps,
+        );
         assert!(!d.fleet_active(), "expired first peer confirmation must not combine with second");
 
         // Confirming gram freshly while xps's confirmation is still inside the window activates mbp.
-        let t_gram2 = MonoMs(after_window.0 + 200);
-        d.challenge_roster_peer(gram, t_gram2);
-        let (_, Letter::RosterCheck { kind, sealed }) = d.outbox.pop().unwrap() else { panic!() };
-        let gram_nonce2 = gram_ch.open(kind, &sealed).unwrap();
-        let gram_reply2 = gram_ch.seal(Check::Confirmation, &gram_nonce2).unwrap();
-        assert!(d.on_roster_check(gram, Check::Confirmation, gram_reply2, MonoMs(t_gram2.0 + 100)));
+        let t_gram2 = at(after_window.mono.0 - T0_MONO + 200);
+        d.step(
+            Input::Advertisement(proof_beacon(
+                &saved,
+                gram,
+                mbp,
+                cid2,
+                &nonce2,
+                [2; 16],
+                2,
+                t_gram2.unix,
+            )),
+            t_gram2,
+        );
         assert!(d.fleet_active());
         assert!(d.fleet_keys().is_some());
     }
@@ -6071,13 +6558,21 @@ mod tests {
         let saved = fleet(5, 6);
         d.restore_saved_fleet(saved.clone(), None);
         let peer = addr(2);
-        let peer_key = dev_key_for(peer);
-        let channel = RosterChannel::new(&saved, &peer_key, peer, addr(1)).unwrap();
-        d.challenge_roster_peer(peer, at(0).mono);
-        let (_, Letter::RosterCheck { kind, sealed }) = d.outbox.pop().unwrap() else { panic!() };
-        let nonce = channel.open(kind, &sealed).unwrap();
-        let reply = channel.seal(Check::Confirmation, &nonce).unwrap();
-        assert!(d.on_roster_check(peer, Check::Confirmation, reply, at(5_900).mono));
+        let (ch, _) = d.membership.ensure_broadcast_challenge(at(0).mono, true).unwrap();
+        let (cid, nonce) = (ch.id, ch.nonce);
+        d.step(
+            Input::Advertisement(proof_beacon(
+                &saved,
+                peer,
+                addr(1),
+                cid,
+                &nonce,
+                [2; 16],
+                1,
+                at(5_900).unix,
+            )),
+            at(5_900),
+        );
         assert!(d.is_fleet_peer(peer));
         assert!(d.admin_unlock_target(at(5_900)).is_ok());
         connect_ready(&mut d, Model::AirPodsMax2, at(28_000));
@@ -6100,11 +6595,12 @@ mod tests {
     fn suspend_discards_membership_confirmations_and_outstanding_challenges() {
         let mut d = make_daemon("xps", 1, Some((5, 6)), None);
         let peer = addr(2);
-        let nonce = d.membership.challenge_peer(peer, at(15_000).mono).unwrap();
+        let (ch, _) = d.membership.ensure_broadcast_challenge(at(15_000).mono, true).unwrap();
+        let cid = ch.id;
         d.step(Input::Suspend, at(15_010));
         d.step(Input::Resume, at(15_020));
         assert!(!d.fleet_active());
-        assert!(!d.membership.confirm_peer(peer, nonce, at(15_030).mono));
+        assert!(d.membership.confirm_peer_broadcast(peer, cid, at(15_030).mono).is_none());
         d.confirm_roster(at(15_040).mono);
         assert!(d.fleet_active());
     }
@@ -6185,21 +6681,37 @@ mod tests {
         assert_eq!(d.status_value(at(2_000))["fleet"]["revalidating"], true);
 
         // Confirming only gram on the new roster hash must leave xps suspended (mbp missing).
-        d.challenge_roster_peer(gram, at(2_100).mono);
-        let (_, Letter::RosterCheck { kind, sealed }) = d.outbox.pop().unwrap() else { panic!() };
-        let gram_ch = RosterChannel::new(&winning, &dev_key_for(gram), gram, xps).unwrap();
-        let gram_nonce = gram_ch.open(kind, &sealed).unwrap();
-        let gram_reply = gram_ch.seal(Check::Confirmation, &gram_nonce).unwrap();
-        assert!(d.on_roster_check(gram, Check::Confirmation, gram_reply, at(2_200).mono));
+        let (ch, _) = d.membership.ensure_broadcast_challenge(at(2_100).mono, true).unwrap();
+        let (cid, nonce) = (ch.id, ch.nonce);
+        d.step(
+            Input::Advertisement(proof_beacon(
+                &winning,
+                gram,
+                xps,
+                cid,
+                &nonce,
+                [2; 16],
+                1,
+                at(2_200).unix,
+            )),
+            at(2_200),
+        );
         assert!(!d.fleet_active() && d.fleet_keys().is_none() && !d.admin_unlocked());
 
         // Confirming mbp on the new roster hash too activates fleet and admin.
-        d.challenge_roster_peer(mbp, at(2_300).mono);
-        let (_, Letter::RosterCheck { kind, sealed }) = d.outbox.pop().unwrap() else { panic!() };
-        let mbp_ch = RosterChannel::new(&winning, &dev_key_for(mbp), mbp, xps).unwrap();
-        let mbp_nonce = mbp_ch.open(kind, &sealed).unwrap();
-        let mbp_reply = mbp_ch.seal(Check::Confirmation, &mbp_nonce).unwrap();
-        assert!(d.on_roster_check(mbp, Check::Confirmation, mbp_reply, at(2_400).mono));
+        d.step(
+            Input::Advertisement(proof_beacon(
+                &winning,
+                mbp,
+                xps,
+                cid,
+                &nonce,
+                [3; 16],
+                1,
+                at(2_400).unix,
+            )),
+            at(2_400),
+        );
         assert!(d.fleet_active() && d.fleet_keys().is_some() && d.admin_unlocked());
     }
 
@@ -6235,8 +6747,7 @@ mod tests {
         // gram's address using the shared group key.
         d.peer_current_epoch_seen.clear();
         let keys = d.fleet_keys().unwrap();
-        let spoofed_gram_presence =
-            presence::advertise_sealed(gram, "gram", at(2_100).unix, &keys, Some([9; 16])).unwrap();
+        let spoofed_gram_presence = beacon_ad(gram, [9; 16], 1, at(2_100).unix, &keys);
         d.step(Input::Advertisement(spoofed_gram_presence), at(2_100));
         assert!(
             !d.peer_current_epoch_seen.contains_key(&gram),
@@ -6257,7 +6768,7 @@ mod tests {
         d.restore_saved_fleet(saved.clone(), None);
         assert!(!d.fleet_active() && d.membership.needs_revalidation());
         // Queue outbound traffic while revalidating and start an enrollment.
-        d.outbound.push(gram, b"check".to_vec(), crate::fleet::radio::RepeatKind::Check);
+        d.outbound.push(gram, b"sync".to_vec(), crate::fleet::radio::RepeatKind::RosterSync);
         d.outbound.note_source(xps, || Some([7; 8]));
         assert!(matches!(d.outbound.due(at(100).mono), crate::fleet::radio::Duty::Publish(_)));
 
@@ -6457,82 +6968,91 @@ mod tests {
         let mut d = make_daemon("xps", 1, Some((5, 6)), Some(pods));
         d.route_air.reply = Some((gram, [1; 16], 1, (at(100).unix, vec![1, 2, 3])));
 
-        // Suspend retires route_air.reply and suppresses renew_due_peers while radio_quiet.
+        // Suspend retires route_air.reply and suppresses beacon emission while radio_quiet.
         d.step(Input::Suspend, at(200));
         assert!(d.route_air.reply.is_none());
-        d.renew_due_peers(at(20_000).mono);
-        d.challenge_roster_peer(gram, at(20_000).mono);
-        assert!(d.outbox.is_empty());
+        let quiet = d.step(Input::Tick, at(20_000));
+        assert!(quiet.effects.iter().all(|e| !matches!(e, Effect::Advertise(_))));
 
-        // After resume, challenging immediately still succeeds (no stale pending challenge consumed).
-        d.step(Input::Resume, at(20_100));
-        d.challenge_roster_peer(gram, at(20_100).mono);
-        assert_eq!(d.outbox.len(), 1);
+        // After resume, tick immediately emits a fresh paused beacon with a broadcast challenge.
+        let resumed = d.step(Input::Resume, at(20_100));
+        assert!(resumed.effects.iter().any(|e| matches!(e, Effect::Advertise(_))));
     }
 
     #[test]
-    fn expired_peer_lease_keeps_challenging_nearby_peer_and_preserves_check_replies() {
+    fn expired_peer_lease_rotates_broadcast_challenge_and_preserves_peer_proofs() {
         let (xps, gram, mbp) = (addr(1), addr(2), addr(3));
         let mut d = make_daemon("xps", 1, None, Some(addr(9)));
         let saved = fleet_with(5, 6, &[(xps, "xps"), (gram, "gram"), (mbp, "mbp")]);
         let keys = FleetKeys { id: saved.id.bytes(), key: *saved.key.as_bytes() };
         d.restore_saved_fleet(saved.clone(), None);
 
-        // Observe authenticated presence for gram & mbp and confirm both peers.
-        for (peer, name) in [(gram, "gram"), (mbp, "mbp")] {
-            let pres = presence::advertise_sealed(peer, name, at(1_000).unix, &keys, Some([7; 16]))
-                .unwrap();
-            let out = d.step(Input::Advertisement(pres), at(1_000));
-            let challenge = out
-                .effects
-                .iter()
-                .find_map(|e| match e {
-                    Effect::Send { to, bytes } if *to == peer => {
-                        crate::fleet::cppmsg::decode(bytes, None)
-                    }
-                    _ => None,
-                })
-                .unwrap()
-                .0;
-            let Letter::RosterCheck { kind, sealed } = challenge else { panic!() };
-            let ch = RosterChannel::new(&saved, &dev_key_for(peer), peer, xps).unwrap();
-            let nonce = ch.open(kind, &sealed).unwrap();
-            let reply = ch.seal(Check::Confirmation, &nonce).unwrap();
-            assert!(d.on_roster_check(peer, Check::Confirmation, reply, at(1_100).mono));
+        // Emit initial challenge at t=1s and confirm both gram and mbp.
+        let out0 = d.step(Input::Tick, at(1_000));
+        let ch0 = FleetBeacon::decode(advertised(&out0.effects), &keys, Some(gram), at(1_000).unix)
+            .unwrap()
+            .challenge
+            .unwrap();
+        for (peer, ses) in [(gram, [2; 16]), (mbp, [3; 16])] {
+            d.step(
+                Input::Advertisement(proof_beacon(
+                    &saved,
+                    peer,
+                    xps,
+                    ch0.id,
+                    &ch0.nonce,
+                    ses,
+                    1,
+                    at(1_100).unix,
+                )),
+                at(1_100),
+            );
         }
         assert!(d.fleet_active());
 
-        // Renew mbp at t=20s so only gram's lease expires at t=31s, and refresh gram's
-        // presence sight so gram is still nearby when its lease expires.
-        let gram_pres =
-            presence::advertise_sealed(gram, "gram", at(20_000).unix, &keys, Some([7; 16]))
-                .unwrap();
-        d.discovery.observe_presence(
-            presence::observe(&gram_pres, Some(xps), at(20_000).unix, Some(&keys)).unwrap(),
+        // Rotate challenge at t=20s; mbp renews and sends its own challenge; gram does not renew.
+        let out1 = d.step(Input::Tick, at(20_000));
+        let ch1 = FleetBeacon::decode(advertised(&out1.effects), &keys, Some(mbp), at(20_000).unix)
+            .unwrap()
+            .challenge
+            .unwrap();
+        let mbp_nonce = [42; 16];
+        let mbp_tag = RosterChannel::new(&saved, &dev_key_for(mbp), mbp, xps)
+            .unwrap()
+            .proof(&ch1.nonce)
+            .unwrap();
+        d.step(
+            Input::Advertisement(
+                FleetBeacon {
+                    sent: at(20_100).unix,
+                    reporter: mbp,
+                    session: [3; 16],
+                    seq: 2,
+                    roster: None,
+                    activity: None,
+                    pod_state: None,
+                    challenge: Some(ChallengeSection {
+                        id: 7,
+                        nonce: mbp_nonce,
+                        confirmed_mask: 0,
+                    }),
+                    proofs: vec![ProofEntry { target_idx: 0, challenge_id: ch1.id, tag: mbp_tag }],
+                }
+                .encode(&keys)
+                .unwrap(),
+            ),
+            at(20_100),
         );
-        d.challenge_roster_peer(mbp, at(20_000).mono);
-        let (_, Letter::RosterCheck { kind, sealed }) = d.outbox.pop().unwrap() else { panic!() };
-        let mbp_ch = RosterChannel::new(&saved, &dev_key_for(mbp), mbp, xps).unwrap();
-        let mbp_nonce = mbp_ch.open(kind, &sealed).unwrap();
-        let mbp_reply = mbp_ch.seal(Check::Confirmation, &mbp_nonce).unwrap();
-        assert!(d.on_roster_check(mbp, Check::Confirmation, mbp_reply, at(20_100).mono));
-        let incoming_chal = mbp_ch.seal(Check::Challenge, &[42; 16]).unwrap();
-        assert!(d.on_roster_check(mbp, Check::Challenge, incoming_chal, at(30_900).mono));
-        assert_eq!(d.outbox.len(), 1);
 
-        // At t=31.1s gram's lease expires and pauses fleet, but mbp's CheckReply survives
-        // and renew_due_peers still proactively challenges nearby gram!
+        // At t=31.1s gram's lease expires and pauses xps, but xps still emits a paused beacon
+        // carrying its broadcast challenge AND its proof for mbp's challenge!
         let expiry = at(1_000 + crate::fleet::members::CONFIRMATION_LEASE_MS + 100);
         let out = d.step(Input::Tick, expiry);
         assert!(d.membership.needs_revalidation());
-        assert!(
-            out.effects.iter().any(|e| matches!(e, Effect::Send { to, .. } if *to == mbp)),
-            "CheckReply to mbp must survive gram's lease-expiry pause"
-        );
-        assert!(
-            out.effects.iter().any(|e| matches!(e, Effect::Send { to, .. } if *to == gram)),
-            "nearby expired peer gram must continue to be proactively challenged"
-        );
+        let dec =
+            FleetBeacon::decode(advertised(&out.effects), &keys, Some(mbp), expiry.unix).unwrap();
+        assert!(dec.challenge.is_some());
+        assert!(dec.proofs.iter().any(|p| p.challenge_id == 7));
     }
 
     #[test]
@@ -6544,8 +7064,7 @@ mod tests {
         d.restore_saved_fleet(saved, None);
         d.confirm_roster(at(1_000).mono);
         let xps_ses = [0x44; 16];
-        let xps_pres =
-            presence::advertise_sealed(xps, "xps", at(1_000).unix, &keys, Some(xps_ses)).unwrap();
+        let xps_pres = beacon_ad(xps, xps_ses, 1, at(1_000).unix, &keys);
         d.step(Input::Advertisement(xps_pres), at(1_000));
         connect_ready(&mut d, Model::AirPodsMax2, at(1_100));
         seat_peers(&mut d, vec![gram, mbp], Some(mbp), at(1_200));
@@ -6915,13 +7434,6 @@ mod tests {
             &[(xps, "xps"), (mbp, "mbp"), (gram, "gram"), (dev4, "dev4")],
         ));
         obs.step(
-            Input::Advertisement(
-                presence::advertise_sealed(mbp, "mbp", at(1_000).unix, &keys, Some([5; 16]))
-                    .unwrap(),
-            ),
-            at(1_000),
-        );
-        obs.step(
             Input::Advertisement(roster_ad(
                 mbp,
                 [5; 16],
@@ -6964,13 +7476,6 @@ mod tests {
         let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
         d.restore_fleet(fleet_with(3, 0x11, &[(xps, "xps"), (mbp, "mbp"), (gram, "gram")]));
         // MBP broadcasts [gram, mbp] with MBP playing audio; Gram admits XPS retaining MBP.
-        d.step(
-            Input::Advertisement(
-                presence::advertise_sealed(mbp, "mbp", at(1_000).unix, &keys, Some([5; 16]))
-                    .unwrap(),
-            ),
-            at(1_000),
-        );
         d.step(
             Input::Advertisement(roster_ad(
                 mbp,
@@ -7017,42 +7522,181 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_peer_renews_even_when_presence_aged_and_roster_check_refreshes_discovery() {
-        let (xps, gram, pods) = (addr(1), addr(2), addr(9));
+    fn paused_beacon_is_fail_closed_and_lazy_proof_removal_avoids_extra_tx() {
+        let (xps, gram, mbp, pods) = (addr(1), addr(2), addr(3), addr(9));
+        let fleet = fleet_with(3, 0x11, &[(xps, "xps"), (gram, "gram"), (mbp, "mbp")]);
+        let keys = FleetKeys { id: fleet.id.bytes(), key: *fleet.key.as_bytes() };
+
+        // Start xps paused (needs revalidation from gram AND mbp) with pods connected locally.
         let mut d = make_daemon("xps", 1, None, Some(pods));
-        let fleet = fleet_with(3, 0x11, &[(xps, "xps"), (gram, "gram")]);
+        d.set_air_channels(3);
+        connect_ready(&mut d, Model::AirPodsMax2, at(1_000));
+        seat_peers(&mut d, vec![xps], Some(xps), at(1_100));
         d.restore_saved_fleet(fleet.clone(), None);
-        d.discovery.observe(gram, "gram", at(1_000).unix, true, Some([5; 16]));
-        d.challenge_roster_peer(gram, at(1_000).mono);
-        // Confirm gram at t=1_000 so its 30s lease runs to t=31_000.
-        let Some((_, Letter::RosterCheck { kind: Check::Challenge, sealed })) = d.outbox.pop()
-        else {
-            panic!("expected initial challenge");
-        };
+        assert!(d.membership.needs_revalidation());
+
+        // 1. Paused TX must emit ONLY Challenge (NO Roster, Activity, or PodState).
+        let out = d.step(Input::Tick, at(1_200));
+        let tx = advertised(&out.effects);
+        let decoded = FleetBeacon::decode(tx, &keys, Some(gram), at(1_200).unix).unwrap();
+        assert!(decoded.challenge.is_some());
+        assert!(decoded.roster.is_none());
+        assert!(decoded.activity.is_none());
+        assert!(decoded.pod_state.is_none());
+        let xps_ch = decoded.challenge.unwrap();
+
+        // 2. Paused RX: gram sends an active beacon with Roster + Activity + Challenge + Proof(gram->xps).
+        //    Because mbp has NOT confirmed yet, xps must remain paused and REJECT gram's operational
+        //    Roster and Activity sections (fail-closed!), while answering gram's challenge.
         let gram_ch = RosterChannel::new(&fleet, &dev_key_for(gram), gram, xps).unwrap();
-        let nonce = gram_ch.open(Check::Challenge, &sealed).unwrap();
-        let reply = gram_ch.seal(Check::Confirmation, &nonce).unwrap();
-        assert!(d.deliver_wire(
-            gram,
-            Letter::RosterCheck { kind: Check::Confirmation, sealed: reply },
-            None,
-            at(12_000),
-        ));
-        assert!(d.fleet_active());
-
-        // Discovery freshness was refreshed at t=12_000, so gram survives past 1_000 + 30_000.
-        d.discovery.expire(at(35_000).unix);
-        assert!(d.discovery.hosts().iter().any(|h| h.address == gram && h.authenticated));
-
-        // Even if discovery later expires before renewal fires, a still-confirmed peer must still
-        // be challenged proactively so deferred Presence never causes a lease-expiry pause.
-        d.discovery.forget(gram);
-        assert!(d.discovery.hosts().is_empty());
-        d.renew_due_peers(at(12_000).mono);
+        let gram_proof = gram_ch.proof(&xps_ch.nonce).unwrap();
+        let gram_nonce = [0x44; 16];
+        let gram_beacon = FleetBeacon {
+            sent: at(1_300).unix,
+            reporter: gram,
+            session: [0x22; 16],
+            seq: 1,
+            roster: Some(RosterSection {
+                accessory: pods,
+                peers: vec![gram],
+                audio_source: Some(gram),
+                last_use: at(1_300).unix,
+                flag: RosterFlag::Plain,
+            }),
+            activity: Some(ActivitySection { accessory: pods, owner: gram, at: at(1_300).unix }),
+            pod_state: None,
+            challenge: Some(ChallengeSection { id: 1, nonce: gram_nonce, confirmed_mask: 0 }),
+            proofs: vec![ProofEntry { target_idx: 0, challenge_id: xps_ch.id, tag: gram_proof }],
+        }
+        .encode(&keys)
+        .unwrap();
+        let out2 = d.step(Input::Advertisement(gram_beacon), at(1_300));
+        assert!(d.membership.needs_revalidation(), "still waiting on mbp");
+        assert!(d.peers.fresh(at(1_300), pods).is_none(), "paused host must reject Roster");
         assert!(
-            d.outbox.iter().any(|(to, l)| *to == gram
-                && matches!(l, Letter::RosterCheck { kind: Check::Challenge, .. })),
-            "confirmed peer should still be challenged when renewal is due"
+            d.activity_preference.record(keys.id, pods).is_none(),
+            "paused host must reject Activity"
         );
+        // xps emits a paused beacon carrying ONLY Challenge + Proof(xps->gram).
+        let tx2 = advertised(&out2.effects);
+        let dec2 = FleetBeacon::decode(tx2, &keys, Some(gram), at(1_300).unix).unwrap();
+        assert!(dec2.roster.is_none() && dec2.activity.is_none() && dec2.pod_state.is_none());
+        assert_eq!(dec2.proofs.len(), 1);
+        assert_eq!(dec2.proofs[0].target_idx, 1);
+
+        // 3. Lazy proof removal: gram ACKs xps (bit 0 = 1) in confirmed_mask -> xps marks acked=true
+        //    and MUST NOT emit a dedicated D-Bus beacon update just to drop the 18B proof!
+        let gram_ack_beacon = FleetBeacon {
+            sent: at(1_400).unix,
+            reporter: gram,
+            session: [0x22; 16],
+            seq: 2,
+            roster: None,
+            activity: None,
+            pod_state: None,
+            challenge: Some(ChallengeSection { id: 1, nonce: gram_nonce, confirmed_mask: 1 << 0 }),
+            proofs: Vec::new(),
+        }
+        .encode(&keys)
+        .unwrap();
+        let out3 = d.step(Input::Advertisement(gram_ack_beacon), at(1_400));
+        assert!(
+            out3.effects.iter().all(|e| !matches!(e, Effect::Advertise(_))),
+            "ACK-only confirmed_mask must not trigger an extra D-Bus beacon update"
+        );
+        assert!(d.beacon_air.peer_challenges[&gram].acked);
+    }
+
+    #[test]
+    fn early_transport_active_before_paired_reaches_streaming() {
+        let pods = addr(9);
+        let pods_sink = "bluez_output.09_02_03_04_05_06.1";
+        let mut d = Daemon::new("mbp");
+        d.set_local_address(Some(addr(1)));
+
+        // BlueZ inventory emits Transport before Paired sets config.accessory.
+        d.step(Input::Transport { accessory: pods, active: true }, at(0));
+        d.step(Input::Paired { address: pods, name: "AirPods Max 2".into() }, at(10));
+        assert!(
+            d.selected.transport_active,
+            "transport_active observed before Paired must hydrate on select_accessory"
+        );
+
+        d.step(Input::Bluez(true), at(20));
+        d.step(Input::ControlSocket { up: true, generation: d.connection.generation }, at(30));
+        d.step(Input::Observation(Observation::Ready), at(40));
+        d.step(Input::Observation(Observation::Ownership(true)), at(50));
+        d.step(
+            Input::Outputs(vec![Output {
+                name: pods_sink.into(),
+                index: 1,
+                address: Some(pods),
+                profile: Some("a2dp-sink-sbc_xq".into()),
+                state: SinkState::Running,
+                muted: false,
+                volume_percent: 80.0,
+            }]),
+            at(60),
+        );
+        d.step(
+            Input::Audio(graph(
+                pods_sink,
+                vec![sink(pods_sink, Some(pods), Some("a2dp-sink-sbc_xq"))],
+                vec![stream(1, pods_sink, "Spotify", "")],
+            )),
+            at(70),
+        );
+        d.step(
+            Input::Player { service: "org.mpris.MediaPlayer2.spotify".into(), playing: Some(true) },
+            at(80),
+        );
+        let progress = d.lifecycle.progress();
+        assert_eq!(progress.state, crate::pods::lifecycle::State::Streaming);
+        assert_eq!(progress.waiting_for, "");
+    }
+
+    #[test]
+    fn activity_hands_over_seated_fleet_peer_while_iphone_plays_but_blocks_unseated_direct_open() {
+        let (xps, gram, iphone, pods) = (addr(1), addr(2), addr(7), addr(9));
+        let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
+        let t0 = clock();
+
+        let mut d = make_daemon("gram", 2, None, Some(pods));
+        d.restore_fleet(fleet_with(3, 0x11, &[(xps, "xps"), (gram, "gram")]));
+
+        // 1. iPhone playing with XPS confirmed in the second seat -> activity on Gram hands over XPS.
+        let with_xps = roster_ad(
+            xps,
+            [8; 16],
+            1,
+            t0.unix,
+            pods,
+            vec![iphone, xps],
+            Some(iphone),
+            RosterFlag::Plain,
+            &keys,
+        );
+        d.step(Input::Advertisement(with_xps), t0);
+        let t1 = Clock::new(t0.mono.0 + 100, t0.unix.0 + 100);
+        let r = d.step(Input::Command(Command::Activity), t1);
+        assert_eq!(r.reply.as_deref(), Some("accepted\n"));
+        assert_eq!(d.routing.phase, Phase::WaitingAdmission);
+        assert_eq!(d.routing.peer, Some(xps));
+        assert!(d.session.pending_join.is_background());
+
+        // 2. iPhone playing with NO fleet peer seated -> activity on Gram stays ignored (no direct open).
+        let mut d2 = make_daemon("gram", 2, None, Some(pods));
+        d2.restore_fleet(fleet_with(3, 0x11, &[(xps, "xps"), (gram, "gram")]));
+        d2.step(Input::Advertisement(beacon_ad(xps, [8; 16], 1, t0.unix, &keys)), t0);
+        d2.accessory.ownership = Evidence::fresh(false, t0.mono);
+        d2.accessory.source = Evidence::fresh(
+            crate::pods::reports::SourceReport { local: false, kind: SourceKind::Media },
+            t0.mono,
+        );
+        d2.accessory.remote_address = Evidence::fresh(iphone, t0.mono);
+        let r2 = d2.step(Input::Command(Command::Activity), t1);
+        assert_eq!(r2.reply.as_deref(), Some("ignored\n"));
+        assert_eq!(d2.routing.phase, Phase::Idle);
+        assert!(!d2.connection.stage().is_attempting());
     }
 }

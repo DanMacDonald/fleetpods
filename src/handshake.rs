@@ -29,13 +29,6 @@ impl Daemon {
         match letter {
             Letter::RosterSync { envelope } => self.apply_roster_sync(from, envelope, now),
             Letter::RosterAck(ack) => self.on_roster_ack(from, ack, now),
-            Letter::RosterCheck { kind, sealed } => {
-                let ok = self.on_roster_check(from, kind, sealed, now.mono);
-                if ok {
-                    self.discovery.refresh_authenticated(from, now.unix);
-                }
-                ok
-            }
             Letter::Revoked(notice) => self.apply_revoked(notice, now.mono),
             Letter::JoinRequest { id, name } => {
                 if !self.accepts_join_request(now.mono) || self.enrollment.has_seen_id(id) {
@@ -845,7 +838,7 @@ mod tests {
             })
             .collect();
         assert!(!closed_advs.is_empty());
-        assert!(closed_advs.iter().all(|b| !crate::fleet::presence::is_public(b)));
+        assert!(closed_advs.iter().all(|b| b.first() != Some(&crate::fleet::presence::SETUP)));
 
         let t1 = Clock::new(5000, 1_700_000_005_000);
         let open_out = d.step(Input::Command(crate::panel::ipc::Command::PanelOpen), t1);
@@ -853,12 +846,13 @@ mod tests {
             .effects
             .iter()
             .find_map(|e| match e {
-                Effect::Advertise(b) if crate::fleet::presence::is_public(b) => Some(b),
+                Effect::Advertise(b) if b.first() == Some(&crate::fleet::presence::SETUP) => {
+                    Some(b)
+                }
                 _ => None,
             })
             .expect("public setup advertised when panel open");
-        let sight =
-            crate::fleet::presence::observe(setup_adv, Some(address(3)), t1.unix, None).unwrap();
+        let sight = crate::fleet::presence::observe(setup_adv, Some(address(3)), t1.unix).unwrap();
         assert_eq!(sight.enrolled, Some(true));
 
         let open_effects = feed_parts(&mut d, &wire_parts(3, 1, "stranger", &letter, 3), t1);
@@ -1020,13 +1014,18 @@ mod tests {
         let now = Clock::new(1000, 1_700_000_001_000);
         let fleet = signed_fleet(1, 1, 1, &[(1, "xps"), (2, "gram")]);
         let mut xps = host("xps", 1, Some(fleet), Some(admin_session(1)), false);
-        let stale = crate::fleet::presence::advertise_sealed(
-            address(2),
-            "gram",
-            now.unix,
-            &xps.fleet_keys().unwrap(),
-            Some([9; 16]),
-        )
+        let stale = crate::fleet::beacon::FleetBeacon {
+            sent: now.unix,
+            reporter: address(2),
+            session: [9; 16],
+            seq: 1,
+            roster: None,
+            activity: None,
+            pod_state: None,
+            challenge: None,
+            proofs: Vec::new(),
+        }
+        .encode(&xps.fleet_keys().unwrap())
         .unwrap();
         let mut mbp = host("mbp", 3, None, None, false);
         let id = InvitationId::new([0x42; 16]);
