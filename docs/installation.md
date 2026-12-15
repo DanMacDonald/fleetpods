@@ -87,11 +87,11 @@ git pull --ff-only
 ./setup
 ```
 
-A checkout of a release tag, such as one cloned with `--branch v0.6.0`, has no branch to pull. Check out the newer tag instead:
+A checkout of a release tag, such as one cloned with `--branch v0.8.0`, has no branch to pull. Check out the newer tag instead:
 
 ```sh
 git fetch --tags
-git checkout v0.6.0
+git checkout v0.8.0
 ./setup
 ```
 
