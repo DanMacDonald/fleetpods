@@ -1,5 +1,4 @@
 import QtQuick
-
 Item {
   id: ring
   property color ringColor: "#e6e6e6"; property bool spinning: false

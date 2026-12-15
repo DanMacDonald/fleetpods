@@ -1,6 +1,5 @@
 import QtQuick
 import QtQuick.Shapes
-
 Item {
   id: root
   property int level: -1; property bool charging: false; property string label: ""; property color foreground: "#a9b1d6"
@@ -14,7 +13,6 @@ Item {
   implicitWidth: Math.max(ringSize, captionText.implicitWidth); implicitHeight: captionInside ? ringSize : ringSize + 6 + captionText.implicitHeight
   Accessible.role: Accessible.Indicator; Accessible.name: label + " battery"
   Accessible.description: known ? level + "% remaining" + (charging ? ", charging" : "") : unknownCaption || "Battery level unavailable"
-
   Shape {
     width: root.ringSize; height: width; anchors.horizontalCenter: parent.horizontalCenter; preferredRendererType: Shape.CurveRenderer
     ShapePath { strokeColor: root.tintedTrack ? "transparent" : Qt.alpha(root.foreground, 0.25); strokeWidth: 2.5; fillColor: "transparent"; PathAngleArc { centerX: root.ringSize / 2; centerY: root.ringSize / 2; radiusX: root.bandRadius; radiusY: radiusX; startAngle: -90; sweepAngle: 360 } }

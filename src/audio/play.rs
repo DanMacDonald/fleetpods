@@ -1,25 +1,7 @@
-use std::collections::{BTreeMap, VecDeque};
-
 use crate::audio::route::StreamTarget;
-use crate::types::{EarBehavior, MonoMs, PlayKind, PlaybackEvent, UnixMs};
-
-const TOKEN_LIMIT: usize = 64;
-const EAR_DEBOUNCE_MS: u64 = 400;
-const HEAD_REMOVAL_DEBOUNCE_MS: u64 = 100;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Profile {
-    pub name: String,
-    pub description: String,
-    pub priority: i32,
-    pub available: bool,
-    pub sinks: u32,
-    pub sources: u32,
-}
-
-pub fn codec_rank(name: &str, description: &str) -> u8 {
-    // AirPods decode AAC natively and PipeWire ranks AAC highest; SBC-XQ uses
-    // dual-channel SBC which drops the right earcup on AirPods Max 2 firmware.
+use crate::types::{EarBehavior, MonoMs};
+use std::collections::BTreeMap;
+pub fn codec_rank(name: &str, desc: &str) -> u8 {
     let rank = |c: &str| match c {
         "AAC" => 3,
         "SBC" => 2,
@@ -30,220 +12,101 @@ pub fn codec_rank(name: &str, description: &str) -> u8 {
         .rsplit_once('-')
         .map(|(_, s)| s)
         .filter(|s| !matches!(*s, "sink" | "source" | "unit" | "headset"))
-        .map(|s| rank(&s.to_ascii_uppercase().replace('_', "-")))
-        .unwrap_or(0);
+        .map_or(0, |s| rank(&s.to_ascii_uppercase().replace('_', "-")));
     if from_name != 0 {
         from_name
-    } else if let Some((_, r)) = description.split_once("codec ") {
+    } else if let Some((_, r)) = desc.split_once("codec ") {
         rank(r.split(')').next().unwrap_or(r).trim())
     } else if name == "a2dp-sink" {
-        // PipeWire names the default highest-priority A2DP profile (AAC on AirPods)
-        // simply "a2dp-sink" with no codec suffix.
-        rank("AAC")
+        3
     } else {
         0
     }
 }
-
-pub fn best_playback(candidates: &[Profile]) -> Option<&Profile> {
-    candidates
-        .iter()
-        .filter(|c| c.available && c.sinks > 0 && c.sources == 0)
-        .max_by_key(|c| (codec_rank(&c.name, &c.description), c.priority))
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct StreamSnap {
-    pub id: u32,
-    pub generation: u64,
-    pub mute: bool,
-    pub volume: f64,
-}
-
-impl PartialEq for StreamSnap {
-    fn eq(&self, other: &Self) -> bool {
-        (self.id, self.generation, self.mute, self.volume.to_bits())
-            == (other.id, other.generation, other.mute, other.volume.to_bits())
-    }
-}
-
-impl Eq for StreamSnap {}
-
-impl std::hash::Hash for StreamSnap {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        (self.id, self.generation, self.mute, self.volume.to_bits()).hash(state);
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlayReply {
-    Ok,
-    Accepted { claim: bool },
-    InvalidOrStale,
-    InvalidEvent,
-    Duplicate,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Removal {
-    None,
-    One,
-    Both,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EarAction {
     Hold,
     Pause(Vec<String>),
     Resume(Vec<String>),
 }
-
-#[derive(Clone, Debug)]
-struct EarPause {
-    players: Vec<String>,
-    resume_at: u8,
-}
-
 #[derive(Clone, Debug, Default)]
 struct Ears {
-    settled: Option<Removal>,
-    pending: Option<(Removal, MonoMs)>,
-    pause: Option<EarPause>,
+    settled: Option<u8>,
+    pending: Option<(u8, MonoMs)>,
+    pause: Option<(Vec<String>, u8)>,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlayerSeen {
     pub service: String,
     pub playing: bool,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudibleStream {
     pub target: StreamTarget,
     pub initial: bool,
 }
-
+fn valid_service(s: &str) -> bool {
+    !s.is_empty() && s.chars().count() <= 256
+}
 #[derive(Default)]
 pub struct Audio {
-    pub offers: Vec<Profile>,
-    pub selected: Option<String>,
     pub local_playing: bool,
-    pub routed: bool,
-    tokens: VecDeque<String>,
     ears: Ears,
     known_players: BTreeMap<String, bool>,
     pub(crate) audible_streams: BTreeMap<StreamTarget, bool>,
     stream_observed: bool,
-    socket_playing: bool,
     players_primed: bool,
-    pub yielded: bool,
 }
-
 impl Audio {
     pub fn reset_accessory(&mut self) {
-        self.offers.clear();
-        (self.selected, self.routed, self.ears, self.yielded) =
-            (None, false, Ears::default(), false);
+        self.ears = Ears::default();
     }
     pub fn step_aside(&mut self) -> Vec<String> {
-        let playing = self.playing_players();
-        self.yielded = true;
-        self.socket_playing = false;
+        let p = self.playing_players();
         self.recompute_local();
-        playing
-    }
-    pub fn release_to_speakers(&mut self) {
-        self.socket_playing = false;
-        self.recompute_local();
+        p
     }
     pub fn playing_players(&self) -> Vec<String> {
         self.known_players.iter().filter(|(_, on)| **on).map(|(s, _)| s.clone()).collect()
     }
     pub fn clear_yield(&mut self) {
-        self.yielded = false;
         self.audible_streams.values_mut().for_each(|v| *v = true);
         self.recompute_local();
     }
-    pub fn player_playing(&self, service: &str) -> bool {
-        self.known_players.get(service).copied().unwrap_or(false)
+    pub fn player_playing(&self, s: &str) -> bool {
+        self.known_players.get(s).copied().unwrap_or(false)
     }
     pub fn any_mpris_playing(&self) -> bool {
         self.known_players.values().any(|p| *p)
     }
     pub fn observed_playback(&self) -> Option<bool> {
-        (!self.known_players.is_empty()
-            || !self.audible_streams.is_empty()
-            || self.stream_observed
-            || self.socket_playing)
+        (!self.known_players.is_empty() || !self.audible_streams.is_empty() || self.stream_observed)
             .then_some(self.local_playing)
-    }
-    pub fn player_event(&mut self, event: &PlaybackEvent, now: UnixMs) -> PlayReply {
-        if event.application.is_empty() || event.application.chars().count() > 256 {
-            return PlayReply::InvalidOrStale;
-        }
-        let age = now.0 as i64 - event.time.0 as i64;
-        if !(-250..=2_000).contains(&age) {
-            return PlayReply::InvalidOrStale;
-        }
-        match event.kind {
-            PlayKind::Heartbeat | PlayKind::Reset => PlayReply::Ok,
-            PlayKind::Play | PlayKind::Pause | PlayKind::Snapshot => {
-                if event.token.is_empty()
-                    || event.player.is_empty()
-                    || event.token.chars().count() > 512
-                    || event.player.chars().count() > 512
-                {
-                    return PlayReply::InvalidEvent;
-                }
-                if self.tokens.iter().any(|t| t == &event.token) {
-                    return PlayReply::Duplicate;
-                }
-                self.tokens.push_back(event.token.clone());
-                if self.tokens.len() > TOKEN_LIMIT {
-                    self.tokens.pop_front();
-                }
-                if event.kind == PlayKind::Play {
-                    self.note_fresh_play();
-                }
-                self.socket_playing = match event.kind {
-                    PlayKind::Play => true,
-                    PlayKind::Pause => false,
-                    PlayKind::Snapshot => event.playing,
-                    _ => self.socket_playing,
-                };
-                self.recompute_local();
-                PlayReply::Accepted { claim: event.kind == PlayKind::Play }
-            }
-        }
     }
     pub fn startup_players(&mut self, seen: &[PlayerSeen]) {
         self.players_primed = true;
         self.known_players.clear();
-        for p in seen {
-            if !p.service.is_empty() && p.service.chars().count() <= 256 {
-                self.known_players.insert(p.service.clone(), p.playing);
-            }
+        for p in seen.iter().filter(|p| valid_service(&p.service)) {
+            self.known_players.insert(p.service.clone(), p.playing);
         }
         self.recompute_local();
     }
     pub fn update_player(&mut self, service: &str, playing: Option<bool>) -> bool {
-        if service.is_empty() || service.chars().count() > 256 {
-            return false;
-        }
+        ret!(!valid_service(service), false);
         if !std::mem::replace(&mut self.players_primed, true) {
-            if let Some(playing) = playing {
-                self.known_players.insert(service.to_string(), playing);
+            if let Some(p) = playing {
+                self.known_players.insert(service.to_string(), p);
             }
             self.recompute_local();
             return false;
         }
         let was = self.known_players.get(service).copied();
         let claim = match playing {
-            Some(now_playing) => {
-                let fresh = now_playing && was != Some(true);
-                self.known_players.insert(service.to_string(), now_playing);
+            Some(now_p) => {
+                let fresh = now_p && was != Some(true);
+                self.known_players.insert(service.to_string(), now_p);
                 if fresh {
-                    self.note_fresh_play();
+                    let _ = self.release_ear_pause();
                 }
                 fresh
             }
@@ -255,17 +118,20 @@ impl Audio {
         self.recompute_local();
         claim
     }
-    pub fn update_audible_streams(&mut self, seen: &[AudibleStream], allow_claim: bool) -> bool {
-        let (was_playing, was_yielded, was_mpris) =
-            (self.local_playing, self.yielded, self.any_mpris_playing());
-        let mut fresh = false;
-        let mut next = BTreeMap::new();
+    pub fn update_audible_streams(
+        &mut self,
+        seen: &[AudibleStream],
+        allow: bool,
+        aside: bool,
+    ) -> (bool, bool) {
+        let (was_p, was_m, mut fresh, mut next) =
+            (self.local_playing, self.any_mpris_playing(), false, BTreeMap::new());
         for s in seen {
             self.stream_observed = true;
             let active = match self.audible_streams.get(&s.target) {
                 Some(&prev) => prev,
-                None if !allow_claim => false,
-                None if s.initial => !self.yielded,
+                None if !allow => false,
+                None if s.initial => !aside,
                 None => {
                     fresh = true;
                     true
@@ -274,93 +140,74 @@ impl Audio {
             next.insert(s.target, active);
         }
         if fresh {
-            self.note_fresh_play();
+            let _ = self.release_ear_pause();
         }
         self.audible_streams = next;
         self.recompute_local();
-        fresh && !was_mpris && (!was_playing || was_yielded)
+        (fresh && !was_m && (!was_p || aside), fresh)
     }
-    pub fn clear_audible_streams(&mut self, forget_observed: bool) {
+    pub fn clear_audible_streams(&mut self, forget: bool) {
         self.audible_streams.clear();
-        if forget_observed {
+        if forget {
             self.stream_observed = false;
         }
         self.recompute_local();
     }
-    fn note_fresh_play(&mut self) {
-        self.yielded = false;
-        let _ = self.release_ear_pause();
-    }
-    fn recompute_local(&mut self) {
+    pub(crate) fn recompute_local(&mut self) {
         if self.ears.pause.is_none() {
-            self.local_playing = self.socket_playing
-                || self.known_players.values().any(|p| *p)
+            self.local_playing = self.known_players.values().any(|p| *p)
                 || self.audible_streams.values().any(|a| *a);
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn ears(
         &mut self,
-        left: Option<bool>,
-        right: Option<bool>,
-        behavior: EarBehavior,
-        headset: bool,
+        l: Option<bool>,
+        r: Option<bool>,
+        b: EarBehavior,
+        hs: bool,
+        routed: bool,
+        aside: bool,
         now: MonoMs,
     ) -> EarAction {
-        let removal = match (left, right) {
-            (Some(true), Some(true)) => Removal::None,
-            (Some(false), Some(false)) => Removal::Both,
-            (Some(_), Some(_)) => Removal::One,
-            _ => {
-                self.ears.pending = None;
-                return EarAction::Hold;
-            }
+        let (Some(l), Some(r)) = (l, r) else {
+            self.ears.pending = None;
+            return EarAction::Hold;
         };
+        let worn = u8::from(l) + u8::from(r);
         if self.ears.settled.is_none() {
-            self.ears.settled = Some(removal);
+            self.ears.settled = Some(worn);
             return EarAction::Hold;
         }
-        if Some(removal) == self.ears.settled {
+        if Some(worn) == self.ears.settled {
             self.ears.pending = None;
             return EarAction::Hold;
         }
-        if !self.ears.pending.is_some_and(|(p, _)| p == removal) {
-            let delay = if headset && removal != Removal::None {
-                HEAD_REMOVAL_DEBOUNCE_MS
-            } else {
-                EAR_DEBOUNCE_MS
-            };
-            self.ears.pending = Some((removal, now.saturating_add(delay)));
+        if !self.ears.pending.is_some_and(|(p, _)| p == worn) {
+            self.ears.pending = Some((worn, now + if hs && worn < 2 { 100 } else { 400 }));
         }
-        self.ears_tick(behavior, now)
+        self.ears_tick(b, routed, aside, now)
     }
-    pub fn ears_tick(&mut self, behavior: EarBehavior, now: MonoMs) -> EarAction {
-        let Some((removal, deadline)) = self.ears.pending else { return EarAction::Hold };
-        if now < deadline {
-            return EarAction::Hold;
-        }
+    pub fn ears_tick(
+        &mut self,
+        b: EarBehavior,
+        routed: bool,
+        aside: bool,
+        now: MonoMs,
+    ) -> EarAction {
+        let Some((worn, deadline)) = self.ears.pending else { return EarAction::Hold };
+        ret!(now < deadline, EarAction::Hold);
         self.ears.pending = None;
-        let worn = |r| match r {
-            Removal::None => 2,
-            Removal::One => 1,
-            Removal::Both => 0,
-        };
-        let before = self.ears.settled.map_or(2, worn);
-        self.ears.settled = Some(removal);
-        let now_worn = worn(removal);
-        if now_worn < before && removal == Removal::One && behavior == EarBehavior::PauseOne {
-            if self.ears.pause.is_some() || !self.routed || self.yielded {
-                return EarAction::Hold;
-            }
+        let before = self.ears.settled.replace(worn).unwrap_or(2);
+        if worn < before && worn == 1 && b == EarBehavior::PauseOne {
+            ret!(self.ears.pause.is_some() || !routed || aside, EarAction::Hold);
             let playing = self.playing_players();
-            if playing.is_empty() {
-                return EarAction::Hold;
-            }
-            self.ears.pause = Some(EarPause { players: playing.clone(), resume_at: before });
-            self.local_playing = false;
+            ret!(playing.is_empty(), EarAction::Hold);
+            (self.ears.pause, self.local_playing) = (Some((playing.clone(), before)), false);
             EarAction::Pause(playing)
-        } else if self.ears.pause.as_ref().is_some_and(|p| now_worn >= p.resume_at) {
-            let players = self.ears.pause.take().unwrap().players;
-            if self.routed && !self.yielded {
+        } else if self.ears.pause.as_ref().is_some_and(|(_, at)| worn >= *at) {
+            let (players, _) = self.ears.pause.take().unwrap();
+            if routed && !aside {
                 self.local_playing = true;
                 EarAction::Resume(players)
             } else {
@@ -372,6 +219,8 @@ impl Audio {
         }
     }
     pub fn release_ear_pause(&mut self) -> Vec<String> {
-        self.ears.pause.take().map_or_else(Vec::new, |p| p.players)
+        let Some((players, _)) = self.ears.pause.take() else { return Vec::new() };
+        self.recompute_local();
+        players
     }
 }

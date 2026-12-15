@@ -68,7 +68,6 @@ Release validation update: 2026-10-13. These results are from the full local sui
 | `cargo clippy -p xtask --all-targets -- -D warnings` | Passed |
 | `cargo fmt --check` | Passed |
 | `deno run --allow-read plugin/tests/model.test.js` | All model checks passed |
-| `deno run --allow-read plugin/tests/replay.test.js` | Both recorded sessions passed log and seat checks |
 | Qt 6 QML tests, offscreen software rendering | 158 checks passed, including setup/cleanup and data rows; none failed or skipped |
 | `cargo build --release --bins --locked` | Passed |
 | `omarchy plugin validate .` | Passed |

@@ -1,6 +1,5 @@
 import QtQuick
 import QtQuick.Shapes
-
 Item {
   id: root; required property color ink; property bool paired: false
   implicitWidth: 24; implicitHeight: 24; layer.enabled: true; opacity: ink.a

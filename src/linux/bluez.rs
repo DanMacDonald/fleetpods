@@ -1,30 +1,22 @@
-use std::collections::HashMap;
-use std::time::Duration;
-
+use crate::types::Address;
 use dbus::arg::{RefArg, Variant};
 use dbus::blocking::stdintf::org_freedesktop_dbus::{ObjectManager, Properties};
 use dbus::blocking::Connection;
 use dbus::message::{Message, MessageType};
-
-use crate::types::Address;
-
+use std::{collections::HashMap, time::Duration};
 pub const CONTROL_SERVICE: &str = "74ec2172-0bad-4d01-8f77-997b2be0722a";
 pub const A2DP_SINK: &str = "0000110b-0000-1000-8000-00805f9b34fb";
 pub const HANDSFREE: &str = "0000111e-0000-1000-8000-00805f9b34fb";
 pub const CONTROL_PSM: u16 = 0x1001;
-
 pub(crate) type Props = HashMap<String, Variant<Box<dyn RefArg>>>;
 type Objects = HashMap<dbus::Path<'static>, HashMap<String, Props>>;
-
 pub(crate) fn finish_bus(mut ch: dbus::channel::Channel) -> Connection {
     ch.set_watch_enabled(true);
     Connection::from(ch)
 }
-
 pub(crate) fn open_bus(bus: dbus::channel::BusType) -> Result<Connection, String> {
     Ok(finish_bus(dbus::channel::Channel::get_private(bus).map_err(|e| e.to_string())?))
 }
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     pub path: String,
@@ -39,42 +31,34 @@ pub struct Device {
     pub services_resolved: bool,
     pub handsfree: bool,
     pub control: bool,
-    pub headset: bool,
 }
-
 impl Device {
     pub fn has_pairing(&self) -> bool {
         self.paired || self.bonded
     }
 }
-
 pub fn select(devices: &[Device], configured: Option<Address>) -> Option<&Device> {
-    if let Some(want) = configured {
-        return devices.iter().find(|d| d.has_pairing() && d.address == want);
+    if let Some(w) = configured {
+        return devices.iter().find(|d| d.has_pairing() && d.address == w);
     }
     let mut pods: Vec<_> =
         devices.iter().filter(|d| d.has_pairing() && looks_like_pods(d)).collect();
-    if pods.len() == 1 {
-        return Some(pods[0]);
+    if pods.len() > 1 {
+        pods.retain(|d| d.connected);
     }
-    pods.retain(|d| d.connected);
     (pods.len() == 1).then(|| pods[0])
 }
-
 pub fn looks_like_pods(d: &Device) -> bool {
     d.control || d.name.to_ascii_lowercase().contains("airpods")
 }
-
 pub fn bdaddr(address: Address) -> [u8; 6] {
     let mut b = address.bytes();
     b.reverse();
     b
 }
-
 pub struct Bus {
     pub(crate) connection: Connection,
 }
-
 pub struct Inventory {
     pub adapters: HashMap<String, Address>,
     pub adapter_modalias: HashMap<String, String>,
@@ -82,128 +66,91 @@ pub struct Inventory {
     pub devices: Vec<Device>,
     pub transports: HashMap<Address, bool>,
 }
-
-pub fn adapter_has_apple_vendor(modalias: &str) -> bool {
-    modalias.to_ascii_lowercase().starts_with("bluetooth:v004c")
+pub fn adapter_has_apple_vendor(m: &str) -> bool {
+    m.to_ascii_lowercase().starts_with("bluetooth:v004c")
 }
-
 pub fn main_conf_privacy_enabled(contents: &str) -> Option<String> {
-    let mut section = "";
-    let mut privacy: Option<String> = None;
-    for raw in contents.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            section = rest.trim();
-            continue;
-        }
-        if !section.eq_ignore_ascii_case("General") {
-            continue;
-        }
-        if let Some((key, val)) = line.split_once('=') {
-            if key.trim().eq_ignore_ascii_case("Privacy") {
-                let value = val.split(['#', ';']).next().unwrap_or("").trim();
-                privacy = (!value.is_empty() && !value.eq_ignore_ascii_case("off"))
-                    .then(|| value.to_string());
+    let (mut sec, mut priv_val) = ("", None);
+    for line in
+        contents.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with(['#', ';']))
+    {
+        if let Some(r) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            sec = r.trim();
+        } else if sec.eq_ignore_ascii_case("General") {
+            if let Some((_, v)) =
+                line.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case("Privacy"))
+            {
+                let val = v.split(['#', ';']).next().unwrap_or("").trim();
+                priv_val =
+                    (!val.is_empty() && !val.eq_ignore_ascii_case("off")).then(|| val.to_string());
             }
         }
     }
-    privacy
+    priv_val
 }
-
-/// Returns true if the running Linux kernel is affected by CVE-2026-143309
-/// (null-pointer dereference in hci_adv_instance_rpa_expired when BLE
-/// advertising is used with BlueZ `Privacy = device`).
-/// Upstream fix ("Bluetooth: hci_core: Initialize advertising RPA work only once")
-/// landed in 6.12.120+, 6.18.66+, 7.3.7+, and 7.4+.
 pub fn kernel_rpa_bug_affected(release: &str) -> bool {
-    let mut parts = release.split('.');
-    let parse = |s: Option<&str>| -> Option<u32> {
-        let digits: String = s?.chars().take_while(char::is_ascii_digit).collect();
-        (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
+    let mut p = release.split('.');
+    let num = |s: Option<&str>| -> Option<u32> {
+        s?.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
     };
-    let (Some(major), Some(minor)) = (parse(parts.next()), parse(parts.next())) else {
-        return true;
-    };
-    let patch = parse(parts.next()).unwrap_or(0);
-    let fixed = major > 7
-        || (major == 7 && minor >= 4)
-        || (major == 7 && minor == 3 && patch >= 7)
-        || (major == 6 && minor == 18 && patch >= 66)
-        || (major == 6 && minor == 12 && patch >= 120);
-    !fixed
+    let (Some(maj), Some(min)) = (num(p.next()), num(p.next())) else { return true };
+    let pat = num(p.next()).unwrap_or(0);
+    !(maj > 7
+        || (maj == 7 && (min >= 4 || (min == 3 && pat >= 7)))
+        || (maj == 6 && ((min == 18 && pat >= 66) || (min == 12 && pat >= 120))))
 }
-
 pub fn running_kernel_release() -> Option<String> {
     std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|s| s.trim().to_string())
 }
-
 pub fn bluetooth_privacy_active() -> Option<String> {
-    if std::env::var("FLEETPODS_ALLOW_PRIVACY").as_deref() == Ok("1") {
-        return None;
-    }
-    if running_kernel_release().is_some_and(|r| !kernel_rpa_bug_affected(&r)) {
-        return None;
-    }
-    let text = std::fs::read_to_string("/etc/bluetooth/main.conf").ok()?;
-    main_conf_privacy_enabled(&text)
+    ret!(
+        std::env::var("FLEETPODS_ALLOW_PRIVACY").as_deref() == Ok("1")
+            || running_kernel_release().is_some_and(|r| !kernel_rpa_bug_affected(&r)),
+        None
+    );
+    main_conf_privacy_enabled(&std::fs::read_to_string("/etc/bluetooth/main.conf").ok()?)
 }
-
-pub(crate) fn name_owner(bus: &Connection, name: &str, timeout_ms: u64) -> Option<String> {
-    bus.with_proxy(
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        Duration::from_millis(timeout_ms),
-    )
-    .method_call::<(String,), _, _, _>("org.freedesktop.DBus", "GetNameOwner", (name,))
-    .ok()
-    .map(|(o,)| o)
+pub(crate) fn name_owner(bus: &Connection, name: &str, ms: u64) -> Option<String> {
+    bus.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", Duration::from_millis(ms))
+        .method_call::<(String,), _, _, _>("org.freedesktop.DBus", "GetNameOwner", (name,))
+        .ok()
+        .map(|(o,)| o)
 }
-
 impl Bus {
     fn proxy<'a>(&'a self, path: &'a str) -> dbus::blocking::Proxy<'a, &'a Connection> {
         self.connection.with_proxy("org.bluez", path, Duration::from_secs(2))
     }
     pub fn inventory(&self) -> Result<Inventory, String> {
         let objects: Objects = self.proxy("/").get_managed_objects().map_err(|e| e.to_string())?;
-        let adapters: HashMap<_, _> = objects
-            .iter()
-            .filter_map(|(p, ifaces)| {
-                Some((p.to_string(), prop_addr(ifaces.get("org.bluez.Adapter1")?)?))
-            })
-            .collect();
-        let adapter_modalias: HashMap<_, _> = objects
-            .iter()
-            .filter_map(|(p, ifaces)| {
-                Some((p.to_string(), prop_text(ifaces.get("org.bluez.Adapter1")?, "Modalias")?))
-            })
-            .collect();
-        let adapter_adv_instances: HashMap<_, _> = objects
-            .iter()
-            .filter_map(|(p, ifaces)| {
-                let mgr = ifaces.get("org.bluez.LEAdvertisingManager1")?;
-                let supported =
-                    mgr.get("SupportedInstances")?.0.as_u64()?.min(u8::MAX as u64) as u8;
-                let active = mgr.get("ActiveInstances").and_then(|v| v.0.as_u64()).unwrap_or(0);
-                // Total capacity is supported (available) + active (already registered).
-                let total = (supported as u64 + active).min(u8::MAX as u64) as u8;
-                Some((p.to_string(), total.max(1)))
-            })
-            .collect();
-        let devices = objects
-            .iter()
-            .filter_map(|(p, ifaces)| device_from(p, ifaces.get("org.bluez.Device1")?, &adapters))
-            .collect();
-        let mut transports = HashMap::new();
-        for (path, ifaces) in &objects {
+        let (mut adapters, mut adapter_modalias, mut adapter_adv_instances, mut transports) =
+            (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+        for (p, ifaces) in &objects {
+            if let Some(ad) = ifaces.get("org.bluez.Adapter1") {
+                if let Some(a) = prop_addr(ad) {
+                    adapters.insert(p.to_string(), a);
+                }
+                if let Some(m) = prop_text(ad, "Modalias") {
+                    adapter_modalias.insert(p.to_string(), m);
+                }
+            }
+            if let Some(sup) = ifaces
+                .get("org.bluez.LEAdvertisingManager1")
+                .and_then(|m| m.get("SupportedInstances")?.0.as_u64().map(|s| (m, s)))
+            {
+                let act = sup.0.get("ActiveInstances").and_then(|v| v.0.as_u64()).unwrap_or(0);
+                adapter_adv_instances
+                    .insert(p.to_string(), ((sup.1.min(255) + act).min(255) as u8).max(1));
+            }
             if let Some(Notice::Transport { device: Some(d), active }) =
-                ifaces.get("org.bluez.MediaTransport1").and_then(|p| transport_notice(path, p))
+                ifaces.get("org.bluez.MediaTransport1").and_then(|pr| transport_notice(p, pr))
             {
                 *transports.entry(d).or_insert(false) |= active;
             }
         }
+        let devices = objects
+            .iter()
+            .filter_map(|(p, ifaces)| device_from(p, ifaces.get("org.bluez.Device1")?, &adapters))
+            .collect();
         Ok(Inventory { adapters, adapter_modalias, adapter_adv_instances, devices, transports })
     }
     pub(crate) fn get_bool(&self, path: &str, iface: &str, prop: &str) -> Result<bool, String> {
@@ -213,13 +160,11 @@ impl Bus {
         self.get_bool(path, "org.bluez.Device1", "Connected")
     }
     pub fn enable_pairing(&self, adapter: &str) -> Result<bool, String> {
-        if !self.get_bool(adapter, "org.bluez.Adapter1", "Pairable")? {
-            self.proxy(adapter)
-                .set("org.bluez.Adapter1", "Pairable", true)
-                .map_err(|e| e.to_string())?;
-            return Ok(true);
-        }
-        Ok(false)
+        ret!(self.get_bool(adapter, "org.bluez.Adapter1", "Pairable")?, Ok(false));
+        self.proxy(adapter)
+            .set("org.bluez.Adapter1", "Pairable", true)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
     }
     pub fn disable_pairing(&self, adapter: &str) -> Result<(), String> {
         self.proxy(adapter).set("org.bluez.Adapter1", "Pairable", false).map_err(|e| e.to_string())
@@ -231,11 +176,11 @@ impl Bus {
         self.connection.channel().watch().fd
     }
     pub fn listen(&self) -> Result<(), String> {
-        for rule in [
+        for r in [
             "type='signal',sender='org.bluez'",
             "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
         ] {
-            self.connection.add_match_no_cb(rule).map_err(|e| e.to_string())?;
+            self.connection.add_match_no_cb(r).map_err(|e| e.to_string())?;
         }
         let _ = self.connection.add_match_no_cb(
             "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
@@ -246,23 +191,22 @@ impl Bus {
         self.connection.channel().pop_message()
     }
     pub fn submit(&self, message: Message) -> Result<u32, String> {
-        let serial = self
+        let s = self
             .connection
             .channel()
             .send(message)
             .map_err(|_| "bluetooth send failed".to_string())?;
         self.connection.channel().flush();
-        Ok(serial)
+        Ok(s)
     }
     pub fn call(&self, path: &str, method: &str, arg: Option<&str>) -> Result<u32, String> {
         let mut msg = Message::new_method_call("org.bluez", path, "org.bluez.Device1", method)?;
-        if let Some(arg) = arg {
-            msg = msg.append1(arg);
+        if let Some(a) = arg {
+            msg = msg.append1(a);
         }
         self.submit(msg)
     }
 }
-
 pub enum Notice {
     Reply { serial: u32, result: CallResult },
     Removed(String),
@@ -276,12 +220,10 @@ pub enum Notice {
     DiscoveryStopped(String),
     Patch(Patch),
 }
-
 pub enum CallResult {
     Done,
     Failed { name: String, message: String },
 }
-
 pub struct Patch {
     pub path: String,
     pub connected: Option<bool>,
@@ -294,55 +236,40 @@ pub struct Patch {
     pub fleet: Option<Vec<u8>>,
     pub apple: Option<Vec<u8>>,
 }
-
-pub fn sender_allowed(
-    sender: Option<&str>,
-    interface: &str,
-    bluez_owner: Option<&str>,
-    login1_owner: Option<&str>,
-) -> bool {
-    let Some(sender) = sender else { return false };
-    match interface {
-        "org.freedesktop.DBus" => sender == "org.freedesktop.DBus",
-        "org.freedesktop.login1.Manager" => login1_owner.is_some_and(|o| sender == o),
-        _ => bluez_owner.is_some_and(|o| sender == o),
+pub fn sender_allowed(s: Option<&str>, iface: &str, bz: Option<&str>, l1: Option<&str>) -> bool {
+    let Some(s) = s else { return false };
+    match iface {
+        "org.freedesktop.DBus" => s == "org.freedesktop.DBus",
+        "org.freedesktop.login1.Manager" => l1 == Some(s),
+        _ => bz == Some(s),
     }
 }
-
 pub struct VerifiedMessage(Message);
-
 impl VerifiedMessage {
     pub fn verify(
-        message: Message,
-        bluez_owner: Option<&str>,
-        login1_owner: Option<&str>,
-        pending_serial: impl FnOnce(u32) -> bool,
+        m: Message,
+        bz: Option<&str>,
+        l1: Option<&str>,
+        pend: impl FnOnce(u32) -> bool,
     ) -> Option<Self> {
-        let sender = message.sender();
-        let trusted = match message.get_reply_serial() {
-            Some(serial) => {
-                bluez_owner.is_some() && sender.as_deref() == bluez_owner && pending_serial(serial)
-            }
-            None => match message.msg_type() {
-                MessageType::Signal => sender_allowed(
-                    sender.as_deref(),
-                    message.interface().as_deref().unwrap_or(""),
-                    bluez_owner,
-                    login1_owner,
-                ),
-                MessageType::MethodCall => {
-                    bluez_owner.is_some() && sender.as_deref() == bluez_owner
+        let s = m.sender();
+        let is_bz = bz.is_some() && s.as_deref() == bz;
+        let ok = match m.get_reply_serial() {
+            Some(ser) => is_bz && pend(ser),
+            None => match m.msg_type() {
+                MessageType::Signal => {
+                    sender_allowed(s.as_deref(), m.interface().as_deref().unwrap_or(""), bz, l1)
                 }
+                MessageType::MethodCall => is_bz,
                 _ => false,
             },
         };
-        trusted.then_some(Self(message))
+        ok.then_some(Self(m))
     }
     pub fn message(&self) -> &Message {
         &self.0
     }
 }
-
 pub fn interpret(verified: VerifiedMessage) -> Option<Notice> {
     let mut msg = verified.0;
     if let Some(serial) = msg.get_reply_serial() {
@@ -355,12 +282,10 @@ pub fn interpret(verified: VerifiedMessage) -> Option<Notice> {
         };
         return Some(Notice::Reply { serial, result });
     }
-    if msg.msg_type() != MessageType::Signal {
-        return None;
-    }
+    ret!(msg.msg_type() != MessageType::Signal, None);
     match (msg.interface().as_deref(), msg.member().as_deref()) {
         (Some("org.freedesktop.DBus"), Some("NameOwnerChanged")) => {
-            let (name, _old, new): (String, String, String) = msg.read3().ok()?;
+            let (name, _, new): (String, String, String) = msg.read3().ok()?;
             (name == "org.bluez").then_some(Notice::Name { present: !new.is_empty() })
         }
         (Some("org.freedesktop.login1.Manager"), Some("PrepareForSleep")) => {
@@ -378,71 +303,53 @@ pub fn interpret(verified: VerifiedMessage) -> Option<Notice> {
         _ => None,
     }
 }
-
-pub fn device_from(
-    path: &str,
-    props: &Props,
-    adapters: &HashMap<String, Address>,
-) -> Option<Device> {
-    let address = prop_addr(props)?;
-    let adapter_path = prop_text(props, "Adapter").unwrap_or_default();
-    let (handsfree, control) = uuid_flags(props);
-    let modalias = prop_text(props, "Modalias").unwrap_or_default();
-    let product =
-        modalias.split('p').nth(1).and_then(|r| u32::from_str_radix(&r[..r.len().min(4)], 16).ok());
-    let name = prop_text(props, "Name").unwrap_or_default();
-    let headset = matches!(product, Some(0x200a | 0x201f | 0x202d)) || name.contains("AirPods Max");
+pub fn device_from(path: &str, p: &Props, adapters: &HashMap<String, Address>) -> Option<Device> {
+    let address = prop_addr(p)?;
+    let adapter_path = prop_text(p, "Adapter").unwrap_or_default();
+    let (handsfree, control) = uuid_flags(p);
     Some(Device {
         path: path.to_string(),
         adapter: adapters.get(&adapter_path).copied(),
         adapter_path,
         address,
-        name,
-        rssi: prop_rssi(props),
-        paired: flag(props, "Paired").unwrap_or(false),
-        bonded: flag(props, "Bonded").unwrap_or(false),
-        connected: flag(props, "Connected").unwrap_or(false),
-        services_resolved: flag(props, "ServicesResolved").unwrap_or(false),
+        name: prop_text(p, "Name").unwrap_or_default(),
+        rssi: prop_rssi(p),
+        paired: flag(p, "Paired").unwrap_or(false),
+        bonded: flag(p, "Bonded").unwrap_or(false),
+        connected: flag(p, "Connected").unwrap_or(false),
+        services_resolved: flag(p, "ServicesResolved").unwrap_or(false),
         handsfree,
         control,
-        headset,
     })
 }
-
 fn properties(msg: &Message) -> Option<Notice> {
     let path = msg.path()?.to_string();
-    let (iface, changed, _): (String, Props, Vec<String>) = msg.read3().ok()?;
+    let (iface, c, _): (String, Props, Vec<String>) = msg.read3().ok()?;
     match iface.as_str() {
-        "org.bluez.MediaTransport1" => {
-            if let Some(level) = changed.get("Volume").and_then(|v| v.0.as_u64()) {
-                return Some(Notice::Volume {
-                    device: address_of_path(&path),
-                    level: level.min(127) as u8,
-                });
-            }
-            transport_notice(&path, &changed)
-        }
-        "org.bluez.Adapter1" => {
-            if let Some(address) = prop_addr(&changed) {
-                Some(Notice::Adapter { path, address })
-            } else if let Some(up) = flag(&changed, "Powered") {
-                Some(Notice::AdapterPower { path, up })
-            } else {
-                (flag(&changed, "Discovering") == Some(false))
-                    .then_some(Notice::DiscoveryStopped(path))
-            }
-        }
+        "org.bluez.MediaTransport1" => c
+            .get("Volume")
+            .and_then(|v| v.0.as_u64())
+            .map(|l| Notice::Volume { device: address_of_path(&path), level: l.min(127) as u8 })
+            .or_else(|| transport_notice(&path, &c)),
+        "org.bluez.Adapter1" => prop_addr(&c)
+            .map(|address| Notice::Adapter { path: path.clone(), address })
+            .or_else(|| {
+                flag(&c, "Powered").map(|up| Notice::AdapterPower { path: path.clone(), up })
+            })
+            .or_else(|| {
+                (flag(&c, "Discovering") == Some(false)).then_some(Notice::DiscoveryStopped(path))
+            }),
         "org.bluez.Device1" => {
-            let (fleet, apple) = adv_bytes(&changed);
+            let (fleet, apple) = adv_bytes(&c);
             Some(Notice::Patch(Patch {
                 path,
-                connected: flag(&changed, "Connected"),
-                services_resolved: flag(&changed, "ServicesResolved"),
-                paired: flag(&changed, "Paired"),
-                bonded: flag(&changed, "Bonded"),
-                name: prop_text(&changed, "Name"),
-                rssi: prop_rssi(&changed),
-                services: changed.contains_key("UUIDs").then(|| uuid_flags(&changed)),
+                connected: flag(&c, "Connected"),
+                services_resolved: flag(&c, "ServicesResolved"),
+                paired: flag(&c, "Paired"),
+                bonded: flag(&c, "Bonded"),
+                name: prop_text(&c, "Name"),
+                rssi: prop_rssi(&c),
+                services: c.contains_key("UUIDs").then(|| uuid_flags(&c)),
                 fleet,
                 apple,
             }))
@@ -450,7 +357,6 @@ fn properties(msg: &Message) -> Option<Notice> {
         _ => None,
     }
 }
-
 fn adv_bytes(props: &Props) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     (
         dict_bytes(props, "ServiceData", |k| {
@@ -460,33 +366,27 @@ fn adv_bytes(props: &Props) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
         dict_bytes(props, "ManufacturerData", |k| k.as_u64() == Some(0x004C)),
     )
 }
-
 fn prop_addr(props: &Props) -> Option<Address> {
     prop_text(props, "Address").and_then(|t| Address::parse(&t))
 }
-
 fn uuid_flags(props: &Props) -> (bool, bool) {
-    let uuids = prop_strings(props, "UUIDs");
-    (
-        uuids.iter().any(|u| u.eq_ignore_ascii_case(HANDSFREE)),
-        uuids.iter().any(|u| u.eq_ignore_ascii_case(CONTROL_SERVICE)),
-    )
+    let has = |u: &str| {
+        props
+            .get("UUIDs")
+            .and_then(|v| v.0.as_iter())
+            .is_some_and(|mut it| it.any(|i| i.as_str().is_some_and(|s| s.eq_ignore_ascii_case(u))))
+    };
+    (has(HANDSFREE), has(CONTROL_SERVICE))
 }
-
 pub fn address_of_path(path: &str) -> Option<Address> {
     path.split('/')
-        .find_map(|part| part.strip_prefix("dev_"))
-        .and_then(|hex| Address::parse(&hex.replace('_', ":")))
+        .find_map(|p| p.strip_prefix("dev_"))
+        .and_then(|h| Address::parse(&h.replace('_', ":")))
 }
-
-fn dict_bytes(
-    props: &Props,
-    key: &str,
-    matches_key: impl Fn(&dyn RefArg) -> bool,
-) -> Option<Vec<u8>> {
+fn dict_bytes(props: &Props, key: &str, matches: impl Fn(&dyn RefArg) -> bool) -> Option<Vec<u8>> {
     let mut items = props.get(key)?.0.as_iter()?;
     while let (Some(k), Some(data)) = (items.next(), items.next()) {
-        if matches_key(k) {
+        if matches(k) {
             let mut out = Vec::new();
             collect_bytes(data, &mut out);
             return Some(out);
@@ -494,84 +394,69 @@ fn dict_bytes(
     }
     None
 }
-
 fn collect_bytes(v: &dyn RefArg, out: &mut Vec<u8>) {
     match v.as_iter() {
         Some(items) => items.for_each(|i| collect_bytes(i, out)),
         None => {
-            if let Some(b) = v.as_u64().filter(|n| *n <= u64::from(u8::MAX)) {
+            if let Some(b) = v.as_u64().filter(|&n| n <= 255) {
                 out.push(b as u8);
             }
         }
     }
 }
-
 fn added(msg: &Message) -> Option<Notice> {
     let (path, ifaces): (dbus::Path, HashMap<String, Props>) = msg.read2().ok()?;
-    if let Some(props) = ifaces.get("org.bluez.MediaTransport1") {
-        return transport_notice(&path, props);
+    if let Some(p) = ifaces.get("org.bluez.MediaTransport1") {
+        return transport_notice(&path, p);
     }
-    if let Some(props) = ifaces.get("org.bluez.Adapter1") {
-        if let Some(address) = prop_addr(props) {
-            return Some(Notice::Adapter { path: path.to_string(), address });
-        }
+    if let Some(address) = ifaces.get("org.bluez.Adapter1").and_then(prop_addr) {
+        return Some(Notice::Adapter { path: path.to_string(), address });
     }
     let props = ifaces.get("org.bluez.Device1")?;
     let (fleet, apple) = adv_bytes(props);
     Some(Notice::Upsert { device: device_from(&path, props, &HashMap::new())?, fleet, apple })
 }
-
 fn prop_rssi(props: &Props) -> Option<i16> {
     props.get("RSSI").and_then(|v| i16::try_from(v.0.as_i64()?).ok())
 }
-
 fn transport_notice(path: &str, props: &Props) -> Option<Notice> {
     Some(Notice::Transport {
         device: address_of_path(path),
         active: prop_text(props, "State")? == "active",
     })
 }
-
 fn flag(props: &Props, key: &str) -> Option<bool> {
     props.get(key).map(|v| v.0.as_i64().unwrap_or(0) != 0)
 }
-
 fn prop_text(props: &Props, key: &str) -> Option<String> {
-    let v = props.get(key)?;
-    v.0.as_str()
+    let v = &props.get(key)?.0;
+    v.as_str()
         .map(str::to_string)
-        .or_else(|| v.0.as_any().downcast_ref::<dbus::Path<'static>>().map(|p| (**p).to_string()))
+        .or_else(|| v.as_any().downcast_ref::<dbus::Path<'static>>().map(|p| (**p).to_string()))
 }
-
-fn prop_strings(props: &Props, key: &str) -> Vec<String> {
-    props
-        .get(key)
-        .and_then(|v| v.0.as_iter())
-        .map(|items| items.filter_map(|i| i.as_str().map(str::to_string)).collect())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn saved_bond_allows_reconnect_but_trust_alone_does_not() {
-        let path = "/org/bluez/hci0/dev_40_11_22_83_AC_CD";
-        let mut props = Props::new();
-        props.insert("Address".into(), Variant(Box::new("40:11:22:83:AC:CD".to_string())));
-        props.insert("Name".into(), Variant(Box::new("AirPods".to_string())));
-        props.insert("Trusted".into(), Variant(Box::new(true)));
-        props.insert("Paired".into(), Variant(Box::new(false)));
+        let mut props = Props::from([
+            (
+                "Address".into(),
+                Variant(Box::new("40:11:22:83:AC:CD".to_string()) as Box<dyn RefArg>),
+            ),
+            ("Name".into(), Variant(Box::new("AirPods".to_string()) as Box<dyn RefArg>)),
+            ("Trusted".into(), Variant(Box::new(true) as Box<dyn RefArg>)),
+            ("Paired".into(), Variant(Box::new(false) as Box<dyn RefArg>)),
+        ]);
         for bonded in [false, true] {
             props.insert("Bonded".into(), Variant(Box::new(bonded)));
-            let dev = device_from(path, &props, &HashMap::new()).unwrap();
-            for configured in [None, Some(dev.address)] {
-                assert_eq!(select(std::slice::from_ref(&dev), configured).is_some(), bonded);
+            let dev = device_from("/org/bluez/hci0/dev_40_11_22_83_AC_CD", &props, &HashMap::new())
+                .unwrap();
+            for cfg in [None, Some(dev.address)] {
+                assert_eq!(select(std::slice::from_ref(&dev), cfg).is_some(), bonded);
             }
         }
     }
-
     #[test]
     fn only_the_owning_service_may_send_its_signals() {
         let (bluez, login1) = (Some(":1.7"), Some(":1.3"));
@@ -588,44 +473,40 @@ mod tests {
             assert_eq!(sender_allowed(sender, iface, bo, login1), expect);
         }
     }
-
     #[test]
     fn apple_vendor_modalias_detects_device_id_004c() {
-        assert!(adapter_has_apple_vendor("bluetooth:v004Cp0000d0000"));
-        assert!(adapter_has_apple_vendor("bluetooth:v004cp1234d5678"));
-        assert!(!adapter_has_apple_vendor("usb:v1D6Bp0246d0558"));
-        assert!(!adapter_has_apple_vendor(""));
+        assert!(
+            adapter_has_apple_vendor("bluetooth:v004Cp0000d0000")
+                && adapter_has_apple_vendor("bluetooth:v004cp1234d5678")
+        );
+        assert!(!adapter_has_apple_vendor("usb:v1D6Bp0246d0558") && !adapter_has_apple_vendor(""));
     }
-
     #[test]
     fn main_conf_privacy_parser_detects_active_non_off_privacy() {
-        assert_eq!(
-            main_conf_privacy_enabled("[General]\nPrivacy = device\n"),
-            Some("device".into())
-        );
-        assert_eq!(
-            main_conf_privacy_enabled("[General]\nprivacy = network/on # comment\n"),
-            Some("network/on".into())
-        );
-        assert_eq!(main_conf_privacy_enabled("[General]\nPrivacy = off ; inline comment\n"), None);
-        assert_eq!(main_conf_privacy_enabled("[General]\n#Privacy = device\n"), None);
-        assert_eq!(main_conf_privacy_enabled("[General]\nPrivacy = off\n"), None);
-        assert_eq!(main_conf_privacy_enabled("[General]\nPrivacy = device\nPrivacy = off\n"), None);
-        assert_eq!(main_conf_privacy_enabled("[LE]\nPrivacy = device\n"), None);
+        for (cfg, expect) in [
+            ("[General]\nPrivacy = device\n", Some("device")),
+            ("[General]\nprivacy = network/on # comment\n", Some("network/on")),
+            ("[General]\nPrivacy = off ; inline comment\n", None),
+            ("[General]\n#Privacy = device\n", None),
+            ("[General]\nPrivacy = off\n", None),
+            ("[General]\nPrivacy = device\nPrivacy = off\n", None),
+            ("[LE]\nPrivacy = device\n", None),
+        ] {
+            assert_eq!(main_conf_privacy_enabled(cfg).as_deref(), expect);
+        }
     }
-
     #[test]
     fn kernel_rpa_bug_affected_retires_on_patched_kernels() {
-        for affected in [
+        for r in [
             "6.12.119-1-lts",
             "6.18.65-1-arch",
             "7.3.6-13-omarchy",
             "6.19.2-arch1-1",
             "unparseable",
         ] {
-            assert!(kernel_rpa_bug_affected(affected), "expected {affected} to be affected");
+            assert!(kernel_rpa_bug_affected(r));
         }
-        for fixed in [
+        for r in [
             "6.12.120-1-lts",
             "6.18.66-1-arch",
             "7.3.7-1-omarchy",
@@ -633,7 +514,7 @@ mod tests {
             "7.4.1-arch1",
             "8.0.0",
         ] {
-            assert!(!kernel_rpa_bug_affected(fixed), "expected {fixed} to be patched");
+            assert!(!kernel_rpa_bug_affected(r));
         }
     }
 }

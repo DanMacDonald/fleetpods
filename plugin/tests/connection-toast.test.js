@@ -1,8 +1,7 @@
 const source = Deno.readTextFileSync(new URL('../ConnectionToast.js', import.meta.url)).replace(/^\.(?:pragma|import)[^\n]*\n/gm, '')
-const modelSource = Deno.readTextFileSync(new URL('../Model.js', import.meta.url))
-const Model = new Function(modelSource + '; return {parseStatus,routeRequesting,acquiringPlayback,playingOn,peerInfo}')()
-const T = new Function('Model', source + '; return {initial,step,project,presentation,text,label,acquire,release,advance,preview,previewVolume,previewInvite,reset,LIMIT_MS}')(Model)
-function eq(a, e, m) { if (JSON.stringify(a) !== JSON.stringify(e)) throw Error(m + ': ' + JSON.stringify(a)) }
+const Model = new Function(Deno.readTextFileSync(new URL('../Model.js', import.meta.url)) + '; return {parseStatus,routeRequesting,acquiringPlayback,playingOn,peerInfo}')()
+const T = new Function('Model', source + '; return {initial,step,project,presentation,text,label,acquire,release,advance,preview,previewVolume,previewInvite,needsTick,reset,LIMIT_MS}')(Model)
+const eq = (a, e, m) => { if (JSON.stringify(a) !== JSON.stringify(e)) throw Error(m + ': ' + JSON.stringify(a)) }
 
 const idle = {connected: true, ownershipIntent: 'release', connectionLifecycle: {state: 'control_ready'}, modelName: 'AirPods Max 2', isHeadset: true, headset: {level: 93}}
 const linking = {...idle, ownershipIntent: 'claim', connectionLifecycle: {state: 'linking'}}
@@ -10,17 +9,13 @@ const playing = {...linking, connectionLifecycle: {state: 'streaming'}, audioTra
 const waiting = {...linking, connectionLifecycle: {state: 'routing', waiting_for: 'output_running'}}
 const p = (s, now = 1000) => T.project(s, true, now), att = {attached: true}
 
-const evilText = T.text(p({...linking, modelName: '<img src="https://example.invalid"> &lt;b&gt; --exec\n'}))
-eq(/[<>&\n]/.test(evilText.summary), false, 'Dynamic names cannot become native markup or entities')
-
+eq(/[<>&\n]/.test(p({...linking, modelName: '<img src="https://example.invalid"> &lt;b&gt; --exec\n'}).name), false, 'Dynamic names cannot become native markup or entities')
 eq([T.acquire('a', 1000), T.acquire('b', 1500)], [true, false], 'Only first panel owns publisher while lease is fresh')
 T.release('b'); eq(T.acquire('b', 2000), false, 'Nonowner cannot release publisher')
 eq(T.acquire('b', 3000), true, 'Live panel reclaims stale lease after hot reload')
-T.release('b'); eq(T.acquire('a', 3100), true, 'Next monitor takes over after release')
-T.release('a')
+T.release('b'); eq(T.acquire('a', 3100), true, 'Next monitor takes over after release'); T.release('a')
 
-let s = T.step(T.initial(), p(idle), 1000)
-eq(s.visible, false, 'Background connection stays quiet')
+let s = T.step(T.initial(), p(idle), 1000); eq(s.visible, false, 'Background connection stays quiet')
 s = T.step(s, p(linking), 2000); eq(s.visible, true, 'Playback attempt opens toast')
 s = T.step(s, p({...linking, connectionLifecycle: {state: 'retrying'}}), 3000); eq(s.started, 2000, 'Retry keeps episode')
 s = T.step(s, p(playing), 4000); eq([s.phase, s.visible], ['playing', true], 'Confirmed transport completes toast')
@@ -28,26 +23,15 @@ eq(T.step(s, p(playing), 5000).visible, false, 'Completion dismisses')
 eq(T.step(T.initial(), p(playing), 1000).visible, false, 'Startup during playback stays quiet')
 eq(T.step(T.initial(), p(waiting), 1000).visible, false, 'Initial paused route stays quiet')
 
-// Redeploy / restart while audio transport is already active must never show a connecting/routing toast.
 const redeployRouting = {...linking, connectionLifecycle: {state: 'routing', waiting_for: 'stream_route'}, audioTransportActive: true}
-s = T.step(T.initial(), p(redeployRouting), 1000)
-eq([s.visible, s.target], [false, 'AirPods Max 2'], 'QML startup with already-active transport stays quiet during transient routing')
-s = T.step(s, p(playing), 1200)
-eq(s.visible, false, 'Transition from startup active transport into streaming stays quiet')
-// Even if first poll after daemon restart arrives before PipeWire claims playback (ownershipIntent: none):
+s = T.step(T.initial(), p(redeployRouting), 1000); eq([s.visible, s.target], [false, 'AirPods Max 2'], 'QML startup with already-active transport stays quiet during transient routing')
+eq(T.step(s, p(playing), 1200).visible, false, 'Transition from startup active transport into streaming stays quiet')
 const redeployPreClaim = {...idle, ownershipIntent: 'none', connectionLifecycle: {state: 'control_ready'}, audioTransportActive: true}
-s = T.step(T.initial(), p(redeployPreClaim), 2000)
-eq(s.visible, false, 'Pre-claim startup with active transport stays quiet')
-s = T.step(s, p(redeployRouting), 2050)
-eq(s.visible, false, 'Subsequent transient routing while transport stays active remains quiet')
-s = T.step(s, p(playing), 2100)
-eq(s.visible, false, 'Settling into streaming after daemon restart remains quiet')
-// Daemon restart while QML stayed running (offline poll followed by active transport):
-s = T.step(s, T.project(playing, false, 3000), 3000)
-s = T.step(s, p(redeployRouting), 3500)
-eq(s.visible, false, 'Daemon reconnect with active transport stays quiet')
-s = T.step(s, p(playing), 3700)
-eq(s.visible, false, 'Daemon reconnect settling into streaming stays quiet')
+s = T.step(T.initial(), p(redeployPreClaim), 2000); eq(s.visible, false, 'Pre-claim startup with active transport stays quiet')
+s = T.step(s, p(redeployRouting), 2050); eq(s.visible, false, 'Subsequent transient routing while transport stays active remains quiet')
+s = T.step(s, p(playing), 2100); eq(s.visible, false, 'Settling into streaming after daemon restart remains quiet')
+s = T.step(T.step(s, T.project(playing, false, 3000), 3000), p(redeployRouting), 3500); eq(s.visible, false, 'Daemon reconnect with active transport stays quiet')
+eq(T.step(s, p(playing), 3700).visible, false, 'Daemon reconnect settling into streaming stays quiet')
 
 s = T.step(T.step(T.initial(), p(linking), 1000), p(linking), 2000, {dismissed: true})
 eq(T.step(s, p(linking), 3000).visible, false, 'Dismissed attempt stays closed')
@@ -59,8 +43,7 @@ eq([p({...idle, connected: false, lastAdvertisementMs: 1}, 400000).battery, p({.
 
 s = T.step(T.step(T.initial(), p(linking), 1000), T.project(linking, false, 2000), 2000)
 eq([s.phase, T.step(s, T.project(linking, false, 5000), 5000).visible], ['offline', false], 'Daemon loss interrupts then dismisses')
-s = T.step(T.initial(), p(linking), 1000)
-s = T.step(s, p(playing), 2000); eq(s.artworkStarted, null, 'Unattached playing waits for card')
+s = T.step(T.step(T.initial(), p(linking), 1000), p(playing), 2000); eq(s.artworkStarted, null, 'Unattached playing waits for card')
 s = T.step(s, p(playing), 2500, {episode: 1000, attached: true})
 eq([s.artworkStarted, T.presentation(s, 2999, 1000).artworkProgress, T.presentation(s, 3500, 1000).artworkProgress], [2500, 0, 0.5], 'Unified artwork clock')
 s = T.step(T.step(s, p(linking), 3600, att), p(playing), 3700, att)
@@ -73,12 +56,10 @@ eq(T.step(s, p(linking), 2100, {episode: 1000, failed: true}).visible, false, 'C
 
 s = T.step(T.step(T.initial(), p(idle), 1000), p(playing), 1100, att)
 eq([s.visible, s.phase, T.step(s, p(playing), 3600, att).visible], [true, 'playing', false], 'Fast takeover notifies then dismisses')
-s = T.step(T.step(T.initial(), p(idle), 1000), p(waiting), 1100, att)
-eq(s.visible, false, 'Brief audio that already finished into waiting stays quiet')
-s = T.step(s, p(playing), 2000, att)
-eq([s.visible, s.phase], [true, 'playing'], 'Real playback after quiet waiting still notifies')
+s = T.step(T.step(T.initial(), p(idle), 1000), p(waiting), 1100, att); eq(s.visible, false, 'Brief audio that already finished into waiting stays quiet')
+s = T.step(s, p(playing), 2000, att); eq([s.visible, s.phase], [true, 'playing'], 'Real playback after quiet waiting still notifies')
 const bg = {...idle, connected: false, ownershipIntent: 'none', wantOmarchySeat: false, connectionLifecycle: {state: 'availability', waiting_for: 'link_admission'}, fleet: {routing: {phase: 'waiting_admission', busy: true}}}
-s = T.step(T.step(T.initial(), p(idle), 1000), p(bg), 2000); eq(s.visible, false, 'Background join stays quiet')
+eq(T.step(T.step(T.initial(), p(idle), 1000), p(bg), 2000).visible, false, 'Background join stays quiet')
 const adm = {...bg, ownershipIntent: 'claim', wantOmarchySeat: true}
 s = T.step(T.initial(), p(adm), 1000); eq([s.visible, s.phase], [true, 'connecting'], 'Claim during admission starts toast')
 eq(T.step(s, p(playing), 3000).started, 1000, 'Admission continues into playback')
@@ -89,18 +70,15 @@ eq(Model.parseStatus(JSON.stringify({schema_version: 1, want_omarchy_seat: true,
 T.preview(2000); let shown = T.advance(p(idle), 2000, {}, 1000)
 eq([shown.visible, shown.phase, shown.preview], [true, 'connecting', true], 'Preview starts')
 eq(T.advance(p(idle), 5000, {}, 1000).phase, 'preparing', 'Preview advances')
-T.advance(p(idle), 7500, {episode: shown.episode, attached: true}, 1000)
-T.advance(p(idle), 10000, {episode: shown.episode, attached: true}, 1000)
+T.advance(p(idle), 7500, {episode: shown.episode, attached: true}, 1000); T.advance(p(idle), 10000, {episode: shown.episode, attached: true}, 1000)
 eq(T.advance(p(idle), 10250, {}, 1000).preview, false, 'Preview ends cleanly')
 s = T.step(T.step(T.initial(), p(idle), 1000, {}, 1000, false), p(playing), 2000, {}, 1000, false)
 eq([s.visible, T.step(s, p(playing), 3000, {}, 1000, true).visible, T.LIMIT_MS], [false, false, 30000], 'Disabled & limit')
 
 T.reset()
-const quiet = {...playing, ownershipIntent: 'release', volume: {percent: 74, adjustedMs: 0}}
-const turned = (percent, at) => ({...quiet, volume: {percent, adjustedMs: at}})
+const quiet = {...playing, ownershipIntent: 'release', volume: {percent: 74, adjustedMs: 0}}, turned = (percent, at) => ({...quiet, volume: {percent, adjustedMs: at}})
 eq(T.advance(p(quiet, 50000), 50000, {}, 1000, true).visible, false, 'Unchanged volume stays quiet')
-let v = T.advance(p(turned(50, 50100), 50100), 50100, {}, 1000, true)
-eq([v.visible, v.phase, v.volume, v.battery], [true, 'volume', 50, 93], 'Volume adjustment opens card')
+let v = T.advance(p(turned(50, 50100), 50100), 50100, {}, 1000, true); eq([v.visible, v.phase, v.volume, v.battery], [true, 'volume', 50, 93], 'Volume adjustment opens card')
 eq(T.advance(p(turned(42, 51500), 53600), 53600, {episode: v.episode}, 1000, true).visible, false, 'Volume card expires')
 eq(T.advance(p(turned(60, 54000), 54000), 54000, {}, 1000, false).visible, false, 'Volume change during DND stays hidden')
 eq(T.advance(p(turned(60, 54000), 54500), 54500, {}, 1000, true).visible, false, 'Suppressed volume change does not pop up retroactively when DND ends')
@@ -110,23 +88,18 @@ eq(T.advance(p(quiet, 55500), 55500, {}, 1000, true).visible, false, 'Dropped DN
 
 const reclaimed = {...idle, ownershipIntent: 'claim', audioOwner: {holder: 'remote', playing: true}, remoteSourceAddress: 'F0:2F:4B:14:DE:29', devices: {'F0:2F:4B:14:DE:29': {label: 'MacBook Pro', kind: 'apple'}}}
 s = T.step(T.step(T.initial(), p(linking), 1000), p(reclaimed), 2000)
-eq([s.phase, T.text(s.input).body], ['cancelled', 'MacBook Pro took them back'], 'Reclaim names playing peer')
-eq(T.text(p({...reclaimed, devices: {}})).body, 'Audio connection cancelled', 'Unknown peer not named')
+eq([s.phase, T.text(s.input).detail], ['cancelled', 'MacBook Pro took them back'], 'Reclaim names playing peer')
+eq(T.text(p({...reclaimed, devices: {}})).detail, 'Audio connection cancelled', 'Unknown peer not named')
 
-T.reset()
-const incoming = {...idle, fleet: {phase: 'incoming', id: 'inv-1', peer_name: 'omarchy-xps'}}
-let inv = T.advance(T.project(incoming, true, 60000, false), 60000, {}, 1000, true)
-eq([inv.visible, inv.phase, inv.sticky, inv.text.body, inv.execArgv],
-  [true, 'invite', true, 'omarchy-xps is inviting you to join their fleet', undefined],
-  'Closed panel shows sticky invite notification without dead execArgv')
-eq(T.advance(T.project(incoming, true, 61000, true), 61000, {episode: inv.episode}, 1000, true).visible, false, 'Opening panel closes invite notification')
-eq(T.advance(T.project(incoming, true, 62000, false), 62000, {}, 1000, true).visible, false, 'Closing panel does not re-notify same invite')
-const incoming2 = {...idle, fleet: {phase: 'incoming', id: 'inv-2', peer_name: 'omarchy-xps'}}
-eq(T.advance(T.project(incoming2, true, 63000, false), 63000, {}, 1000, true).visible, true, 'New invite notifies again')
-eq(T.advance(T.project(incoming2, true, 63500, false), 63500, {}, 1000, false).visible, false, 'Disabling notifications or enabling DND hides active invite')
-const incoming3 = {...idle, fleet: {phase: 'incoming', id: 'inv-3', peer_name: 'omarchy-xps'}}
-eq(T.advance(T.project(incoming3, true, 64000, false), 64000, {}, 1000, false).visible, false, 'New invite stays hidden while notifications disabled or DND active')
-eq(T.advance(T.project(incoming3, true, 64500, false), 64500, {}, 1000, true).visible, false, 'Suppressed invite does not pop up retroactively when re-enabled')
-const incoming4 = {...idle, fleet: {phase: 'incoming', id: 'inv-4', peer_name: 'omarchy-xps'}}
-eq(T.advance(T.project(incoming4, true, 65000, false), 65000, {}, 1000, true).visible, true, 'Subsequent invite notifies once re-enabled')
+T.reset(); eq(T.needsTick(), false, 'Idle toast needs no periodic polling')
+const invFor = (id) => ({...idle, fleet: {phase: 'incoming', id, peer_name: 'omarchy-xps'}})
+let inv = T.advance(T.project(invFor('inv-1'), true, 60000, false), 60000, {}, 1000, true)
+eq([inv.visible, inv.phase, inv.text.detail, inv.execArgv, T.needsTick()], [true, 'invite', 'omarchy-xps is inviting you to join their fleet', undefined, true], 'Closed panel shows invite notification without dead freedesktop fields')
+eq(T.advance(T.project(invFor('inv-1'), true, 61000, true), 61000, {episode: inv.episode}, 1000, true).visible, false, 'Opening panel closes invite notification')
+eq(T.advance(T.project(invFor('inv-1'), true, 62000, false), 62000, {}, 1000, true).visible, false, 'Closing panel does not re-notify same invite')
+eq(T.advance(T.project(invFor('inv-2'), true, 63000, false), 63000, {}, 1000, true).visible, true, 'New invite notifies again')
+eq(T.advance(T.project(invFor('inv-2'), true, 63500, false), 63500, {}, 1000, false).visible, false, 'Disabling notifications or enabling DND hides active invite')
+eq(T.advance(T.project(invFor('inv-3'), true, 64000, false), 64000, {}, 1000, false).visible, false, 'New invite stays hidden while notifications disabled or DND active')
+eq(T.advance(T.project(invFor('inv-3'), true, 64500, false), 64500, {}, 1000, true).visible, false, 'Suppressed invite does not pop up retroactively when re-enabled')
+eq(T.advance(T.project(invFor('inv-4'), true, 65000, false), 65000, {}, 1000, true).visible, true, 'Subsequent invite notifies once re-enabled')
 console.log('Connection toast checks passed')

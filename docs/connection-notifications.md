@@ -134,10 +134,7 @@ Validation:
 ```sh
 deno run --allow-read plugin/tests/connection-toast.test.js
 deno run --allow-read plugin/tests/model.test.js
-deno run --allow-read plugin/tests/replay.test.js
-QT_QPA_PLATFORM=offscreen /usr/lib/qt6/bin/qmltestrunner -input plugin/tests/tst_NotificationOverlay.qml -import plugin/tests/imports
-QT_QPA_PLATFORM=offscreen /usr/lib/qt6/bin/qmltestrunner -input plugin/tests/tst_NativeNotification.qml -import plugin/tests/imports
-QT_QPA_PLATFORM=offscreen /usr/lib/qt6/bin/qmltestrunner -input plugin/tests/tst_ConnectionNotification.qml -import plugin/tests/imports
+QT_QPA_PLATFORM=offscreen /usr/lib/qt6/bin/qmltestrunner -input plugin/tests -import plugin/tests/imports
 ```
 
 The QML test imports replace Quickshell process execution with controlled replies,

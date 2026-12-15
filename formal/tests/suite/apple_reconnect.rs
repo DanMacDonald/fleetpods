@@ -1,14 +1,11 @@
 use fleetpods::daemon::formal_reopen::{ReopenHold, SLOT_HOLD_MS};
+use fleetpods::daemon::Displacement;
 use fleetpods::fleet::activity::Preference;
 use fleetpods::pods::air::BleLinkState;
 use fleetpods::pods::link::{Advance, Connection, Stage};
 use fleetpods::types::{MonoMs, UnixMs};
 use stateright::{Model, Property};
-
 const FLEET: [u8; 16] = [7; 16];
-const DROP_GUARD_MS: u64 = 2_000;
-const SETTLE_MS: u64 = 2_500;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Bug {
     None,
@@ -16,7 +13,6 @@ enum Bug {
     ActivityMutatesPrefWhileBusy,
     RejoinOnIdleAppleBle,
 }
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct ReconnectState {
     a_conn: Connection,
@@ -37,7 +33,6 @@ struct ReconnectState {
     activity_superseded_busy: bool,
     stranded_releasing: bool,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Act {
     BeginReconnectA,
@@ -49,13 +44,10 @@ enum Act {
     CancelByUserPlayA,
     Tick(u64),
 }
-
 struct AppleReconnectModel(Bug);
-
 impl Model for AppleReconnectModel {
     type State = ReconnectState;
     type Action = Act;
-
     fn init_states(&self) -> Vec<Self::State> {
         let (now, unix, acc) = (MonoMs(1_000), UnixMs(10_000), super::accessory());
         let mut pref = Preference::default();
@@ -70,152 +62,135 @@ impl Model for AppleReconnectModel {
             ..Default::default()
         }]
     }
-
-    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
+    fn actions(&self, s: &Self::State, out: &mut Vec<Self::Action>) {
         if s.steps >= 7 {
             return;
         }
         if s.a_conn.stage() == Stage::Ready && !s.a_conn.apple_reconnect() {
-            actions.push(Act::BeginReconnectA);
+            out.push(Act::BeginReconnectA);
             if !s.a_admitting {
-                actions.push(Act::ActivityOnAWhileBusy);
+                out.push(Act::ActivityOnAWhileBusy);
             }
         }
         if s.peer_reconnect_sent && s.b_conn.stage() == Stage::Ready {
-            actions.push(Act::DeliverPeerReconnectToB);
+            out.push(Act::DeliverPeerReconnectToB);
         }
         if s.a_conn.apple_reconnect() && s.b_conn.stage() != Stage::Ready {
-            actions.push(Act::DropLinkA);
+            out.push(Act::DropLinkA);
         }
         if s.a_conn.apple_reconnect() || s.a_pending_rejoin.is_some() {
-            actions.push(Act::CancelByUserPlayA);
+            out.push(Act::CancelByUserPlayA);
         }
         if s.a_pending_rejoin.is_some() {
-            actions.extend([Act::BleAd(0), Act::BleAd(4), Act::BleAd(5)]);
+            out.extend([Act::BleAd(0), Act::BleAd(4), Act::BleAd(5)]);
         }
         if s.b_conn.stage() != Stage::Ready {
-            actions.push(Act::TryPassiveReconnectB);
+            out.push(Act::TryPassiveReconnectB);
         }
-        actions.extend([Act::Tick(2_500), Act::Tick(SLOT_HOLD_MS + 1_000)]);
+        out.extend([Act::Tick(2_500), Act::Tick(SLOT_HOLD_MS + 1_000)]);
     }
-
     fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
-        let mut next = state.clone();
+        let mut s = state.clone();
         let (acc, host_a, host_b) = (super::accessory(), super::host(1), super::host(2));
-        next.steps += 1;
+        s.steps += 1;
         match action {
             Act::BeginReconnectA => {
-                next.unix = UnixMs(next.unix.0 + 100);
-                if next.a_conn.begin_apple_reconnect(next.now).is_ok() {
-                    next.a_pref.note_local(FLEET, acc, host_a, next.unix);
-                    if let Some(rec) = next.a_pref.record(FLEET, acc) {
-                        next.b_pref.merge_record(rec);
+                s.unix = UnixMs(s.unix.0 + 100);
+                if s.a_conn.begin_apple_reconnect(s.now).is_ok() {
+                    s.a_pref.note_local(FLEET, acc, host_a, s.unix);
+                    if let Some(rec) = s.a_pref.record(FLEET, acc) {
+                        s.b_pref.merge_record(rec);
                     }
-                    let peers_left = next.b_conn.stage() != Stage::Ready;
-                    if next.a_conn.advance_reconnect(next.now, true, peers_left)
-                        == Advance::SendRequests
+                    let peers_left = s.b_conn.stage() != Stage::Ready;
+                    if s.a_conn.advance_reconnect(s.now, true, peers_left) == Advance::SendRequests
                     {
-                        next.peer_reconnect_sent = true;
+                        s.peer_reconnect_sent = true;
                     }
                 }
             }
             Act::DeliverPeerReconnectToB => {
-                next.peer_reconnect_sent = false;
-                let gen = next.b_conn.generation;
-                next.b_conn.note_socket(false, gen);
-                next.b_conn.bluez = Some(false);
-                next.b_conn.wait_for_request();
-                next.b_hold.hold_slot(next.now.saturating_add(SLOT_HOLD_MS));
+                s.peer_reconnect_sent = false;
+                let gen = s.b_conn.generation;
+                s.b_conn.note_socket(false, gen);
+                s.b_conn.bluez = Some(false);
+                s.b_conn.wait_for_request();
+                s.b_hold.hold_slot(s.now.saturating_add(SLOT_HOLD_MS));
                 if self.0 != Bug::FreeSlotDropsDisplacement {
-                    next.b_hold.mark_displaced(fleetpods::daemon::Displacement::BlockInputForever);
+                    s.b_hold.mark_displaced(Displacement::BlockInputForever);
                 }
-                next.unix = UnixMs(next.unix.0 + 50);
-                next.b_pref.note_local(FLEET, acc, host_b, next.unix);
+                s.unix = UnixMs(s.unix.0 + 50);
+                s.b_pref.note_local(FLEET, acc, host_b, s.unix);
             }
             Act::DropLinkA => {
-                let peers_left = next.b_conn.stage() != Stage::Ready;
-                if next.a_conn.advance_reconnect(next.now, true, peers_left) == Advance::DropLink {
-                    let gen = next.a_conn.generation;
-                    next.a_conn.note_socket(false, gen);
-                    next.a_conn.bluez = Some(false);
-                    if next.a_conn.advance_reconnect(next.now, true, peers_left) == Advance::Done {
-                        next.a_hold
-                            .mark_displaced(fleetpods::daemon::Displacement::BlockInputForever);
-                        next.a_pending_rejoin = Some((next.now, None));
+                let peers_left = s.b_conn.stage() != Stage::Ready;
+                if s.a_conn.advance_reconnect(s.now, true, peers_left) == Advance::DropLink {
+                    let gen = s.a_conn.generation;
+                    s.a_conn.note_socket(false, gen);
+                    s.a_conn.bluez = Some(false);
+                    if s.a_conn.advance_reconnect(s.now, true, peers_left) == Advance::Done {
+                        s.a_hold.mark_displaced(Displacement::BlockInputForever);
+                        s.a_pending_rejoin = Some((s.now, None));
                     }
                 }
             }
-            Act::BleAd(raw) => {
-                next.ble = Some((BleLinkState::from_raw(raw), next.now));
-            }
+            Act::BleAd(raw) => s.ble = Some((BleLinkState::from_raw(raw), s.now)),
             Act::ActivityOnAWhileBusy => {
-                next.a_admitting = true;
-                let before = next.a_pref.record(FLEET, acc).map(|r| r.owner);
-                next.unix = UnixMs(next.unix.0 + 100);
+                s.a_admitting = true;
+                let before = s.a_pref.record(FLEET, acc).map(|r| r.owner);
+                s.unix = UnixMs(s.unix.0 + 100);
                 if self.0 == Bug::ActivityMutatesPrefWhileBusy {
-                    next.a_pref.note_local(FLEET, acc, host_a, next.unix);
+                    s.a_pref.note_local(FLEET, acc, host_a, s.unix);
                 }
-                let after = next.a_pref.record(FLEET, acc).map(|r| r.owner);
-                next.activity_superseded_busy |= before == Some(host_b) && after == Some(host_a);
+                let after = s.a_pref.record(FLEET, acc).map(|r| r.owner);
+                s.activity_superseded_busy |= before == Some(host_b) && after == Some(host_a);
             }
             Act::TryPassiveReconnectB => {
-                next.b_pref.observe_availability(true, next.now);
-                let pref_ok = next.b_pref.record(FLEET, acc).is_none_or(|r| r.owner == host_b);
-                let wake = next
+                s.b_pref.observe_availability(true, s.now);
+                let pref_ok = s.b_pref.record(FLEET, acc).is_none_or(|r| r.owner == host_b);
+                let wake = s
                     .b_pref
                     .record(FLEET, acc)
-                    .is_some_and(|r| next.b_pref.take_wake(r, host_b, next.now));
-                let blocked = next.b_hold.passive_blocked(next.now);
-                if pref_ok && wake && !blocked {
-                    next.peer_rejoined_passively = true;
-                }
+                    .is_some_and(|r| s.b_pref.take_wake(r, host_b, s.now));
+                s.peer_rejoined_passively |= pref_ok && wake && !s.b_hold.passive_blocked(s.now);
             }
             Act::CancelByUserPlayA => {
-                next.a_pending_rejoin = None;
-                next.a_conn.cancel_apple_reconnect();
-                next.a_hold.clear_displacement();
-                next.stranded_releasing |=
-                    next.a_conn.stage() == Stage::Interrupted || next.a_conn.apple_reconnect();
+                s.a_pending_rejoin = None;
+                s.a_conn.cancel_apple_reconnect();
+                s.a_hold.clear_displacement();
+                s.stranded_releasing |=
+                    s.a_conn.stage() == Stage::Interrupted || s.a_conn.apple_reconnect();
             }
             Act::Tick(ms) => {
-                next.now = next.now.saturating_add(ms);
-                next.unix = UnixMs(next.unix.0 + ms);
-                next.b_pref.observe_availability(true, next.now);
+                s.now = s.now.saturating_add(ms);
+                s.unix = UnixMs(s.unix.0 + ms);
+                s.b_pref.observe_availability(true, s.now);
             }
         }
-
-        // Advance A's passive post-Reconnect rejoin state machine.
-        if let Some((dropped_at, mut seen_at)) = next.a_pending_rejoin {
-            let fresh_after_drop = next.ble.is_some_and(|(_, at)| {
-                at.0 > dropped_at.saturating_add(DROP_GUARD_MS).0
-                    && next.now.saturating_since(at) < 20_000
+        if let Some((dropped_at, mut seen_at)) = s.a_pending_rejoin {
+            let fresh = s.ble.is_some_and(|(_, at)| {
+                at.0 > dropped_at.saturating_add(2_000).0 && s.now.saturating_since(at) < 20_000
             });
-            let ble_ok = next.ble.is_some_and(|(st, _)| {
+            let ble_ok = s.ble.is_some_and(|(st, _)| {
                 if self.0 == Bug::RejoinOnIdleAppleBle {
                     st.indicates_connection()
                 } else {
                     st.streaming()
                 }
             });
-            if !fresh_after_drop || !ble_ok {
-                next.a_pending_rejoin = Some((dropped_at, None));
+            if !fresh || !ble_ok {
+                s.a_pending_rejoin = Some((dropped_at, None));
             } else {
-                let first = *seen_at.get_or_insert(next.now);
-                next.a_pending_rejoin = Some((dropped_at, Some(first)));
-                if next.now.saturating_since(first) >= SETTLE_MS {
-                    let actually_streaming = next.ble.is_some_and(|(st, _)| st.streaming());
-                    if !actually_streaming {
-                        next.rejoined_on_non_streaming = true;
-                    }
-                    next.a_pending_rejoin = None;
-                    let _ = next.a_conn.claim(next.now);
+                let first = *seen_at.get_or_insert(s.now);
+                s.a_pending_rejoin = Some((dropped_at, Some(first)));
+                if s.now.saturating_since(first) >= 2_500 {
+                    s.rejoined_on_non_streaming |= !s.ble.is_some_and(|(st, _)| st.streaming());
+                    s.a_pending_rejoin = None;
+                    let _ = s.a_conn.claim(s.now);
                 }
             }
         }
-
-        Some(next)
+        Some(s)
     }
-
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
             prop!("peer kicked by free_slot never passively reconnects after slot hold", |s| {
@@ -234,7 +209,6 @@ impl Model for AppleReconnectModel {
         ]
     }
 }
-
 suite_tests!(
     "apple_reconnect",
     AppleReconnectModel,

@@ -1,12 +1,12 @@
-use std::cell::UnsafeCell;
-use std::ffi::{c_char, c_void, CString};
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Arc;
-use std::thread::JoinHandle;
-
 use crate::audio::mic::{self, MicConsumer, MicPath, SOURCE_NAME};
 use crate::types::Address;
-
+use std::cell::UnsafeCell;
+use std::ffi::{c_char, c_void, CString};
+use std::sync::{
+    atomic::{AtomicI32, Ordering},
+    Arc,
+};
+use std::thread::JoinHandle;
 #[repr(C)]
 struct Hooks {
     fill: Option<extern "C" fn(*mut c_void, *mut f32, i32)>,
@@ -14,45 +14,41 @@ struct Hooks {
     muted: Option<extern "C" fn(*mut c_void, i32)>,
     format_ok: Option<extern "C" fn(*mut c_void, i32)>,
 }
-
 extern "C" {
     fn mic_source_run(
-        name: *const c_char,
-        description: *const c_char,
-        address: *const c_char,
-        rate: u32,
-        user: *mut c_void,
-        hooks: *const Hooks,
-        stop: *mut i32,
+        n: *const c_char,
+        d: *const c_char,
+        a: *const c_char,
+        r: u32,
+        u: *mut c_void,
+        h: *const Hooks,
+        s: *mut i32,
     );
 }
-
 struct MicContext {
     path: Arc<MicPath>,
     consumer: UnsafeCell<MicConsumer>,
 }
-
 pub struct Running {
     stop: Arc<AtomicI32>,
     thread: Option<JoinHandle<MicConsumer>>,
 }
-
 impl Running {
     pub fn start(
         path: Arc<MicPath>,
-        consumer: MicConsumer,
-        address: Address,
+        c: MicConsumer,
+        a: Address,
         rate: u32,
-        description: String,
+        d: String,
     ) -> Result<Self, MicConsumer> {
         let stop = Arc::new(AtomicI32::new(0));
         let flag = Arc::clone(&stop);
         let (Some(name), Some(desc), Some(addr)) = (
             CString::new(SOURCE_NAME).ok(),
-            CString::new(description).or_else(|_| CString::new("AirPods")).ok(),
-            CString::new(address.display()).ok(),
+            CString::new(d).or_else(|_| CString::new("AirPods")).ok(),
+            CString::new(a.display()).ok(),
         ) else {
-            return Err(consumer);
+            return Err(c);
         };
         let spawned = std::thread::Builder::new().name("fleetpods-mic".into()).spawn(move || {
             let hooks = Hooks {
@@ -61,8 +57,7 @@ impl Running {
                 muted: Some(on_muted),
                 format_ok: Some(on_format),
             };
-            let ctx =
-                Box::into_raw(Box::new(MicContext { path, consumer: UnsafeCell::new(consumer) }));
+            let ctx = Box::into_raw(Box::new(MicContext { path, consumer: UnsafeCell::new(c) }));
             unsafe {
                 mic_source_run(
                     name.as_ptr(),
@@ -76,10 +71,7 @@ impl Running {
                 Box::from_raw(ctx).consumer.into_inner()
             }
         });
-        match spawned {
-            Ok(thread) => Ok(Self { stop, thread: Some(thread) }),
-            Err(_) => Err(mic::spsc().1),
-        }
+        spawned.map(|t| Self { stop, thread: Some(t) }).map_err(|_| mic::spsc().1)
     }
     pub fn stop(mut self) -> Option<MicConsumer> {
         self.halt()
@@ -89,59 +81,52 @@ impl Running {
         self.thread.take().and_then(|t| t.join().ok())
     }
 }
-
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.halt();
     }
 }
-
-extern "C" fn on_streaming(user: *mut c_void, on: i32) {
+fn with_ctx(user: *mut c_void, f: impl FnOnce(&MicContext)) {
     if !user.is_null() {
-        unsafe { &*user.cast::<MicContext>() }.path.streaming.store(on != 0, Ordering::Relaxed);
+        f(unsafe { &*user.cast::<MicContext>() });
     }
 }
-
-extern "C" fn on_muted(user: *mut c_void, on: i32) {
-    if !user.is_null() {
-        unsafe { &*user.cast::<MicContext>() }.path.muted.store(on != 0, Ordering::Relaxed);
-    }
+extern "C" fn on_streaming(u: *mut c_void, on: i32) {
+    with_ctx(u, |c| c.path.streaming.store(on != 0, Ordering::Relaxed));
 }
-
-extern "C" fn on_format(user: *mut c_void, ok: i32) {
-    if user.is_null() {
-        return;
-    }
-    let ctx = unsafe { &*user.cast::<MicContext>() };
-    let was = ctx.path.format_ok.swap(ok != 0, Ordering::Relaxed);
-    if ok != 0 && !was {
-        ctx.path.discard.store(true, Ordering::Relaxed);
-    }
+extern "C" fn on_muted(u: *mut c_void, on: i32) {
+    with_ctx(u, |c| c.path.muted.store(on != 0, Ordering::Relaxed));
 }
-
+extern "C" fn on_format(u: *mut c_void, ok: i32) {
+    with_ctx(u, |c| {
+        if ok != 0 && !c.path.format_ok.swap(true, Ordering::Relaxed) {
+            c.path.discard.store(true, Ordering::Relaxed);
+        } else if ok == 0 {
+            c.path.format_ok.store(false, Ordering::Relaxed);
+        }
+    });
+}
 extern "C" fn fill(user: *mut c_void, samples: *mut f32, count: i32) {
-    if user.is_null() || samples.is_null() || count <= 0 {
-        return;
-    }
-    let ctx = unsafe { &*user.cast::<MicContext>() };
-    let consumer = unsafe { &mut *ctx.consumer.get() };
-    let out = unsafe { std::slice::from_raw_parts_mut(samples, count as usize) };
-    if ctx.path.discard.swap(false, Ordering::Relaxed) {
-        consumer.discard();
-        let rate = ctx.path.rate.load(Ordering::Relaxed);
-        consumer.prime(if rate == 0 { 64_000 } else { rate });
-    }
-    let playing = ctx.path.delivering.load(Ordering::Relaxed)
-        && ctx.path.streaming.load(Ordering::Relaxed)
-        && ctx.path.format_ok.load(Ordering::Relaxed)
-        && !ctx.path.muted.load(Ordering::Relaxed);
-    if playing {
-        let copied = consumer.pop(out);
-        ctx.path
-            .missing
-            .fetch_add((count as u64).saturating_sub(u64::from(copied)), Ordering::Relaxed);
-    } else {
-        consumer.discard();
-        out.fill(0.0);
-    }
+    ret!(samples.is_null() || count <= 0);
+    with_ctx(user, |ctx| {
+        let consumer = unsafe { &mut *ctx.consumer.get() };
+        let out = unsafe { std::slice::from_raw_parts_mut(samples, count as usize) };
+        let p = &ctx.path;
+        if p.discard.swap(false, Ordering::Relaxed) {
+            consumer.discard();
+            let rate = p.rate.load(Ordering::Relaxed);
+            consumer.prime(if rate == 0 { 64_000 } else { rate });
+        }
+        if p.delivering.load(Ordering::Relaxed)
+            && p.streaming.load(Ordering::Relaxed)
+            && p.format_ok.load(Ordering::Relaxed)
+            && !p.muted.load(Ordering::Relaxed)
+        {
+            let n = consumer.pop(out);
+            p.missing.fetch_add((count as u64).saturating_sub(u64::from(n)), Ordering::Relaxed);
+        } else {
+            consumer.discard();
+            out.fill(0.0);
+        }
+    });
 }

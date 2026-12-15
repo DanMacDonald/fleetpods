@@ -7,7 +7,6 @@ use fleetpods::retry::State as TaskState;
 use fleetpods::step::TransportReply;
 use fleetpods::types::{Generation, MonoMs};
 use stateright::{Model, Property};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Bug {
     None,
@@ -15,7 +14,6 @@ enum Bug {
     DualConnectedBusyDeadlock,
     HandsfreeBeforeDiscovery,
 }
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct LifecycleState {
     lifecycle: Lifecycle,
@@ -36,7 +34,6 @@ struct LifecycleState {
     stale_reply_accepted: bool,
     wedged_dual_busy: bool,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Act {
     BluetoothUp,
@@ -50,67 +47,63 @@ enum Act {
     OutputAndTransportReady,
     Tick(u64),
 }
-
 struct PodsLifecycleModel(Bug);
-
 impl Model for PodsLifecycleModel {
     type State = LifecycleState;
     type Action = Act;
-
     fn init_states(&self) -> Vec<Self::State> {
         vec![LifecycleState::default()]
     }
-
-    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
-        actions.push(Act::Advance);
+    fn actions(&self, s: &Self::State, out: &mut Vec<Self::Action>) {
+        out.push(Act::Advance);
         if !s.bluetooth_up {
-            actions.push(Act::BluetoothUp);
-        }
-        if s.bluetooth_up && !s.control_ready {
-            actions.push(Act::ControlReady);
-        }
-        if s.bluetooth_up && !s.services_resolved {
-            actions.push(Act::ServicesResolved);
-        }
-        if s.bluetooth_up && !s.has_sink {
-            actions.push(Act::DualConnectedSinkPresent);
+            out.push(Act::BluetoothUp);
+        } else {
+            if !s.control_ready {
+                out.push(Act::ControlReady);
+            }
+            if !s.services_resolved {
+                out.push(Act::ServicesResolved);
+            }
+            if !s.has_sink {
+                out.push(Act::DualConnectedSinkPresent);
+            }
         }
         if s.in_flight_audio.is_some() {
-            actions.extend([
+            out.extend([
                 Act::AudioReply(TransportReply::Connected),
                 Act::AudioReply(TransportReply::Busy),
                 Act::AudioReply(TransportReply::TimedOut),
             ]);
         }
         if s.stale_audio_id.is_some() {
-            actions.push(Act::DeliverStaleAudioReply);
+            out.push(Act::DeliverStaleAudioReply);
         }
         if s.in_flight_hfp.is_some() {
-            actions.push(Act::HandsfreeReply(true));
+            out.push(Act::HandsfreeReply(true));
         }
         if s.has_sink && s.control_ready && !s.transport_active {
-            actions.push(Act::OutputAndTransportReady);
+            out.push(Act::OutputAndTransportReady);
         }
         if s.ticks < 2 {
-            actions.extend([Act::Tick(RETRY_MS), Act::Tick(RETRY_WINDOW_MS)]);
+            out.extend([Act::Tick(RETRY_MS), Act::Tick(RETRY_WINDOW_MS)]);
         }
     }
-
     fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
-        let mut next = state.clone();
+        let mut s = state.clone();
         match action {
-            Act::BluetoothUp => next.bluetooth_up = true,
-            Act::ControlReady => next.control_ready = true,
-            Act::ServicesResolved => next.services_resolved = true,
-            Act::DualConnectedSinkPresent => next.has_sink = true,
+            Act::BluetoothUp => s.bluetooth_up = true,
+            Act::ControlReady => s.control_ready = true,
+            Act::ServicesResolved => s.services_resolved = true,
+            Act::DualConnectedSinkPresent => s.has_sink = true,
             Act::Advance => {
                 let acc = super::accessory();
-                let busy = next.in_flight_audio.is_some() || next.in_flight_hfp.is_some();
-                if next.bluetooth_up {
-                    next.lifecycle.note_profiles(Profiles {
+                let busy = s.in_flight_audio.is_some() || s.in_flight_hfp.is_some();
+                if s.bluetooth_up {
+                    s.lifecycle.note_profiles(Profiles {
                         accessory: acc,
                         connected: true,
-                        services_resolved: next.services_resolved,
+                        services_resolved: s.services_resolved,
                         handsfree: true,
                         busy,
                     });
@@ -119,102 +112,97 @@ impl Model for PodsLifecycleModel {
                     "pods",
                     "speakers",
                     "a2dp-sink",
-                    next.has_sink,
-                    next.has_sink,
+                    s.has_sink,
+                    s.has_sink,
                     false,
                     None,
                 );
                 let facts = Facts {
                     accessory: Some(acc),
                     generation: Generation(1),
-                    control: if next.control_ready { Stage::Ready } else { Stage::Connecting },
+                    control: if s.control_ready { Stage::Ready } else { Stage::Connecting },
                     bluetooth: Some(
-                        (self.0 == Bug::PreBluetoothAudio
-                            && !next.bluetooth_up
-                            && !next.control_ready)
-                            || next.bluetooth_up,
+                        (self.0 == Bug::PreBluetoothAudio && !s.bluetooth_up && !s.control_ready)
+                            || s.bluetooth_up,
                     ),
-                    may_open: !next.control_ready,
+                    may_open: !s.control_ready,
                     intent: Intent::TakeAudio,
                     early_audio_allowed: true,
                     graph: Some(&graph),
-                    selected_codec: None,
-                    routed: next.routed,
+                    routed: s.routed,
                     recovering: false,
-                    output_running: next.output_running,
-                    transport_active: next.transport_active,
+                    output_running: s.output_running,
+                    transport_active: s.transport_active,
                 };
-                for act in next.lifecycle.advance(&facts, next.now) {
+                for act in s.lifecycle.advance(&facts, s.now) {
                     match act {
                         Action::ConnectAudio(id) => {
-                            next.pre_bt_audio_violation |=
-                                !next.bluetooth_up && !next.control_ready;
+                            s.pre_bt_audio_violation |= !s.bluetooth_up && !s.control_ready;
                             if self.0 == Bug::DualConnectedBusyDeadlock
-                                && next.has_sink
-                                && !next.transport_active
-                                && next.lifecycle.progress().audio.budget().0 > 0
+                                && s.has_sink
+                                && !s.transport_active
+                                && s.lifecycle.progress().audio.budget().0 > 0
                             {
-                                next.wedged_dual_busy = true;
+                                s.wedged_dual_busy = true;
                                 continue;
                             }
-                            if let Some(prev) = next.in_flight_audio {
-                                next.stale_audio_id = Some(prev);
+                            if let Some(prev) = s.in_flight_audio {
+                                s.stale_audio_id = Some(prev);
                             }
-                            next.in_flight_audio = Some(id);
+                            s.in_flight_audio = Some(id);
                         }
                         Action::CompleteProfiles(id) => {
-                            next.hfp_early_violation |= !next.services_resolved
+                            s.hfp_early_violation |= !s.services_resolved
                                 || busy
                                 || !matches!(
-                                    next.lifecycle.progress().audio.state(),
+                                    s.lifecycle.progress().audio.state(),
                                     TaskState::Succeeded { .. }
                                 );
-                            next.in_flight_hfp = Some(id);
+                            s.in_flight_hfp = Some(id);
                         }
                         Action::OpenLink(_) | Action::SelectCodec { .. } => {}
                     }
                 }
-                next.hfp_early_violation |= self.0 == Bug::HandsfreeBeforeDiscovery
-                    && next.bluetooth_up
-                    && !next.services_resolved
-                    && matches!(next.lifecycle.progress().handsfree, Handsfree::Waiting { .. });
-                if next.has_sink
-                    && !next.transport_active
-                    && next.control_ready
-                    && next.bluetooth_up
-                {
-                    if let TaskState::Backoff { until } = next.lifecycle.progress().audio.state() {
-                        next.wedged_dual_busy |=
-                            next.now >= until && next.in_flight_audio.is_none();
+                let p = s.lifecycle.progress();
+                s.hfp_early_violation |= self.0 == Bug::HandsfreeBeforeDiscovery
+                    && s.bluetooth_up
+                    && !s.services_resolved
+                    && matches!(
+                        p.audio.state(),
+                        TaskState::Running { .. } | TaskState::Succeeded { .. }
+                    )
+                    && matches!(p.handsfree, Handsfree::Idle);
+                if s.has_sink && !s.transport_active && s.control_ready && s.bluetooth_up {
+                    if let TaskState::Backoff { until } = p.audio.state() {
+                        s.wedged_dual_busy |= s.now >= until && s.in_flight_audio.is_none();
                     }
                 }
             }
             Act::AudioReply(reply) => {
-                let id = next.in_flight_audio.take()?;
-                next.stale_audio_id = Some(id);
-                next.lifecycle.note_audio(id, reply, next.now);
-                next.has_sink |= reply == TransportReply::Connected;
+                let id = s.in_flight_audio.take()?;
+                s.stale_audio_id = Some(id);
+                s.lifecycle.note_audio(id, reply, s.now);
+                s.has_sink |= reply == TransportReply::Connected;
             }
             Act::DeliverStaleAudioReply => {
-                let stale = next.stale_audio_id.take()?;
-                next.stale_reply_accepted |=
-                    next.lifecycle.note_audio(stale, TransportReply::Failed, next.now);
+                let stale = s.stale_audio_id.take()?;
+                s.stale_reply_accepted |=
+                    s.lifecycle.note_audio(stale, TransportReply::Failed, s.now);
             }
             Act::HandsfreeReply(ok) => {
-                let id = next.in_flight_hfp.take()?;
-                next.lifecycle.note_handsfree(id, ok);
+                let id = s.in_flight_hfp.take()?;
+                s.lifecycle.note_handsfree(id, ok);
             }
             Act::OutputAndTransportReady => {
-                (next.routed, next.output_running, next.transport_active) = (true, true, true)
+                (s.routed, s.output_running, s.transport_active) = (true, true, true)
             }
             Act::Tick(ms) => {
-                next.ticks += 1;
-                next.now = next.now.saturating_add(ms);
+                s.ticks += 1;
+                s.now = s.now.saturating_add(ms);
             }
         }
-        Some(next)
+        Some(s)
     }
-
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
             prop!("never asks for A2DP before Bluetooth ACL or control ready", |s| {
@@ -234,7 +222,6 @@ impl Model for PodsLifecycleModel {
         ]
     }
 }
-
 suite_tests!(
     "pods_lifecycle",
     PodsLifecycleModel,

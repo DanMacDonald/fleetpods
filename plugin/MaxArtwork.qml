@@ -1,7 +1,6 @@
 import QtQuick
 import "artwork/AirPodsMaxMesh.js" as Asset
 import "rendering/Max.js" as Scene
-
 DotPods {
   id: root
   property real rest: 0; property bool animatePose: true; property int poseDuration: 240; property real roll: 0.133 * rest

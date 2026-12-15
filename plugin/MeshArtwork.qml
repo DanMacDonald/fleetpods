@@ -1,6 +1,5 @@
 import QtQuick
 import Qt5Compat.GraphicalEffects
-
 Item {
   id: root
   required property color foregroundColor; required property color backgroundColor
@@ -9,12 +8,10 @@ Item {
   property real rightLift: caseState === "open-left" || caseState === "open-empty" ? 1 : 0
   property real leftTurn: 0; property real rightTurn: 0; property real arrival: 1
   property bool pairingMode: false; property real dotPitch: 3; property real artworkScale: 1; property bool animatePodLifts: false
-  readonly property bool showsCase: caseState !== ""
-  readonly property real caseBottom: mesh.y + mesh.height * 0.71
+  readonly property bool showsCase: caseState !== ""; readonly property real caseBottom: mesh.y + mesh.height * 0.71
   readonly property real artworkTop: showsCase ? mesh.y + mesh.height * (0.23 - 0.07 * mesh.lid) : (height - width) / 2 + restingPodsTop(width)
   function podsFrameSize(size) { return Math.floor(size / 0.90 / mesh.effectiveDotPitch) * mesh.effectiveDotPitch }
   function restingPodsTop(size) { return size / 2 - podsFrameSize(size) * 0.22 * artworkScale }
-
   DotPods {
     id: mesh; objectName: root.showsCase ? "caseMesh" : "budsMesh"
     width: root.showsCase ? Math.floor(root.width / 0.64 / effectiveDotPitch) * effectiveDotPitch : root.podsFrameSize(root.width); height: width
@@ -28,18 +25,7 @@ Item {
   Item {
     id: pairingLight; objectName: "pairingLight"; visible: root.pairingMode && root.showsCase && root.caseState !== "closed"
     width: 2 * Math.max(2, root.width * 0.022); height: width; anchors.horizontalCenter: parent.horizontalCenter; y: mesh.y + mesh.height * 0.48 - height / 2
-    RadialGradient {
-      anchors.fill: parent
-      gradient: Gradient {
-        GradientStop { position: 0.0; color: "#ffffff" } GradientStop { position: 0.25; color: "#f2ffffff" }
-        GradientStop { position: 0.5; color: "#80ffffff" } GradientStop { position: 0.75; color: "#26ffffff" }
-        GradientStop { position: 1.0; color: "#00ffffff" }
-      }
-    }
-    SequentialAnimation on opacity {
-      running: pairingLight.visible && root.visible; loops: Animation.Infinite
-      NumberAnimation { from: 0; to: 1; duration: 900; easing.type: Easing.InOutSine }
-      NumberAnimation { from: 1; to: 0; duration: 900; easing.type: Easing.InOutSine }
-    }
+    RadialGradient { anchors.fill: parent; gradient: Gradient { GradientStop { position: 0; color: "#ffffff" } GradientStop { position: 0.25; color: "#f2ffffff" } GradientStop { position: 0.5; color: "#80ffffff" } GradientStop { position: 0.75; color: "#26ffffff" } GradientStop { position: 1; color: "#00ffffff" } } }
+    SequentialAnimation on opacity { running: pairingLight.visible && root.visible; loops: Animation.Infinite; NumberAnimation { from: 0; to: 1; duration: 900; easing.type: Easing.InOutSine } NumberAnimation { from: 1; to: 0; duration: 900; easing.type: Easing.InOutSine } }
   }
 }

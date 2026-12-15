@@ -1,18 +1,14 @@
-use std::collections::VecDeque;
-
-use zeroize::Zeroizing;
-
-use crate::types::{valid_name, Address, Code, FleetId, InvitationId, MonoMs};
-
 use super::crypto::{Dismissal, Pake};
 use super::envelope::{AdminKeybox, AdminSession};
-
+use crate::types::{valid_name, Address, Code, FleetId, InvitationId, MonoMs};
+use std::collections::VecDeque;
+use zeroize::Zeroizing;
 pub const ATTEMPT_LIMIT: u8 = 5;
 pub const TTL_MS: u64 = 120_000;
 const TOO_MANY_CODES: &str = "Too many incorrect codes. Start a new invitation.";
 const UPGRADE_KEY_MISMATCH: &str = "Could not verify your existing fleet key with this computer.";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Phase {
     Idle,
     AwaitingAdmin,
@@ -29,36 +25,34 @@ pub enum Phase {
     Expired,
     Cancelled,
 }
-
 impl Phase {
     pub fn wire(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::AwaitingAdmin => "awaiting_admin",
-            Self::Connecting => "connecting",
-            Self::Inviting => "inviting",
-            Self::WaitingOffer => "waiting_offer",
-            Self::Incoming => "incoming",
-            Self::Exchanging => "exchanging",
-            Self::WaitingAck => "waiting_ack",
-            Self::WaitingCommit => "waiting_commit",
-            Self::WaitingDone => "waiting_done",
-            Self::Success => "success",
-            Self::Error => "error",
-            Self::Expired => "expired",
-            Self::Cancelled => "cancelled",
-        }
+        const W: [&str; 14] = [
+            "idle",
+            "awaiting_admin",
+            "connecting",
+            "inviting",
+            "waiting_offer",
+            "incoming",
+            "exchanging",
+            "waiting_ack",
+            "waiting_commit",
+            "waiting_done",
+            "success",
+            "error",
+            "expired",
+            "cancelled",
+        ];
+        W[self as usize]
     }
     pub fn active(self) -> bool {
         !matches!(self, Self::Idle | Self::Success | Self::Error | Self::Expired | Self::Cancelled)
     }
 }
-
 pub enum AuthKind {
     Code(Code),
     Legacy(Zeroizing<[u8; 32]>),
 }
-
 impl AuthKind {
     fn as_bytes(&self) -> &[u8] {
         match self {
@@ -66,148 +60,76 @@ impl AuthKind {
             Self::Legacy(s) => s.as_slice(),
         }
     }
-    fn upgrading(&self) -> bool {
-        matches!(self, Self::Legacy(_))
-    }
-    fn displayed_code(&self) -> Option<String> {
-        match self {
-            Self::Code(c) => Some(c.display()),
-            Self::Legacy(_) => None,
-        }
-    }
 }
-
 pub enum Outcome {
     Success,
     Error(String),
     Expired,
     Cancelled,
 }
-
 pub(crate) enum ExchangeState {
-    // Initiator states
     AwaitingAdmin,
-    Connecting {
-        auth: AuthKind,
-        pake: Option<Pake>,
-    },
-    Inviting {
-        auth: AuthKind,
-        attempt: u8,
-        pake: Option<Pake>,
-    },
-    PersistingGrant {
-        upgrading: bool,
-        confirm: [u8; 16],
-        pake: Pake,
-    },
-    WaitingDone {
-        upgrading: bool,
-        pake: Option<Pake>,
-        peer_saved: bool,
-    },
-    // Joiner states
-    WaitingOffer {
-        legacy: Option<Zeroizing<[u8; 32]>>,
-        requested_join: bool,
-    },
-    Incoming {
-        attempt: u8,
-        offer: Vec<u8>,
-        error: String,
-    },
-    Exchanging {
-        auth: AuthKind,
-        attempt: u8,
-        offer: Vec<u8>,
-        pake: Option<Pake>,
-    },
-    PersistingJoin {
-        upgrading: bool,
-        pake: Pake,
-    },
-    WaitingCommit {
-        upgrading: bool,
-        pake: Option<Pake>,
-    },
-    // Terminal state
-    Finished {
-        outcome: Outcome,
-        initiator: bool,
-        upgrading: bool,
-        dismissal: Option<Dismissal>,
-        pake: Option<Pake>,
-    },
+    Connecting { auth: AuthKind },
+    Inviting { auth: AuthKind, attempt: u8 },
+    Persisting { confirm: Option<[u8; 16]> },
+    WaitingDone { peer_saved: bool },
+    WaitingOffer { legacy: Option<Zeroizing<[u8; 32]>>, requested_join: bool },
+    Incoming { attempt: u8, offer: Vec<u8>, error: String },
+    Exchanging { auth: AuthKind, attempt: u8, offer: Vec<u8> },
+    WaitingCommit,
+    Finished { outcome: Outcome, dismissal: Option<Dismissal> },
 }
-
 pub struct Exchange {
     pub id: InvitationId,
     pub peer: Address,
     pub peer_name: String,
     pub expiry: MonoMs,
+    pub initiator: bool,
+    pub upgrading: bool,
+    pub pake: Option<Pake>,
     pub pending_admin: Option<(FleetId, AdminSession, AdminKeybox, bool)>,
     pub(crate) state: ExchangeState,
 }
-
 impl Exchange {
-    fn new(id: InvitationId, peer: Address, name: &str, now: MonoMs, state: ExchangeState) -> Self {
+    fn new(
+        id: InvitationId,
+        p: Address,
+        n: &str,
+        now: MonoMs,
+        init: bool,
+        up: bool,
+        state: ExchangeState,
+    ) -> Self {
         Self {
             id,
-            peer,
-            peer_name: name.to_string(),
+            peer: p,
+            peer_name: n.into(),
             expiry: now.saturating_add(TTL_MS),
+            initiator: init,
+            upgrading: up,
+            pake: None,
             pending_admin: None,
             state,
         }
     }
     pub fn phase(&self) -> Phase {
+        use ExchangeState::*;
         match &self.state {
-            ExchangeState::AwaitingAdmin => Phase::AwaitingAdmin,
-            ExchangeState::Connecting { .. } => Phase::Connecting,
-            ExchangeState::Inviting { .. } => Phase::Inviting,
-            ExchangeState::PersistingGrant { .. } => Phase::WaitingAck,
-            ExchangeState::WaitingDone { .. } => Phase::WaitingDone,
-            ExchangeState::WaitingOffer { .. } => Phase::WaitingOffer,
-            ExchangeState::Incoming { .. } => Phase::Incoming,
-            ExchangeState::Exchanging { .. } | ExchangeState::PersistingJoin { .. } => {
-                Phase::Exchanging
-            }
-            ExchangeState::WaitingCommit { .. } => Phase::WaitingCommit,
-            ExchangeState::Finished { outcome, .. } => match outcome {
+            AwaitingAdmin => Phase::AwaitingAdmin,
+            Connecting { .. } => Phase::Connecting,
+            Inviting { .. } => Phase::Inviting,
+            Persisting { confirm: Some(_) } => Phase::WaitingAck,
+            WaitingDone { .. } => Phase::WaitingDone,
+            WaitingOffer { .. } => Phase::WaitingOffer,
+            Incoming { .. } => Phase::Incoming,
+            Exchanging { .. } | Persisting { confirm: None } => Phase::Exchanging,
+            WaitingCommit => Phase::WaitingCommit,
+            Finished { outcome, .. } => match outcome {
                 Outcome::Success => Phase::Success,
                 Outcome::Error(_) => Phase::Error,
                 Outcome::Expired => Phase::Expired,
                 Outcome::Cancelled => Phase::Cancelled,
             },
-        }
-    }
-    pub fn initiator(&self) -> bool {
-        match &self.state {
-            ExchangeState::AwaitingAdmin
-            | ExchangeState::Connecting { .. }
-            | ExchangeState::Inviting { .. }
-            | ExchangeState::PersistingGrant { .. }
-            | ExchangeState::WaitingDone { .. } => true,
-            ExchangeState::WaitingOffer { .. }
-            | ExchangeState::Incoming { .. }
-            | ExchangeState::Exchanging { .. }
-            | ExchangeState::PersistingJoin { .. }
-            | ExchangeState::WaitingCommit { .. } => false,
-            ExchangeState::Finished { initiator, .. } => *initiator,
-        }
-    }
-    pub fn upgrading(&self) -> bool {
-        match &self.state {
-            ExchangeState::Connecting { auth, .. }
-            | ExchangeState::Inviting { auth, .. }
-            | ExchangeState::Exchanging { auth, .. } => auth.upgrading(),
-            ExchangeState::PersistingGrant { upgrading, .. }
-            | ExchangeState::WaitingDone { upgrading, .. }
-            | ExchangeState::PersistingJoin { upgrading, .. }
-            | ExchangeState::WaitingCommit { upgrading, .. }
-            | ExchangeState::Finished { upgrading, .. } => *upgrading,
-            ExchangeState::WaitingOffer { legacy, .. } => legacy.is_some(),
-            ExchangeState::AwaitingAdmin | ExchangeState::Incoming { .. } => false,
         }
     }
     pub fn code_attempt(&self) -> u8 {
@@ -220,53 +142,23 @@ impl Exchange {
     }
     pub fn error(&self) -> &str {
         match &self.state {
-            ExchangeState::Incoming { error, .. } => error.as_str(),
-            ExchangeState::Finished { outcome: Outcome::Error(msg), .. } => msg.as_str(),
+            ExchangeState::Incoming { error, .. } => error,
+            ExchangeState::Finished { outcome: Outcome::Error(msg), .. } => msg,
             _ => "",
         }
     }
     pub fn peer_saved(&self) -> bool {
-        matches!(self.state, ExchangeState::WaitingDone { peer_saved: true, .. })
+        matches!(self.state, ExchangeState::WaitingDone { peer_saved: true })
     }
     pub fn saving_grant(&self) -> bool {
-        matches!(self.state, ExchangeState::PersistingJoin { .. })
+        matches!(self.state, ExchangeState::Persisting { confirm: None })
     }
     pub fn awaiting_grant(&self) -> bool {
         matches!(self.state, ExchangeState::Exchanging { .. })
     }
-    pub fn pake(&self) -> Option<&Pake> {
-        match &self.state {
-            ExchangeState::Connecting { pake, .. }
-            | ExchangeState::Inviting { pake, .. }
-            | ExchangeState::WaitingDone { pake, .. }
-            | ExchangeState::Exchanging { pake, .. }
-            | ExchangeState::WaitingCommit { pake, .. }
-            | ExchangeState::Finished { pake, .. } => pake.as_ref(),
-            ExchangeState::PersistingGrant { pake, .. }
-            | ExchangeState::PersistingJoin { pake, .. } => Some(pake),
-            ExchangeState::AwaitingAdmin
-            | ExchangeState::WaitingOffer { .. }
-            | ExchangeState::Incoming { .. } => None,
-        }
-    }
-    pub fn pake_mut(&mut self) -> Option<&mut Pake> {
-        match &mut self.state {
-            ExchangeState::Connecting { pake, .. }
-            | ExchangeState::Inviting { pake, .. }
-            | ExchangeState::WaitingDone { pake, .. }
-            | ExchangeState::Exchanging { pake, .. }
-            | ExchangeState::WaitingCommit { pake, .. }
-            | ExchangeState::Finished { pake, .. } => pake.as_mut(),
-            ExchangeState::PersistingGrant { pake, .. }
-            | ExchangeState::PersistingJoin { pake, .. } => Some(pake),
-            ExchangeState::AwaitingAdmin
-            | ExchangeState::WaitingOffer { .. }
-            | ExchangeState::Incoming { .. } => None,
-        }
-    }
     pub fn pake_secret(&self) -> Option<&[u8]> {
         match &self.state {
-            ExchangeState::Connecting { auth, .. }
+            ExchangeState::Connecting { auth }
             | ExchangeState::Inviting { auth, .. }
             | ExchangeState::Exchanging { auth, .. } => Some(auth.as_bytes()),
             _ => None,
@@ -275,83 +167,47 @@ impl Exchange {
     pub fn offer_bytes(&self) -> Option<&[u8]> {
         match &self.state {
             ExchangeState::Incoming { offer, .. } | ExchangeState::Exchanging { offer, .. } => {
-                Some(offer.as_slice())
+                Some(offer)
             }
             _ => None,
         }
     }
     pub fn set_pake(&mut self, next: Pake) {
-        match &mut self.state {
-            ExchangeState::Connecting { pake, .. }
-            | ExchangeState::Inviting { pake, .. }
-            | ExchangeState::Exchanging { pake, .. } => *pake = Some(next),
-            _ => {}
+        if self.pake_secret().is_some() {
+            self.pake = Some(next);
         }
     }
     pub fn displayed_code(&self) -> Option<String> {
         match &self.state {
-            ExchangeState::Connecting { auth, .. } | ExchangeState::Inviting { auth, .. } => {
-                auth.displayed_code()
-            }
+            ExchangeState::Connecting { auth: AuthKind::Code(c) }
+            | ExchangeState::Inviting { auth: AuthKind::Code(c), .. } => Some(c.display()),
             _ => None,
         }
     }
     pub fn seal_cancel(&self) -> Option<Vec<u8>> {
-        self.pake().and_then(|p| p.seal(b"cancel"))
+        self.pake.as_ref().and_then(|p| p.seal(b"cancel"))
     }
     fn finish(&mut self, outcome: Outcome) {
-        let initiator = self.initiator();
-        let upgrading = self.upgrading();
-        let dismissal = if matches!(outcome, Outcome::Success) {
-            self.pake().and_then(Pake::dismissal)
-        } else {
-            None
-        };
-        let keep_pake = matches!(outcome, Outcome::Success);
-        let prev = std::mem::replace(
-            &mut self.state,
-            ExchangeState::Finished { outcome, initiator, upgrading, dismissal, pake: None },
-        );
-        self.pending_admin = None;
-        if keep_pake {
-            let old_pake = match prev {
-                ExchangeState::Connecting { pake, .. }
-                | ExchangeState::Inviting { pake, .. }
-                | ExchangeState::WaitingDone { pake, .. }
-                | ExchangeState::Exchanging { pake, .. }
-                | ExchangeState::WaitingCommit { pake, .. }
-                | ExchangeState::Finished { pake, .. } => pake,
-                ExchangeState::PersistingGrant { pake, .. }
-                | ExchangeState::PersistingJoin { pake, .. } => Some(pake),
-                ExchangeState::AwaitingAdmin
-                | ExchangeState::WaitingOffer { .. }
-                | ExchangeState::Incoming { .. } => None,
-            };
-            if let ExchangeState::Finished { pake, .. } = &mut self.state {
-                *pake = old_pake;
-            }
+        let keep = matches!(outcome, Outcome::Success);
+        let dismissal = keep.then(|| self.pake.as_ref().and_then(Pake::dismissal)).flatten();
+        if !keep {
+            self.pake = None;
         }
-    }
-    fn fail(&mut self, message: &str) {
-        self.finish(Outcome::Error(message.to_string()));
+        self.pending_admin = None;
+        self.state = ExchangeState::Finished { outcome, dismissal };
     }
 }
-
 const MAX_SEEN_IDS: usize = 64;
 const AUTH_REJECT_COOLDOWN_MS: u64 = 1_000;
-
 #[derive(Default)]
 pub struct Enrollment {
     pub current: Option<Exchange>,
     seen_ids: VecDeque<InvitationId>,
     last_reject_at: Option<MonoMs>,
 }
-
 impl Enrollment {
     fn remember_id(&mut self, id: InvitationId) -> bool {
-        if self.seen_ids.iter().any(|&seen| seen == id) {
-            return false;
-        }
+        ret!(self.seen_ids.contains(&id), false);
         self.seen_ids.push_back(id);
         if self.seen_ids.len() > MAX_SEEN_IDS {
             self.seen_ids.pop_front();
@@ -359,7 +215,7 @@ impl Enrollment {
         true
     }
     pub fn has_seen_id(&self, id: InvitationId) -> bool {
-        self.seen_ids.iter().any(|&seen| seen == id)
+        self.seen_ids.contains(&id)
     }
     pub fn phase(&self) -> Phase {
         self.current.as_ref().map_or(Phase::Idle, Exchange::phase)
@@ -368,183 +224,117 @@ impl Enrollment {
         self.current.as_ref().map(|e| (e.peer, e.peer_name.as_str()))
     }
     pub fn pake(&self) -> Option<&Pake> {
-        self.current.as_ref().and_then(Exchange::pake)
+        self.current.as_ref().and_then(|e| e.pake.as_ref())
     }
     pub fn clear_pake(&mut self) {
-        if let Some(e) = self.current.as_mut() {
-            if let ExchangeState::Finished { pake, .. } = &mut e.state {
-                *pake = None;
-            }
+        if let Some(e) =
+            self.current.as_mut().filter(|e| matches!(e.state, ExchangeState::Finished { .. }))
+        {
+            e.pake = None;
         }
     }
     pub fn displayed_code(&self) -> Option<String> {
         self.current.as_ref().and_then(Exchange::displayed_code)
     }
     fn early(&self) -> bool {
-        matches!(
-            self.phase(),
-            Phase::AwaitingAdmin
-                | Phase::Connecting
-                | Phase::Inviting
-                | Phase::WaitingOffer
-                | Phase::Incoming
-                | Phase::Exchanging
-        ) && !self.current.as_ref().is_some_and(Exchange::saving_grant)
+        self.current.as_ref().is_some_and(|e| {
+            matches!(
+                e.state,
+                ExchangeState::AwaitingAdmin
+                    | ExchangeState::Connecting { .. }
+                    | ExchangeState::Inviting { .. }
+                    | ExchangeState::WaitingOffer { .. }
+                    | ExchangeState::Incoming { .. }
+                    | ExchangeState::Exchanging { .. }
+            )
+        })
     }
     fn current_mut(&mut self, id: InvitationId) -> Option<&mut Exchange> {
         self.current.as_mut().filter(|e| e.id == id)
     }
-    pub fn begin_legacy_upgrade(
+    pub fn begin_outgoing(
         &mut self,
-        local: Address,
-        peer: Address,
-        name: &str,
-        secret: Zeroizing<[u8; 32]>,
+        l: Address,
+        p: Address,
+        n: &str,
+        auth: AuthKind,
         id: InvitationId,
         now: MonoMs,
     ) -> bool {
-        if peer == local || !valid_name(name) || (self.phase().active() && !self.early()) {
-            return false;
-        }
+        ret!(p == l || !valid_name(n) || (self.phase().active() && !self.early()), false);
+        let up = matches!(auth, AuthKind::Legacy(_));
         let _ = self.remember_id(id);
         self.last_reject_at = None;
-        self.current = Some(Exchange::new(
-            id,
-            peer,
-            name,
-            now,
-            ExchangeState::Connecting { auth: AuthKind::Legacy(secret), pake: None },
-        ));
+        self.current =
+            Some(Exchange::new(id, p, n, now, true, up, ExchangeState::Connecting { auth }));
         true
     }
-    pub fn receive_legacy_upgrade(
+    pub fn receive_incoming(
         &mut self,
-        local: Address,
-        peer: Address,
-        name: &str,
-        secret: Zeroizing<[u8; 32]>,
+        l: Address,
+        p: Address,
+        n: &str,
+        leg: Option<Zeroizing<[u8; 32]>>,
         id: InvitationId,
         now: MonoMs,
     ) -> bool {
-        if self.has_seen_id(id) {
-            return false;
-        }
-        if self.current.as_ref().is_some_and(|e| e.initiator() && e.peer == peer)
-            && peer.bytes() < local.bytes()
+        ret!(self.has_seen_id(id), false);
+        let up = leg.is_some();
+        if self.current.as_ref().is_some_and(|e| e.initiator && (up || !e.upgrading) && e.peer == p)
+            && p.bytes() < l.bytes()
             && self.early()
         {
             self.current = None;
         }
-        if self.phase().active()
-            || self.phase() == Phase::Success
-            || peer == local
-            || !valid_name(name)
-        {
-            return false;
-        }
+        ret!(
+            self.phase().active() || self.phase() == Phase::Success || p == l || !valid_name(n),
+            false
+        );
         self.remember_id(id);
         self.last_reject_at = None;
         self.current = Some(Exchange::new(
             id,
-            peer,
-            name,
+            p,
+            n,
             now,
-            ExchangeState::WaitingOffer { legacy: Some(secret), requested_join: false },
+            false,
+            up,
+            ExchangeState::WaitingOffer { legacy: leg, requested_join: false },
         ));
         true
     }
     pub fn receive_join_needing_admin(
         &mut self,
-        local: Address,
-        peer: Address,
-        name: &str,
+        l: Address,
+        p: Address,
+        n: &str,
         id: InvitationId,
         now: MonoMs,
     ) -> bool {
-        if peer == local || !valid_name(name) || self.phase().active() || !self.remember_id(id) {
-            return false;
-        }
+        ret!(p == l || !valid_name(n) || self.phase().active() || !self.remember_id(id), false);
         self.last_reject_at = None;
-        self.current = Some(Exchange::new(id, peer, name, now, ExchangeState::AwaitingAdmin));
+        self.current =
+            Some(Exchange::new(id, p, n, now, true, false, ExchangeState::AwaitingAdmin));
         true
     }
     pub fn approve_join_after_admin(&mut self, code: Code) -> Option<(InvitationId, Address)> {
-        let e = self.current.as_mut()?;
-        if !matches!(e.state, ExchangeState::AwaitingAdmin) {
-            return None;
-        }
-        e.state = ExchangeState::Connecting { auth: AuthKind::Code(code), pake: None };
+        let e =
+            self.current.as_mut().filter(|e| matches!(e.state, ExchangeState::AwaitingAdmin))?;
+        e.state = ExchangeState::Connecting { auth: AuthKind::Code(code) };
         Some((e.id, e.peer))
     }
-    pub fn begin_invite(
-        &mut self,
-        local: Address,
-        peer: Address,
-        name: &str,
-        code: Code,
-        id: InvitationId,
-        now: MonoMs,
-    ) -> bool {
-        if peer == local || !valid_name(name) || (self.phase().active() && !self.early()) {
-            return false;
-        }
-        let _ = self.remember_id(id);
-        self.last_reject_at = None;
-        self.current = Some(Exchange::new(
-            id,
-            peer,
-            name,
-            now,
-            ExchangeState::Connecting { auth: AuthKind::Code(code), pake: None },
-        ));
-        true
-    }
     pub fn mark_delivered(&mut self, id: InvitationId) -> bool {
-        let Some(e) = self.current_mut(id) else { return false };
-        if !matches!(e.state, ExchangeState::Connecting { .. }) {
+        let Some(e) =
+            self.current_mut(id).filter(|e| matches!(e.state, ExchangeState::Connecting { .. }))
+        else {
             return false;
-        }
-        let ExchangeState::Connecting { auth, pake } =
-            std::mem::replace(&mut e.state, ExchangeState::AwaitingAdmin)
+        };
+        let ExchangeState::Connecting { auth } =
+            std::mem::replace(&mut e.state, ExchangeState::WaitingCommit)
         else {
             unreachable!();
         };
-        e.state = ExchangeState::Inviting { auth, attempt: 0, pake };
-        true
-    }
-    pub fn receive_invite(
-        &mut self,
-        local: Address,
-        peer: Address,
-        name: &str,
-        id: InvitationId,
-        now: MonoMs,
-    ) -> bool {
-        if self.has_seen_id(id) {
-            return false;
-        }
-        if self.current.as_ref().is_some_and(|e| e.initiator() && !e.upgrading() && e.peer == peer)
-            && peer.bytes() < local.bytes()
-            && self.early()
-        {
-            self.current = None;
-        }
-        if self.phase().active()
-            || self.phase() == Phase::Success
-            || peer == local
-            || !valid_name(name)
-        {
-            return false;
-        }
-        self.remember_id(id);
-        self.last_reject_at = None;
-        self.current = Some(Exchange::new(
-            id,
-            peer,
-            name,
-            now,
-            ExchangeState::WaitingOffer { legacy: None, requested_join: false },
-        ));
+        e.state = ExchangeState::Inviting { auth, attempt: 0 };
         true
     }
     pub fn mark_requested_join(&mut self) {
@@ -555,42 +345,30 @@ impl Enrollment {
             *requested_join = true;
         }
     }
-    /// Accept an `Offer` from the inviter; returns `(ack_offer, auto_upgrade)` on success.
-    pub fn offer(
-        &mut self,
-        id: InvitationId,
-        attempt: u8,
-        public: Vec<u8>,
-    ) -> Option<(bool, bool)> {
+    pub fn offer(&mut self, id: InvitationId, att: u8, public: Vec<u8>) -> Option<(bool, bool)> {
         let e = self.current_mut(id)?;
         match &mut e.state {
-            ExchangeState::WaitingOffer { .. } if attempt == 0 => {
-                let ExchangeState::WaitingOffer { legacy, requested_join } =
-                    std::mem::replace(&mut e.state, ExchangeState::AwaitingAdmin)
-                else {
-                    unreachable!();
-                };
+            ExchangeState::WaitingOffer { legacy, requested_join } if att == 0 => {
+                let (legacy, req) = (legacy.take(), *requested_join);
                 if let Some(secret) = legacy {
                     e.state = ExchangeState::Exchanging {
                         auth: AuthKind::Legacy(secret),
                         attempt: 0,
                         offer: public,
-                        pake: None,
                     };
                     Some((false, true))
                 } else {
                     e.state =
                         ExchangeState::Incoming { attempt: 0, offer: public, error: String::new() };
-                    Some((requested_join, false))
+                    Some((req, false))
                 }
             }
-            ExchangeState::Exchanging { auth, attempt: cur, .. }
-                if !auth.upgrading() && attempt == *cur + 1 =>
-            {
+            ExchangeState::Exchanging { attempt: cur, .. } if !e.upgrading && att == *cur + 1 => {
+                e.pake = None;
                 e.state = ExchangeState::Incoming {
-                    attempt,
+                    attempt: att,
                     offer: public,
-                    error: "Incorrect code. Try again.".to_string(),
+                    error: "Incorrect code. Try again.".into(),
                 };
                 Some((false, false))
             }
@@ -599,149 +377,95 @@ impl Enrollment {
     }
     pub fn submit_code(&mut self, id: InvitationId, code: Code) -> bool {
         let Some(e) = self.current_mut(id) else { return false };
-        if !matches!(e.state, ExchangeState::Incoming { .. }) {
-            return false;
-        }
-        let ExchangeState::Incoming { attempt, offer, .. } =
-            std::mem::replace(&mut e.state, ExchangeState::AwaitingAdmin)
-        else {
-            unreachable!();
-        };
-        e.state =
-            ExchangeState::Exchanging { auth: AuthKind::Code(code), attempt, offer, pake: None };
+        let ExchangeState::Incoming { attempt, offer, .. } = &mut e.state else { return false };
+        let (attempt, offer) = (*attempt, std::mem::take(offer));
+        e.state = ExchangeState::Exchanging { auth: AuthKind::Code(code), attempt, offer };
         true
     }
     pub fn auth_rejected(&mut self, id: InvitationId, attempt: u8, now: MonoMs) -> bool {
-        if self
-            .last_reject_at
-            .is_some_and(|prev| now.saturating_since(prev) < AUTH_REJECT_COOLDOWN_MS)
-        {
-            return false;
-        }
+        ret!(
+            self.last_reject_at.is_some_and(|p| now.saturating_since(p) < AUTH_REJECT_COOLDOWN_MS),
+            false
+        );
         let Some(e) = self.current_mut(id) else { return false };
-        let ExchangeState::Inviting { auth, attempt: cur, pake } = &mut e.state else {
-            return false;
-        };
-        if *cur != attempt {
-            return false;
-        }
-        // On legacy v1 upgrade, an unauthenticated forged Response must not abort the upgrade;
-        // reset PAKE to re-offer and keep waiting for the genuine peer until TTL.
-        if auth.upgrading() {
-            *pake = None;
-            self.last_reject_at = Some(now);
-            return true;
-        }
-        *pake = None;
-        if u16::from(*cur) + 1 >= u16::from(ATTEMPT_LIMIT) {
-            e.fail(TOO_MANY_CODES);
-        } else {
-            *cur += 1;
+        let ExchangeState::Inviting { attempt: cur, .. } = &mut e.state else { return false };
+        ret!(*cur != attempt, false);
+        e.pake = None;
+        if !e.upgrading {
+            if u16::from(*cur) + 1 >= u16::from(ATTEMPT_LIMIT) {
+                e.finish(Outcome::Error(TOO_MANY_CODES.into()));
+            } else {
+                *cur += 1;
+            }
         }
         self.last_reject_at = Some(now);
         true
     }
     pub fn code_rejected(&mut self, id: InvitationId, attempt: u8, legacy_mac_ok: bool) -> bool {
         let Some(e) = self.current_mut(id) else { return false };
-        let ExchangeState::Exchanging { auth, attempt: cur, .. } = &e.state else {
-            return false;
+        ret!(
+            !matches!(e.state, ExchangeState::Exchanging { attempt: cur, .. } if cur == attempt),
+            false
+        );
+        let msg = if e.upgrading {
+            legacy_mac_ok.then_some(UPGRADE_KEY_MISMATCH)
+        } else {
+            (u16::from(attempt) + 1 >= u16::from(ATTEMPT_LIMIT)).then_some(TOO_MANY_CODES)
         };
-        if *cur != attempt {
-            return false;
-        }
-        if auth.upgrading() {
-            if !legacy_mac_ok {
-                return false;
-            }
-            e.fail(UPGRADE_KEY_MISMATCH);
-            return true;
-        }
-        // Only accept Rejected on the final code attempt so an unauthenticated spoof on attempt 0
-        // cannot abort an active enrollment before Grant arrives.
-        if u16::from(attempt) + 1 < u16::from(ATTEMPT_LIMIT) {
-            return false;
-        }
-        e.fail(TOO_MANY_CODES);
+        let Some(msg) = msg else { return false };
+        e.finish(Outcome::Error(msg.into()));
         true
     }
-    pub fn auth_accepted(&mut self, id: InvitationId, confirm: [u8; 16]) -> bool {
+    pub fn begin_persisting(&mut self, id: InvitationId, confirm: Option<[u8; 16]>) -> bool {
         let Some(e) = self.current_mut(id) else { return false };
-        if !matches!(e.state, ExchangeState::Inviting { pake: Some(_), .. }) {
-            return false;
-        }
-        let ExchangeState::Inviting { auth, pake: Some(pake), .. } =
-            std::mem::replace(&mut e.state, ExchangeState::AwaitingAdmin)
-        else {
-            unreachable!();
+        let ok = if confirm.is_some() {
+            matches!(e.state, ExchangeState::Inviting { .. })
+        } else {
+            matches!(e.state, ExchangeState::Exchanging { .. })
         };
-        e.state = ExchangeState::PersistingGrant { upgrading: auth.upgrading(), confirm, pake };
+        ret!(!ok || e.pake.is_none(), false);
+        e.state = ExchangeState::Persisting { confirm };
         true
     }
-    pub fn grant_accepted(&mut self, id: InvitationId) -> bool {
-        let Some(e) = self.current_mut(id) else { return false };
-        if !matches!(e.state, ExchangeState::Exchanging { pake: Some(_), .. }) {
-            return false;
-        }
-        let ExchangeState::Exchanging { auth, pake: Some(pake), .. } =
-            std::mem::replace(&mut e.state, ExchangeState::AwaitingAdmin)
-        else {
-            unreachable!();
-        };
-        e.state = ExchangeState::PersistingJoin { upgrading: auth.upgrading(), pake };
+    pub fn finish_active(&mut self, id: InvitationId, outcome: Outcome) -> bool {
+        let Some(e) = self.current_mut(id).filter(|e| e.phase().active()) else { return false };
+        e.finish(outcome);
         true
     }
     pub fn fail(&mut self, id: InvitationId, message: &str) -> bool {
-        let Some(e) = self.current_mut(id).filter(|e| e.phase().active()) else { return false };
-        e.fail(message);
-        true
+        self.finish_active(id, Outcome::Error(message.into()))
     }
-    /// Transition out of `PersistingGrant` / `PersistingJoin` after keyring persistence succeeds.
-    /// Returns `(peer, initiator, confirm)` when the enrollment was still waiting for this write.
+    pub fn cancel(&mut self, id: InvitationId) -> bool {
+        self.finish_active(id, Outcome::Cancelled)
+    }
     pub fn note_persisted(
         &mut self,
         id: InvitationId,
     ) -> Option<(Address, bool, Option<[u8; 16]>)> {
         let e = self.current_mut(id)?;
-        let peer = e.peer;
-        match &e.state {
-            ExchangeState::PersistingGrant { .. } => {
-                let ExchangeState::PersistingGrant { upgrading, confirm, pake } =
-                    std::mem::replace(&mut e.state, ExchangeState::AwaitingAdmin)
-                else {
-                    unreachable!();
-                };
-                e.state =
-                    ExchangeState::WaitingDone { upgrading, pake: Some(pake), peer_saved: false };
-                Some((peer, true, Some(confirm)))
-            }
-            ExchangeState::PersistingJoin { .. } => {
-                let ExchangeState::PersistingJoin { upgrading, pake } =
-                    std::mem::replace(&mut e.state, ExchangeState::AwaitingAdmin)
-                else {
-                    unreachable!();
-                };
-                e.state = ExchangeState::WaitingCommit { upgrading, pake: Some(pake) };
-                Some((peer, false, None))
-            }
-            _ => None,
-        }
+        let ExchangeState::Persisting { confirm } = e.state else { return None };
+        e.state = if confirm.is_some() {
+            ExchangeState::WaitingDone { peer_saved: false }
+        } else {
+            ExchangeState::WaitingCommit
+        };
+        Some((e.peer, confirm.is_some(), confirm))
     }
     pub fn note_peer_saved(&mut self, id: InvitationId) -> bool {
-        let Some(e) = self.current_mut(id) else { return false };
-        let ExchangeState::WaitingDone { peer_saved, .. } = &mut e.state else {
+        let Some(Exchange { state: ExchangeState::WaitingDone { peer_saved }, .. }) =
+            self.current_mut(id)
+        else {
             return false;
         };
         *peer_saved = true;
         true
     }
     pub fn note_confirmed(&mut self, id: InvitationId) -> bool {
-        let Some(e) = self.current_mut(id) else { return false };
-        if !matches!(
-            e.state,
-            ExchangeState::WaitingDone { .. } | ExchangeState::WaitingCommit { .. }
-        ) {
+        let Some(e) = self.current_mut(id).filter(|e| {
+            matches!(e.state, ExchangeState::WaitingDone { .. } | ExchangeState::WaitingCommit)
+        }) else {
             return false;
-        }
+        };
         e.finish(Outcome::Success);
         true
     }
@@ -755,18 +479,9 @@ impl Enrollment {
             e.id == id
                 && matches!(
                     &e.state,
-                    ExchangeState::Finished {
-                        outcome: Outcome::Success,
-                        dismissal: Some(d),
-                        ..
-                    } if d.accepts(proof)
+                    ExchangeState::Finished { outcome: Outcome::Success, dismissal: Some(d) } if d.accepts(proof)
                 )
         });
-    }
-    pub fn cancel(&mut self, id: InvitationId) -> bool {
-        let Some(e) = self.current_mut(id).filter(|e| e.phase().active()) else { return false };
-        e.finish(Outcome::Cancelled);
-        true
     }
     pub fn on_tick(&mut self, now: MonoMs) -> bool {
         let Some(e) = self.current.as_mut().filter(|e| e.phase().active() && now.0 >= e.expiry.0)
@@ -777,29 +492,24 @@ impl Enrollment {
         true
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn addr(n: u8) -> Address {
         Address::new([n, 9, 8, 7, 6, 5]).unwrap()
     }
-
     #[test]
     fn five_wrong_codes_stop_and_a_replay_does_not_burn_two_attempts() {
-        let mut e = Enrollment::default();
-        let id = InvitationId::new([9; 16]);
-        assert!(e.begin_invite(
+        let (mut e, id) = (Enrollment::default(), InvitationId::new([9; 16]));
+        assert!(e.begin_outgoing(
             addr(1),
             addr(2),
             "xps",
-            Code::parse("012345").unwrap(),
+            AuthKind::Code(Code::parse("012345").unwrap()),
             id,
             MonoMs(0)
         ));
-        assert!(e.mark_delivered(id));
-        assert_eq!(e.displayed_code().as_deref(), Some("012345"));
+        assert!(e.mark_delivered(id) && e.displayed_code().as_deref() == Some("012345"));
         assert!(e.auth_rejected(id, 0, MonoMs(1_000)) && !e.auth_rejected(id, 0, MonoMs(1_000)));
         assert_eq!(e.current.as_ref().unwrap().code_attempt(), 1);
         for attempt in 1..4 {
@@ -807,30 +517,27 @@ mod tests {
         }
         assert_eq!(e.phase(), Phase::Inviting);
         assert!(e.auth_rejected(id, 4, MonoMs(10_000)));
-        assert_eq!(e.phase(), Phase::Error);
-        assert!(e.displayed_code().is_none());
+        assert_eq!((e.phase(), e.displayed_code()), (Phase::Error, None));
     }
-
     #[test]
     fn third_party_invite_cannot_displace_active_outgoing_invite() {
-        let mut e = Enrollment::default();
-        let id = InvitationId::new([9; 16]);
-        assert!(e.begin_invite(
+        let (mut e, id) = (Enrollment::default(), InvitationId::new([9; 16]));
+        assert!(e.begin_outgoing(
             addr(5),
             addr(6),
             "gram",
-            Code::parse("012345").unwrap(),
+            AuthKind::Code(Code::parse("012345").unwrap()),
             id,
             MonoMs(0)
         ));
-        assert!(!e.receive_invite(
+        assert!(!e.receive_incoming(
             addr(5),
             addr(1),
             "spoof",
+            None,
             InvitationId::new([2; 16]),
             MonoMs(10)
         ));
-        assert_eq!(e.peer(), Some((addr(6), "gram")));
-        assert_eq!(e.phase(), Phase::Connecting);
+        assert_eq!((e.peer(), e.phase()), (Some((addr(6), "gram")), Phase::Connecting));
     }
 }

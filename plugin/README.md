@@ -84,7 +84,6 @@ Light-theme artwork keeps its original palette, with the same optional dim state
 
 ```
 deno run --allow-read plugin/tests/model.test.js
-deno run --allow-read plugin/tests/replay.test.js
 ```
 
 `MeshArtwork.qml` is the shared framing interface for both case and standalone

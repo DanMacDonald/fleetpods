@@ -34,9 +34,7 @@ fn main() -> ExitCode {
         ),
         "lint" => lint(),
         "list" => {
-            for i in 1..=32 {
-                println!("a{i:02}");
-            }
+            (1..=32).for_each(|i| println!("a{i:02}"));
             ExitCode::SUCCESS
         }
         other => {
@@ -62,51 +60,24 @@ Usage: cargo xtask <command>
 }
 
 fn lint() -> ExitCode {
-    let mut violations = Vec::new();
     const SRC_RULES: &[(&[&str], Option<&str>, &str)] = &[
-        (
-            &["todo!(", "unimplemented!(", "dbg!("],
-            None,
-            "debug/placeholder macro in production code — fix: implement or remove it",
-        ),
-        (
-            &["#[cfg(test)]"],
-            None,
-            "#[cfg(test)] backdoor in production code — fix: test through public API or #[cfg(feature = \"formal\")]",
-        ),
-        (
-            &["pa_sink_state_t"],
-            Some("src/linux/pipewire.rs"),
-            "raw pa_sink_state_t outside pipewire.rs — fix: use SinkState::from_raw",
-        ),
-        (
-            &["Command::new(\"pw-cli\")"],
-            Some("src/linux/pipewire.rs"),
-            "direct pw-cli spawn — fix: route through PipeWireSession / run_pw_cli",
-        ),
-        (
-            &[".accessory.ownership ="],
-            None,
-            "direct ownership write bypasses source retirement — fix: call Accessory::note_ownership",
-        ),
-        (
-            &["Input::Radio", "b\"pf1"],
-            None,
-            "unauthenticated postcard channel — fix: use authenticated fleet::crypto AEAD",
-        ),
+        (&["todo!(", "unimplemented!(", "dbg!("], None, "debug/placeholder macro in production code — fix: implement or remove it"),
+        (&["#[cfg(test)]"], None, "#[cfg(test)] backdoor in production code — fix: test through public API or #[cfg(feature = \"formal\")]"),
+        (&["pa_sink_state_t"], Some("src/linux/pipewire.rs"), "raw pa_sink_state_t outside pipewire.rs — fix: use SinkState::from_raw"),
+        (&["Command::new(\"pw-cli\")"], Some("src/linux/pipewire.rs"), "direct pw-cli spawn — fix: route through PipeWireSession / run_pw_cli"),
+        (&[".accessory.ownership ="], None, "direct ownership write bypasses source retirement — fix: call Accessory::note_ownership"),
+        (&["Input::Radio", "b\"pf1"], None, "unauthenticated postcard channel — fix: use authenticated fleet::crypto AEAD"),
     ];
+    let mut violations = Vec::new();
     walk(Path::new("src"), None, Some("rs"), &mut |rel, src| {
         let prod = &src[..src.find("\n#[cfg(test)]").unwrap_or(src.len())];
-        for (idx, line) in prod.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
-                continue;
-            }
+        for (idx, trimmed) in
+            prod.lines().map(str::trim).enumerate().filter(|(_, l)| !l.starts_with("//"))
+        {
             for &(needles, exempt, msg) in SRC_RULES {
-                if exempt.is_some_and(|e| rel.ends_with(e)) {
-                    continue;
-                }
-                if needles.iter().any(|n| trimmed.contains(n)) {
+                if !exempt.is_some_and(|e| rel.ends_with(e))
+                    && needles.iter().any(|n| trimmed.contains(n))
+                {
                     violations.push(format!("{rel}:{}: {msg}", idx + 1));
                 }
             }
@@ -145,60 +116,44 @@ fn lint() -> ExitCode {
     }
     if violations.is_empty() {
         eprintln!("xtask lint: all structural invariants passed");
-        ExitCode::SUCCESS
-    } else {
-        for v in &violations {
-            eprintln!("LINT FAIL: {v}");
-        }
-        ExitCode::from(1)
+        return ExitCode::SUCCESS;
     }
+    violations.iter().for_each(|v| eprintln!("LINT FAIL: {v}"));
+    ExitCode::from(1)
 }
 
 fn walk(dir: &Path, skip_dir: Option<&str>, ext: Option<&str>, f: &mut impl FnMut(&str, &str)) {
     let Ok(entries) = fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in entries.flatten().map(|e| e.path()) {
         if path.is_dir() {
             if skip_dir.is_none_or(|s| path.file_name().and_then(|n| n.to_str()) != Some(s)) {
                 walk(&path, skip_dir, ext, f);
             }
-            continue;
-        }
-        if ext.is_some_and(|e| path.extension().and_then(|x| x.to_str()) != Some(e)) {
-            continue;
-        }
-        if let Ok(src) = fs::read_to_string(&path) {
-            f(&path.to_string_lossy(), &src);
+        } else if ext.is_none_or(|e| path.extension().and_then(|x| x.to_str()) == Some(e)) {
+            if let Ok(src) = fs::read_to_string(&path) {
+                f(&path.to_string_lossy(), &src);
+            }
         }
     }
 }
 
 fn accept(args: &[String]) -> ExitCode {
     let base = ["test", "-p", "fleetpods", "--features", "accept", "--test", "accept", "--"];
-    let list = cargo().args(base).arg("--list").output();
-    match list {
+    let missing_err = match cargo().args(base).arg("--list").output() {
         Ok(out) if out.status.success() => {
             let listed = String::from_utf8_lossy(&out.stdout);
-            let missing: Vec<String> = (1..=32)
+            let missing: Vec<_> = (1..=32)
                 .map(|i| format!("a{i:02}"))
                 .filter(|id| !listed.contains(&format!("::{id}_")))
                 .collect();
-            if !missing.is_empty() {
-                eprintln!("acceptance suite is missing: {}", missing.join(" "));
-                return ExitCode::from(1);
-            }
+            (!missing.is_empty()).then(|| missing.join(" "))
         }
-        Ok(out) => {
-            eprintln!(
-                "acceptance suite is missing: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-            return ExitCode::from(1);
-        }
-        Err(err) => {
-            eprintln!("acceptance suite is missing: {err}");
-            return ExitCode::from(1);
-        }
+        Ok(out) => Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        Err(err) => Some(err.to_string()),
+    };
+    if let Some(msg) = missing_err {
+        eprintln!("acceptance suite is missing: {msg}");
+        return ExitCode::from(1);
     }
     let mut extra: Vec<String> = args.iter().filter(|a| a.as_str() != "--").cloned().collect();
     if !extra.iter().any(|a| a.starts_with("--test-threads")) {

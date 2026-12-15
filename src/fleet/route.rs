@@ -1,12 +1,10 @@
 use super::crypto::{fresh_within, FleetKeys, Reader, ROUTE_DOMAIN};
 use super::presence::SKEW_MS;
 use crate::types::{Address, UnixMs};
-
 pub const VERSION: u8 = 5;
 pub const PACKET_LEN: usize = 111;
 pub const LIFETIME_MS: u64 = 30_000;
 pub const RETRY_MS: u64 = 1_500;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Kind {
@@ -15,7 +13,6 @@ pub enum Kind {
     Connection = 3,
     Complete = 4,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Answer {
@@ -28,22 +25,21 @@ pub enum Answer {
     ConnectionFailed = 6,
     VerifyConnection = 7,
 }
-
 impl Answer {
     pub fn text(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Busy => "peer_busy",
-            Self::Unavailable => "control_unavailable",
-            Self::RosterChanged => "roster_changed",
-            Self::WriteFailed => "priority_write_failed",
-            Self::TimedOut => "timed_out",
-            Self::ConnectionFailed => "connection_failed",
-            Self::VerifyConnection => "verify_connection",
-        }
+        const S: [&str; 8] = [
+            "ok",
+            "peer_busy",
+            "control_unavailable",
+            "roster_changed",
+            "priority_write_failed",
+            "timed_out",
+            "connection_failed",
+            "verify_connection",
+        ];
+        S[self as usize]
     }
 }
-
 #[derive(Clone)]
 pub struct Message {
     pub kind: Kind,
@@ -58,49 +54,42 @@ pub struct Message {
     pub accessory: Address,
     pub retain: Option<Address>,
 }
-
 pub fn advertise(m: &Message, keys: &FleetKeys) -> Option<Vec<u8>> {
-    if !valid_message(m) {
-        return None;
-    }
-    let mut body = Vec::with_capacity(82);
-    body.extend([m.kind as u8, m.result as u8]);
-    body.extend(m.source.bytes());
-    body.extend(m.target.bytes());
-    body.extend(m.source_session);
-    body.extend(m.target_session);
-    body.extend(m.sequence.to_be_bytes());
-    body.extend(m.transaction);
-    body.extend(m.sent.0.to_be_bytes());
-    body.extend(m.accessory.bytes());
-    body.extend(m.retain.map_or([0; 6], Address::bytes));
-    keys.seal(VERSION, ROUTE_DOMAIN, &body)
+    valid_message(m).then(|| {
+        let body = [
+            &[m.kind as u8, m.result as u8][..],
+            &m.source.bytes(),
+            &m.target.bytes(),
+            &m.source_session,
+            &m.target_session,
+            &m.sequence.to_be_bytes(),
+            &m.transaction,
+            &m.sent.0.to_be_bytes(),
+            &m.accessory.bytes(),
+            &m.retain.map_or([0; 6], Address::bytes),
+        ]
+        .concat();
+        keys.seal(VERSION, ROUTE_DOMAIN, &body)
+    })?
 }
-
 pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Message> {
+    use Answer::*;
+    const KINDS: [Kind; 4] = [Kind::Request, Kind::Admission, Kind::Connection, Kind::Complete];
+    const ANSWERS: [Answer; 8] = [
+        Ok,
+        Busy,
+        Unavailable,
+        RosterChanged,
+        WriteFailed,
+        TimedOut,
+        ConnectionFailed,
+        VerifyConnection,
+    ];
     let body = keys.open_fixed(VERSION, PACKET_LEN - 29, ROUTE_DOMAIN, packet)?;
     let mut r = Reader::new(&body);
-    let kind = match r.u8()? {
-        1 => Kind::Request,
-        2 => Kind::Admission,
-        3 => Kind::Connection,
-        4 => Kind::Complete,
-        _ => return None,
-    };
-    let result = match r.u8()? {
-        0 => Answer::Ok,
-        1 => Answer::Busy,
-        2 => Answer::Unavailable,
-        3 => Answer::RosterChanged,
-        4 => Answer::WriteFailed,
-        5 => Answer::TimedOut,
-        6 => Answer::ConnectionFailed,
-        7 => Answer::VerifyConnection,
-        _ => return None,
-    };
     let m = Message {
-        kind,
-        result,
+        kind: *KINDS.get(usize::from(r.u8()?.checked_sub(1)?))?,
+        result: *ANSWERS.get(usize::from(r.u8()?))?,
         source: r.addr()?,
         target: r.addr()?,
         source_session: r.take::<16>()?,
@@ -113,42 +102,41 @@ pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Message> {
     };
     valid_message(&m).then_some(m)
 }
-
 pub fn fresh(sent: UnixMs, now: UnixMs) -> bool {
     fresh_within(sent, now, SKEW_MS, LIFETIME_MS, true)
 }
-
 fn valid_message(m: &Message) -> bool {
-    if m.source == m.target
-        || m.accessory == m.source
-        || m.accessory == m.target
-        || m.source_session == [0; 16]
-        || m.target_session == [0; 16]
-        || m.sequence == 0
-        || m.sent.0 == 0
-        || (m.result == Answer::VerifyConnection && m.kind != Kind::Admission)
-        || (m.kind == Kind::Request && m.result != Answer::Ok)
-    {
-        return false;
-    }
+    ret!(
+        m.source == m.target
+            || m.accessory == m.source
+            || m.accessory == m.target
+            || m.source_session == [0; 16]
+            || m.target_session == [0; 16]
+            || m.sequence == 0
+            || m.sent.0 == 0
+            || (m.result == Answer::VerifyConnection && m.kind != Kind::Admission)
+            || (m.kind == Kind::Request && m.result != Answer::Ok),
+        false
+    );
     match m.retain {
         None => {
             m.kind == Kind::Request
                 || (m.kind == Kind::Admission
                     && !matches!(m.result, Answer::Ok | Answer::VerifyConnection))
         }
-        Some(retain) => {
-            let blocked = if matches!(m.kind, Kind::Request | Kind::Connection) {
-                m.source
-            } else {
-                m.target
-            };
-            retain != m.accessory && retain != blocked
+        Some(ret) => {
+            ret != m.accessory
+                && ret
+                    != if matches!(m.kind, Kind::Request | Kind::Connection) {
+                        m.source
+                    } else {
+                        m.target
+                    }
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum Phase {
     #[default]
     Idle,
@@ -160,57 +148,43 @@ pub enum Phase {
     Success,
     Failed,
 }
-
 impl Phase {
     pub fn wire(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::WaitingAdmission => "waiting_admission",
-            Self::Admitting => "admitting",
-            Self::Connecting => "connecting",
-            Self::WaitingConnection => "waiting_connection",
-            Self::WaitingCompletion => "waiting_completion",
-            Self::Success => "success",
-            Self::Failed => "failed",
-        }
+        const S: [&str; 8] = [
+            "idle",
+            "waiting_admission",
+            "admitting",
+            "connecting",
+            "waiting_connection",
+            "waiting_completion",
+            "success",
+            "failed",
+        ];
+        S[self as usize]
     }
     pub fn busy(self) -> bool {
-        matches!(
-            self,
-            Self::WaitingAdmission
-                | Self::Admitting
-                | Self::Connecting
-                | Self::WaitingConnection
-                | Self::WaitingCompletion
-        )
+        !matches!(self, Self::Idle | Self::Success | Self::Failed)
     }
 }
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum Intent {
     #[default]
     None,
     Claim,
     Release,
 }
-
 impl Intent {
     pub fn wire(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Claim => "claim",
-            Self::Release => "release",
-        }
+        ["none", "claim", "release"][self as usize]
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Start {
     Sent { tx: u64 },
     Duplicate,
     Busy,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Outcome {
     pub at: UnixMs,
@@ -218,8 +192,7 @@ pub struct Outcome {
     pub peer: Address,
     pub retain: Option<Address>,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Routing {
     pub phase: Phase,
     pub tx: u64,
@@ -227,48 +200,16 @@ pub struct Routing {
     pub peer: Option<Address>,
     pub retain: Option<Address>,
     pub error: &'static str,
-    admitted: bool,
-    pub intent: Intent,
     pub outcome: Option<Outcome>,
-    helper: bool,
 }
-
-impl Default for Routing {
-    fn default() -> Self {
-        Self {
-            phase: Phase::Idle,
-            tx: 0,
-            next_tx: 0,
-            peer: None,
-            retain: None,
-            error: "",
-            admitted: false,
-            intent: Intent::None,
-            outcome: None,
-            helper: false,
-        }
-    }
-}
-
 impl Routing {
-    fn begin(&mut self, peer: Address, tx: u64, phase: Phase, helper: bool) {
-        (self.tx, self.peer, self.retain, self.phase, self.error, self.admitted, self.helper) =
-            (tx, Some(peer), None, phase, "", false, helper);
-    }
-    pub fn want_seat(&self) -> bool {
-        self.intent == Intent::Claim
-    }
-    pub fn admission(&self) -> &'static str {
-        if self.admitted {
-            "ok"
-        } else {
-            "none"
-        }
+    fn begin(&mut self, peer: Address, tx: u64, phase: Phase) {
+        (self.tx, self.peer, self.retain, self.phase, self.error) =
+            (tx, Some(peer), None, phase, "");
     }
     pub fn clear_failed(&mut self) {
         if self.phase == Phase::Failed {
-            (self.phase, self.error, self.peer, self.retain, self.admitted) =
-                (Phase::Idle, "", None, None, false);
+            (self.phase, self.error, self.peer, self.retain) = (Phase::Idle, "", None, None);
         }
     }
     pub fn restart(&mut self) {
@@ -278,87 +219,73 @@ impl Routing {
         }
     }
     pub fn start(&mut self, peer: Address) -> Start {
-        if self.phase.busy() {
-            return if self.peer == Some(peer) { Start::Duplicate } else { Start::Busy };
-        }
+        ret!(
+            self.phase.busy(),
+            if self.peer == Some(peer) { Start::Duplicate } else { Start::Busy }
+        );
         self.next_tx += 1;
         let tx = self.next_tx;
-        self.begin(peer, tx, Phase::WaitingAdmission, false);
+        self.begin(peer, tx, Phase::WaitingAdmission);
         Start::Sent { tx }
     }
     pub fn accept_request(&mut self, peer: Address, tx: u64) -> bool {
-        if self.phase.busy() {
-            return false;
-        }
+        ret!(self.phase.busy(), false);
         self.next_tx = self.next_tx.max(tx);
-        self.begin(peer, tx, Phase::Admitting, true);
+        self.begin(peer, tx, Phase::Admitting);
         true
     }
     pub fn grant(&mut self, tx: u64, retain: Option<Address>) -> bool {
-        if tx != self.tx || self.phase != Phase::Admitting {
-            return false;
-        }
-        (self.retain, self.phase, self.admitted) = (retain, Phase::WaitingConnection, true);
-        true
+        (tx == self.tx && self.phase == Phase::Admitting)
+            .then(|| (self.retain, self.phase) = (retain, Phase::WaitingConnection))
+            .is_some()
     }
     pub fn peer_busy(&mut self, tx: u64) -> bool {
-        if tx != self.tx || self.phase != Phase::WaitingAdmission {
-            return false;
-        }
-        self.error = "peer_busy";
-        true
+        (tx == self.tx && self.phase == Phase::WaitingAdmission)
+            .then(|| self.error = "peer_busy")
+            .is_some()
     }
     pub fn admit(&mut self, tx: u64, retain: Option<Address>) -> bool {
-        if tx != self.tx || self.phase != Phase::WaitingAdmission {
-            return false;
-        }
-        (self.retain, self.admitted, self.phase) = (retain, true, Phase::Connecting);
-        true
+        (tx == self.tx && self.phase == Phase::WaitingAdmission)
+            .then(|| (self.retain, self.phase) = (retain, Phase::Connecting))
+            .is_some()
     }
     pub fn note_connecting(&mut self, tx: u64) -> bool {
-        if tx != self.tx || !self.phase.busy() {
-            return false;
-        }
-        self.phase = Phase::WaitingCompletion;
-        true
+        (tx == self.tx && matches!(self.phase, Phase::Connecting | Phase::WaitingCompletion))
+            .then(|| self.phase = Phase::WaitingCompletion)
+            .is_some()
     }
     pub fn complete(&mut self, tx: u64, alongside: bool, at: UnixMs) -> bool {
         let (true, Some(peer)) = (tx == self.tx && self.phase.busy(), self.peer) else {
             return false;
         };
-        (self.phase, self.error) = (Phase::Success, "");
-        let result = match (self.helper, alongside) {
+        let helper = matches!(self.phase, Phase::Admitting | Phase::WaitingConnection);
+        let result = match (helper, alongside) {
             (true, true) => "admitted_alongside",
             (true, false) => "admitted",
             (false, true) => "joined_alongside",
             (false, false) => "joined",
         };
+        (self.phase, self.error) = (Phase::Success, "");
         self.outcome = Some(Outcome { at, result, peer, retain: self.retain });
         true
     }
     pub fn fail(&mut self, tx: u64, reason: &'static str, at: UnixMs) -> bool {
-        let (true, Some(peer)) =
-            (tx == self.tx && self.phase.busy() && (self.helper || !self.admitted), self.peer)
-        else {
-            return false;
-        };
+        let ok = matches!(
+            self.phase,
+            Phase::WaitingAdmission | Phase::Admitting | Phase::WaitingConnection
+        );
+        let (true, Some(peer)) = (tx == self.tx && ok, self.peer) else { return false };
         (self.phase, self.error) = (Phase::Failed, reason);
         self.outcome = Some(Outcome { at, result: reason, peer, retain: self.retain });
         true
     }
-    pub fn claim_audio(&mut self) {
-        self.intent = Intent::Claim;
-    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn addr(b: u8) -> Address {
         Address::new([b, 0, 0, 0, 0, 1]).unwrap()
     }
-
     #[test]
     fn route_aead_round_trip_tamper_and_retain_guard() {
         let (keys, other) = (
@@ -386,7 +313,6 @@ mod tests {
         let mut bad = frame.clone();
         *bad.last_mut().unwrap() ^= 1;
         assert!(read(&bad, &keys).is_none());
-
         let mut adm = Message {
             kind: Kind::Admission,
             source: addr(2),

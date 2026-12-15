@@ -1,10 +1,8 @@
+use fleetpods::audio::mic as queue;
+use fleetpods::linux::control::ControlLink;
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-
-use fleetpods::audio::mic as queue;
-use fleetpods::linux::control::ControlLink;
-
 #[test]
 fn control_link_preserves_seqpacket_boundaries_handles_eagain_and_closes_on_eof() {
     let mut fds = [-1i32; 2];
@@ -25,20 +23,16 @@ fn control_link_preserves_seqpacket_boundaries_handles_eagain_and_closes_on_eof(
     };
     let initial_id = left.identity().expect("open identity");
     assert!(left.read_packets().unwrap().is_empty() && left.is_open());
-
     right.send(&[4, 0, 4, 0, 1]).unwrap();
     right.send(&[4, 0, 4, 0, 2, 3]).unwrap();
     assert_eq!(left.read_packets().unwrap(), vec![vec![4, 0, 4, 0, 1], vec![4, 0, 4, 0, 2, 3]]);
-
     right.close();
-    // Another parallel e2e test may briefly hold a pre-execve copy of fds[1] across fork(),
-    // so retry on empty WouldBlock reads until EOF propagates.
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
     let err = loop {
         match left.read_packets() {
             Err(err) => break err,
             Ok(pkts) => {
-                assert!(pkts.is_empty(), "unexpected packet after peer close: {pkts:?}");
+                assert!(pkts.is_empty(), "unexpected packet after close: {pkts:?}");
                 assert!(std::time::Instant::now() < deadline, "peer close never produced EOF");
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -48,7 +42,6 @@ fn control_link_preserves_seqpacket_boundaries_handles_eagain_and_closes_on_eof(
     assert!(!left.is_open() && left.identity().is_none() && Some(initial_id) != left.identity());
     assert_eq!(left.send(&[1, 2, 3]).unwrap_err().kind(), io::ErrorKind::NotConnected);
 }
-
 #[test]
 fn mic_spsc_queue_transfers_frames_across_os_threads_without_tearing() {
     let (mut tx, mut rx) = queue::spsc();
@@ -67,8 +60,7 @@ fn mic_spsc_queue_transfers_frames_across_os_threads_without_tearing() {
         loop {
             let n = rx.pop(&mut buf);
             if n > 0 {
-                assert_eq!(n, 64);
-                assert!(buf.iter().all(|&v| v == buf[0]));
+                assert!(n == 64 && buf.iter().all(|&v| v == buf[0]));
                 received += 1;
             } else if done.load(Ordering::Acquire) {
                 break;

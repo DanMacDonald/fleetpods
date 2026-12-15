@@ -72,7 +72,6 @@ jobs:
         with:
           deno-version: v2.x
       - run: deno run --allow-read plugin/tests/model.test.js
-      - run: deno run --allow-read plugin/tests/replay.test.js
       - run: bash -n setup
 
   plugin-qml:

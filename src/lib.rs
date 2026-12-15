@@ -1,3 +1,15 @@
+macro_rules! ret {
+    ($cond:expr) => {
+        if $cond {
+            return;
+        }
+    };
+    ($cond:expr, $val:expr) => {
+        if $cond {
+            return $val;
+        }
+    };
+}
 pub mod audio;
 pub mod daemon;
 mod devices;

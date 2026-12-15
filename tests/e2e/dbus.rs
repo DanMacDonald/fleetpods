@@ -1,25 +1,21 @@
+use super::Sandbox;
+use dbus::arg::Variant;
+use dbus::blocking::Connection;
+use dbus::channel::Channel;
+use dbus::message::{MatchRule, Message, MessageType};
+use fleetpods::linux::bluez::{self, Notice, VerifiedMessage};
+use fleetpods::linux::players;
+use fleetpods::step::Input;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-
-use dbus::arg::Variant;
-use dbus::blocking::Connection;
-use dbus::channel::Channel;
-use dbus::message::{MatchRule, Message};
-use fleetpods::linux::bluez::{self, Notice, VerifiedMessage};
-use fleetpods::linux::players;
-use fleetpods::step::Input;
-
-use super::Sandbox;
-
 struct PrivateBus {
     child: Child,
     address: String,
     _sandbox: Sandbox,
 }
-
 impl PrivateBus {
     fn start(tag: &str) -> Self {
         let sandbox = Sandbox::new(tag);
@@ -34,41 +30,37 @@ impl PrivateBus {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .expect("spawn private dbus-daemon");
+            .expect("dbus-daemon");
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
         let address = line.trim().to_string();
         assert!(address.starts_with("unix:"));
         Self { child, address, _sandbox: sandbox }
     }
-
     fn connect(&self) -> Connection {
-        let mut ch = Channel::open_private(&self.address).expect("open private dbus");
-        ch.register().expect("register private dbus");
+        let mut ch = Channel::open_private(&self.address).expect("open dbus");
+        ch.register().expect("register dbus");
         Connection::from(ch)
     }
 }
-
 impl Drop for PrivateBus {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
-
 #[test]
 fn players_discovers_tracks_and_controls_mock_mpris_over_real_dbus() {
     let bus = PrivateBus::start("dbus-mpris");
     let svc = "org.mpris.MediaPlayer2.fleetpodstest";
     let (mock_addr, calls, playback) = (
         bus.address.clone(),
-        Arc::new(Mutex::new(Vec::<String>::new())),
+        Arc::new(Mutex::new(Vec::new())),
         Arc::new(Mutex::new("Playing".to_string())),
     );
     let (calls_bg, playback_bg) = (Arc::clone(&calls), Arc::clone(&playback));
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let (cmd_tx, cmd_rx) = mpsc::channel::<&'static str>();
-
+    let ((ready_tx, ready_rx), (cmd_tx, cmd_rx)) =
+        (mpsc::channel(), mpsc::channel::<&'static str>());
     let mock_thread = std::thread::spawn(move || {
         let mut ch = Channel::open_private(&mock_addr).unwrap();
         ch.register().unwrap();
@@ -103,7 +95,7 @@ fn players_discovers_tracks_and_controls_mock_mpris_over_real_dbus() {
             }
             let _ = conn.channel().read_write(Some(Duration::from_millis(10)));
             while let Some(msg) = conn.channel().pop_message() {
-                if msg.msg_type() != dbus::message::MessageType::MethodCall {
+                if msg.msg_type() != MessageType::MethodCall {
                     continue;
                 }
                 let member = msg.member().map(|m| m.to_string()).unwrap_or_default();
@@ -122,11 +114,10 @@ fn players_discovers_tracks_and_controls_mock_mpris_over_real_dbus() {
             }
         }
     });
-
-    ready_rx.recv_timeout(Duration::from_secs(2)).expect("mock MPRIS ready");
+    ready_rx.recv_timeout(Duration::from_secs(2)).expect("mock ready");
     let (tx, rx) = mpsc::channel();
-    let mut handle = players::spawn_on_address(bus.address.clone(), tx).expect("spawn players");
-
+    let mut handle =
+        players::spawn_on_address(bus.address.clone(), tx.into()).expect("spawn players");
     let wait_msg = |pred: fn(Input) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -137,7 +128,6 @@ fn players_discovers_tracks_and_controls_mock_mpris_over_real_dbus() {
             }
         }
     };
-
     wait_msg(
         |i| matches!(i, Input::Players(l) if l.iter().any(|p| p.service == "org.mpris.MediaPlayer2.fleetpodstest" && p.playing)),
     );
@@ -149,18 +139,15 @@ fn players_discovers_tracks_and_controls_mock_mpris_over_real_dbus() {
     wait_msg(
         |i| matches!(i, Input::Player { service, playing: None } if service == "org.mpris.MediaPlayer2.fleetpodstest"),
     );
-
     handle.send(("Pause", vec![svc.into()]));
     handle.send(("Play", vec![svc.into()]));
     super::wait_until(Duration::from_secs(2), || {
         calls.lock().unwrap().as_slice() == ["Pause", "Play"]
     });
-
     handle.stop();
     let _ = cmd_tx.send("stop");
     mock_thread.join().unwrap();
 }
-
 #[test]
 fn bluez_verified_message_rejects_spoofed_unicast_signal_on_real_dbus() {
     let bus = PrivateBus::start("dbus-spoof");
@@ -172,7 +159,6 @@ fn bluez_verified_message_rejects_spoofed_unicast_signal_on_real_dbus() {
             &MatchRule::new_signal("org.freedesktop.login1.Manager", "PrepareForSleep").match_str(),
         )
         .unwrap();
-
     for sender in [&attacker, &legit] {
         let mut sig = Message::new_signal(
             "/org/freedesktop/login1",
@@ -185,9 +171,8 @@ fn bluez_verified_message_rejects_spoofed_unicast_signal_on_real_dbus() {
         sender.channel().send(sig).unwrap();
         sender.channel().flush();
     }
-
-    let (mut rejected_spoof, mut accepted_genuine) = (false, false);
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let (mut rejected_spoof, mut accepted_genuine, deadline) =
+        (false, false, Instant::now() + Duration::from_secs(2));
     while Instant::now() < deadline && !(rejected_spoof && accepted_genuine) {
         let _ = daemon_conn.channel().read_write(Some(Duration::from_millis(20)));
         while let Some(msg) = daemon_conn.channel().pop_message() {

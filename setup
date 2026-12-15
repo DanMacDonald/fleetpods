@@ -12,13 +12,10 @@ case "${1:-}" in
   "") ;;
   --bin-dir)
     [[ $# == 2 && -d $2 ]] || { echo "Usage: ./setup [--bin-dir DIRECTORY]" >&2; exit 1; }
-    bin_dir=$(cd "$2" && pwd)
-    ;;
+    bin_dir=$(cd "$2" && pwd) ;;
   -h|--help)
-    echo "Usage: ./setup [--bin-dir DIRECTORY]"
-    echo "Build and install FleetPods, or install binaries from DIRECTORY."
-    exit 0
-    ;;
+    printf 'Usage: ./setup [--bin-dir DIRECTORY]\nBuild and install FleetPods, or install binaries from DIRECTORY.\n'
+    exit 0 ;;
   *) echo "Usage: ./setup [--bin-dir DIRECTORY]" >&2; exit 1 ;;
 esac
 
@@ -27,43 +24,33 @@ for command in systemctl omarchy omarchy-shell install awk mktemp; do
 done
 systemctl --user show-environment >/dev/null
 
-# Over SSH (or non-login shells), recover the live Omarchy/Hyprland session
-# environment so omarchy-shell and omarchy-restart-shell's restart-cover.qml
-# attach to the active Wayland display instead of aborting/segfaulting.
+newest_match() { find "$@" -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2- || true; }
+wayland_socket() { [[ ${WAYLAND_DISPLAY:-} == /* ]] && printf '%s' "$WAYLAND_DISPLAY" || printf '%s/%s' "${XDG_RUNTIME_DIR:-/run/user/$UID}" "${WAYLAND_DISPLAY:-}"; }
+
+# Over SSH (or non-login shells), recover the live Omarchy/Hyprland session environment
+# so omarchy-shell / omarchy-restart-shell attach to the active Wayland display.
 hydrate_omarchy_session_env() {
-  local user_env val hypr_dir display_socket display socket
+  local user_env val hypr_dir display socket
   user_env=$(systemctl --user show-environment 2>/dev/null || true)
-
-  if [[ -z ${XDG_RUNTIME_DIR:-} ]]; then
-    val=$(printf '%s\n' "$user_env" | sed -n 's/^XDG_RUNTIME_DIR=//p' | tail -n 1)
-    : "${val:=/run/user/$UID}"
-    [[ -d $val ]] && export XDG_RUNTIME_DIR=$val
-  fi
-
-  if [[ -z ${OMARCHY_PATH:-} ]]; then
-    val=$(printf '%s\n' "$user_env" | sed -n 's/^OMARCHY_PATH=//p' | tail -n 1)
-    [[ -n $val ]] && export OMARCHY_PATH=$val
-  fi
-
+  for var in XDG_RUNTIME_DIR OMARCHY_PATH; do
+    [[ -n ${!var:-} ]] && continue
+    val=$(printf '%s\n' "$user_env" | sed -n "s/^${var}=//p" | tail -n 1)
+    [[ $var == XDG_RUNTIME_DIR ]] && : "${val:=/run/user/$UID}"
+    [[ -n $val && ($var != XDG_RUNTIME_DIR || -d $val) ]] && export "$var=$val"
+  done
   local runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$UID}"
   if [[ -z ${HYPRLAND_INSTANCE_SIGNATURE:-} && -d $runtime_dir/hypr ]]; then
-    hypr_dir=$(find "$runtime_dir/hypr" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2- || true)
+    hypr_dir=$(newest_match "$runtime_dir/hypr" -mindepth 1 -maxdepth 1 -type d)
     [[ -n $hypr_dir ]] && export HYPRLAND_INSTANCE_SIGNATURE=${hypr_dir##*/}
   fi
-
-  display_socket=${WAYLAND_DISPLAY:-}
-  [[ $display_socket == /* ]] || display_socket="$runtime_dir/$display_socket"
-  if [[ -z ${WAYLAND_DISPLAY:-} || ! -S $display_socket ]]; then
+  if [[ -z ${WAYLAND_DISPLAY:-} || ! -S $(wayland_socket) ]]; then
     unset WAYLAND_DISPLAY
     if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && command -v hyprctl >/dev/null && command -v jq >/dev/null; then
-      display=$(hyprctl instances -j 2>/dev/null | jq -r --arg instance "$HYPRLAND_INSTANCE_SIGNATURE" \
-        '.[] | select(.instance == $instance) | .wl_socket // empty' 2>/dev/null || true)
-      if [[ -n $display && -S $runtime_dir/$display ]]; then
-        export WAYLAND_DISPLAY=$display
-      fi
+      display=$(hyprctl instances -j 2>/dev/null | jq -r --arg i "$HYPRLAND_INSTANCE_SIGNATURE" '.[] | select(.instance == $i) | .wl_socket // empty' 2>/dev/null || true)
+      [[ -n $display && -S $runtime_dir/$display ]] && export WAYLAND_DISPLAY=$display
     fi
     if [[ -z ${WAYLAND_DISPLAY:-} ]]; then
-      socket=$(find "$runtime_dir" -maxdepth 1 -type s -name 'wayland-[0-9]*' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2- || true)
+      socket=$(newest_match "$runtime_dir" -maxdepth 1 -type s -name 'wayland-[0-9]*')
       [[ -n $socket && -S $socket ]] && export WAYLAND_DISPLAY=${socket##*/}
     fi
   fi
@@ -74,169 +61,91 @@ omarchy plugin validate "$root"
 
 kernel_rpa_bug_affected() {
   [[ ${FLEETPODS_ALLOW_PRIVACY:-0} == 1 ]] && return 1
-  local rel major minor patch
-  rel=$(uname -r)
-  if [[ $rel =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))? ]]; then
-    major=$((10#${BASH_REMATCH[1]}))
-    minor=$((10#${BASH_REMATCH[2]}))
-    patch=$((10#${BASH_REMATCH[4]:-0}))
-    if (( major > 7 || (major == 7 && minor >= 4) \
-       || (major == 7 && minor == 3 && patch >= 7) \
-       || (major == 6 && minor == 18 && patch >= 66) \
-       || (major == 6 && minor == 12 && patch >= 120) )); then
-      return 1
-    fi
+  if [[ $(uname -r) =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))? ]]; then
+    local maj=$((10#${BASH_REMATCH[1]})) min=$((10#${BASH_REMATCH[2]})) pat=$((10#${BASH_REMATCH[4]:-0}))
+    (( maj > 7 || (maj == 7 && (min >= 4 || (min == 3 && pat >= 7))) \
+       || (maj == 6 && ((min == 18 && pat >= 66) || (min == 12 && pat >= 120))) )) && return 1
   fi
   return 0
 }
 
 configure_bluetooth_main_conf() {
   local conf="${FLEETPODS_BLUETOOTH_CONF:-/etc/bluetooth/main.conf}"
-  local custom_conf=0
+  local custom_conf=0 need_privacy_fix=0
   [[ -n ${FLEETPODS_BLUETOOTH_CONF:-} ]] && custom_conf=1
-  local need_privacy_fix=0
   kernel_rpa_bug_affected && need_privacy_fix=1
-  local have_did=0 have_int=0 have_win=0 bad_privacy=0
-
   if [[ -e $conf && ! -r $conf ]]; then
     echo "Warning: $conf exists but is not readable by $(id -un); refusing to overwrite it." >&2
     echo "Review and update $conf manually, then run: sudo systemctl restart bluetooth.service" >&2
     return 0
   fi
-
-  if [[ -r $conf ]]; then
-    read -r have_did have_int have_win bad_privacy < <(awk '
-      {
-        line = $0
-        sub(/\r$/, "", line)
-        low = tolower(line)
-      }
-      low ~ /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
-        sec = low
-        sub(/^[[:space:]]*\[[[:space:]]*/, "", sec)
-        sub(/[[:space:]]*\][[:space:]]*$/, "", sec)
-        next
-      }
-      sec == "general" && low ~ /^[[:space:]]*deviceid[[:space:]]*=[[:space:]]*bluetooth:004c:/ { did = 1 }
-      sec == "general" && low ~ /^[[:space:]]*privacy[[:space:]]*=/ {
-        val = low
-        sub(/^[[:space:]]*privacy[[:space:]]*=[[:space:]]*/, "", val)
-        sub(/[[:space:]]*[#;].*$/, "", val)
-        sub(/[[:space:]]+$/, "", val)
-        priv = (val != "" && val != "off") ? 1 : 0
-      }
-      sec == "le" && low ~ /^[[:space:]]*scanintervaldiscovery[[:space:]]*=[[:space:]]*[0-9]+/ { si = 1 }
-      sec == "le" && low ~ /^[[:space:]]*scanwindowdiscovery[[:space:]]*=[[:space:]]*[0-9]+/ { sw = 1 }
-      END { printf "%d %d %d %d\n", did + 0, si + 0, sw + 0, priv + 0 }
-    ' "$conf")
-    if (( have_did && have_int && have_win && (!need_privacy_fix || !bad_privacy) )); then
-      return 0
-    fi
-  fi
-
   local tmp=""
   tmp=$(mktemp)
   trap 'rm -f -- "${tmp:-}"' RETURN
-  awk -v have_did="$have_did" -v have_int="$have_int" -v have_win="$have_win" \
-      -v fix_privacy="$need_privacy_fix" '
-    function flush_section() {
-      if (sec == "general" && !have_did) {
-        print "DeviceID = bluetooth:004C:0000:0000"
-        have_did = 1
-      } else if (sec == "le") {
+  awk -v fix_privacy="$need_privacy_fix" '
+    function flush_sec() {
+      if (sec == "general" && !have_did) { print "DeviceID = bluetooth:004C:0000:0000"; have_did = 1 }
+      else if (sec == "le") {
         if (!have_int) { print "ScanIntervalDiscovery=72"; have_int = 1 }
         if (!have_win) { print "ScanWindowDiscovery=18"; have_win = 1 }
       }
     }
-    {
-      line = $0
-      sub(/\r$/, "", line)
-      low = tolower(line)
+    function sec_name(low, s) { s = low; sub(/^[[:space:]]*\[[[:space:]]*/, "", s); sub(/[[:space:]]*\][[:space:]]*$/, "", s); return s }
+    function active_privacy(low, v) {
+      if (low !~ /^[[:space:]]*privacy[[:space:]]*=/) return 0
+      v = low; sub(/^[[:space:]]*privacy[[:space:]]*=[[:space:]]*/, "", v); sub(/[[:space:]]*[#;].*$/, "", v); sub(/[[:space:]]+$/, "", v)
+      return (v != "" && v != "off")
     }
-    low ~ /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
-      flush_section()
-      sec = low
-      sub(/^[[:space:]]*\[[[:space:]]*/, "", sec)
-      sub(/[[:space:]]*\][[:space:]]*$/, "", sec)
-      if (sec == "general") seen_general = 1
-      if (sec == "le") seen_le = 1
-      print line
-      next
+    { sub(/\r$/, "", $0); lines[++n] = $0; low = tolower($0)
+      if (low ~ /^[[:space:]]*\[[^]]+\][[:space:]]*$/) { psec = sec_name(low); next }
+      if (psec == "general" && low ~ /^[[:space:]]*deviceid[[:space:]]*=[[:space:]]*bluetooth:004c:/) have_did = 1
+      if (psec == "le" && low ~ /^[[:space:]]*scanintervaldiscovery[[:space:]]*=[[:space:]]*[0-9]+/) have_int = 1
+      if (psec == "le" && low ~ /^[[:space:]]*scanwindowdiscovery[[:space:]]*=[[:space:]]*[0-9]+/) have_win = 1
     }
-    fix_privacy && sec == "general" && low ~ /^[[:space:]]*privacy[[:space:]]*=/ {
-      val = low
-      sub(/^[[:space:]]*privacy[[:space:]]*=[[:space:]]*/, "", val)
-      sub(/[[:space:]]*[#;].*$/, "", val)
-      sub(/[[:space:]]+$/, "", val)
-      if (val != "" && val != "off") {
-        print "#" line
-        next
-      }
-    }
-    sec == "general" && !have_did && low ~ /^[[:space:]]*deviceid[[:space:]]*=/ {
-      print "DeviceID = bluetooth:004C:0000:0000"
-      have_did = 1
-      next
-    }
-    sec == "general" && !have_did && low ~ /^[[:space:]]*#[[:space:]]*deviceid[[:space:]]*=/ {
-      print "DeviceID = bluetooth:004C:0000:0000"
-      have_did = 1
-      next
-    }
-    sec == "le" && !have_int && low ~ /^[[:space:]]*#[[:space:]]*scanintervaldiscovery[[:space:]]*=/ {
-      print "ScanIntervalDiscovery=72"
-      have_int = 1
-      next
-    }
-    sec == "le" && !have_win && low ~ /^[[:space:]]*#[[:space:]]*scanwindowdiscovery[[:space:]]*=/ {
-      print "ScanWindowDiscovery=18"
-      have_win = 1
-      next
-    }
-    { print line }
     END {
-      flush_section()
-      if (!seen_general) {
-        if (NR > 0) print ""
-        print "[General]"
-        print "DeviceID = bluetooth:004C:0000:0000"
+      for (i = 1; i <= n; i++) {
+        line = lines[i]; low = tolower(line)
+        if (low ~ /^[[:space:]]*\[[^]]+\][[:space:]]*$/) {
+          flush_sec(); sec = sec_name(low)
+          if (sec == "general") seen_g = 1; if (sec == "le") seen_l = 1
+          print line; continue
+        }
+        if (fix_privacy && sec == "general" && active_privacy(low)) { print "#" line; continue }
+        if (sec == "general" && !have_did && low ~ /^[[:space:]]*(#[[:space:]]*)?deviceid[[:space:]]*=/) {
+          print "DeviceID = bluetooth:004C:0000:0000"; have_did = 1; continue
+        }
+        if (sec == "le" && !have_int && low ~ /^[[:space:]]*#[[:space:]]*scanintervaldiscovery[[:space:]]*=/) {
+          print "ScanIntervalDiscovery=72"; have_int = 1; continue
+        }
+        if (sec == "le" && !have_win && low ~ /^[[:space:]]*#[[:space:]]*scanwindowdiscovery[[:space:]]*=/) {
+          print "ScanWindowDiscovery=18"; have_win = 1; continue
+        }
+        print line
       }
-      if (!seen_le) {
-        print ""
-        print "[LE]"
-        print "ScanIntervalDiscovery=72"
-        print "ScanWindowDiscovery=18"
-      }
+      flush_sec()
+      if (!seen_g) { if (n > 0) print ""; print "[General]"; print "DeviceID = bluetooth:004C:0000:0000" }
+      if (!seen_l) { print ""; print "[LE]"; print "ScanIntervalDiscovery=72"; print "ScanWindowDiscovery=18" }
     }
   ' <( [[ -r $conf ]] && cat -- "$conf" || true ) >"$tmp"
 
+  if [[ -r $conf ]] && cmp -s -- "$conf" "$tmp"; then
+    return 0
+  fi
   local applied=false
   if (( custom_conf )); then
-    if [[ -w $conf || (! -e $conf && -w $(dirname -- "$conf")) ]]; then
-      install -m 0644 -- "$tmp" "$conf" && applied=true
-    fi
+    [[ -w $conf || (! -e $conf && -w $(dirname -- "$conf")) ]] && install -m 0644 -- "$tmp" "$conf" && applied=true
   elif [[ -t 0 ]] && command -v sudo >/dev/null; then
-    local mode="0644"
+    local mode="0644" reply=""
     [[ -e $conf ]] && mode=$(stat -c '%a' -- "$conf" 2>/dev/null || echo "0644")
-    if (( need_privacy_fix && bad_privacy )); then
-      echo "FleetPods wants to update $conf (DeviceID 004C, comment out Privacy on kernel $(uname -r), LE scan intervals)."
-    else
-      echo "FleetPods wants to update $conf (DeviceID 004C and LE scan intervals)."
-    fi
-    local reply=""
+    echo "FleetPods wants to update $conf (DeviceID 004C, LE scan intervals${need_privacy_fix:+, and disable Privacy on kernel $(uname -r)})."
     read -r -p "Apply with sudo and restart bluetooth.service? [y/N] " reply
     if [[ $reply =~ ^[Yy]$ ]]; then
-      if [[ -e $conf ]]; then
-        sudo cp -a -- "$conf" "$conf.fleetpods.bak"
-      fi
-      if sudo install -m "$mode" -- "$tmp" "$conf" && sudo systemctl restart bluetooth.service; then
-        applied=true
-      fi
+      [[ -e $conf ]] && sudo cp -a -- "$conf" "$conf.fleetpods.bak"
+      sudo install -m "$mode" -- "$tmp" "$conf" && sudo systemctl restart bluetooth.service && applied=true
     fi
   fi
   rm -f -- "$tmp"
   trap - RETURN
-
   if ! $applied; then
     cat >&2 <<'EOF'
 Warning: /etc/bluetooth/main.conf needs FleetPods Bluetooth settings.
@@ -269,9 +178,7 @@ if [[ -z $bin_dir ]]; then
   done
   if [[ -z ${CARGO_TARGET_DIR:-} ]]; then
     plugins_root=$(realpath -m "$config/omarchy/plugins")
-    if [[ $(realpath -m "$root") == "$plugins_root"/* ]]; then
-      export CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/fleetpods/target"
-    fi
+    [[ $(realpath -m "$root") == "$plugins_root"/* ]] && export CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/fleetpods/target"
   fi
   cargo build --manifest-path "$root/Cargo.toml" --release --bins --locked
   bin_dir="${CARGO_TARGET_DIR:-$root/target}/release"
@@ -294,81 +201,54 @@ plugin_changed=false
 mkdir -p "$plugin_dir"
 
 install_plugin_files() {
-  local had_plugin=false need_plugin_sync=true
+  local had_plugin=false need_sync=true stage="" file
   if [[ -d $plugin_dir/plugin ]]; then
     had_plugin=true
-    if diff -rq -x tests "$root/plugin" "$plugin_dir/plugin" >/dev/null 2>&1; then
-      need_plugin_sync=false
-    else
-      plugin_changed=true
-    fi
+    diff -rq -x tests "$root/plugin" "$plugin_dir/plugin" >/dev/null 2>&1 && need_sync=false || plugin_changed=true
   fi
-
-  # Stage outside $config/omarchy/plugins so Omarchy's plugin watcher does not
-  # reload against a half-written directory, then swap into place atomically.
-  local stage=""
+  # Stage outside $config/omarchy/plugins so Omarchy's watcher never sees a partial tree.
   stage=$(mktemp -d "$config/omarchy/.fleetpods-stage.XXXXXX")
   trap 'rm -rf -- "${stage:-}"' RETURN
-
-  if $need_plugin_sync; then
+  if $need_sync; then
     mkdir -p "$stage/plugin"
     for entry in "$root/plugin"/*; do
-      [[ -e $entry ]] || continue
-      [[ $(basename -- "$entry") == tests ]] && continue
-      cp -a -- "$entry" "$stage/plugin/"
+      [[ -e $entry && $(basename -- "$entry") != tests ]] && cp -a -- "$entry" "$stage/plugin/"
     done
-    if $had_plugin; then
-      mv "$plugin_dir/plugin" "$stage/plugin.old"
-    fi
+    $had_plugin && mv "$plugin_dir/plugin" "$stage/plugin.old"
     mv "$stage/plugin" "$plugin_dir/plugin"
   fi
-
-  local file
   for file in manifest.json preview.png LICENSE LICENSE-MIT LICENSE-APACHE; do
     if ! cmp -s "$root/$file" "$plugin_dir/$file"; then
-      if [[ $file == manifest.json ]] && $had_plugin; then
-        plugin_changed=true
-      fi
+      [[ $file == manifest.json ]] && $had_plugin && plugin_changed=true
       install -m644 "$root/$file" "$stage/$file"
       mv -f "$stage/$file" "$plugin_dir/$file"
     fi
   done
 }
 
-if [[ $(realpath "$root") != $(realpath "$plugin_dir") ]]; then
-  install_plugin_files
-fi
+[[ $(realpath "$root") != $(realpath "$plugin_dir") ]] && install_plugin_files
 
 microphone_changed=false
-cmp -s "$root/wireplumber/fleetpods-microphone.lua" "$data/wireplumber/scripts/fleetpods-microphone.lua" || microphone_changed=true
-cmp -s "$root/wireplumber/90-fleetpods-microphone.conf" "$config/wireplumber/wireplumber.conf.d/90-fleetpods-microphone.conf" || microphone_changed=true
-install -Dm644 "$root/wireplumber/fleetpods-microphone.lua" \
-  "$data/wireplumber/scripts/fleetpods-microphone.lua"
-install -Dm644 "$root/wireplumber/90-fleetpods-microphone.conf" \
-  "$config/wireplumber/wireplumber.conf.d/90-fleetpods-microphone.conf"
+for pair in \
+  "fleetpods-microphone.lua:$data/wireplumber/scripts/fleetpods-microphone.lua" \
+  "90-fleetpods-microphone.conf:$config/wireplumber/wireplumber.conf.d/90-fleetpods-microphone.conf"; do
+  src="$root/wireplumber/${pair%%:*}"; dst="${pair#*:}"
+  cmp -s "$src" "$dst" || microphone_changed=true
+  install -Dm644 "$src" "$dst"
+done
 if $microphone_changed; then
   echo "Restarting WirePlumber to load AirPods microphone support."
   systemctl --user restart wireplumber
 fi
 
 configure_mpris_proxy() {
-  local state
-  state=$(systemctl --user is-enabled mpris-proxy.service 2>/dev/null || true)
-  # Only offer to enable BlueZ's built-in user MPRIS proxy when installed and
-  # disabled. Leave enabled, active, static, masked, or absent units untouched
-  # so active Bluetooth sessions and explicit user choices are never disturbed.
-  [[ $state == disabled ]] || return 0
-  if systemctl --user is-active --quiet mpris-proxy.service; then
-    return 0
-  fi
-
+  [[ $(systemctl --user is-enabled mpris-proxy.service 2>/dev/null || true) == disabled ]] || return 0
+  systemctl --user is-active --quiet mpris-proxy.service && return 0
   if [[ -t 0 ]]; then
     echo "BlueZ's mpris-proxy.service is currently disabled. Enabling it lets AirPods stem/crown taps control media playback without restarting Bluetooth."
     local reply=""
     read -r -p "Enable and start mpris-proxy.service for your user? [Y/n] " reply
-    if [[ -z $reply || $reply =~ ^[Yy]$ ]]; then
-      systemctl --user enable --now mpris-proxy.service
-    fi
+    [[ -z $reply || $reply =~ ^[Yy]$ ]] && systemctl --user enable --now mpris-proxy.service
   else
     echo "Note: mpris-proxy.service is disabled. For AirPods stem/crown play/pause controls, run: systemctl --user enable --now mpris-proxy.service" >&2
   fi
@@ -380,26 +260,16 @@ systemctl --user restart fleetpods.service
 systemctl --user is-active --quiet fleetpods.service
 configure_mpris_proxy
 ready=false
-for attempt in {1..25}; do
-  if "$HOME/.local/bin/fleetpods" status >/dev/null 2>&1; then
-    ready=true
-    break
-  fi
+for _ in {1..25}; do
+  "$HOME/.local/bin/fleetpods" status >/dev/null 2>&1 && { ready=true; break; }
   sleep 0.2
 done
-if ! $ready; then
-  echo "FleetPods did not become ready. Check: journalctl --user -u fleetpods.service" >&2
-  exit 1
-fi
+$ready || { echo "FleetPods did not become ready. Check: journalctl --user -u fleetpods.service" >&2; exit 1; }
 omarchy-shell shell rescanPlugins >/dev/null
 omarchy plugin enable io.github.danmacdonald.fleetpods
 if $plugin_changed && command -v omarchy-restart-shell >/dev/null; then
-  display_socket=${WAYLAND_DISPLAY:-}
-  [[ $display_socket == /* ]] || display_socket="${XDG_RUNTIME_DIR:-/run/user/$UID}/$display_socket"
-  if [[ -n ${WAYLAND_DISPLAY:-} && -S $display_socket && -d ${XDG_RUNTIME_DIR:-} ]]; then
-    QT_QPA_PLATFORM=wayland \
-      QS_DISABLE_FILE_WATCHER=1 QS_NO_RELOAD_POPUP=1 QS_DISABLE_CRASH_HANDLER=1 \
-      omarchy-restart-shell
+  if [[ -n ${WAYLAND_DISPLAY:-} && -S $(wayland_socket) && -d ${XDG_RUNTIME_DIR:-} ]]; then
+    QT_QPA_PLATFORM=wayland QS_DISABLE_FILE_WATCHER=1 QS_NO_RELOAD_POPUP=1 QS_DISABLE_CRASH_HANDLER=1 omarchy-restart-shell
   else
     omarchy-shell -q shell reloadPlugins >/dev/null 2>&1 || true
   fi

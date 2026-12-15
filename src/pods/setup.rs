@@ -1,38 +1,31 @@
+use super::link::Stage;
 use crate::types::{Address, MonoMs, NoiseMode};
-
 pub const SETUP_BUDGET_MS: u64 = 25_000;
 pub const HANDSHAKE_WAIT_MS: u64 = 2_000;
 pub const NOTIFY_WAIT_MS: u64 = 22_000;
-
 const HANDSHAKE: &[u8] = &[0, 0, 4, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const FEATURES: &[u8] = &[4, 0, 4, 0, 0x4d, 0, 0xd7, 0, 0, 0, 0, 0, 0, 0];
 const NOTIFICATIONS: &[u8] = &[4, 0, 4, 0, 0x0f, 0, 0xff, 0xff, 0xff, 0xff];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outgoing {
     Handshake,
     Features,
     Notifications,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FollowUp {
     Features,
     Notifications,
 }
-
 impl FollowUp {
     pub fn bytes(self) -> &'static [u8] {
-        match self {
-            Self::Features => FEATURES,
-            Self::Notifications => NOTIFICATIONS,
-        }
+        [FEATURES, NOTIFICATIONS][self as usize]
     }
 }
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Observation {
-    Bud { bud: Bud, level: u8, charging: bool, place: Option<Place> },
+    BudBattery { bud: Bud, level: u8, charging: bool },
+    BudPlace { bud: Bud, place: Option<Place> },
     HeadWear { primary: Option<bool>, secondary: Option<bool> },
     CaseBattery { level: u8, charging: bool },
     Ownership(bool),
@@ -47,7 +40,6 @@ pub enum Observation {
     PeerReconnect(Address),
     Ready,
 }
-
 pub fn classify_outgoing(bytes: &[u8]) -> Option<Outgoing> {
     [
         (HANDSHAKE, Outgoing::Handshake),
@@ -55,37 +47,31 @@ pub fn classify_outgoing(bytes: &[u8]) -> Option<Outgoing> {
         (NOTIFICATIONS, Outgoing::Notifications),
     ]
     .into_iter()
-    .find_map(|(prefix, kind)| bytes.starts_with(prefix).then_some(kind))
+    .find_map(|(p, k)| bytes.starts_with(p).then_some(k))
 }
-
 pub fn request_keys() -> &'static [u8] {
     &[4, 0, 4, 0, 0x30, 0, 5, 0]
 }
-
 fn setting(id: u8, value: u8) -> Vec<u8> {
     vec![4, 0, 4, 0, 9, 0, id, value, 0, 0, 0]
 }
-
 pub fn noise_mode(mode: NoiseMode) -> Vec<u8> {
     setting(0x0d, mode.wire() as u8 + 1)
 }
-pub fn conversation(enabled: bool) -> Vec<u8> {
-    setting(0x28, if enabled { 1 } else { 2 })
+pub fn conversation(on: bool) -> Vec<u8> {
+    setting(0x28, if on { 1 } else { 2 })
 }
 pub fn ownership(claim: bool) -> Vec<u8> {
     setting(0x06, u8::from(claim))
 }
-pub fn one_bud(enabled: bool) -> Vec<u8> {
-    setting(0x1b, if enabled { 1 } else { 2 })
+pub fn one_bud(on: bool) -> Vec<u8> {
+    setting(0x1b, if on { 1 } else { 2 })
 }
 pub fn adaptive_level(level: u8) -> Vec<u8> {
     setting(0x2e, level.min(100))
 }
-
 pub fn priority(first: Address, second: Option<Address>) -> Option<Vec<u8>> {
-    if second == Some(first) {
-        return None;
-    }
+    ret!(second == Some(first), None);
     let mut pkt = vec![4, 0, 4, 0, 0x14, 0, if second.is_some() { 2 } else { 1 }];
     pkt.extend(first.bytes().into_iter().rev());
     if let Some(s) = second {
@@ -93,11 +79,8 @@ pub fn priority(first: Address, second: Option<Address>) -> Option<Vec<u8>> {
     }
     Some(pkt)
 }
-
 pub fn reconnect_request(peer: Address, local: Address) -> Option<Vec<u8>> {
-    if peer == local {
-        return None;
-    }
+    ret!(peer == local, None);
     let mut body = vec![0x01, 0xe7];
     for (k, v) in [
         ("localscore", &[0x30, 0x64][..]),
@@ -109,49 +92,39 @@ pub fn reconnect_request(peer: Address, local: Address) -> Option<Vec<u8>> {
         put_string(&mut body, k);
         body.extend_from_slice(v);
     }
-    put_string(&mut body, "btAddress");
-    put_string(&mut body, &local.display());
+    put_str_kv(&mut body, &[("btAddress", local.display().as_str())]);
     put_string(&mut body, "omarchyReconnect");
     body.push(0x01);
     Some(peer_envelope(peer, body))
 }
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct PeerReport {
     pub sender: Address,
     pub name: Option<String>,
     pub playing: Option<bool>,
 }
-
-pub fn parse_peer_relay(packet: &[u8]) -> Option<PeerReport> {
-    if packet.len() < 16 || packet.len() > 2048 || !packet.starts_with(&[4, 0, 4, 0, 0x11, 0]) {
-        return None;
-    }
-    let sender = rev_addr(&packet[6..12]).filter(|a| a.bytes()[0] & 1 == 0)?;
-    let length = usize::from(u16::from_le_bytes([packet[12], packet[13]]));
-    if packet.len() != 14 + length || packet[14] != 1 {
-        return None;
-    }
-    let fields = packet[15].checked_sub(0xe0).filter(|n| *n <= 14)?;
-    let mut body = &packet[16..];
-    let (mut name, mut app, mut streaming, mut dictation) = (None, None, None, false);
+pub fn parse_peer_relay(p: &[u8]) -> Option<PeerReport> {
+    ret!(p.len() < 16 || p.len() > 2048 || !p.starts_with(&[4, 0, 4, 0, 0x11, 0]), None);
+    let sender = rev_addr(&p[6..12]).filter(|a| a.bytes()[0] & 1 == 0)?;
+    let len = usize::from(u16::from_le_bytes([p[12], p[13]]));
+    ret!(p.len() != 14 + len || p[14] != 1, None);
+    let fields = p[15].checked_sub(0xe0).filter(|n| *n <= 14)?;
+    let mut body = &p[16..];
+    let (mut name, mut app, mut streaming, mut dict) = (None, None, None, false);
     let mut keys = std::collections::BTreeSet::new();
     for _ in 0..fields {
         let key = relay_string(&mut body)?;
-        if !keys.insert(key) {
-            return None;
-        }
+        ret!(!keys.insert(key), None);
         match key {
             "btName" => {
                 name = Some(crate::devices::valid_label(relay_string(&mut body)?)?.to_owned())
             }
             "playingApp" => {
-                const DICTATION_PREFIX: &str = "com.apple.inputmethod.";
-                let value = relay_string(&mut body)?;
-                if value.starts_with(DICTATION_PREFIX) {
-                    dictation = true;
-                } else if value != "Unknown" {
-                    app = Some(!value.is_empty() && value != "NA");
+                let v = relay_string(&mut body)?;
+                if v.starts_with("com.apple.inputmethod.") {
+                    dict = true;
+                } else if v != "Unknown" {
+                    app = Some(!v.is_empty() && v != "NA");
                 }
             }
             "hostStreamingState" => {
@@ -161,10 +134,21 @@ pub fn parse_peer_relay(packet: &[u8]) -> Option<PeerReport> {
                     _ => None,
                 }
             }
-            _ => skip_relay_value(&mut body)?,
+            _ => match *body.first()? {
+                0x40..=0x62 => {
+                    relay_string(&mut body)?;
+                }
+                0x01..=0x04 | 0x08..=0x2f => {
+                    take(&mut body, 1)?;
+                }
+                m @ 0x30..=0x33 => {
+                    take(&mut body, 1 + (1 << (m - 0x30)))?;
+                }
+                _ => return None,
+            },
         }
     }
-    let playing = if dictation {
+    let playing = if dict {
         Some(false)
     } else if app == Some(true) || streaming == Some(true) {
         Some(true)
@@ -173,13 +157,11 @@ pub fn parse_peer_relay(packet: &[u8]) -> Option<PeerReport> {
     };
     body.is_empty().then_some(PeerReport { sender, name, playing })
 }
-
 fn take<'a>(body: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
     let (v, rest) = body.split_at_checked(len)?;
     *body = rest;
     Some(v)
 }
-
 fn relay_string<'a>(body: &mut &'a [u8]) -> Option<&'a str> {
     let len = match take(body, 1)?[0] {
         m @ 0x40..=0x60 => usize::from(m - 0x40),
@@ -189,23 +171,6 @@ fn relay_string<'a>(body: &mut &'a [u8]) -> Option<&'a str> {
     };
     std::str::from_utf8(take(body, len)?).ok()
 }
-
-fn skip_relay_value(body: &mut &[u8]) -> Option<()> {
-    match *body.first()? {
-        0x40..=0x62 => {
-            relay_string(body)?;
-        }
-        0x01..=0x04 | 0x08..=0x2f => {
-            take(body, 1)?;
-        }
-        m @ 0x30..=0x33 => {
-            take(body, 1 + (1 << (m - 0x30)))?;
-        }
-        _ => return None,
-    }
-    Some(())
-}
-
 fn put_string(body: &mut Vec<u8>, text: &str) {
     let b = text.as_bytes();
     if b.len() <= 32 {
@@ -215,91 +180,64 @@ fn put_string(body: &mut Vec<u8>, text: &str) {
     }
     body.extend(b);
 }
-
-fn peer_envelope(target: Address, body: Vec<u8>) -> Vec<u8> {
-    let mut packet = vec![4, 0, 4, 0, 0x10, 0];
-    packet.extend(target.bytes().into_iter().rev());
-    packet.extend((body.len() as u16).to_le_bytes());
-    packet.extend(body);
-    packet
-}
-
-fn host_label(host: &str) -> String {
-    let clean: String = host.chars().filter(|c| !c.is_control()).take(48).collect();
-    format!("Omarchy - {clean}")
-}
-
-pub fn media_information(local: Address, peer: Address, host: &str, playing: bool) -> Vec<u8> {
-    let label = host_label(host);
-    let mut media = vec![1, 0xe5];
-    for (k, v) in [
-        ("playingApp", if playing { "Omarchy" } else { "NA" }),
-        ("hostStreamingState", if playing { "YES" } else { "NO" }),
-        ("btAddress", local.display().as_str()),
-        ("btName", label.as_str()),
-    ] {
-        put_string(&mut media, k);
-        put_string(&mut media, v);
+fn put_str_kv(body: &mut Vec<u8>, pairs: &[(&str, &str)]) {
+    for &(k, v) in pairs {
+        put_string(body, k);
+        put_string(body, v);
     }
+}
+fn peer_envelope(target: Address, body: Vec<u8>) -> Vec<u8> {
+    let mut pkt = vec![4, 0, 4, 0, 0x10, 0];
+    pkt.extend(target.bytes().into_iter().rev());
+    pkt.extend((body.len() as u16).to_le_bytes());
+    pkt.extend(body);
+    pkt
+}
+fn host_label(host: &str) -> String {
+    format!("Omarchy - {}", host.chars().filter(|c| !c.is_control()).take(48).collect::<String>())
+}
+pub fn media_information(local: Address, peer: Address, host: &str, playing: bool) -> Vec<u8> {
+    let (label, addr, mut media) = (host_label(host), local.display(), vec![1, 0xe5]);
+    put_str_kv(
+        &mut media,
+        &[
+            ("playingApp", if playing { "Omarchy" } else { "NA" }),
+            ("hostStreamingState", if playing { "YES" } else { "NO" }),
+            ("btAddress", &addr),
+            ("btName", &label),
+        ],
+    );
     put_string(&mut media, "otherDeviceAudioCategory");
     media.extend(if playing { &[0x31, 0x2d, 1][..] } else { &[0x30, 100][..] });
     peer_envelope(peer, media)
 }
-
 pub fn introduction(local: Address, peer: Address, host: &str, playing: bool) -> Vec<Vec<u8>> {
-    if local == peer {
-        return Vec::new();
-    }
-    let label = host_label(host);
-    let mut join = vec![1, 0xe5];
+    ret!(local == peer, Vec::new());
+    let (label, addr, mut join) = (host_label(host), local.display(), vec![1, 0xe5]);
     for (k, v) in [("idleTime", 8u8), ("newTipi", 1)] {
         put_string(&mut join, k);
         join.push(v);
     }
-    for (k, v) in [("btAddress", local.display().as_str()), ("btName", label.as_str())] {
-        put_string(&mut join, k);
-        put_string(&mut join, v);
-    }
+    put_str_kv(&mut join, &[("btAddress", &addr), ("btName", &label)]);
     put_string(&mut join, "nearbyAudioScore");
     join.push(0x0e);
     vec![media_information(local, peer, host, playing), peer_envelope(peer, join)]
 }
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-enum Phase {
-    #[default]
-    Connecting,
-    Handshake,
-    Features,
-    Notifications,
-    Live,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Bud {
     Left,
     Right,
     Headset,
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Place {
     InEar,
     Out,
     InCase,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Half {
-    bud: Bud,
-    level: u8,
-    charging: bool,
-    place: Option<Place>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Setup {
-    phase: Phase,
+    stage: Stage,
     deadline: Option<MonoMs>,
     primary: Option<Bud>,
     secondary: Option<Bud>,
@@ -307,56 +245,65 @@ pub struct Setup {
     saw_battery: bool,
     saw_ears: bool,
     saw_roster: bool,
-    halves: [Option<Half>; 2],
+    places: [Option<Place>; 2],
 }
-
-impl Setup {
-    pub fn stage(&self) -> super::link::Stage {
-        use super::link::Stage;
-        match self.phase {
-            Phase::Connecting => Stage::Connecting,
-            Phase::Handshake => Stage::Handshake,
-            Phase::Features => Stage::Features,
-            Phase::Notifications | Phase::Live => Stage::Notifications,
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            stage: Stage::Connecting,
+            deadline: None,
+            primary: None,
+            secondary: None,
+            pending_ears: None,
+            saw_battery: false,
+            saw_ears: false,
+            saw_roster: false,
+            places: [None; 2],
         }
+    }
+}
+impl Setup {
+    pub fn stage(&self) -> Stage {
+        self.stage
     }
     pub fn deadline(&self) -> Option<MonoMs> {
         self.deadline
     }
-    fn enter(&mut self, phase: Phase, now: MonoMs) {
-        self.phase = phase;
-        self.deadline = match phase {
-            Phase::Connecting | Phase::Features => Some(now.saturating_add(SETUP_BUDGET_MS)),
-            Phase::Handshake => Some(now.saturating_add(HANDSHAKE_WAIT_MS)),
-            Phase::Notifications => Some(now.saturating_add(NOTIFY_WAIT_MS)),
-            Phase::Live => self.deadline,
-        };
+    fn enter(&mut self, stage: Stage, now: MonoMs) {
+        self.stage = stage;
+        self.deadline = Some(
+            now + match stage {
+                Stage::Handshake => HANDSHAKE_WAIT_MS,
+                Stage::Notifications => NOTIFY_WAIT_MS,
+                _ => SETUP_BUDGET_MS,
+            },
+        );
     }
     pub fn connect(&mut self, not_before: MonoMs) {
         *self = Self::default();
-        self.enter(Phase::Connecting, not_before);
+        self.enter(Stage::Connecting, not_before);
     }
     pub fn start(&mut self, now: MonoMs) -> &'static [u8] {
         *self = Self::default();
-        self.enter(Phase::Handshake, now);
+        self.enter(Stage::Handshake, now);
         HANDSHAKE
     }
     pub fn observe(
         &mut self,
         p: &[u8],
-        local: Option<Address>,
-        setup_time: Option<MonoMs>,
+        loc: Option<Address>,
+        st: Option<MonoMs>,
     ) -> (Option<FollowUp>, Vec<Observation>) {
-        if let Some(now) = setup_time {
+        if let Some(now) = st {
             if p.starts_with(&[1, 0, 4, 0])
-                && self.phase == Phase::Handshake
+                && self.stage == Stage::Handshake
                 && (p.len() < 6 || p[4..6] == [0, 0])
             {
-                self.enter(Phase::Features, now);
+                self.enter(Stage::Features, now);
                 return (Some(FollowUp::Features), Vec::new());
             }
-            if p.starts_with(&[4, 0, 4, 0, 0x2b, 0]) && self.phase == Phase::Features {
-                self.enter(Phase::Notifications, now);
+            if p.starts_with(&[4, 0, 4, 0, 0x2b, 0]) && self.stage == Stage::Features {
+                self.enter(Stage::Notifications, now);
                 return (Some(FollowUp::Notifications), Vec::new());
             }
         }
@@ -373,51 +320,47 @@ impl Setup {
             events.push(Observation::PriorityAcknowledged);
         }
         if p.len() >= 12 && p.starts_with(&[4, 0, 4, 0, 0x11, 0]) {
-            let marker = b"omarchyReconnect";
-            if p.windows(marker.len())
-                .position(|w| w == marker)
-                .is_some_and(|at| p.get(at + marker.len()) == Some(&1))
+            let m = b"omarchyReconnect";
+            if p.windows(m.len())
+                .position(|w| w == m)
+                .is_some_and(|at| p.get(at + m.len()) == Some(&1))
             {
                 if let Some(peer) = rev_addr(&p[6..12]) {
                     events.push(Observation::PeerReconnect(peer));
                 }
             }
         }
-        self.parse_report(p, local, &mut events);
+        self.parse_report(p, loc, &mut events);
         if self.saw_battery
             && (self.saw_ears || self.saw_roster)
-            && self.phase == Phase::Notifications
+            && self.stage == Stage::Notifications
+            && st.is_some()
         {
-            if let Some(now) = setup_time {
-                self.enter(Phase::Live, now);
-                events.push(Observation::Ready);
-            }
+            events.push(Observation::Ready);
         }
         (None, events)
     }
     fn parse_report(&mut self, p: &[u8], local: Option<Address>, events: &mut Vec<Observation>) {
-        if !p.starts_with(&[4, 0, 4, 0]) || p.len() < 7 {
-            return;
-        }
+        ret!(!p.starts_with(&[4, 0, 4, 0]) || p.len() < 7);
         match p[4] {
             0x04 if p[5] == 0 => self.apply_battery(p, events),
             0x06 if p[5] == 0 && p.len() == 8 => self.apply_ears(p[6], p[7], events),
             0x09 if p[5] == 0 && p.len() == 11 => match (p[6], p[7]) {
                 (0x06, v @ (0 | 1)) => events.push(Observation::Ownership(v == 1)),
                 (0x0d, v) => {
-                    if let Some(mode) = NoiseMode::from_wire(i64::from(v) - 1) {
-                        events.push(Observation::Noise(mode));
+                    if let Some(m) = NoiseMode::from_wire(i64::from(v) - 1) {
+                        events.push(Observation::Noise(m));
                     }
                 }
                 _ => {}
             },
             0x0e if p[5] == 0 && p.len() == 13 && p[12] <= 2 => {
-                if let Some(address) = rev_addr(&p[6..12]) {
-                    let mine = local == Some(address);
+                if let Some(addr) = rev_addr(&p[6..12]) {
+                    let mine = local == Some(addr);
                     events.push(Observation::Source {
                         local: mine,
                         kind: p[12],
-                        remote: (!mine).then_some(address),
+                        remote: (!mine).then_some(addr),
                     });
                 }
             }
@@ -431,7 +374,7 @@ impl Setup {
             }
             0x2e if p[5] == 0 => {
                 if let Some((peers, owner)) = connected_roster(p) {
-                    if matches!(self.phase, Phase::Notifications | Phase::Live) {
+                    if self.stage == Stage::Notifications {
                         self.saw_roster = true;
                     }
                     events.push(Observation::PodPeers { peers, owner });
@@ -452,15 +395,11 @@ impl Setup {
     }
     fn apply_battery(&mut self, p: &[u8], events: &mut Vec<Observation>) {
         let count = p[6] as usize;
-        if count > 3 || p.len() != 7 + 5 * count {
-            return;
-        }
+        ret!(count > 3 || p.len() != 7 + 5 * count);
         let mut cells = Vec::with_capacity(count);
         for i in 0..count {
             let o = 7 + 5 * i;
-            if p[o + 1] != 1 || p[o + 4] != 1 || p[o + 2] > 100 {
-                return;
-            }
+            ret!(p[o + 1] != 1 || p[o + 4] != 1 || p[o + 2] > 100);
             let bud = match p[o] {
                 1 => Some(Bud::Headset),
                 2 => Some(Bud::Right),
@@ -476,142 +415,103 @@ impl Setup {
         let buds: Vec<Bud> = cells.iter().filter_map(|(b, _, _)| *b).collect();
         (self.primary, self.secondary) = (buds.first().copied(), buds.get(1).copied());
         for (bud, level, charging) in cells {
-            let Some(bud) = bud else {
-                events.push(Observation::CaseBattery { level, charging });
-                continue;
-            };
-            let place = self.halves.iter().flatten().find(|h| h.bud == bud).and_then(|h| h.place);
-            if let Some(i) = self
-                .halves
-                .iter()
-                .position(|s| s.is_some_and(|h| h.bud == bud))
-                .or_else(|| self.halves.iter().position(|s| s.is_none()))
-            {
-                self.halves[i] = Some(Half { bud, level, charging, place });
-            }
-            events.push(Observation::Bud { bud, level, charging, place });
+            events.push(match bud {
+                Some(bud) => Observation::BudBattery { bud, level, charging },
+                None => Observation::CaseBattery { level, charging },
+            });
         }
         if let Some((p, s)) = self.pending_ears.take() {
             self.apply_ears(p, s, events);
         }
     }
     fn apply_ears(&mut self, primary: u8, secondary: u8, events: &mut Vec<Observation>) {
-        let Some(primary_bud) = self.primary else {
+        let Some(p_bud) = self.primary else {
             self.pending_ears = Some((primary, secondary));
             return;
         };
         self.saw_ears = true;
-        if primary_bud == Bud::Headset {
+        if p_bud == Bud::Headset {
             let worn = |b| (b <= 1).then_some(b == 0);
             events
                 .push(Observation::HeadWear { primary: worn(primary), secondary: worn(secondary) });
             return;
         }
-        if let Some(secondary_bud) = self.secondary {
-            let moved = |bud, byte| {
-                let place = place_of(byte);
-                self.halves
-                    .iter()
-                    .flatten()
-                    .find(|h| h.bud == bud)
-                    .and_then(|h| h.place)
-                    .is_some_and(|old| place.is_some_and(|new| new != old)) as u8
+        let idx = |b: Bud| usize::from(b == Bud::Right);
+        if let Some(s_bud) = self.secondary {
+            let moved = |b, byte| {
+                self.places[idx(b)].is_some_and(|old| place_of(byte).is_some_and(|n| n != old))
+                    as u8
             };
-            if moved(secondary_bud, primary) + moved(primary_bud, secondary)
-                < moved(primary_bud, primary) + moved(secondary_bud, secondary)
+            if moved(s_bud, primary) + moved(p_bud, secondary)
+                < moved(p_bud, primary) + moved(s_bud, secondary)
             {
                 eprintln!("fleetpodsd: ear report reads as a primary/secondary role swap");
-                (self.primary, self.secondary) = (Some(secondary_bud), Some(primary_bud));
+                (self.primary, self.secondary) = (Some(s_bud), Some(p_bud));
                 return self.apply_ears(primary, secondary, events);
             }
         }
-        for (bud, byte) in [(Some(primary_bud), primary), (self.secondary, secondary)] {
-            if let Some(bud) = bud {
-                if let Some(Some(half)) =
-                    self.halves.iter_mut().find(|h| h.is_some_and(|h| h.bud == bud))
-                {
-                    half.place = place_of(byte);
-                    events.push(Observation::Bud {
-                        bud,
-                        level: half.level,
-                        charging: half.charging,
-                        place: half.place,
-                    });
-                }
+        for (bud, byte) in [(Some(p_bud), primary), (self.secondary, secondary)] {
+            if let Some(bud) = bud.filter(|b| *b != Bud::Headset) {
+                let place = place_of(byte);
+                self.places[idx(bud)] = place;
+                events.push(Observation::BudPlace { bud, place });
             }
         }
     }
 }
-
 fn rev_addr(b: &[u8]) -> Option<Address> {
     Address::new([b[5], b[4], b[3], b[2], b[1], b[0]])
 }
-
 fn place_of(b: u8) -> Option<Place> {
-    match b {
-        0 => Some(Place::InEar),
-        1 => Some(Place::Out),
-        2 => Some(Place::InCase),
-        _ => None,
-    }
+    [Place::InEar, Place::Out, Place::InCase].get(b as usize).copied()
 }
-
 fn connected_roster(p: &[u8]) -> Option<(Vec<Address>, Option<Address>)> {
     let count = *p.get(8)? as usize;
-    if p.len() != 9 + count * 8 {
-        return None;
-    }
-    let (mut seen, mut connected, mut owners) = (Vec::with_capacity(count), Vec::new(), Vec::new());
+    ret!(p.len() != 9 + count * 8, None);
+    let (mut seen, mut conn, mut owners) = (Vec::with_capacity(count), Vec::new(), Vec::new());
     for i in 0..count {
         let at = 9 + i * 8;
         let bytes: [u8; 6] = p.get(at..at + 6)?.try_into().ok()?;
-        if bytes == [0; 6] || bytes[0] & 1 != 0 || seen.contains(&bytes) {
-            return None;
-        }
+        ret!(bytes == [0; 6] || bytes[0] & 1 != 0 || seen.contains(&bytes), None);
         seen.push(bytes);
         if p.get(at + 6) == Some(&2) {
             let addr = Address::new(bytes)?;
-            connected.push(addr);
+            conn.push(addr);
             if p[at + 7] & 0x02 != 0 {
                 owners.push(addr);
             }
         }
     }
-    Some((connected, (owners.len() == 1).then(|| owners[0])))
+    Some((conn, (owners.len() == 1).then(|| owners[0])))
 }
-
 fn c_string(p: &[u8], pos: &mut usize) -> Option<String> {
     let rest = p.get(*pos..)?;
     let len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
     *pos += len + usize::from(len < rest.len());
     String::from_utf8(rest[..len].to_vec()).ok()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn aap_parsers_reject_truncated_and_malformed_frames() {
         let mut battery = [4, 0, 4, 0, 4, 0, 3, 2, 1, 80, 5, 1, 4, 1, 79, 5, 1, 8, 1, 52, 2, 1];
         assert!(!Setup::default().observe(&battery, None, Some(MonoMs(0))).1.is_empty());
         battery[8] = 0;
         assert!(Setup::default().observe(&battery, None, Some(MonoMs(0))).1.is_empty());
-
         let first = Address::parse("02:00:00:00:00:01").unwrap();
         let second = Address::parse("02:00:00:00:00:02").unwrap();
         let mut roster = vec![4, 0, 4, 0, 0x2e, 0, 1, 2, 2];
-        roster.extend(first.bytes());
-        roster.extend([2, 3]);
-        roster.extend(second.bytes());
-        roster.extend([2, 1]);
+        for (a, f) in [(first, [2, 3]), (second, [2, 1])] {
+            roster.extend(a.bytes());
+            roster.extend(f);
+        }
         assert!(matches!(
             Setup::default().observe(&roster, None, Some(MonoMs(0))).1[..],
             [Observation::PodPeers { owner: Some(o), .. }] if o == first
         ));
         roster.pop();
         assert!(Setup::default().observe(&roster, None, Some(MonoMs(0))).1.is_empty());
-
         let mut keys = vec![4, 0, 4, 0, 0x31, 0, 2, 1, 0, 0x10, 0];
         keys.extend_from_slice(&[0x11; 16]);
         keys.extend_from_slice(&[4, 0, 0x10, 0]);
@@ -622,51 +522,53 @@ mod tests {
         ));
         keys.pop();
         assert!(Setup::default().observe(&keys, None, Some(MonoMs(0))).1.is_empty());
-        assert!(priority(first, Some(first)).is_none());
-        assert!(reconnect_request(first, first).is_none());
+        assert!(
+            priority(first, Some(first)).is_none() && reconnect_request(first, first).is_none()
+        );
     }
-
     #[test]
     fn relay_names_introductions_and_playback_bind_sender_and_reject_malformed_frames() {
         let name = |p: &[u8]| parse_peer_relay(p).and_then(|r| Some((r.sender, r.name?)));
         let sender = Address::parse("F0:2F:4B:14:DE:29").unwrap();
+        let make = |body| {
+            let mut pkt = peer_envelope(sender, body);
+            pkt[4] = 0x11;
+            pkt
+        };
         let report = |label: &str| {
             let mut body = vec![1, 0xe3];
             put_string(&mut body, "newTipi");
             body.push(1);
-            put_string(&mut body, "btName");
-            put_string(&mut body, label);
+            put_str_kv(&mut body, &[("btName", label)]);
             put_string(&mut body, "nearbyAudioScore");
             body.extend([0x31, 0x2d, 1]);
-            let mut packet = peer_envelope(sender, body);
-            packet[4] = 0x11;
-            packet
+            make(body)
         };
         for label in
             ["MacBook Pro", "Dan’s iPhone", "A MacBook Pro name longer than thirty two bytes"]
         {
-            let packet = report(label);
-            assert_eq!(name(&packet), Some((sender, label.into())));
-            for end in 0..packet.len() {
-                assert!(name(&packet[..end]).is_none());
+            let pkt = report(label);
+            assert_eq!(name(&pkt), Some((sender, label.into())));
+            for end in 0..pkt.len() {
+                assert!(name(&pkt[..end]).is_none());
             }
-            let mut invalid = packet.clone();
-            invalid.push(0);
-            assert!(name(&invalid).is_none());
-            invalid = packet;
-            invalid[15] += 1;
-            assert!(name(&invalid).is_none());
+            let mut bad = pkt.clone();
+            bad.push(0);
+            assert!(name(&bad).is_none());
+            bad = pkt;
+            bad[15] += 1;
+            assert!(name(&bad).is_none());
         }
         for label in ["", "Unknown", "Apple device", "F0:2F:4B:14:DE:29", "bad\nname"] {
             assert!(name(&report(label)).is_none());
         }
         let local = Address::parse("A8:72:4D:0C:7C:EE").unwrap();
         assert!(introduction(local, local, "xps", false).is_empty());
-        for mut packet in introduction(local, sender, "xps", false) {
-            assert_eq!(packet[4], 0x10);
-            packet[4] = 0x11;
-            packet[6..12].copy_from_slice(&local.bytes().into_iter().rev().collect::<Vec<_>>());
-            assert_eq!(name(&packet), Some((local, "Omarchy - xps".into())));
+        for mut pkt in introduction(local, sender, "xps", false) {
+            assert_eq!(pkt[4], 0x10);
+            pkt[4] = 0x11;
+            pkt[6..12].copy_from_slice(&local.bytes().into_iter().rev().collect::<Vec<_>>());
+            assert_eq!(name(&pkt), Some((local, "Omarchy - xps".into())));
         }
         for (app, stream, expected) in [
             ("NA", "NO", false),
@@ -677,26 +579,21 @@ mod tests {
             ("com.apple.inputmethod.ironwood", "YES", false),
         ] {
             let mut body = vec![1, 0xe2];
-            put_string(&mut body, "playingApp");
-            put_string(&mut body, app);
-            put_string(&mut body, "hostStreamingState");
-            put_string(&mut body, stream);
-            let mut packet = peer_envelope(sender, body);
-            packet[4] = 0x11;
+            put_str_kv(&mut body, &[("playingApp", app), ("hostStreamingState", stream)]);
+            let pkt = make(body);
             assert_eq!(
-                parse_peer_relay(&packet),
+                parse_peer_relay(&pkt),
                 Some(PeerReport { sender, name: None, playing: Some(expected) })
             );
-            for end in 0..packet.len() {
-                assert!(parse_peer_relay(&packet[..end]).is_none());
+            for end in 0..pkt.len() {
+                assert!(parse_peer_relay(&pkt[..end]).is_none());
             }
-            let mut duplicate = packet.clone();
-            duplicate[15] = 0xe3;
-            put_string(&mut duplicate, "playingApp");
-            put_string(&mut duplicate, "NA");
-            let length = (duplicate.len() - 14) as u16;
-            duplicate[12..14].copy_from_slice(&length.to_le_bytes());
-            assert!(parse_peer_relay(&duplicate).is_none());
+            let mut dup = pkt;
+            dup[15] = 0xe3;
+            put_str_kv(&mut dup, &[("playingApp", "NA")]);
+            let len = (dup.len() - 14) as u16;
+            dup[12..14].copy_from_slice(&len.to_le_bytes());
+            assert!(parse_peer_relay(&dup).is_none());
         }
     }
 }
