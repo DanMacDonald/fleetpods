@@ -5,7 +5,8 @@ use super::roster::{self, RosterFlag};
 use crate::types::{Address, UnixMs};
 pub const VERSION: u8 = 11;
 pub const DOMAIN: &[u8] = b"fleetpods-beacon-v1";
-pub const MAX_BEACON_BYTES: usize = 230;
+pub const MAX_BEACON_BYTES: usize = 180;
+pub const MAX_DECODE_BEACON_BYTES: usize = 230;
 pub const MAX_PROOFS: usize = 8;
 const FLAG_ROSTER: u16 = 1 << 0;
 const FLAG_ACTIVITY: u16 = 1 << 1;
@@ -66,13 +67,23 @@ fn valid_activity(rep: Address, sent: UnixMs, now: Option<UnixMs>, a: &ActivityS
         && rep != a.accessory
         && a.owner != a.accessory
 }
-pub fn max_proofs_for(roster: bool, activity: bool, pod_state: bool, challenge: bool) -> usize {
+pub const fn max_proofs_for(
+    roster: bool,
+    activity: bool,
+    pod_state: bool,
+    challenge: bool,
+) -> usize {
     let base = 69
-        + usize::from(roster) * 33
-        + usize::from(activity) * 20
-        + usize::from(pod_state) * (6 + pod_state::COMPACT_STATE_LEN)
-        + usize::from(challenge) * 21;
-    (MAX_BEACON_BYTES.saturating_sub(base + 1) / 18).min(MAX_PROOFS)
+        + if roster { 33 } else { 0 }
+        + if activity { 20 } else { 0 }
+        + if pod_state { 6 + pod_state::COMPACT_STATE_LEN } else { 0 }
+        + if challenge { 21 } else { 0 };
+    let fit = MAX_BEACON_BYTES.saturating_sub(base + 1) / 18;
+    if fit < MAX_PROOFS {
+        fit
+    } else {
+        MAX_PROOFS
+    }
 }
 impl FleetBeacon {
     pub fn encode(&self, keys: &FleetKeys) -> Option<Vec<u8>> {
@@ -142,7 +153,7 @@ impl FleetBeacon {
         local: Option<Address>,
         now: UnixMs,
     ) -> Option<Self> {
-        ret!(bytes.first() != Some(&VERSION) || bytes.len() > MAX_BEACON_BYTES, None);
+        ret!(bytes.first() != Some(&VERSION) || bytes.len() > MAX_DECODE_BEACON_BYTES, None);
         let body = keys.open(VERSION, DOMAIN, &bytes[1..])?;
         let mut r = Reader::new(&body);
         let (sent, reporter, session, seq, flags) =
@@ -281,15 +292,28 @@ mod tests {
         });
         beacon.challenge =
             Some(ChallengeSection { id: 7, nonce: [0x55; 16], confirmed_mask: 0b0110 });
-        beacon.proofs = vec![
+        let wire = beacon.encode(&keys()).unwrap();
+        assert_eq!(wire.len(), 173);
+        assert!(wire.len() <= MAX_BEACON_BYTES);
+        assert_eq!(
+            (
+                max_proofs_for(true, true, true, true),
+                max_proofs_for(true, true, false, true),
+                max_proofs_for(false, false, false, true),
+            ),
+            (0, 2, 4)
+        );
+        let mut with_proofs = beacon.clone();
+        with_proofs.pod_state = None;
+        with_proofs.proofs = vec![
             ProofEntry { target_idx: 1, challenge_id: 3, tag: [0x11; 16] },
             ProofEntry { target_idx: 2, challenge_id: 9, tag: [0x22; 16] },
         ];
-        let wire = beacon.encode(&keys()).unwrap();
-        assert_eq!(wire.len(), 210);
+        let proof_wire = with_proofs.encode(&keys()).unwrap();
+        assert_eq!(proof_wire.len(), 180);
         assert_eq!(
-            (max_proofs_for(true, true, true, true), max_proofs_for(false, false, false, true)),
-            (3, 7)
+            FleetBeacon::decode(&proof_wire, &keys(), Some(addr(2)), now.unix).unwrap(),
+            with_proofs
         );
         let mut decoded = FleetBeacon::decode(&wire, &keys(), Some(addr(2)), now.unix).unwrap();
         let (dp, bp) = (decoded.pod_state.take().unwrap(), beacon.pod_state.take().unwrap());
@@ -317,14 +341,15 @@ mod tests {
         .is_none());
     }
     #[test]
-    fn paused_beacon_carries_only_challenge_and_proofs_and_fits_8_node_fleet() {
+    fn paused_beacon_carries_only_challenge_and_proofs_within_hardware_limit() {
         let now = UnixMs(1_700_000_010_000);
         let mut beacon = base(now, 0xBB, 1);
         beacon.challenge = Some(ChallengeSection { id: 1, nonce: [0x44; 16], confirmed_mask: 0 });
         beacon.proofs =
-            (1..=7).map(|i| ProofEntry { target_idx: i, challenge_id: i, tag: [i; 16] }).collect();
+            (1..=4).map(|i| ProofEntry { target_idx: i, challenge_id: i, tag: [i; 16] }).collect();
         let wire = beacon.encode(&keys()).unwrap();
-        assert_eq!(wire.len(), 217);
+        assert_eq!(wire.len(), 163);
+        assert!(wire.len() <= MAX_BEACON_BYTES);
         let decoded = FleetBeacon::decode(&wire, &keys(), Some(addr(2)), now).unwrap();
         assert_eq!(decoded, beacon);
         assert!(

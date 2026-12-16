@@ -1332,7 +1332,7 @@ impl Daemon {
         let active = self.fleet_active();
         let scope = self.active_fleet().zip(self.config.accessory).map(|(f, a)| (f.id.bytes(), a));
         self.pod_state.scope(scope);
-        let (roster, activity, pod_state) = if active {
+        let (roster, activity, mut pod_state) = if active {
             let roster = self.build_roster_section(reporter, now);
             let activity = self.preferred_connector().map(|r| ActivitySection {
                 accessory: r.accessory,
@@ -1372,12 +1372,17 @@ impl Daemon {
             })
             .collect();
         unacked.sort_by_key(|p| p.target_idx);
-        let max_fit = beacon::max_proofs_for(
+        let mut max_fit = beacon::max_proofs_for(
             roster.is_some(),
             activity.is_some(),
             pod_state.is_some(),
             has_ch,
         );
+        let pod_deferred = !unacked.is_empty() && pod_state.is_some() && max_fit < unacked.len();
+        if pod_deferred {
+            pod_state = None;
+            max_fit = beacon::max_proofs_for(roster.is_some(), activity.is_some(), false, has_ch);
+        }
         let overflow = unacked.len() > max_fit && max_fit > 0;
         let proofs: Vec<_> = if unacked.len() <= max_fit {
             unacked
@@ -1409,14 +1414,15 @@ impl Daemon {
             BEACON_IDLE_HEARTBEAT_MS
         };
         let (core_chg, pod_chg, new_proof) = match &ba.last_snapshot {
-            None => (true, pod_mark.is_some(), !unacked_ids.is_empty()),
+            None => (true, !pod_deferred && pod_mark.is_some(), !unacked_ids.is_empty()),
             Some(prev) => (
                 prev.core != core,
-                match (prev.pod_state, pod_mark) {
-                    (None, None) => false,
-                    (Some((a1, s1)), Some((a2, s2))) => a1 != a2 || !s1.same_values(&s2),
-                    _ => true,
-                },
+                !pod_deferred
+                    && match (prev.pod_state, pod_mark) {
+                        (None, None) => false,
+                        (Some((a1, s1)), Some((a2, s2))) => a1 != a2 || !s1.same_values(&s2),
+                        _ => true,
+                    },
                 unacked_ids.iter().any(|id| !prev.unacked_proofs.contains(id)),
             ),
         };
@@ -1457,13 +1463,18 @@ impl Daemon {
         if overflow {
             ba.proof_cursor = ba.proof_cursor.wrapping_add(max_fit);
         }
-        if pod_chg {
+        if pod_chg && !pod_deferred {
             ba.last_pod_state_change = Some(now.mono);
         }
         ba.last_sent = Some(now.mono);
         core.5 = challenge.map(|c| c.id);
+        let saved_pod = if pod_deferred {
+            ba.last_snapshot.as_ref().and_then(|s| s.pod_state)
+        } else {
+            pod_mark
+        };
         ba.last_snapshot =
-            Some(BeaconSnapshot { core, pod_state: pod_mark, unacked_proofs: unacked_ids });
+            Some(BeaconSnapshot { core, pod_state: saved_pod, unacked_proofs: unacked_ids });
         Some(frame)
     }
     fn due_setup_frame(&mut self, now: Clock, enrolled: bool, active: bool) -> Option<Vec<u8>> {
@@ -6330,5 +6341,77 @@ mod tests {
         idle_peer.own(false, at(200));
         assert!(idle_peer.ready() && idle_peer.output.wants_output() && !idle_peer.owns_airpods());
         assert!(!idle_peer.roster_intent(at(300)));
+    }
+    #[test]
+    fn owning_host_defers_pod_state_for_proofs_within_180_byte_budget() {
+        use crate::pods::setup::{Bud, Place};
+        let (xps, gram, mbp, pods) = (addr(1), addr(2), addr(3), addr(9));
+        let admin = AdminKeypair::from_secret([77; 32]);
+        let fleet = fleet_with_epoch(
+            4,
+            9,
+            1,
+            1_000,
+            &admin,
+            vec![],
+            &[(xps, "xps"), (gram, "gram"), (mbp, "mbp")],
+        );
+        let keys = fleet.keys();
+        let mut d = Daemon::new("xps");
+        d.set_local_address(Some(xps));
+        d.device_key = dev_key_for(xps);
+        d.restore_fleet(fleet);
+        d.confirm_roster(at(0).mono);
+        d.select_accessory(Some(pods));
+        connect_ready(&mut d, Model::AirPodsPro, at(100));
+        d.obs(Observation::BudBattery { bud: Bud::Left, level: 80, charging: false }, at(120));
+        d.obs(Observation::BudPlace { bud: Bud::Left, place: Some(Place::InEar) }, at(120));
+        seat_peers(&mut d, vec![xps, gram], Some(xps), at(150));
+        d.own(true, at(150));
+        d.step(Input::Command(Command::Activity), at(160));
+        let gram_ch = ChallengeSection { id: 1, nonce: [0x21; 16], confirmed_mask: 0 };
+        let mbp_ch = ChallengeSection { id: 1, nonce: [0x31; 16], confirmed_mask: 0 };
+        d.ad(
+            FleetBeacon { challenge: Some(gram_ch), ..bare_beacon(gram, [2; 16], 1, at(200).unix) }
+                .encode(&keys)
+                .unwrap(),
+            at(200),
+        );
+        let out = d.ad(
+            FleetBeacon { challenge: Some(mbp_ch), ..bare_beacon(mbp, [3; 16], 1, at(210).unix) }
+                .encode(&keys)
+                .unwrap(),
+            at(210),
+        );
+        let wire = advertised(&out);
+        assert!(wire.len() <= crate::fleet::beacon::MAX_BEACON_BYTES);
+        let dec = FleetBeacon::decode(wire, &keys, Some(gram), at(210).unix).unwrap();
+        assert_eq!(dec.proofs.len(), 2);
+        assert!(dec.roster.is_some() && dec.activity.is_some() && dec.pod_state.is_none());
+        d.obs(Observation::BudBattery { bud: Bud::Left, level: 79, charging: false }, at(220));
+        let ack_mask = 1u32;
+        d.ad(
+            FleetBeacon {
+                challenge: Some(ChallengeSection { confirmed_mask: ack_mask, ..gram_ch }),
+                ..bare_beacon(gram, [2; 16], 2, at(900).unix)
+            }
+            .encode(&keys)
+            .unwrap(),
+            at(900),
+        );
+        d.ad(
+            FleetBeacon {
+                challenge: Some(ChallengeSection { confirmed_mask: ack_mask, ..mbp_ch }),
+                ..bare_beacon(mbp, [3; 16], 2, at(910).unix)
+            }
+            .encode(&keys)
+            .unwrap(),
+            at(910),
+        );
+        let after = d.tick(at(2_000));
+        let wire2 = advertised(&after);
+        assert!(wire2.len() <= crate::fleet::beacon::MAX_BEACON_BYTES);
+        let dec2 = FleetBeacon::decode(wire2, &keys, Some(gram), at(2_000).unix).unwrap();
+        assert!(dec2.proofs.is_empty() && dec2.pod_state.is_some() && dec2.roster.is_some());
     }
 }
