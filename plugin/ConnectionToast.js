@@ -38,8 +38,8 @@ function advance(input, now, observed, duration, enabled) {
 function project(status, reachable, now, panelOpen) {
   var s = status || {}, life = s.connectionLifecycle || {}, native = s.nativeHandoff || {}, state = life.state || "", fleet = s.fleet || {}, route = fleet.routing || {}
   var key = (s.accessories || []).filter(function(a) { return a.selected }).map(function(a) { return a.address }).join("") || s.deviceName || s.modelName || "pods"
-  var ok = state === "streaming" && s.audioTransportActive === true, busy = reachable && !ok && Model.acquiringPlayback(s)
-  var phase = !reachable ? "offline" : state === "failed" || (!busy && !ok && (native.failure || route.phase === "failed")) ? "failed" : state === "interrupted" || (!busy && !ok) ? "cancelled" : life.waiting_for === "output_running" ? "waiting" : ok ? "playing" : state === "routing" ? "routing" : (state === "preparing_paths" || state === "completing_profiles") ? "preparing" : "connecting"
+  var ok = state === "streaming" && s.audioTransportActive === true, waitOut = life.waiting_for === "output_running", busy = reachable && !ok && !waitOut && Model.acquiringPlayback(s)
+  var phase = !reachable ? "offline" : state === "failed" || (!busy && !ok && !waitOut && (native.failure || route.phase === "failed")) ? "failed" : waitOut ? "waiting" : state === "interrupted" || (!busy && !ok) ? "cancelled" : ok ? "playing" : state === "routing" ? "routing" : (state === "preparing_paths" || state === "completing_profiles") ? "preparing" : "connecting"
   var taker = phase === "cancelled" && Model.playingOn(s, "remote") ? Model.peerInfo(s.remoteSourceAddress, s.localAddress, s.localName, s.devices) : null
   var levels = (s.isHeadset ? [s.headset] : [s.left, s.right]).filter(function(p) { return p && typeof p.level === "number" && p.level >= 0 && p.level <= 100 }).map(function(p) { return p.level })
   var fresh = s.connected || (Number(s.lastAdvertisementMs) > 0 && now - s.lastAdvertisementMs < 300000), vol = s.volume || {}, inviteId = reachable && fleet.phase === "incoming" ? String(fleet.id || "") : ""
@@ -58,9 +58,9 @@ function step(prev, input, now, obs, duration, enabled) {
     if (s.key !== input.key) s.suppressed = true
     if (cur && obs.attached && input.phase === "playing" && s.artworkStarted === null) s.artworkStarted = now
     if (busy) s.ended = 0; else if (!s.ended || (input.phase === "playing" && prev.phase !== "playing")) s.ended = now
-    var dl = s.ended + (input.phase === "playing" ? 1000 : 3000)
+    var dl = s.ended + (input.phase === "playing" ? 1000 : input.phase === "waiting" ? 800 : 3000)
     if (input.phase === "playing" && s.artworkStarted !== null) dl = Math.max(dl, s.artworkStarted + 1500 + duration)
-    if (s.suppressed || now - s.started >= 30000 || (s.ended && now >= dl) || (input.phase === "waiting" && now - s.started >= 10000)) s.visible = false
+    if (s.suppressed || now - s.started >= 30000 || (s.ended && now >= dl)) s.visible = false
   }
   return s
 }
@@ -69,6 +69,6 @@ function presentation(s, now, dur) {
   return { episode: s.started, visible: s.visible, phase: s.phase, name: s.input.name || "AirPods", variant: s.input.variant || "max", battery: s.input.battery === undefined ? -1 : s.input.battery, artworkProgress: p, animating: s.visible && s.artworkStarted !== null && p < 1, text: text(s.input) }
 }
 function text(i) {
-  var d = ({ connecting: "Connecting…", preparing: "Preparing audio…", routing: "Routing audio…", waiting: "Waiting for audio", playing: "Playing", failed: "Check FleetPods for details", offline: "Check FleetPods for details" })[i.phase]
+  var d = ({ connecting: "Connecting…", preparing: "Preparing audio…", routing: "Routing audio…", waiting: "Routing audio…", playing: "Playing", failed: "Check FleetPods for details", offline: "Check FleetPods for details" })[i.phase]
   return { detail: d || (i.takenBy ? i.takenBy + " took them back" : "Audio connection cancelled") }
 }

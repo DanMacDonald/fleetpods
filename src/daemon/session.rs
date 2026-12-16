@@ -799,6 +799,9 @@ impl Daemon {
         }
         self.clear_claim_holds();
         self.claim_seat(now, false);
+        if !self.audio.local_playing {
+            self.session.intent = Intent::None;
+        }
     }
     pub(crate) fn attach_available(&mut self, generation: Generation, now: MonoMs) {
         if !self.preferred_connection_allowed() {

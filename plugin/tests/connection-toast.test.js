@@ -58,6 +58,9 @@ s = T.step(T.step(T.initial(), p(idle), 1000), p(playing), 1100, att)
 eq([s.visible, s.phase, T.step(s, p(playing), 3600, att).visible], [true, 'playing', false], 'Fast takeover notifies then dismisses')
 s = T.step(T.step(T.initial(), p(idle), 1000), p(waiting), 1100, att); eq(s.visible, false, 'Brief audio that already finished into waiting stays quiet')
 s = T.step(s, p(playing), 2000, att); eq([s.visible, s.phase], [true, 'playing'], 'Real playback after quiet waiting still notifies')
+s = T.step(T.step(T.initial(), p(linking), 1000), p(waiting), 1200, att); eq([s.visible, T.text(s.input).detail], [true, 'Routing audio…'], 'Brief waiting gap during resume never says Waiting for audio')
+eq(T.step(s, p(waiting), 2000, att).visible, false, 'Sustained waiting without playback closes quickly')
+eq([T.step(T.step(s, p(waiting), 2000, att), p(playing), 2500, att).visible, T.step(T.step(s, p(waiting), 2000, att), p(playing), 2500, att).phase], [true, 'playing'], 'Later real playback still notifies after quiet waiting dismissal')
 const bg = {...idle, connected: false, ownershipIntent: 'none', wantOmarchySeat: false, connectionLifecycle: {state: 'availability', waiting_for: 'link_admission'}, fleet: {routing: {phase: 'waiting_admission', busy: true}}}
 eq(T.step(T.step(T.initial(), p(idle), 1000), p(bg), 2000).visible, false, 'Background join stays quiet')
 const adm = {...bg, ownershipIntent: 'claim', wantOmarchySeat: true}

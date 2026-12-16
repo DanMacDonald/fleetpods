@@ -3330,7 +3330,12 @@ impl Daemon {
         ret!(!ready || self.outside_device_playing(now));
         self.selected.inserted_at = None;
         self.session.speaker_return = session::SpeakerReturn::None;
-        self.claim_playback(now);
+        if self.audio.local_playing {
+            self.claim_playback(now);
+        } else {
+            self.claim_seat(now, false);
+            self.session.intent = crate::fleet::route::Intent::None;
+        }
     }
     pub(crate) fn unpaired(&mut self, address: Address, now: Clock) {
         self.tracked.remove(&address);
@@ -5799,7 +5804,11 @@ mod tests {
         d.step(Input::AudibleStreams(vec![]), at(4_500));
         d.step(Input::Audio(graph(spk, sinks(), vec![])), at(4_500));
         let fx = d.wear(true, true, at(6_000));
-        assert!(d.output.wants_output() && has!(fx, Effect::ShowMicrophone { .. }));
+        assert!(
+            d.output.wants_output()
+                && d.session.intent == Intent::None
+                && has!(fx, Effect::ShowMicrophone { .. })
+        );
         assert!(has!(fx, Effect::SetDefaultSink { name } if name == pods_sink));
     }
     #[test]
