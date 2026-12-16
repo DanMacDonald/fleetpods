@@ -474,15 +474,20 @@ impl Daemon {
             Observation::PodPeers { peers, owner } => {
                 self.note_pod_peers(peers, now.unix);
                 if let (Some(owner), Some(local)) = (owner, self.local_address) {
-                    if owner != local {
-                        if self.accessory.remote_address.known().is_some_and(|p| *p != owner)
-                            && self.accessory.source.known().is_some_and(|s| !s.local)
-                        {
-                            self.accessory.source = Evidence::Unknown;
+                    let stale_owner = owner != local
+                        && self.owns_airpods()
+                        && self.session.claim_settle_active(now.mono);
+                    if !stale_owner {
+                        if owner != local {
+                            if self.accessory.remote_address.known().is_some_and(|p| *p != owner)
+                                && self.accessory.source.known().is_some_and(|s| !s.local)
+                            {
+                                self.accessory.source = Evidence::Unknown;
+                            }
+                            self.accessory.remote_address = Evidence::fresh(owner, now.mono);
                         }
-                        self.accessory.remote_address = Evidence::fresh(owner, now.mono);
+                        self.observe_ownership(owner == local, now);
                     }
-                    self.observe_ownership(owner == local, now);
                 }
             }
             Observation::PeerName { address, label } => self.learn_apple_name(address, &label),

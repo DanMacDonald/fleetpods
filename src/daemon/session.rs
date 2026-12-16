@@ -203,7 +203,7 @@ pub(crate) struct Session {
     pub(crate) pending_join: PendingJoin,
     rejoined_at: Option<MonoMs>,
     pub(super) speaker_return: SpeakerReturn,
-    claim_settle: Option<(MonoMs, bool)>,
+    claim_settle: Option<(MonoMs, bool, bool)>,
     pub(super) handoff: HandoffGuard,
     last_input_at: Option<MonoMs>,
     link_ready_at: Option<MonoMs>,
@@ -230,10 +230,13 @@ impl Session {
         self.resume_players.clear();
         self.output_recovery.cancel();
     }
+    pub(crate) fn claim_settle_active(&self, now: MonoMs) -> bool {
+        self.claim_settle.is_some_and(|(u, _, _)| now < u)
+    }
     fn extend_claim_settle(&mut self, until: MonoMs) {
         match &mut self.claim_settle {
-            None => self.claim_settle = Some((until, false)),
-            Some((prev, _)) => *prev = (*prev).max(until),
+            None => self.claim_settle = Some((until, false, false)),
+            Some((prev, _, _)) => *prev = (*prev).max(until),
         }
     }
     fn clear_playback_guards(&mut self, keep_yield: bool) {
@@ -346,10 +349,10 @@ impl Daemon {
                 }
             }
         }
-        if self.session.claim_settle.take_if(|(u, p)| *p && m >= *u).is_some()
-            && !self.owns_airpods()
-        {
-            self.yield_to_remote_report(now);
+        if let Some((_, pending, _)) = self.session.claim_settle.take_if(|(u, _, _)| m >= *u) {
+            if pending && !self.owns_airpods() {
+                self.yield_to_remote_report(now);
+            }
         }
         self.introduce_peers();
         self.claim_idle_on_activity(now);
@@ -905,17 +908,29 @@ impl Daemon {
         self.audio.clear_yield();
     }
     pub(crate) fn roster_intent(&self, now: Clock) -> bool {
-        let pending = self.output.wants_output()
+        let active_play = self.audio.local_playing
+            || self.session.connect_pause.is_some()
+            || !self.session.resume_players.is_empty();
+        let pending = (self.session.want_seat()
+            && self.output.wants_output()
+            && (!self.ready() || active_play))
             || matches!(self.session.pending_join, PendingJoin::DeferredClaim(at) if now.mono.saturating_since(at) <= INTENT_AIR_MS);
         pending && !self.owns_airpods() && !self.accessory.playback_blocked()
     }
-    pub(crate) fn note_fleet_intent(&mut self, now: Clock) {
+    pub(crate) fn note_fleet_intent(&mut self, peer: Address, now: Clock) {
         ret!(
             matches!(self.session.handoff, HandoffGuard::Yielded { resume_at: Some(_), .. })
                 || !self.owns_airpods()
                 || !self.ready()
                 || self.seat.user_intent_fresh(now.mono)
+                || self.session.claim_settle_active(now.mono)
         );
+        let label = self
+            .membership
+            .fleet()
+            .and_then(|f| f.member(peer))
+            .map_or("peer", |m| m.label.as_str());
+        eprintln!("fleetpodsd: yielding to fleet playback intent from {label}");
         let players = self.audio.playing_players();
         self.step_back(now);
         if let HandoffGuard::Yielded { paused, resume_at, .. } = &mut self.session.handoff {
@@ -1153,6 +1168,7 @@ impl Daemon {
         }
     }
     pub(crate) fn observe_ownership(&mut self, local: bool, now: Clock) {
+        let was_local = self.accessory.ownership.as_fresh() == Some(&true);
         if self.accessory.ownership.as_fresh() != Some(&local) {
             eprintln!("fleetpodsd: ownership -> {}", if local { "local" } else { "remote" });
         }
@@ -1163,7 +1179,9 @@ impl Daemon {
                 self.audio.clear_yield();
                 self.seat.clear_yield();
             }
-            self.session.claim_settle = None;
+            if let Some((_, pending, _)) = &mut self.session.claim_settle {
+                *pending = false;
+            }
             if matches!(self.session.handoff, HandoffGuard::Yielded { .. }) {
                 self.session.handoff = HandoffGuard::None;
             }
@@ -1171,6 +1189,18 @@ impl Daemon {
             self.session.output_recovery.rearm_after_loss = true;
             if matches!(self.session.handoff, HandoffGuard::StemPause { .. }) {
                 self.session.handoff = HandoffGuard::None;
+            }
+            if was_local
+                && self.ready()
+                && self.output.wants_output()
+                && !self.remote_is_playing(now)
+            {
+                if let Some((until, _, reclaimed)) = &mut self.session.claim_settle {
+                    if now.mono < *until && !*reclaimed {
+                        *reclaimed = true;
+                        self.emit_ownership_claim();
+                    }
+                }
             }
             self.yield_to_remote_report(now);
         }
@@ -1206,7 +1236,7 @@ impl Daemon {
     }
     fn yield_to_remote_report(&mut self, now: Clock) {
         ret!(self.seat.user_intent_fresh(now.mono));
-        if let Some((until, pending)) = &mut self.session.claim_settle {
+        if let Some((until, pending, _)) = &mut self.session.claim_settle {
             if now.mono < *until {
                 *pending = true;
                 return;
@@ -1550,6 +1580,14 @@ impl Daemon {
         let granted = self.output.wants_output() && self.ready() && self.owns_airpods();
         let retry =
             self.session.output_recovery.retry_due(granted, running, self.audio.local_playing, m);
+        if granted
+            && self.output.routed
+            && (running || self.audio.local_playing)
+            && self.session.connect_pause.is_none()
+            && self.session.resume_players.is_empty()
+        {
+            self.session.claim_settle = None;
+        }
         if !has_output || (granted && running) {
             let r = &mut self.session.output_recovery;
             (r.resume_on_grant, r.rearm_after_loss) = (false, false);
@@ -1693,7 +1731,8 @@ impl Daemon {
                 self.session.no_pause_until = Some(m + PAUSE_RETRY_MS);
                 self.resume_now(players, m, &mut after);
             }
-        } else if !self.session.claim_settle.is_some_and(|(_, p)| p) && !self.output.recovering() {
+        } else if !self.session.claim_settle.is_some_and(|(_, p, _)| p) && !self.output.recovering()
+        {
             if granted && streams_ready {
                 let players = self.session.take_connect_pause();
                 self.queue_resume(players);

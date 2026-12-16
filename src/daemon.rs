@@ -1756,6 +1756,10 @@ impl Daemon {
             flag,
             air_session: b.session,
         };
+        let prev_intent = self
+            .peers
+            .fresh_from(now, r.accessory, rep)
+            .is_some_and(|old| old.flag == RosterFlag::Intent && old.air_session == b.session);
         let mut outcome = self.peers.store_matching(report.clone(), self.config.accessory);
         let peer_owns = audio_source == Some(rep);
         let idle_unworn = self.accessory.playback_blocked()
@@ -1816,8 +1820,8 @@ impl Daemon {
             };
             self.queue_control(setup::request_keys().to_vec());
         }
-        if flag == RosterFlag::Intent {
-            self.note_fleet_intent(now);
+        if flag == RosterFlag::Intent && !prev_intent {
+            self.note_fleet_intent(rep, now);
         }
     }
     pub fn import_roster_watermark(&mut self, bytes: &[u8]) -> bool {
@@ -6226,5 +6230,96 @@ mod tests {
             Effect::ResumePlayers(_)
         ));
         assert!(!has!(d3.tick(at(2_500)), Effect::ResumePlayers(_)));
+    }
+    #[test]
+    fn setup_ownership_bounce_and_stale_pod_peers_do_not_cancel_takeover() {
+        let (local, xps, pods) = (addr(1), addr(2), addr(9));
+        let sinks = vec![sink("speakers", None, None), sink("pods", Some(pods), Some("a2dp-sink"))];
+        let mut d = cold_player();
+        assert!(paused(&d.step(brave(true), at(0)).effects));
+        d.step(brave(false), at(50));
+        assert!(claims_ownership(&finish_setup(&mut d, at(1_000))));
+        d.own(false, at(1_001));
+        seat_peers(&mut d, vec![xps, local], Some(xps), at(1_044));
+        d.own(true, at(1_056));
+        seat_peers(&mut d, vec![xps, local], Some(xps), at(1_141));
+        assert!(d.owns_airpods() && d.output.wants_output());
+        assert!(resumed(
+            &d.step(Input::Audio(graph("pods", sinks.clone(), vec![])), at(1_200)).effects
+        ));
+        let mut d2 = cold_player();
+        assert!(paused(&d2.step(brave(true), at(0)).effects));
+        d2.step(brave(false), at(50));
+        assert!(claims_ownership(&finish_setup(&mut d2, at(1_000))));
+        d2.own(false, at(1_001));
+        d2.own(true, at(1_056));
+        let bounce = d2.own(false, at(1_141));
+        assert!(claims_ownership(&bounce) && d2.output.wants_output());
+        assert!(!claims_ownership(&d2.own(false, at(1_160))) && d2.output.wants_output());
+        d2.own(true, at(1_200));
+        assert!(resumed(&d2.step(Input::Audio(graph("pods", sinks, vec![])), at(1_250)).effects));
+        d2.step(brave(true), at(1_260));
+        let real_takeover = d2.own(false, at(1_400));
+        assert!(!claims_ownership(&real_takeover) && !d2.output.wants_output());
+    }
+    #[test]
+    fn repeated_fleet_intent_heartbeats_and_idle_connected_peer_do_not_repause_owner() {
+        let (local, xps, pods) = (addr(1), addr(2), addr(9));
+        let keys = FleetKeys { id: [3; 16], key: [0x11; 32] };
+        let mut mbp = make_daemon("mbp", 1, Some((3, 0x11)), Some(pods));
+        mbp.accessory.model = Model::AirPodsPro;
+        mbp.step(Input::Players(vec![PlayerSeen { service: BRAVE.into(), playing: false }]), at(0));
+        mbp.step(brave(true), at(50));
+        mbp.step(brave(false), at(70));
+        finish_setup(&mut mbp, at(100));
+        let t0 = at(150);
+        mbp.ad(beacon_ad(xps, [7; 16], 1, t0.unix, &keys), t0);
+        seat_peers(&mut mbp, vec![xps, local], Some(local), at(200));
+        mbp.own(true, at(200));
+        let sinks = vec![sink("pods", Some(pods), Some("a2dp-sink"))];
+        assert!(resumed(&mbp.step(Input::Audio(graph("pods", sinks, vec![])), at(220)).effects));
+        mbp.step(brave(true), at(240));
+        assert!(mbp.owns_airpods() && mbp.output.wants_output() && mbp.audio.local_playing);
+        let t1 = at(500);
+        let first = mbp.ad(
+            roster_ad(
+                xps,
+                [7; 16],
+                2,
+                t1.unix,
+                pods,
+                vec![xps, local],
+                Some(local),
+                RosterFlag::Intent,
+                &keys,
+            ),
+            t1,
+        );
+        assert!(paused(&first) && !mbp.output.wants_output());
+        mbp.step(brave(false), at(520));
+        mbp.step(brave(true), at(2_000));
+        assert!(mbp.output.wants_output() && mbp.audio.local_playing);
+        let t2 = at(3_000);
+        let repeat = mbp.ad(
+            roster_ad(
+                xps,
+                [7; 16],
+                3,
+                t2.unix,
+                pods,
+                vec![xps, local],
+                Some(local),
+                RosterFlag::Intent,
+                &keys,
+            ),
+            t2,
+        );
+        assert!(!paused(&repeat) && mbp.output.wants_output());
+        let mut idle_peer = make_daemon("xps", 2, Some((3, 0x11)), Some(pods));
+        connect_ready(&mut idle_peer, Model::AirPodsMax2, at(0));
+        idle_peer.claim_seat(at(100), true);
+        idle_peer.own(false, at(200));
+        assert!(idle_peer.ready() && idle_peer.output.wants_output() && !idle_peer.owns_airpods());
+        assert!(!idle_peer.roster_intent(at(300)));
     }
 }
