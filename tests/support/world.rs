@@ -873,6 +873,12 @@ impl World {
                 let active = h.selected_profile.clone();
                 self.push_audio_graph(name, "bluez_card.pods", active.as_deref());
             }
+            Effect::StartOutput { id, .. } => {
+                self.step_host(name, Input::OutputStarted { id, ok: true });
+                if let Some(accessory) = self.pods {
+                    self.step_host(name, Input::Transport { accessory, active: true });
+                }
+            }
             Effect::DeleteKeyringItem { id, item } => {
                 let ok = !self.locked.contains(name);
                 if ok && item == KeyringCleanup::AdminKey {

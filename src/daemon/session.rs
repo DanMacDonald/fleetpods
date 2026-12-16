@@ -22,6 +22,7 @@ const UNWORN_PLAY_GRACE_MS: u64 = 800;
 const IDLE_REMOTE_PLAY_GRACE_MS: u64 = 120;
 const RESUMED_ECHO_TTL_MS: u64 = 5_000;
 const PAUSE_RETRY_MS: u64 = 60_000;
+const TRANSPORT_WAIT_MS: u64 = 2_000;
 const RECOVERY_POLICY: Policy = Policy {
     delay: Delay::Fixed(0),
     limit: Limit::Attempts(3),
@@ -109,8 +110,7 @@ impl OutputRecovery {
         {
             self.cancel();
         }
-        let Some(id) =
-            self.task.try_launch(&mut self.requests, gen, now, |id| direct | admit(id.serial))
+        let Some(id) = self.task.try_launch(&mut self.requests, gen, now, |id| admit(id.serial))
         else {
             return false;
         };
@@ -211,6 +211,7 @@ pub(crate) struct Session {
     connect_pause: Option<(Vec<String>, MonoMs)>,
     no_pause_until: Option<MonoMs>,
     resume_players: Vec<String>,
+    transport_wait_until: Option<MonoMs>,
     pub(crate) resumed_players: Vec<(String, MonoMs)>,
     release_output_until: Option<MonoMs>,
     pub(super) desk: DeskState,
@@ -228,6 +229,7 @@ impl Session {
     }
     pub(crate) fn retire_player_work(&mut self) {
         self.resume_players.clear();
+        self.transport_wait_until = None;
         self.output_recovery.cancel();
     }
     pub(crate) fn claim_settle_active(&self, now: MonoMs) -> bool {
@@ -240,7 +242,7 @@ impl Session {
         }
     }
     fn clear_playback_guards(&mut self, keep_yield: bool) {
-        (self.claim_settle, self.idle_play) = (None, None);
+        (self.claim_settle, self.idle_play, self.transport_wait_until) = (None, None, None);
         self.resumed_players.clear();
         if !keep_yield || !matches!(self.handoff, HandoffGuard::Yielded { .. }) {
             self.handoff = HandoffGuard::None;
@@ -1591,9 +1593,12 @@ impl Daemon {
         {
             self.session.claim_settle = None;
         }
-        if !has_output || (granted && running) {
+        if !self.output.wants_output() || (granted && running) {
             let r = &mut self.session.output_recovery;
             (r.resume_on_grant, r.rearm_after_loss) = (false, false);
+        }
+        if !self.output.wants_output() || self.transport_active() {
+            self.session.transport_wait_until = None;
         }
         let wd_ready = matches!(
             self.session.output_recovery.task.state(),
@@ -1605,10 +1610,18 @@ impl Daemon {
             self.can_repair_output() && self.audio.local_playing && wd_ready,
             m,
         );
+        let waiting_resume =
+            self.session.connect_pause.is_some() || !self.session.resume_players.is_empty();
+        let wake_transport = granted
+            && has_output
+            && waiting_resume
+            && !self.transport_active()
+            && self.session.transport_wait_until.is_none()
+            && wd_ready;
         let rec = &self.session.output_recovery;
         let repair = rec.repair_requested || wd;
-        let requested = rec.resume_on_grant || rec.rearm_after_loss || repair;
-        if granted && (requested || retry) {
+        let requested = rec.resume_on_grant || rec.rearm_after_loss || repair || wake_transport;
+        if granted && has_output && (requested || retry) {
             let failed = acc.is_some_and(|a| self.output_health.failed(self.graph_sinks(), a));
             let direct = requested && !retry && !failed && !repair;
             let gen = self.connection.generation;
@@ -1741,10 +1754,19 @@ impl Daemon {
                 self.queue_resume(players);
             }
             let failed = acc.is_some_and(|a| self.output_health.failed(self.graph_sinks(), a));
-            if self.last_graph.is_none() || (granted && has_output && self.output.routed && !failed)
-            {
+            if self.last_graph.is_none() {
                 let players = std::mem::take(&mut self.session.resume_players);
                 self.resume_now(players, m, &mut after);
+            } else if granted && has_output && self.output.routed && !failed {
+                let ready = self.transport_active()
+                    || self.session.transport_wait_until.is_some_and(|u| m >= u);
+                if ready {
+                    self.session.transport_wait_until = None;
+                    let players = std::mem::take(&mut self.session.resume_players);
+                    self.resume_now(players, m, &mut after);
+                } else if !self.session.resume_players.is_empty() {
+                    self.session.transport_wait_until.get_or_insert(m + TRANSPORT_WAIT_MS);
+                }
             }
         }
         self.resume_now(off_ear_resume, m, &mut after);

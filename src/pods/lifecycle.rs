@@ -276,10 +276,10 @@ impl Lifecycle {
         self.state = State::Routing;
         self.waiting_for = if !f.routed || f.recovering {
             "stream_route"
-        } else if !f.output_running {
-            "output_running"
         } else if !f.transport_active {
             "transport_active"
+        } else if !f.output_running {
+            "output_running"
         } else {
             self.state = State::Streaming;
             ""

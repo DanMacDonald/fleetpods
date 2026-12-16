@@ -683,8 +683,12 @@ impl Router {
                 RecoveryPhase::Relinking if complete => {
                     rec.phase = RecoveryPhase::Settling { since: now, direct: false }
                 }
-                RecoveryPhase::Settling { .. } if !complete => rec.phase = RecoveryPhase::Relinking,
-                RecoveryPhase::Settling { since, direct } if now.saturating_since(since) >= 250 => {
+                RecoveryPhase::Settling { direct: false, .. } if !complete => {
+                    rec.phase = RecoveryPhase::Relinking
+                }
+                RecoveryPhase::Settling { since, direct }
+                    if complete && (direct || now.saturating_since(since) >= 250) =>
+                {
                     work.push(Work::Start(rec.output.clone()));
                     rec.phase = RecoveryPhase::Starting { direct };
                 }

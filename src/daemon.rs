@@ -3794,6 +3794,14 @@ mod tests {
     fn resumed(fx: &[Effect]) -> bool {
         has!(fx, Effect::ResumePlayers(p) if p == &[BRAVE])
     }
+    fn activate_transport(d: &mut Daemon, fx: &[Effect], now: Clock) -> Vec<Effect> {
+        assert!(!resumed(fx));
+        let id = find_fx!(fx, Effect::StartOutput { id, .. } => *id).expect("StartOutput");
+        let started = d.step(Input::OutputStarted { id, ok: true }, now).effects;
+        assert!(!resumed(&started));
+        let acc = d.config.accessory.expect("accessory");
+        d.step(Input::Transport { accessory: acc, active: true }, now).effects
+    }
     fn seat_peers(d: &mut Daemon, peers: Vec<Address>, owner: Option<Address>, t: Clock) {
         d.obs(Observation::PodPeers { peers, owner }, t);
     }
@@ -3860,7 +3868,8 @@ mod tests {
         let audio = |default| Input::Audio(graph(default, sinks.clone(), vec![]));
         assert!(!resumed(&d.step(audio("speakers"), at(1_100)).effects));
         assert!(!resumed(&d.own(true, at(1_200))));
-        assert!(resumed(&d.step(audio("pods"), at(1_300)).effects));
+        let routed = d.step(audio("pods"), at(1_300)).effects;
+        assert!(resumed(&activate_transport(&mut d, &routed, at(1_350))));
         assert!(!resumed(&d.tick(at(1_400))));
         assert!(!paused(&d.step(brave(true), at(1_500)).effects));
         d.step(brave(false), at(1_600));
@@ -3881,7 +3890,8 @@ mod tests {
         let moving = d.step(Input::Audio(audio.clone()), at(700)).effects;
         assert!(has!(moving, Effect::MoveStreams(_)) && !resumed(&moving));
         audio.streams[0].sink = "pods".into();
-        assert!(resumed(&d.step(Input::Audio(audio), at(800)).effects));
+        let ready = d.step(Input::Audio(audio), at(800)).effects;
+        assert!(resumed(&activate_transport(&mut d, &ready, at(850))));
     }
     #[test]
     fn cold_players_share_one_deadline_and_only_waiting_players_resume() {
@@ -3951,7 +3961,12 @@ mod tests {
                     && !resumed(&restore)
             );
             audio.streams[0].temporarily_muted = false;
-            assert_eq!(resumed(&d.step(Input::Audio(audio), at(900)).effects), mpris);
+            let done = d.step(Input::Audio(audio), at(900)).effects;
+            if mpris {
+                assert!(resumed(&activate_transport(&mut d, &done, at(950))));
+            } else {
+                assert!(!resumed(&done));
+            }
         }
     }
     #[test]
@@ -4319,7 +4334,8 @@ mod tests {
         xps.step(brave(false), at(3_020));
         xps.own(true, at(3_050));
         let route = graph("pods", vec![sink("pods", Some(addr(9)), Some("a2dp-sink"))], vec![]);
-        assert!(resumed(&xps.step(Input::Audio(route), at(3_100)).effects));
+        let fx = xps.step(Input::Audio(route), at(3_100)).effects;
+        assert!(resumed(&activate_transport(&mut xps, &fx, at(3_120))));
         xps.step(brave(true), at(3_150));
         assert!(!claims_ownership(&xps.step(brave(false), at(4_000)).effects));
         assert!(!claims_ownership(&xps.tick(at(4_500))));
@@ -5023,7 +5039,8 @@ mod tests {
         xps.step(brave(false), at(2_040));
         let route = graph("pods", vec![sink("pods", Some(addr(9)), Some("a2dp-sink"))], vec![]);
         assert!(!resumed(&xps.step(Input::Audio(route), at(2_100)).effects));
-        assert!(resumed(&xps.own(true, at(3_200))));
+        let owned = xps.own(true, at(3_200));
+        assert!(resumed(&activate_transport(&mut xps, &owned, at(3_250))));
     }
     #[test]
     fn stem_pause_reasserts_resumes_and_expires_after_pause_hold() {
@@ -6222,23 +6239,23 @@ mod tests {
             has!(back, Effect::SetDefaultSink { name } if name == pods_sink)
                 && !has!(back, Effect::ResumePlayers(_))
         );
-        assert!(resumed(
-            &d.step(
+        let routed = d
+            .step(
                 Input::Audio(graph(pods_sink, vec![spk_o(), pods_o(SinkState::Idle)], vec![])),
-                at(1_230)
+                at(1_230),
             )
-            .effects
-        ));
+            .effects;
+        assert!(resumed(&activate_transport(&mut d, &routed, at(1_260))));
         let mut d2 = setup_playing();
         d2.step(brave(false), at(1_000));
         d2.step(Input::Audio(graph(spk, vec![spk_o()], vec![])), at(1_010));
-        assert!(resumed(
-            &d2.step(
+        let routed2 = d2
+            .step(
                 Input::Audio(graph(pods_sink, vec![spk_o(), pods_o(SinkState::Idle)], vec![])),
-                at(1_200)
+                at(1_200),
             )
-            .effects
-        ));
+            .effects;
+        assert!(resumed(&activate_transport(&mut d2, &routed2, at(1_230))));
         let mut d3 = setup_playing();
         assert!(!has!(d3.step(brave(false), at(1_000)).effects, Effect::ResumePlayers(_)));
         assert!(!has!(
@@ -6264,9 +6281,8 @@ mod tests {
         d.own(true, at(1_056));
         seat_peers(&mut d, vec![xps, local], Some(xps), at(1_141));
         assert!(d.owns_airpods() && d.output.wants_output());
-        assert!(resumed(
-            &d.step(Input::Audio(graph("pods", sinks.clone(), vec![])), at(1_200)).effects
-        ));
+        let routed = d.step(Input::Audio(graph("pods", sinks.clone(), vec![])), at(1_200)).effects;
+        assert!(resumed(&activate_transport(&mut d, &routed, at(1_220))));
         let mut d2 = cold_player();
         assert!(paused(&d2.step(brave(true), at(0)).effects));
         d2.step(brave(false), at(50));
@@ -6277,7 +6293,8 @@ mod tests {
         assert!(claims_ownership(&bounce) && d2.output.wants_output());
         assert!(!claims_ownership(&d2.own(false, at(1_160))) && d2.output.wants_output());
         d2.own(true, at(1_200));
-        assert!(resumed(&d2.step(Input::Audio(graph("pods", sinks, vec![])), at(1_250)).effects));
+        let routed2 = d2.step(Input::Audio(graph("pods", sinks, vec![])), at(1_250)).effects;
+        assert!(resumed(&activate_transport(&mut d2, &routed2, at(1_255))));
         d2.step(brave(true), at(1_260));
         let real_takeover = d2.own(false, at(1_400));
         assert!(!claims_ownership(&real_takeover) && !d2.output.wants_output());
@@ -6297,7 +6314,8 @@ mod tests {
         seat_peers(&mut mbp, vec![xps, local], Some(local), at(200));
         mbp.own(true, at(200));
         let sinks = vec![sink("pods", Some(pods), Some("a2dp-sink"))];
-        assert!(resumed(&mbp.step(Input::Audio(graph("pods", sinks, vec![])), at(220)).effects));
+        let routed = mbp.step(Input::Audio(graph("pods", sinks, vec![])), at(220)).effects;
+        assert!(resumed(&activate_transport(&mut mbp, &routed, at(230))));
         mbp.step(brave(true), at(240));
         assert!(mbp.owns_airpods() && mbp.output.wants_output() && mbp.audio.local_playing);
         let t1 = at(500);
@@ -6413,5 +6431,22 @@ mod tests {
         assert!(wire2.len() <= crate::fleet::beacon::MAX_BEACON_BYTES);
         let dec2 = FleetBeacon::decode(wire2, &keys, Some(gram), at(2_000).unix).unwrap();
         assert!(dec2.proofs.is_empty() && dec2.pod_state.is_some() && dec2.roster.is_some());
+    }
+    #[test]
+    fn mpris_play_waits_for_active_transport_and_falls_back_after_deadline() {
+        let mut d = cold_player();
+        assert!(paused(&d.step(brave(true), at(0)).effects));
+        d.step(brave(false), at(50));
+        finish_setup(&mut d, at(500));
+        d.own(true, at(600));
+        let sinks =
+            vec![sink("speakers", None, None), sink("pods", Some(addr(9)), Some("a2dp-sink"))];
+        let routed = d.step(Input::Audio(graph("pods", sinks, vec![])), at(700)).effects;
+        assert!(!resumed(&routed));
+        let id = find_fx!(routed, Effect::StartOutput { id, .. } => *id).expect("StartOutput");
+        assert!(!resumed(&d.step(Input::OutputStarted { id, ok: true }, at(720)).effects));
+        assert_eq!(d.lifecycle.progress().waiting_for, "transport_active");
+        assert!(!resumed(&d.tick(at(2_719))));
+        assert!(resumed(&d.tick(at(2_720))));
     }
 }
