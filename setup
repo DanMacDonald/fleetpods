@@ -135,13 +135,32 @@ configure_bluetooth_main_conf() {
   if (( custom_conf )); then
     [[ -w $conf || (! -e $conf && -w $(dirname -- "$conf")) ]] && install -m 0644 -- "$tmp" "$conf" && applied=true
   elif [[ -t 0 ]] && command -v sudo >/dev/null; then
-    local mode="0644" reply=""
-    [[ -e $conf ]] && mode=$(stat -c '%a' -- "$conf" 2>/dev/null || echo "0644")
+    local mode="0644" reply="" had_conf=0 bak="$conf.fleetpods.bak" backup_ok=true
+    if [[ -e $conf ]]; then
+      had_conf=1
+      mode=$(stat -c '%a' -- "$conf" 2>/dev/null || echo "0644")
+    fi
     echo "FleetPods wants to update $conf (DeviceID 004C, LE scan intervals${need_privacy_fix:+, and disable Privacy on kernel $(uname -r)})."
     read -r -p "Apply with sudo and restart bluetooth.service? [y/N] " reply
     if [[ $reply =~ ^[Yy]$ ]]; then
-      [[ -e $conf ]] && sudo cp -a -- "$conf" "$conf.fleetpods.bak"
-      sudo install -m "$mode" -- "$tmp" "$conf" && sudo systemctl restart bluetooth.service && applied=true
+      if (( had_conf )) && ! sudo cp -a --remove-destination -- "$conf" "$bak"; then
+        echo "Warning: could not back up $conf to $bak; leaving $conf unchanged." >&2
+        backup_ok=false
+      fi
+      if $backup_ok && sudo install -m "$mode" -- "$tmp" "$conf"; then
+        if sudo systemctl restart bluetooth.service; then
+          applied=true
+        else
+          echo "Warning: bluetooth.service failed to restart; restoring $conf." >&2
+          if (( had_conf )); then
+            sudo cp -a --remove-destination -- "$bak" "$conf" \
+              || echo "Warning: could not restore $conf from $bak." >&2
+          else
+            sudo rm -f -- "$conf" || echo "Warning: could not remove newly created $conf." >&2
+          fi
+          sudo systemctl restart bluetooth.service >/dev/null 2>&1 || true
+        fi
+      fi
     fi
   fi
   rm -f -- "$tmp"
