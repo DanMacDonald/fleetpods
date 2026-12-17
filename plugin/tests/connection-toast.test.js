@@ -66,6 +66,13 @@ s = T.step(s, p({...waiting, audioTransportActive: true}), 2000); eq(s.visible, 
 s = T.step(s, p(waiting), 7000); eq([s.visible, s.target], [false, 'AirPods Max 2'], 'Idle A2DP transport suspend after video stops stays quiet and preserves target')
 eq(T.step(s, p(playing), 12000).visible, false, 'Resuming playback on the same already-owning host stays quiet')
 s = T.step(s, p(idle), 15000); eq(T.step(s, p(playing), 16000).visible, true, 'Takeover after losing ownership still notifies')
+const silentUnclaimed = {...playing, ownershipIntent: 'none', nativeHandoff: {enabled: true, audio_active: false}}
+const silentClaimed = {...playing, nativeHandoff: {enabled: true, audio_active: false}}
+const audibleClaimed = {...playing, nativeHandoff: {enabled: true, audio_active: true}}
+s = T.step(T.initial(), p(idle), 1000)
+s = T.step(s, p(silentUnclaimed), 2000); eq([s.visible, s.target], [false, ''], 'Silent unclaimed autoplay stays quiet and does not claim target')
+s = T.step(s, p(silentClaimed), 3000); eq([s.visible, s.target], [false, ''], 'Silent stream with audio_active=false stays quiet even under claim')
+eq([T.step(s, p(audibleClaimed), 4000).visible, T.step(s, p(audibleClaimed), 4000).phase], [true, 'playing'], 'Subsequent audible playback still notifies')
 const bg = {...idle, connected: false, ownershipIntent: 'none', wantOmarchySeat: false, connectionLifecycle: {state: 'availability', waiting_for: 'link_admission'}, fleet: {routing: {phase: 'waiting_admission', busy: true}}}
 eq(T.step(T.step(T.initial(), p(idle), 1000), p(bg), 2000).visible, false, 'Background join stays quiet')
 const adm = {...bg, ownershipIntent: 'claim', wantOmarchySeat: true}
