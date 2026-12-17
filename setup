@@ -259,19 +259,41 @@ publish_release() {
   [[ -e $svc_dest || -L $svc_dest ]] && cp -a -- "$svc_dest" "$svc_stage/old/fleetpods.service"
 
   if $sync_plugin; then
+    local -a managed_files=(manifest.json preview.png LICENSE LICENSE-MIT LICENSE-APACHE)
     mkdir -p "$plugin_stage/new/plugin"
     for entry in "$root/plugin"/*; do
       [[ -e $entry && $(basename -- "$entry") != tests ]] && cp -a -- "$entry" "$plugin_stage/new/plugin/"
     done
-    for file in manifest.json preview.png LICENSE LICENSE-MIT LICENSE-APACHE; do
+    for file in "${managed_files[@]}"; do
       install -m644 -- "$root/$file" "$plugin_stage/new/$file"
     done
     omarchy plugin validate "$plugin_stage/new" >/dev/null
     if [[ -e $plugin_dir || -L $plugin_dir ]]; then
       had_plugin=true
-      if [[ ! -d $plugin_dir || -L $plugin_dir ]] || ! diff -rq -- "$plugin_stage/new" "$plugin_dir" >/dev/null 2>&1; then
+      if [[ ! -d $plugin_dir || -L $plugin_dir ]]; then
         need_plugin_swap=true
         plugin_changed=true
+      else
+        if ! diff -rq -- "$plugin_stage/new/plugin" "$plugin_dir/plugin" >/dev/null 2>&1; then
+          need_plugin_swap=true
+          plugin_changed=true
+        fi
+        for file in "${managed_files[@]}"; do
+          if ! cmp -s -- "$plugin_stage/new/$file" "$plugin_dir/$file"; then
+            need_plugin_swap=true
+            [[ $file == manifest.json ]] && plugin_changed=true
+          fi
+        done
+        if $need_plugin_swap; then
+          local base
+          while IFS= read -r -d '' entry; do
+            base=$(basename -- "$entry")
+            case "$base" in
+              plugin|manifest.json|preview.png|LICENSE|LICENSE-MIT|LICENSE-APACHE) continue ;;
+            esac
+            cp -a -- "$entry" "$plugin_stage/new/"
+          done < <(find "$plugin_dir" -mindepth 1 -maxdepth 1 -print0)
+        fi
       fi
     else
       need_plugin_swap=true

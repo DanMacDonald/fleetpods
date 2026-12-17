@@ -1682,6 +1682,7 @@ impl Daemon {
             recovering: self.output.recovering(),
             output_running: acc.is_some_and(|a| Health::running(self.graph_sinks(), a)),
             transport_active: self.transport_active(),
+            awaiting_transport: waiting_resume || self.session.transport_wait_until.is_some(),
         };
         let acts = self.lifecycle.advance(&facts, m);
         let setup: Vec<_> = acc

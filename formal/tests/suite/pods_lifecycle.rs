@@ -133,6 +133,7 @@ impl Model for PodsLifecycleModel {
                     recovering: false,
                     output_running: s.output_running,
                     transport_active: s.transport_active,
+                    awaiting_transport: false,
                 };
                 for act in s.lifecycle.advance(&facts, s.now) {
                     match act {

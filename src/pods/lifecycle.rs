@@ -82,6 +82,7 @@ pub struct Facts<'a> {
     pub recovering: bool,
     pub output_running: bool,
     pub transport_active: bool,
+    pub awaiting_transport: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent {
@@ -276,7 +277,7 @@ impl Lifecycle {
         self.state = State::Routing;
         self.waiting_for = if !f.routed || f.recovering {
             "stream_route"
-        } else if !f.transport_active {
+        } else if !f.transport_active && (f.output_running || f.awaiting_transport) {
             "transport_active"
         } else if !f.output_running {
             "output_running"
@@ -378,6 +379,7 @@ mod tests {
             recovering: false,
             output_running: false,
             transport_active: false,
+            awaiting_transport: false,
         }
     }
     fn selected_codec(actions: &[Action]) -> Option<(RequestId, &str)> {

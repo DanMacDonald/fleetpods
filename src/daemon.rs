@@ -6449,4 +6449,30 @@ mod tests {
         assert!(!resumed(&d.tick(at(2_719))));
         assert!(resumed(&d.tick(at(2_720))));
     }
+    #[test]
+    fn idle_transport_suspend_after_streaming_stays_output_running() {
+        let mut d = cold_player();
+        d.step(brave(true), at(0));
+        finish_setup(&mut d, at(500));
+        d.own(true, at(600));
+        let mut pods_sink = sink("pods", Some(addr(9)), Some("a2dp-sink"));
+        pods_sink.state = SinkState::Running;
+        d.step(Input::Transport { accessory: addr(9), active: true }, at(650));
+        d.step(
+            Input::Audio(graph("pods", vec![sink("speakers", None, None), pods_sink], vec![])),
+            at(700),
+        );
+        assert_eq!(d.lifecycle.progress().state, crate::pods::lifecycle::State::Streaming);
+
+        // Video stops: PipeWire sink goes idle first, then suspends BlueZ A2DP transport 5s later.
+        d.step(brave(false), at(2_000));
+        let idle_sinks =
+            vec![sink("speakers", None, None), sink("pods", Some(addr(9)), Some("a2dp-sink"))];
+        d.step(Input::Audio(graph("pods", idle_sinks.clone(), vec![])), at(2_050));
+        assert_eq!(d.lifecycle.progress().waiting_for, "output_running");
+
+        d.step(Input::Transport { accessory: addr(9), active: false }, at(7_050));
+        d.tick(at(7_100));
+        assert_eq!(d.lifecycle.progress().waiting_for, "output_running");
+    }
 }

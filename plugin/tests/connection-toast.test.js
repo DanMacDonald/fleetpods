@@ -61,6 +61,11 @@ s = T.step(s, p(playing), 2000, att); eq([s.visible, s.phase], [true, 'playing']
 s = T.step(T.step(T.initial(), p(linking), 1000), p(waiting), 1200, att); eq([s.visible, T.text(s.input).detail], [true, 'Routing audio…'], 'Brief waiting gap during resume never says Waiting for audio')
 eq(T.step(s, p(waiting), 2000, att).visible, false, 'Sustained waiting without playback closes quickly')
 eq([T.step(T.step(s, p(waiting), 2000, att), p(playing), 2500, att).visible, T.step(T.step(s, p(waiting), 2000, att), p(playing), 2500, att).phase], [true, 'playing'], 'Later real playback still notifies after quiet waiting dismissal')
+s = T.step(T.initial(), p(playing), 1000)
+s = T.step(s, p({...waiting, audioTransportActive: true}), 2000); eq(s.visible, false, 'Video stopping into idle sink stays quiet')
+s = T.step(s, p(waiting), 7000); eq([s.visible, s.target], [false, 'AirPods Max 2'], 'Idle A2DP transport suspend after video stops stays quiet and preserves target')
+eq(T.step(s, p(playing), 12000).visible, false, 'Resuming playback on the same already-owning host stays quiet')
+s = T.step(s, p(idle), 15000); eq(T.step(s, p(playing), 16000).visible, true, 'Takeover after losing ownership still notifies')
 const bg = {...idle, connected: false, ownershipIntent: 'none', wantOmarchySeat: false, connectionLifecycle: {state: 'availability', waiting_for: 'link_admission'}, fleet: {routing: {phase: 'waiting_admission', busy: true}}}
 eq(T.step(T.step(T.initial(), p(idle), 1000), p(bg), 2000).visible, false, 'Background join stays quiet')
 const adm = {...bg, ownershipIntent: 'claim', wantOmarchySeat: true}
