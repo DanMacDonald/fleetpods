@@ -221,45 +221,128 @@ for binary in fleetpods fleetpodsd; do
   "$bin_dir/$binary" --version
 done
 
-# Rename into place so an upgrade does not overwrite a running executable.
-mkdir -p "$HOME/.local/bin"
-for binary in fleetpods fleetpodsd; do
-  install -m755 "$bin_dir/$binary" "$HOME/.local/bin/$binary.new"
-  mv -f "$HOME/.local/bin/$binary.new" "$HOME/.local/bin/$binary"
-done
-install -Dm644 "$root/packaging/fleetpods.service" "$config/systemd/user/fleetpods.service"
-
 plugin_dir="$config/omarchy/plugins/io.github.danmacdonald.fleetpods"
 plugin_changed=false
-mkdir -p "$plugin_dir"
 
-install_plugin_files() {
-  local had_plugin=false need_sync=true stage="" file
-  if [[ -d $plugin_dir/plugin ]]; then
-    had_plugin=true
-    diff -rq -x tests "$root/plugin" "$plugin_dir/plugin" >/dev/null 2>&1 && need_sync=false || plugin_changed=true
-  fi
-  # Stage outside $config/omarchy/plugins so Omarchy's watcher never sees a partial tree.
-  stage=$(mktemp -d "$config/omarchy/.fleetpods-stage.XXXXXX")
-  trap 'rm -rf -- "${stage:-}"' RETURN
-  if $need_sync; then
-    mkdir -p "$stage/plugin"
-    for entry in "$root/plugin"/*; do
-      [[ -e $entry && $(basename -- "$entry") != tests ]] && cp -a -- "$entry" "$stage/plugin/"
-    done
-    $had_plugin && mv "$plugin_dir/plugin" "$stage/plugin.old"
-    mv "$stage/plugin" "$plugin_dir/plugin"
-  fi
-  for file in manifest.json preview.png LICENSE LICENSE-MIT LICENSE-APACHE; do
-    if ! cmp -s "$root/$file" "$plugin_dir/$file"; then
-      [[ $file == manifest.json ]] && $had_plugin && plugin_changed=true
-      install -m644 "$root/$file" "$stage/$file"
-      mv -f "$stage/$file" "$plugin_dir/$file"
-    fi
+publish_release() {
+  local bin_dest="$HOME/.local/bin" svc_dir="$config/systemd/user"
+  local svc_dest="$svc_dir/fleetpods.service"
+  local sync_plugin=false had_plugin=false need_plugin_swap=false
+  local moved_old_plugin=false published_plugin=false
+  local published_fleetpods=false published_fleetpodsd=false published_service=false
+  local binary entry file
+  _release_bin_stage="" _release_svc_stage="" _release_plugin_stage="" _release_keep_plugin_backup=false
+
+  [[ $(realpath -m "$root") != $(realpath -m "$plugin_dir") ]] && sync_plugin=true
+  mkdir -p "$bin_dest" "$svc_dir" "$(dirname -- "$plugin_dir")"
+  _release_bin_stage=$(mktemp -d "$bin_dest/.fleetpods-stage.XXXXXX")
+  _release_svc_stage=$(mktemp -d "$svc_dir/.fleetpods-stage.XXXXXX")
+  _release_plugin_stage=$(mktemp -d "$config/omarchy/.fleetpods-stage.XXXXXX")
+  local bin_stage="$_release_bin_stage" svc_stage="$_release_svc_stage" plugin_stage="$_release_plugin_stage"
+  cleanup_release_stage() {
+    trap - EXIT RETURN
+    rm -rf -- "${_release_bin_stage:-}" "${_release_svc_stage:-}"
+    ${_release_keep_plugin_backup:-false} || rm -rf -- "${_release_plugin_stage:-}"
+  }
+  trap cleanup_release_stage EXIT RETURN
+
+  # Stage and verify the complete release before moving any live files.
+  mkdir -p "$bin_stage/new" "$bin_stage/old" "$svc_stage/new" "$svc_stage/old"
+  for binary in fleetpods fleetpodsd; do
+    install -m755 -- "$bin_dir/$binary" "$bin_stage/new/$binary"
+    "$bin_stage/new/$binary" --version >/dev/null
+    [[ -e $bin_dest/$binary ]] && cp -a -- "$bin_dest/$binary" "$bin_stage/old/$binary"
   done
+  install -m644 -- "$root/packaging/fleetpods.service" "$svc_stage/new/fleetpods.service"
+  [[ -e $svc_dest ]] && cp -a -- "$svc_dest" "$svc_stage/old/fleetpods.service"
+
+  if $sync_plugin; then
+    mkdir -p "$plugin_stage/new/plugin"
+    for entry in "$root/plugin"/*; do
+      [[ -e $entry && $(basename -- "$entry") != tests ]] && cp -a -- "$entry" "$plugin_stage/new/plugin/"
+    done
+    for file in manifest.json preview.png LICENSE LICENSE-MIT LICENSE-APACHE; do
+      install -m644 -- "$root/$file" "$plugin_stage/new/$file"
+    done
+    omarchy plugin validate "$plugin_stage/new" >/dev/null
+    if [[ -e $plugin_dir || -L $plugin_dir ]]; then
+      had_plugin=true
+      if [[ ! -d $plugin_dir || -L $plugin_dir ]] || ! diff -rq -- "$plugin_stage/new" "$plugin_dir" >/dev/null 2>&1; then
+        need_plugin_swap=true
+        plugin_changed=true
+      fi
+    else
+      need_plugin_swap=true
+    fi
+  fi
+
+  rollback_release() {
+    echo "Error: FleetPods release publication failed; restoring previous release." >&2
+    if $published_service; then
+      if [[ -e $svc_stage/old/fleetpods.service ]]; then
+        cp -a -- "$svc_stage/old/fleetpods.service" "$svc_stage/restore.service" \
+          && mv -f -- "$svc_stage/restore.service" "$svc_dest" \
+          || echo "Warning: could not restore $svc_dest." >&2
+      else
+        rm -f -- "$svc_dest" || true
+      fi
+    fi
+    if $published_fleetpodsd; then
+      if [[ -e $bin_stage/old/fleetpodsd ]]; then
+        cp -a -- "$bin_stage/old/fleetpodsd" "$bin_stage/restore.fleetpodsd" \
+          && mv -f -- "$bin_stage/restore.fleetpodsd" "$bin_dest/fleetpodsd" \
+          || echo "Warning: could not restore $bin_dest/fleetpodsd." >&2
+      else
+        rm -f -- "$bin_dest/fleetpodsd" || true
+      fi
+    fi
+    if $published_fleetpods; then
+      if [[ -e $bin_stage/old/fleetpods ]]; then
+        cp -a -- "$bin_stage/old/fleetpods" "$bin_stage/restore.fleetpods" \
+          && mv -f -- "$bin_stage/restore.fleetpods" "$bin_dest/fleetpods" \
+          || echo "Warning: could not restore $bin_dest/fleetpods." >&2
+      else
+        rm -f -- "$bin_dest/fleetpods" || true
+      fi
+    fi
+    if $published_plugin; then
+      if $moved_old_plugin && [[ -e $plugin_stage/old || -L $plugin_stage/old ]]; then
+        if mv -- "$plugin_dir" "$plugin_stage/failed" && mv -- "$plugin_stage/old" "$plugin_dir"; then
+          :
+        else
+          [[ ! -e $plugin_dir && -e $plugin_stage/failed ]] && mv -- "$plugin_stage/failed" "$plugin_dir" || true
+          _release_keep_plugin_backup=true
+          echo "Warning: could not restore $plugin_dir; previous copy remains at $plugin_stage/old." >&2
+        fi
+      else
+        rm -rf -- "$plugin_dir" || true
+      fi
+    elif $moved_old_plugin && [[ -e $plugin_stage/old || -L $plugin_stage/old ]] && [[ ! -e $plugin_dir && ! -L $plugin_dir ]]; then
+      if ! mv -- "$plugin_stage/old" "$plugin_dir"; then
+        _release_keep_plugin_backup=true
+        echo "Warning: could not restore $plugin_dir; previous copy remains at $plugin_stage/old." >&2
+      fi
+    fi
+  }
+
+  # Publish the validated plugin tree, binaries, and unit file; roll back all on any error.
+  if $need_plugin_swap; then
+    if $had_plugin; then
+      mv -- "$plugin_dir" "$plugin_stage/old" || { rollback_release; return 1; }
+      moved_old_plugin=true
+    fi
+    mv -- "$plugin_stage/new" "$plugin_dir" || { rollback_release; return 1; }
+    published_plugin=true
+  fi
+  mv -f -- "$bin_stage/new/fleetpods" "$bin_dest/fleetpods" || { rollback_release; return 1; }
+  published_fleetpods=true
+  mv -f -- "$bin_stage/new/fleetpodsd" "$bin_dest/fleetpodsd" || { rollback_release; return 1; }
+  published_fleetpodsd=true
+  mv -f -- "$svc_stage/new/fleetpods.service" "$svc_dest" || { rollback_release; return 1; }
+  published_service=true
 }
 
-[[ $(realpath "$root") != $(realpath "$plugin_dir") ]] && install_plugin_files
+publish_release
 
 microphone_changed=false
 for pair in \
