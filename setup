@@ -231,7 +231,8 @@ publish_release() {
   local moved_old_plugin=false published_plugin=false
   local published_fleetpods=false published_fleetpodsd=false published_service=false
   local binary entry file
-  _release_bin_stage="" _release_svc_stage="" _release_plugin_stage="" _release_keep_plugin_backup=false
+  _release_bin_stage="" _release_svc_stage="" _release_plugin_stage=""
+  _release_keep_bin_backup=false _release_keep_svc_backup=false _release_keep_plugin_backup=false
 
   [[ $(realpath -m "$root") != $(realpath -m "$plugin_dir") ]] && sync_plugin=true
   mkdir -p "$bin_dest" "$svc_dir" "$(dirname -- "$plugin_dir")"
@@ -241,7 +242,8 @@ publish_release() {
   local bin_stage="$_release_bin_stage" svc_stage="$_release_svc_stage" plugin_stage="$_release_plugin_stage"
   cleanup_release_stage() {
     trap - EXIT RETURN
-    rm -rf -- "${_release_bin_stage:-}" "${_release_svc_stage:-}"
+    ${_release_keep_bin_backup:-false} || rm -rf -- "${_release_bin_stage:-}"
+    ${_release_keep_svc_backup:-false} || rm -rf -- "${_release_svc_stage:-}"
     ${_release_keep_plugin_backup:-false} || rm -rf -- "${_release_plugin_stage:-}"
   }
   trap cleanup_release_stage EXIT RETURN
@@ -251,10 +253,10 @@ publish_release() {
   for binary in fleetpods fleetpodsd; do
     install -m755 -- "$bin_dir/$binary" "$bin_stage/new/$binary"
     "$bin_stage/new/$binary" --version >/dev/null
-    [[ -e $bin_dest/$binary ]] && cp -a -- "$bin_dest/$binary" "$bin_stage/old/$binary"
+    [[ -e $bin_dest/$binary || -L $bin_dest/$binary ]] && cp -a -- "$bin_dest/$binary" "$bin_stage/old/$binary"
   done
   install -m644 -- "$root/packaging/fleetpods.service" "$svc_stage/new/fleetpods.service"
-  [[ -e $svc_dest ]] && cp -a -- "$svc_dest" "$svc_stage/old/fleetpods.service"
+  [[ -e $svc_dest || -L $svc_dest ]] && cp -a -- "$svc_dest" "$svc_stage/old/fleetpods.service"
 
   if $sync_plugin; then
     mkdir -p "$plugin_stage/new/plugin"
@@ -279,28 +281,37 @@ publish_release() {
   rollback_release() {
     echo "Error: FleetPods release publication failed; restoring previous release." >&2
     if $published_service; then
-      if [[ -e $svc_stage/old/fleetpods.service ]]; then
-        cp -a -- "$svc_stage/old/fleetpods.service" "$svc_stage/restore.service" \
-          && mv -f -- "$svc_stage/restore.service" "$svc_dest" \
-          || echo "Warning: could not restore $svc_dest." >&2
+      if [[ -e $svc_stage/old/fleetpods.service || -L $svc_stage/old/fleetpods.service ]]; then
+        if ! (cp -a -- "$svc_stage/old/fleetpods.service" "$svc_stage/restore.service" \
+          && mv -f -- "$svc_stage/restore.service" "$svc_dest"); then
+          rm -f -- "$svc_stage/restore.service" >/dev/null 2>&1 || true
+          _release_keep_svc_backup=true
+          echo "Warning: could not restore $svc_dest; backup remains at $svc_stage/old/fleetpods.service." >&2
+        fi
       else
         rm -f -- "$svc_dest" || true
       fi
     fi
     if $published_fleetpodsd; then
-      if [[ -e $bin_stage/old/fleetpodsd ]]; then
-        cp -a -- "$bin_stage/old/fleetpodsd" "$bin_stage/restore.fleetpodsd" \
-          && mv -f -- "$bin_stage/restore.fleetpodsd" "$bin_dest/fleetpodsd" \
-          || echo "Warning: could not restore $bin_dest/fleetpodsd." >&2
+      if [[ -e $bin_stage/old/fleetpodsd || -L $bin_stage/old/fleetpodsd ]]; then
+        if ! (cp -a -- "$bin_stage/old/fleetpodsd" "$bin_stage/restore.fleetpodsd" \
+          && mv -f -- "$bin_stage/restore.fleetpodsd" "$bin_dest/fleetpodsd"); then
+          rm -f -- "$bin_stage/restore.fleetpodsd" >/dev/null 2>&1 || true
+          _release_keep_bin_backup=true
+          echo "Warning: could not restore $bin_dest/fleetpodsd; backup remains at $bin_stage/old/fleetpodsd." >&2
+        fi
       else
         rm -f -- "$bin_dest/fleetpodsd" || true
       fi
     fi
     if $published_fleetpods; then
-      if [[ -e $bin_stage/old/fleetpods ]]; then
-        cp -a -- "$bin_stage/old/fleetpods" "$bin_stage/restore.fleetpods" \
-          && mv -f -- "$bin_stage/restore.fleetpods" "$bin_dest/fleetpods" \
-          || echo "Warning: could not restore $bin_dest/fleetpods." >&2
+      if [[ -e $bin_stage/old/fleetpods || -L $bin_stage/old/fleetpods ]]; then
+        if ! (cp -a -- "$bin_stage/old/fleetpods" "$bin_stage/restore.fleetpods" \
+          && mv -f -- "$bin_stage/restore.fleetpods" "$bin_dest/fleetpods"); then
+          rm -f -- "$bin_stage/restore.fleetpods" >/dev/null 2>&1 || true
+          _release_keep_bin_backup=true
+          echo "Warning: could not restore $bin_dest/fleetpods; backup remains at $bin_stage/old/fleetpods." >&2
+        fi
       else
         rm -f -- "$bin_dest/fleetpods" || true
       fi
