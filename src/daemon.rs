@@ -6474,5 +6474,14 @@ mod tests {
         d.step(Input::Transport { accessory: addr(9), active: false }, at(7_050));
         d.tick(at(7_100));
         assert_eq!(d.lifecycle.progress().waiting_for, "output_running");
+
+        // A silent stream waking the already-routed sink before A2DP activates must not flip to transport_active.
+        let mut wake_sink = sink("pods", Some(addr(9)), Some("a2dp-sink"));
+        wake_sink.state = SinkState::Running;
+        d.step(
+            Input::Audio(graph("pods", vec![sink("speakers", None, None), wake_sink], vec![])),
+            at(8_000),
+        );
+        assert_eq!(d.lifecycle.progress().waiting_for, "output_running");
     }
 }

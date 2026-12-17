@@ -50,10 +50,11 @@ function project(status, reachable, now, panelOpen) {
 }
 function step(prev, input, now, obs, duration, enabled) {
   obs = obs || {}; duration = duration === undefined ? 1000 : duration
-  var busy = enabled !== false && input.busy, s = Object.assign({}, prev), already = input.transportActive === true && (s.target === null || s.target === input.key)
+  var busy = enabled !== false && input.busy, s = Object.assign({}, prev), already = (input.transportActive === true && (s.target === null || s.target === input.key)) || (s.target === input.key && !s.visible && input.phase === "routing")
   var acquired = input.target && s.target !== null && input.target !== s.target && opensToast(input.phase), prog = busy && !already && opensToast(input.phase) && (!s.busy || s.key !== input.key || !s.started)
   if ((!s.visible || s.key !== input.key) && (acquired || prog)) s = Object.assign(initial(), { key: input.key, started: now, visible: true })
-  s.busy = busy; s.target = input.target == null ? null : (input.target || (input.transportActive === true && s.target === null ? input.key : "") || (input.phase === "waiting" && !s.visible && s.target === input.key ? input.key : "")); s.input = input; s.phase = input.phase
+  var keep = !s.visible && (input.phase === "waiting" || input.phase === "playing") && (s.target === input.key || (s.target === null && input.phase === "waiting"))
+  s.busy = busy; s.target = input.target == null ? null : (input.target || (input.transportActive === true && s.target === null ? input.key : "") || (keep ? input.key : "")); s.input = input; s.phase = input.phase
   var cur = obs.episode === undefined || obs.episode === s.started
   if (enabled === false || (cur && (obs.dismissed || obs.failed))) s.suppressed = true
   if (s.visible) {

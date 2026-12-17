@@ -73,6 +73,12 @@ s = T.step(T.initial(), p(idle), 1000)
 s = T.step(s, p(silentUnclaimed), 2000); eq([s.visible, s.target], [false, ''], 'Silent unclaimed autoplay stays quiet and does not claim target')
 s = T.step(s, p(silentClaimed), 3000); eq([s.visible, s.target], [false, ''], 'Silent stream with audio_active=false stays quiet even under claim')
 eq([T.step(s, p(audibleClaimed), 4000).visible, T.step(s, p(audibleClaimed), 4000).phase], [true, 'playing'], 'Subsequent audible playback still notifies')
+s = T.step(T.step(T.initial(), p(audibleClaimed), 1000), p(waiting), 2000)
+s = T.step(s, p(silentClaimed), 3000); eq([s.visible, s.target], [false, 'AirPods Max 2'], 'Silent autoplay or chirp while paused keeps target')
+eq(T.step(s, p(audibleClaimed), 4000).visible, false, 'Resuming playback after silent autoplay on already-owned host stays quiet')
+s = T.step(T.initial(), p(waiting), 1000); eq([s.visible, s.target], [false, 'AirPods Max 2'], 'Startup on paused route seeds target')
+s = T.step(s, p({...linking, connectionLifecycle: {state: 'routing', waiting_for: 'stream_route'}}), 2000); eq(s.visible, false, 'Transient stream_route while already owning paused route stays quiet')
+eq(T.step(s, p(audibleClaimed), 3000).visible, false, 'Playback after transient routing on already-owned host stays quiet')
 const bg = {...idle, connected: false, ownershipIntent: 'none', wantOmarchySeat: false, connectionLifecycle: {state: 'availability', waiting_for: 'link_admission'}, fleet: {routing: {phase: 'waiting_admission', busy: true}}}
 eq(T.step(T.step(T.initial(), p(idle), 1000), p(bg), 2000).visible, false, 'Background join stays quiet')
 const adm = {...bg, ownershipIntent: 'claim', wantOmarchySeat: true}
