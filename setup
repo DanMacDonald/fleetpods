@@ -135,7 +135,7 @@ configure_bluetooth_main_conf() {
   if (( custom_conf )); then
     [[ -w $conf || (! -e $conf && -w $(dirname -- "$conf")) ]] && install -m 0644 -- "$tmp" "$conf" && applied=true
   elif [[ -t 0 ]] && command -v sudo >/dev/null; then
-    local mode="0644" reply="" had_conf=0 bak="$conf.fleetpods.bak" backup_ok=true
+    local mode="0644" reply="" had_conf=0 bak="$conf.fleetpods.bak" staged=""
     if [[ -e $conf ]]; then
       had_conf=1
       mode=$(stat -c '%a' -- "$conf" 2>/dev/null || echo "0644")
@@ -145,21 +145,31 @@ configure_bluetooth_main_conf() {
     if [[ $reply =~ ^[Yy]$ ]]; then
       if (( had_conf )) && ! sudo cp -a --remove-destination -- "$conf" "$bak"; then
         echo "Warning: could not back up $conf to $bak; leaving $conf unchanged." >&2
-        backup_ok=false
-      fi
-      if $backup_ok && sudo install -m "$mode" -- "$tmp" "$conf"; then
-        if sudo systemctl restart bluetooth.service; then
-          applied=true
+      elif ! staged=$(sudo mktemp -- "$(dirname -- "$conf")/.main.conf.fleetpods.XXXXXX"); then
+        echo "Warning: could not stage $conf; leaving $conf unchanged." >&2
+      elif ! (sudo cp -- "$tmp" "$staged" && sudo chmod "$mode" -- "$staged"); then
+        sudo rm -f -- "$staged" >/dev/null 2>&1 || true
+        echo "Warning: could not write staged $conf; leaving $conf unchanged." >&2
+      elif ! sudo mv -f -- "$staged" "$conf"; then
+        sudo rm -f -- "$staged" >/dev/null 2>&1 || true
+        echo "Warning: could not replace $conf; restoring previous config." >&2
+        if (( had_conf )); then
+          sudo cp -a --remove-destination -- "$bak" "$conf" \
+            || echo "Warning: could not restore $conf from $bak." >&2
         else
-          echo "Warning: bluetooth.service failed to restart; restoring $conf." >&2
-          if (( had_conf )); then
-            sudo cp -a --remove-destination -- "$bak" "$conf" \
-              || echo "Warning: could not restore $conf from $bak." >&2
-          else
-            sudo rm -f -- "$conf" || echo "Warning: could not remove newly created $conf." >&2
-          fi
-          sudo systemctl restart bluetooth.service >/dev/null 2>&1 || true
+          sudo rm -f -- "$conf" || echo "Warning: could not remove partial $conf." >&2
         fi
+      elif sudo systemctl restart bluetooth.service; then
+        applied=true
+      else
+        echo "Warning: bluetooth.service failed to restart; restoring $conf." >&2
+        if (( had_conf )); then
+          sudo cp -a --remove-destination -- "$bak" "$conf" \
+            || echo "Warning: could not restore $conf from $bak." >&2
+        else
+          sudo rm -f -- "$conf" || echo "Warning: could not remove newly created $conf." >&2
+        fi
+        sudo systemctl restart bluetooth.service >/dev/null 2>&1 || true
       fi
     fi
   fi
