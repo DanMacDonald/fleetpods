@@ -974,6 +974,7 @@ fn worker(
         bluez: BluezService::Ready,
         air: Air { scan_duty: scan_duty_from_env(), ..Air::default() },
         known_reported: HashMap::new(),
+        pending_unpair: None,
     };
     if let Some(privacy_mode) = radio.refresh_bluetooth_privacy(false) {
         radio.emit(Input::BluetoothConfig(BluetoothConfig {
@@ -984,6 +985,7 @@ fn worker(
     radio.run(jobs, wake);
 }
 
+const UNPAIR_GRACE: Duration = Duration::from_secs(2);
 struct Radio {
     bus: Bus,
     reports: WakingSender<Input>,
@@ -997,6 +999,7 @@ struct Radio {
     bluez: BluezService,
     air: Air,
     known_reported: HashMap<Address, (String, bool)>,
+    pending_unpair: Option<(Address, Instant)>,
 }
 impl Radio {
     fn emit(&self, input: Input) {
@@ -1129,6 +1132,7 @@ impl Radio {
             if self.bluez == BluezService::Returning {
                 self.bluez_returned(self.bus.inventory().ok());
             }
+            self.flush_pending_unpair(Instant::now());
             self.observe_foreign_pairing_devices(Instant::now());
             if self.air.pairable_enabled {
                 self.observe_pairing(None);
@@ -1189,6 +1193,9 @@ impl Radio {
                     }
                 }
             }
+        }
+        if let Some((_, at)) = self.pending_unpair {
+            cap_at(at, &mut cap);
         }
         t.unwrap_or(-1)
     }
@@ -1491,13 +1498,27 @@ impl Radio {
                 }
             }
             Notice::Removed(path) => {
-                if self.sel_addr().and_then(|a| self.dev_path(a)) == Some(path.as_str())
-                    && self.bluez == BluezService::Lost
-                {
-                    self.bluez = BluezService::Ready;
-                }
                 self.devices.retain(|d| d.path != path);
                 self.sync();
+            }
+            Notice::AdapterRemoved(path) => {
+                self.adapters.remove(&path);
+                if self.adapter.as_ref().is_some_and(|(_, p)| p == &path) {
+                    self.adapter = self.adapters.iter().next().map(|(p, a)| (*a, p.clone()));
+                }
+                self.devices.retain(|d| d.adapter_path != path);
+                self.pending_unpair = None;
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|s| !self.devices.iter().any(|d| d.address == s.address))
+                {
+                    self.selected = None;
+                    self.tear_down_socket(false);
+                    self.link.defer_attach = false;
+                    self.note_connected(false);
+                }
+                self.report_known_accessories(self.sel_addr());
             }
             Notice::Upsert { mut device, fleet, apple } => {
                 self.observe_pairing(apple.as_deref());
@@ -1531,6 +1552,7 @@ impl Radio {
             }
             Notice::Name { present } => {
                 self.bluez = if present { BluezService::Returning } else { BluezService::Lost };
+                self.pending_unpair = None;
                 let now = Instant::now();
                 for c in std::mem::take(&mut self.calls) {
                     self.finish_call(c.kind, CallOutcome::Aborted, now);
@@ -1556,6 +1578,7 @@ impl Radio {
             Notice::Sleep(sleeping) => {
                 self.emit(if sleeping { Input::Suspend } else { Input::Resume });
                 if sleeping {
+                    self.pending_unpair = None;
                     self.link.defer_attach = true;
                     self.tear_down_socket(false);
                 }
@@ -1700,19 +1723,39 @@ impl Radio {
             }
         }
     }
+    fn flush_pending_unpair(&mut self, now: Instant) {
+        let still_paired = self
+            .pending_unpair
+            .is_some_and(|(a, _)| self.devices.iter().any(|d| d.address == a && d.has_pairing()));
+        if let Some(address) = due_unpair(
+            &mut self.pending_unpair,
+            self.bluez,
+            !self.adapters.is_empty(),
+            still_paired,
+            now,
+        ) {
+            self.emit(Input::Unpaired { address });
+        }
+    }
     fn sync(&mut self) {
         self.observe_foreign_pairing_devices(Instant::now());
+        if self
+            .pending_unpair
+            .is_some_and(|(a, _)| self.devices.iter().any(|d| d.address == a && d.has_pairing()))
+        {
+            self.pending_unpair = None;
+        }
         if self.sel_addr().is_some_and(|a| self.devices.iter().any(|d| d.address == a))
             && self.bluez == BluezService::Lost
         {
             self.bluez = BluezService::Ready;
         }
         let Some(dev) = bluez::select(&self.devices, self.configured).cloned() else {
-            if self.bluez != BluezService::Lost {
+            if self.bluez == BluezService::Ready && !self.adapters.is_empty() {
                 if let Some(prev) = self.selected.take() {
                     self.tear_down_socket(false);
                     self.link.defer_attach = false;
-                    self.emit(Input::Unpaired { address: prev.address });
+                    self.pending_unpair = Some((prev.address, Instant::now() + UNPAIR_GRACE));
                 }
             }
             self.report_known_accessories(self.sel_addr());
@@ -2066,6 +2109,20 @@ impl Radio {
         let _ = self.bus.submit(reply);
         true
     }
+}
+fn due_unpair(
+    pending: &mut Option<(Address, Instant)>,
+    bluez: BluezService,
+    has_adapter: bool,
+    still_paired: bool,
+    now: Instant,
+) -> Option<Address> {
+    let (_, at) = (*pending)?;
+    if bluez != BluezService::Ready || !has_adapter || still_paired {
+        *pending = None;
+        return None;
+    }
+    (now >= at).then(|| pending.take().unwrap().0)
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum BluezService {
@@ -2910,5 +2967,27 @@ mod fleet_reset_tests {
         assert!(
             air.channel_registered(AdvChannel::Beacon) && air.channel_registered(AdvChannel::Setup)
         );
+    }
+    #[test]
+    fn pending_unpair_waits_for_grace_and_cancels_on_bluez_or_adapter_loss() {
+        let a = Address::parse("CC:22:FE:54:DF:C7").unwrap();
+        let t0 = Instant::now();
+        let mut p = Some((a, t0 + UNPAIR_GRACE));
+        assert_eq!(due_unpair(&mut p, BluezService::Ready, true, false, t0 + sec(1)), None);
+        assert!(p.is_some());
+        assert_eq!(due_unpair(&mut p, BluezService::Lost, true, false, t0 + UNPAIR_GRACE), None);
+        assert!(p.is_none());
+        let mut p = Some((a, t0 + UNPAIR_GRACE));
+        assert_eq!(due_unpair(&mut p, BluezService::Ready, false, false, t0 + UNPAIR_GRACE), None);
+        assert!(p.is_none());
+        let mut p = Some((a, t0 + UNPAIR_GRACE));
+        assert_eq!(due_unpair(&mut p, BluezService::Ready, true, true, t0 + UNPAIR_GRACE), None);
+        assert!(p.is_none());
+        let mut p = Some((a, t0 + UNPAIR_GRACE));
+        assert_eq!(
+            due_unpair(&mut p, BluezService::Ready, true, false, t0 + UNPAIR_GRACE),
+            Some(a)
+        );
+        assert!(p.is_none());
     }
 }

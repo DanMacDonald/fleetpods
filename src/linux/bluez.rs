@@ -210,6 +210,7 @@ impl Bus {
 pub enum Notice {
     Reply { serial: u32, result: CallResult },
     Removed(String),
+    AdapterRemoved(String),
     Transport { device: Option<Address>, active: bool },
     Volume { device: Option<Address>, level: u8 },
     Upsert { device: Device, fleet: Option<Vec<u8>>, apple: Option<Vec<u8>> },
@@ -295,10 +296,13 @@ pub fn interpret(verified: VerifiedMessage) -> Option<Notice> {
         (Some("org.freedesktop.DBus.ObjectManager"), Some("InterfacesAdded")) => added(&msg),
         (Some("org.freedesktop.DBus.ObjectManager"), Some("InterfacesRemoved")) => {
             let (path, ifaces): (dbus::Path, Vec<String>) = msg.read2().ok()?;
-            ifaces
-                .iter()
-                .any(|i| i == "org.bluez.Device1")
-                .then(|| Notice::Removed(path.to_string()))
+            if ifaces.iter().any(|i| i == "org.bluez.Device1") {
+                Some(Notice::Removed(path.to_string()))
+            } else if ifaces.iter().any(|i| i == "org.bluez.Adapter1") {
+                Some(Notice::AdapterRemoved(path.to_string()))
+            } else {
+                None
+            }
         }
         _ => None,
     }
