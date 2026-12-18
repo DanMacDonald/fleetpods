@@ -6,7 +6,7 @@
   "author": "DMac",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://github.com/DanMacDonald/fleetpods",
-  "description": "Native Apple-style AirPods switching for Omarchy. Your AirPods switch between your iPhone and Omarchy laptop the way they do between an iPhone and a Mac. Press play on your laptop and FleetPods pauses media while moving the connection, then resumes on the AirPods once ready—or falls back to speakers if the switch times out. Live status, battery, ear detection, and 64 kHz mic in stereo. Also supports Omarchy device fleets, handing off seamlessly like iCloud devices. Includes a user daemon.",
+  "description": "Your AirPods switch between your iPhone and Omarchy just like they do with a MacBook. Press play on your laptop and your AirPods follow. Switch back to your iPhone and your laptop pauses supported media. See active connections and battery levels at a glance. Enjoy high-resolution microphone recording without losing stereo playback on supported models. Have multiple Omarchy computers? FleetPods seamlessly switches between them, too. If switching times out, audio may play through your speakers.",
   "kinds": [
     "bar-widget"
   ],
