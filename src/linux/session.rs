@@ -946,21 +946,55 @@ enum CallOutcome {
     TimedOut,
     Aborted,
 }
+fn open_system_bus(
+    jobs: &Receiver<Option<Job>>,
+    wake: &Wake,
+    mut on_job: impl FnMut(Job),
+) -> Option<Bus> {
+    let mut logged = false;
+    let mut delay_ms = 1_000u64;
+    loop {
+        match bluez::open_bus(dbus::channel::BusType::System).and_then(|connection| {
+            let bus = Bus { connection };
+            bus.listen()?;
+            Ok(bus)
+        }) {
+            Ok(bus) => return Some(bus),
+            Err(err) => {
+                if !std::mem::replace(&mut logged, true) {
+                    eprintln!("fleetpodsd: bluetooth bus unavailable; retrying: {err}");
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(delay_ms);
+        delay_ms = (delay_ms * 2).min(5_000);
+        loop {
+            loop {
+                match jobs.try_recv() {
+                    Ok(Some(job)) => on_job(job),
+                    Ok(None) | Err(mpsc::TryRecvError::Disconnected) => return None,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            wake.wait(rem.as_millis().clamp(1, i32::MAX as u128) as i32);
+            wake.drain();
+        }
+    }
+}
 fn worker(
     jobs: Receiver<Option<Job>>,
     reports: WakingSender<Input>,
     configured: Option<Address>,
     wake: Wake,
 ) {
-    let bus = match bluez::open_bus(dbus::channel::BusType::System) {
-        Ok(connection) => Bus { connection },
-        Err(err) => {
-            eprintln!("fleetpodsd: bluetooth is unavailable: {err}");
-            while matches!(jobs.recv(), Ok(Some(_))) {}
-            return;
-        }
+    let mut queued = Vec::new();
+    let Some(bus) = open_system_bus(&jobs, &wake, |job| queued.push(job)) else {
+        return;
     };
-    let _ = bus.listen();
     let mut radio = Radio {
         bus,
         reports,
@@ -981,6 +1015,9 @@ fn worker(
             privacy_mode: Some(privacy_mode),
             apple_vendor_id: None,
         }));
+    }
+    for job in queued {
+        radio.handle_job(job);
     }
     radio.run(jobs, wake);
 }
@@ -1081,9 +1118,26 @@ impl Radio {
             }
             if dbus_ready {
                 if self.bus.connection.channel().read_write(Some(Duration::ZERO)).is_err() {
-                    eprintln!("fleetpodsd: bluetooth bus closed");
-                    self.release_air();
-                    break;
+                    eprintln!("fleetpodsd: bluetooth bus closed; reconnecting");
+                    self.reset_after_bus_loss(Instant::now());
+                    let mut deferred = Vec::new();
+                    let Some(bus) = open_system_bus(&jobs, &wake, |job| deferred.push(job)) else {
+                        return;
+                    };
+                    eprintln!("fleetpodsd: bluetooth bus reconnected");
+                    self.bus = bus;
+                    bz_owner = self.bus.name_owner("org.bluez");
+                    l1_owner = self.bus.name_owner("org.freedesktop.login1");
+                    self.bluez = BluezService::Returning;
+                    for job in deferred {
+                        self.handle_job(job);
+                    }
+                    self.bluez_returned(self.bus.inventory().ok());
+                    if self.air.want_scan {
+                        self.ensure_scan();
+                    }
+                    self.service_advertisement();
+                    continue;
                 }
                 while let Some(msg) = self.bus.pop() {
                     let iface = msg.interface().map(|v| v.to_string()).unwrap_or_default();
@@ -1098,8 +1152,14 @@ impl Radio {
                         continue;
                     };
                     if iface == "org.freedesktop.DBus" && member == "NameOwnerChanged" {
-                        bz_owner = self.bus.name_owner("org.bluez");
-                        l1_owner = self.bus.name_owner("org.freedesktop.login1");
+                        if let Ok((name, _, new)) = v.message().read3::<String, String, String>() {
+                            let owner = (!new.is_empty()).then_some(new);
+                            if name == "org.bluez" {
+                                bz_owner = owner;
+                            } else if name == "org.freedesktop.login1" {
+                                l1_owner = owner;
+                            }
+                        }
                     }
                     if !self.serve_advertisement(v.message()) {
                         if let Some(n) = bluez::interpret(v) {
@@ -1633,6 +1693,28 @@ impl Radio {
         if let (Some(address), Some(payload)) = (address, apple.filter(|b| !b.is_empty())) {
             self.emit(Input::Proximity { address, payload });
         }
+    }
+    fn reset_after_bus_loss(&mut self, now: Instant) {
+        for c in std::mem::take(&mut self.calls) {
+            self.finish_call(c.kind, CallOutcome::Aborted, now);
+        }
+        self.air.reset_all_channels();
+        self.air.scan_result(false, now);
+        self.air.scan_transport = None;
+        self.air.hold.clear_foreign();
+        self.devices.clear();
+        self.adapters.clear();
+        self.adapter = None;
+        self.known_reported.clear();
+        self.pending_unpair = None;
+        self.tear_down_socket(false);
+        self.link.defer_attach = true;
+        if let Some(s) = &mut self.selected {
+            s.reported_profiles = None;
+        }
+        self.bluez = BluezService::Lost;
+        self.emit(Input::BluezLost);
+        self.note_connected(false);
     }
     fn bluez_returned(&mut self, inv: Option<bluez::Inventory>) {
         if let Some(inv) = inv {

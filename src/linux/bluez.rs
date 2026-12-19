@@ -178,7 +178,8 @@ impl Bus {
     pub fn listen(&self) -> Result<(), String> {
         for r in [
             "type='signal',sender='org.bluez'",
-            "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
+            "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'",
+            "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.login1'",
         ] {
             self.connection.add_match_no_cb(r).map_err(|e| e.to_string())?;
         }

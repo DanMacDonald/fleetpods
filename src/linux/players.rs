@@ -11,11 +11,29 @@ pub type Handle = Worker<(&'static str, Vec<String>)>;
 type Players = HashMap<String, (String, bool)>;
 fn spawn_with(
     rep: WakingSender<Input>,
-    f: impl FnOnce() -> Option<Connection> + Send + 'static,
+    f: impl Fn() -> Option<Connection> + Send + 'static,
 ) -> Option<Handle> {
-    Worker::spawn("fleetpods-mpris", move |jobs, wake| {
+    Worker::spawn("fleetpods-mpris", move |jobs, wake| loop {
         if let Some(bus) = f() {
-            run(bus, jobs, rep, wake);
+            if run(bus, &jobs, &rep, &wake) {
+                break;
+            }
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            loop {
+                match jobs.try_recv() {
+                    Ok(None) | Err(mpsc::TryRecvError::Disconnected) => return,
+                    Ok(Some(_)) => {}
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            wake.wait(rem.as_millis().clamp(1, i32::MAX as u128) as i32);
+            wake.drain();
         }
     })
 }
@@ -31,25 +49,25 @@ pub fn spawn_on_address(addr: String, reports: WakingSender<Input>) -> Option<Ha
 }
 fn run(
     bus: Connection,
-    jobs: Receiver<Option<(&'static str, Vec<String>)>>,
-    rep: WakingSender<Input>,
-    wake: Wake,
-) {
+    jobs: &Receiver<Option<(&'static str, Vec<String>)>>,
+    rep: &WakingSender<Input>,
+    wake: &Wake,
+) -> bool {
     for r in [
-        "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
-        "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
+        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'",
+        "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/mpris/MediaPlayer2',arg0='org.mpris.MediaPlayer2.Player'",
     ] {
-        ret!(bus.add_match_no_cb(r).is_err());
+        ret!(bus.add_match_no_cb(r).is_err(), false);
     }
     let mut players = HashMap::new();
     if let Some(seen) = startup(&bus, &mut players) {
         let _ = rep.send(Input::Players(seen));
     }
     let fd = bus.channel().watch().fd;
-    'outer: loop {
+    loop {
         loop {
             match jobs.try_recv() {
-                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => break 'outer,
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => return true,
                 Ok(Some((method, names))) => {
                     for svc in names {
                         let _ = bus
@@ -70,10 +88,10 @@ fn run(
             continue;
         }
         if bus.channel().read_write(Some(Duration::ZERO)).is_err() {
-            break;
+            return false;
         }
         while let Some(msg) = bus.channel().pop_message() {
-            apply(&bus, &rep, &mut players, msg);
+            apply(&bus, rep, &mut players, msg);
         }
     }
 }
