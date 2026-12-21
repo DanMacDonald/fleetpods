@@ -5110,4 +5110,28 @@ mod tests {
         assert!(has!(d.fx, Ef::OpenLink { .. }));
         assert_eq!(d.preferred_connector().map(|r| r.owner), Some(xps));
     }
+    #[test]
+    fn unworn_bud_with_other_bud_charging_or_unknown_blocks_playback_routing() {
+        use crate::pods::setup::{Bud, Place};
+        let pods = addr(9);
+        let mut d = rig("xps", 1, None, Some(pods));
+        d.connect(Pro3, 0)
+            .obs(Obs::BudBattery { bud: Bud::Left, level: 73, charging: true }, 100)
+            .obs(Obs::BudPlace { bud: Bud::Left, place: None }, 100)
+            .obs(Obs::BudPlace { bud: Bud::Right, place: Some(Place::Out) }, 100);
+        assert_eq!(d.accessory.wear_state(), (Some(false), Some(false)));
+        assert_eq!(d.accessory.wearing(), Some(false));
+        assert!(d.accessory.playback_blocked());
+        d.players(&[(BRAVE, false)], 150)
+            .sinks("speakers", pair_s("speakers", "pods", pods), 150)
+            .play(true, 200);
+        assert!(!d.wants());
+        // Even if the other bud reports neither battery nor placement, one unworn bud is still unworn.
+        let mut d2 = rig("xps", 1, None, Some(pods));
+        d2.connect(Pro3, 0)
+            .obs(Obs::BudPlace { bud: Bud::Left, place: None }, 100)
+            .obs(Obs::BudPlace { bud: Bud::Right, place: Some(Place::Out) }, 100);
+        assert_eq!(d2.accessory.wearing(), Some(false));
+        assert!(d2.accessory.playback_blocked());
+    }
 }

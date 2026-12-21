@@ -204,10 +204,12 @@ impl Accessory {
             return w;
         }
         ret!(self.model.is_headset(), (None, None));
-        (
-            self.left_placement.as_fresh().and_then(|p| p.in_ear),
-            self.right_placement.as_fresh().and_then(|p| p.in_ear),
-        )
+        let bud = |p: &Evidence<Placement>, b: &Evidence<Battery>| {
+            p.as_fresh()
+                .and_then(|p| p.in_ear.or_else(|| (p.in_case == Some(true)).then_some(false)))
+                .or_else(|| b.as_fresh().is_some_and(|b| b.charging).then_some(false))
+        };
+        (bud(&self.left_placement, &self.left), bud(&self.right_placement, &self.right))
     }
     pub fn wearing(&self) -> Option<bool> {
         let (p, s) = self.wear_state();
@@ -277,8 +279,8 @@ impl Accessory {
 fn any_worn(p: Option<bool>, s: Option<bool>) -> Option<bool> {
     match (p, s) {
         (Some(true), _) | (_, Some(true)) => Some(true),
-        (Some(false), Some(false)) => Some(false),
-        _ => None,
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
     }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
