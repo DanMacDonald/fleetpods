@@ -1,18 +1,6 @@
-use super::accessory;
 use fleetpods::{
-    audio::{
-        mic,
-        route::{Card, Graph, Output, StreamTarget},
-    },
-    fleet::{
-        beacon, cppmsg, crypto,
-        envelope::{
-            open_envelope, seal_envelope, AdminKeybox, AdminKeypair, AdminSession, DeviceKeypair,
-            RosterBody, RosterMember, KDF_PROFILE_TEST_FAST,
-        },
-        members::{AccessoryKeys, Fleet, GroupKey, RotationPlan},
-        radio, route,
-    },
+    audio::{mic, route::*},
+    fleet::{beacon, cppmsg, envelope::*, members::*, radio, route},
     linux::keyring::{self, StoredRevocation},
     panel::ipc::{self, Command, Incoming},
     pods::{
@@ -26,6 +14,7 @@ use fleetpods::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Index, IndexMut};
 const UNIX_ORIGIN: u64 = 1_700_000_000_000;
 #[derive(Clone, Copy)]
 pub enum Slot {
@@ -35,20 +24,19 @@ pub enum Slot {
 }
 type Op = Box<dyn FnOnce(&mut World)>;
 #[derive(Default)]
-struct Host {
-    name: String,
-    daemon: Daemon,
+pub struct Host {
+    pub daemon: Daemon,
     address: Option<Address>,
-    connect_attempts: u32,
+    pub connect_attempts: u32,
     opened: Option<Generation>,
-    selected_profile: Option<String>,
+    pub selected_profile: Option<String>,
     default_sink: String,
     players_primed: bool,
-    restorations: Vec<StreamTarget>,
-    samples: u64,
-    mic_shown: bool,
-    mic_starts: usize,
-    mic_stops: usize,
+    pub restorations: Vec<StreamTarget>,
+    pub samples: u64,
+    pub mic_shown: bool,
+    pub mic_starts: usize,
+    pub mic_stops: usize,
     effects: Vec<Effect>,
     watermark: Option<Vec<u8>>,
     activity: Option<Vec<u8>>,
@@ -67,16 +55,53 @@ impl Host {
         daemon.set_air_channels(3);
         daemon.select_accessory(Some(pods));
         daemon.set_identity("AirPods Pro", "A3064");
-        Self {
-            name: name.into(),
-            daemon,
-            address: Some(address),
-            default_sink: "speakers".into(),
-            ..Self::default()
-        }
+        Self { daemon, address: Some(address), default_sink: "speakers".into(), ..Self::default() }
     }
-    fn addr(&self) -> Address {
+    pub fn addr(&self) -> Address {
         self.address.expect("host address")
+    }
+}
+#[derive(Default)]
+pub struct NetFaults {
+    pub fail_keyring_clear: BTreeSet<String>,
+    pub fail_revocation_persist: BTreeMap<String, usize>,
+    pub dropped_routes: BTreeMap<String, usize>,
+    pub drop_initial_slots: BTreeMap<String, usize>,
+    pub rx_keep_mod: BTreeMap<String, usize>,
+    pub dropped_fragments: usize,
+    pub beacon_tx: BTreeMap<String, usize>,
+    pub control_tx: BTreeMap<String, usize>,
+    pub ads: Vec<(String, Vec<u8>)>,
+    connect_faults: BTreeSet<String>,
+    dropped_letters: BTreeSet<(String, String)>,
+    blocked_frames: BTreeSet<(String, String, [u8; 8])>,
+    letters: Vec<(String, Address, Vec<u8>)>,
+    seen_slots: BTreeMap<(String, [u8; 8]), usize>,
+    rx_count: BTreeMap<String, usize>,
+    delivered_beacons: BTreeMap<(String, String), Vec<u8>>,
+    beacon_proofs_sent: BTreeMap<(String, Address), usize>,
+    beacon_proof_frames: Vec<(String, Vec<u8>)>,
+}
+impl NetFaults {
+    pub fn reset_tx(&mut self) {
+        self.beacon_tx.clear();
+        self.control_tx.clear();
+    }
+    fn should_drop_rx(&mut self, rx: &str, id: Option<[u8; 8]>) -> bool {
+        let Some(id) = id else { return false };
+        let drop_init = self.drop_initial_slots.get(rx).filter(|&&n| n > 0).is_some_and(|&n| {
+            let e = self.seen_slots.entry((rx.into(), id)).or_insert(0);
+            *e += 1;
+            *e <= n
+        });
+        let drop_mod = !drop_init
+            && self.rx_keep_mod.get(rx).filter(|&&p| p > 1).is_some_and(|&p| {
+                let c = self.rx_count.entry(rx.into()).or_insert(0);
+                *c += 1;
+                !(*c).is_multiple_of(p)
+            });
+        self.dropped_fragments += usize::from(drop_init || drop_mod);
+        drop_init || drop_mod
     }
 }
 #[derive(Default)]
@@ -87,56 +112,49 @@ pub struct World {
     offline: BTreeMap<String, Host>,
     pending: Vec<Op>,
     mic_pending: Vec<Op>,
-    pods: Option<Address>,
-    iphone: Option<Address>,
     case_open: bool,
-    faults: BTreeSet<String>,
-    saved: BTreeMap<String, Fleet>,
+    pub net: NetFaults,
+    pub saved: BTreeMap<String, Fleet>,
     saved_admin: BTreeMap<String, AdminSession>,
-    revocations: BTreeMap<String, Vec<StoredRevocation>>,
-    fail_keyring_clear: BTreeSet<String>,
-    fail_revocation_persist: BTreeMap<String, usize>,
+    pub revocations: BTreeMap<String, Vec<StoredRevocation>>,
     locked: BTreeSet<String>,
     plays: u64,
-    dropped_letters: BTreeSet<(String, String)>,
-    blocked_frames: BTreeSet<(String, String, [u8; 8])>,
-    letters: Vec<(String, Address, Vec<u8>)>,
-    dropped_fragments: usize,
-    dropped_routes: BTreeMap<String, usize>,
-    drop_initial_letter_slots: BTreeMap<String, usize>,
-    seen_letter_slots: BTreeMap<(String, [u8; 8]), usize>,
-    rx_letter_keep_mod: BTreeMap<String, usize>,
-    rx_letter_count: BTreeMap<String, usize>,
-    advertisements: Vec<(String, Vec<u8>)>,
-    delivered_beacons: BTreeMap<(String, String), Vec<u8>>,
-    beacon_tx_counts: BTreeMap<String, usize>,
-    control_tx_counts: BTreeMap<String, usize>,
-    beacon_proofs_sent: BTreeMap<(String, Address), usize>,
-    beacon_proof_frames: Vec<(String, Vec<u8>)>,
+}
+impl Index<&str> for World {
+    type Output = Host;
+    fn index(&self, h: &str) -> &Host {
+        &self.hosts[h]
+    }
+}
+impl IndexMut<&str> for World {
+    fn index_mut(&mut self, h: &str) -> &mut Host {
+        self.hosts.get_mut(h).expect("host")
+    }
 }
 fn sha8(bytes: &[u8]) -> [u8; 8] {
     Sha256::digest(bytes)[..8].try_into().unwrap()
 }
+fn rev_bytes(addr: Address) -> [u8; 6] {
+    let mut b = addr.bytes();
+    b.reverse();
+    b
+}
 impl World {
-    pub fn single() -> Self {
-        let mut w = Self {
-            unix: UNIX_ORIGIN,
-            pods: Address::new([0xA0, 0, 0, 0, 0, 0x03]),
-            iphone: Address::new([0x30, 0, 0, 0, 0, 0x04]),
-            ..Self::default()
-        };
-        w.add_host("gram", 0x10);
+    fn with_hosts(spec: &[(&str, u8)]) -> Self {
+        let mut w = Self { unix: UNIX_ORIGIN, ..Self::default() };
+        for &(name, mark) in spec {
+            w.add_host(name, mark);
+        }
         w
+    }
+    pub fn single() -> Self {
+        Self::with_hosts(&[("gram", 0x10)])
     }
     pub fn pair() -> Self {
-        let mut w = Self::single();
-        w.add_host("xps", 0x20);
-        w
+        Self::with_hosts(&[("gram", 0x10), ("xps", 0x20)])
     }
     pub fn trio() -> Self {
-        let mut w = Self::pair();
-        w.add_host("mbp", 0x40);
-        w
+        Self::with_hosts(&[("gram", 0x10), ("xps", 0x20), ("mbp", 0x40)])
     }
     pub fn joined_pair() -> Self {
         let mut w = Self::pair();
@@ -145,66 +163,60 @@ impl World {
         w
     }
     pub fn joined_trio() -> Self {
-        let mut w = Self::trio();
-        w.set_case(false);
+        let mut w = Self::trio().case(false);
         w.enroll("gram", "xps");
         w.unlock_admin("xps", "secret", true);
         w.enroll("xps", "mbp");
-        w.run_until(12_000, |w| {
-            let h = |n| w.saved_fleet(n).map(|f| (f.members.len(), f.envelope_hash()));
-            ["gram", "xps", "mbp"].into_iter().all(|n| w.enrolled(n))
-                && h("gram").is_some_and(|(n, _)| n == 3)
-                && h("gram") == h("xps")
-                && h("mbp") == h("xps")
+        w.wait(12_000, |w| {
+            ["gram", "xps", "mbp"].into_iter().all(|n| w.enrolled(n) && w.members(n) == 3)
+                && w.hash("gram") == w.hash("xps")
+                && w.hash("mbp") == w.hash("xps")
         });
-        assert!(w.enrolled("gram") && w.enrolled("xps") && w.enrolled("mbp"));
         w
     }
+    pub fn case(mut self, open: bool) -> Self {
+        self.set_case(open);
+        self
+    }
+    pub fn settled(mut self) -> Self {
+        self.settle();
+        self
+    }
+    pub fn pods(&self) -> Address {
+        Address::new([0xA0, 0, 0, 0, 0, 0x03]).unwrap()
+    }
+    pub fn iphone(&self) -> Address {
+        Address::new([0x30, 0, 0, 0, 0, 0x04]).unwrap()
+    }
+    fn clock(&self) -> Clock {
+        Clock::new(self.mono, self.unix)
+    }
+    pub fn add_host(&mut self, name: &str, mark: u8) {
+        let addr = Address::new([mark, 0, 0, 0, 0, 0x01]).unwrap();
+        self.hosts.insert(name.into(), Host::new(name, addr, self.pods()));
+    }
     pub fn add_tracked_accessory(&mut self, address: Address, name: &str) {
-        let keys =
-            BTreeMap::from([(address, AccessoryKeys { irk: [0x22; 16], encryption: [0x33; 16] })]);
-        for host in self.host_names() {
-            self.hosts.get_mut(&host).unwrap().daemon.restore_accessory_keys(keys.clone());
-            self.step_host(
-                &host,
-                Input::KnownAccessory { address, name: name.into(), connected: false },
-            );
+        let k = AccessoryKeys { irk: [0x22; 16], encryption: [0x33; 16] };
+        let keys = BTreeMap::from([(address, k)]);
+        for h in self.host_names() {
+            self[&h].daemon.restore_accessory_keys(keys.clone());
+            let inp = Input::KnownAccessory { address, name: name.into(), connected: false };
+            self.step_host(&h, inp);
         }
     }
-    pub fn host_address(&self, host: &str) -> Address {
-        self.hosts[host].addr()
+    pub fn connect(&mut self, host: &str, ms: u64) -> &mut Self {
+        self.cmd(host, "connect");
+        self.run_for(ms)
     }
-    pub fn iphone_address(&self) -> Address {
-        self.iphone.expect("iphone")
+    pub fn pod_peers(
+        &mut self,
+        host: &str,
+        peers: Vec<Address>,
+        owner: Option<Address>,
+    ) -> &mut Self {
+        self.defer_input(host, Input::Observation(Observation::PodPeers { peers, owner }))
     }
-    pub fn pods_address(&self) -> Address {
-        self.pods.expect("pods")
-    }
-    pub fn connect(&mut self, host: &str, ms: u64) {
-        self.command(host, "connect");
-        if ms == 0 {
-            self.settle();
-        } else {
-            self.run_for(ms);
-        }
-    }
-    pub fn pod_peers(&mut self, host: &str, peers: Vec<Address>, owner: Option<Address>) {
-        self.defer_input(host, Input::Observation(Observation::PodPeers { peers, owner }));
-    }
-    pub fn selected_accessory(&self, host: &str) -> Option<String> {
-        self.status(host)["accessories"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|a| a["selected"] == true)
-            .and_then(|a| a["address"].as_str())
-            .map(str::to_string)
-    }
-    pub fn start_mic(&mut self, host: &str, millis: u64) {
-        self.mic(host, 1, false);
-        self.tone(host, millis);
-    }
-    pub fn enroll(&mut self, from: &str, to: &str) {
+    pub fn enroll(&mut self, from: &str, to: &str) -> &mut Self {
         self.invite(from, to);
         self.run_until(12_000, |w| {
             w.fleet_str(from, "code").is_some() && w.phase(to) == "incoming"
@@ -212,47 +224,53 @@ impl World {
         if let Some(code) = self.fleet_str(from, "code") {
             self.submit(to, from, &code);
             self.run_until(12_000, |w| {
-                w.phase(from) == "success"
-                    && w.phase(to) == "success"
+                w.phases(&[from, to]) == ["success", "success"]
                     && w.enrolled(from)
                     && w.enrolled(to)
             });
         }
+        self
     }
-    pub fn open_case_on(&mut self, host: &str) {
+    pub fn open_case_on(&mut self, host: &str) -> &mut Self {
         self.case_open = true;
         self.step_host(host, Input::Lid { open: true });
+        self
     }
-    pub fn add_host(&mut self, name: &str, mark: u8) {
-        let addr = Address::new([mark, 0, 0, 0, 0, 0x01]).unwrap();
-        self.hosts.insert(name.into(), Host::new(name, addr, self.pods.unwrap()));
-    }
-    fn defer(&mut self, f: impl FnOnce(&mut Self) + 'static) {
-        self.pending.push(Box::new(f));
-    }
-    pub fn defer_input(&mut self, host: &str, input: Input) {
+    fn defer_host(&mut self, host: &str, f: impl FnOnce(&mut Self, &str) + 'static) -> &mut Self {
         let h = host.to_string();
-        self.defer(move |w| {
-            w.step_host(&h, input);
-        });
+        self.pending.push(Box::new(move |w| f(w, &h)));
+        self
     }
-    fn defer_mic(&mut self, f: impl FnOnce(&mut Self) + 'static) {
-        self.mic_pending.push(Box::new(f));
+    pub fn defer_input(&mut self, host: &str, input: Input) -> &mut Self {
+        self.defer_host(host, move |w, h| {
+            w.step_host(h, input);
+        })
     }
-    pub fn advance(&mut self, ms: u64) {
+    pub fn advance(&mut self, ms: u64) -> &mut Self {
         self.mono += ms;
         self.unix += ms;
+        self
     }
-    pub fn step_ms(&mut self, ms: u64) {
-        self.advance(ms);
-        self.settle();
+    pub fn step_ms(&mut self, ms: u64) -> &mut Self {
+        self.advance(ms).settle()
     }
-    pub fn settle(&mut self) {
+    pub fn settle(&mut self) -> &mut Self {
         for op in std::mem::take(&mut self.pending) {
             op(self);
         }
         self.drain();
-        self.rebroadcast_hardware_beacons();
+        let mut due = Vec::new();
+        for (n, h) in &mut self.hosts {
+            if let Some((b, last)) =
+                h.active_beacon.as_mut().filter(|(_, l)| self.mono.saturating_sub(*l) >= 300)
+            {
+                *last = self.mono;
+                due.push((n.clone(), b.clone()));
+            }
+        }
+        for (s, b) in due {
+            self.deliver_beacon_rf(&s, &b);
+        }
         self.drain();
         for name in self.host_names() {
             self.step_host(&name, Input::Tick);
@@ -262,110 +280,58 @@ impl World {
             op(self);
         }
         self.drain();
-        self.faults.clear();
-    }
-    fn rebroadcast_hardware_beacons(&mut self) {
-        let mut due = Vec::new();
-        for (name, host) in &mut self.hosts {
-            if let Some((bytes, last_rf)) = host.active_beacon.as_mut() {
-                if self.mono.saturating_sub(*last_rf) >= 300 {
-                    *last_rf = self.mono;
-                    due.push((name.clone(), bytes.clone()));
-                }
-            }
-        }
-        for (sender, bytes) in due {
-            self.deliver_beacon_rf(&sender, &bytes);
-        }
-    }
-    fn should_drop_rx(&mut self, receiver: &str, id: Option<[u8; 8]>) -> bool {
-        if let (Some(id), Some(&drop_slots)) = (id, self.drop_initial_letter_slots.get(receiver)) {
-            let entry = self.seen_letter_slots.entry((receiver.into(), id)).or_insert(0);
-            *entry += 1;
-            if *entry <= drop_slots {
-                self.dropped_fragments += 1;
-                return true;
-            }
-        }
-        if let (Some(_), Some(&period)) = (id, self.rx_letter_keep_mod.get(receiver)) {
-            let count = self.rx_letter_count.entry(receiver.into()).or_insert(0);
-            *count += 1;
-            if !(*count).is_multiple_of(period) {
-                self.dropped_fragments += 1;
-                return true;
-            }
-        }
-        false
+        self.net.connect_faults.clear();
+        self
     }
     fn deliver_beacon_rf(&mut self, sender: &str, bytes: &[u8]) {
         let id = Some(sha8(bytes));
         for other in self.host_names().into_iter().filter(|o| o != sender) {
-            if self
-                .delivered_beacons
-                .get(&(sender.into(), other.clone()))
-                .is_some_and(|p| p == bytes)
-                || self.should_drop_rx(&other, id)
+            let key = (sender.into(), other.clone());
+            if self.net.delivered_beacons.get(&key).is_some_and(|p| p == bytes)
+                || self.net.should_drop_rx(&other, id)
             {
                 continue;
             }
-            self.delivered_beacons.insert((sender.into(), other.clone()), bytes.to_vec());
+            self.net.delivered_beacons.insert(key, bytes.to_vec());
             self.step_host(&other, Input::Advertisement(bytes.to_vec()));
         }
     }
-    pub fn run_for(&mut self, ms: u64) {
-        self.settle();
-        let end = self.mono + ms;
-        while self.mono < end {
-            self.step_ms((end - self.mono).min(100));
-        }
+    pub fn run_for(&mut self, ms: u64) -> &mut Self {
+        self.run_until(ms, |_| false);
+        self
     }
     pub fn run_until(&mut self, max_ms: u64, pred: impl Fn(&Self) -> bool) -> bool {
         self.settle();
-        if pred(self) {
-            return true;
-        }
         let end = self.mono + max_ms;
-        while self.mono < end {
+        while !pred(self) && self.mono < end {
             self.step_ms((end - self.mono).min(100));
-            if pred(self) {
-                return true;
-            }
         }
-        false
+        pred(self)
     }
-    pub fn command(&mut self, host: &str, line: &str) -> String {
-        let mut bytes = line.as_bytes().to_vec();
-        if line.starts_with("fleet:") && !bytes.ends_with(b"\n") {
-            bytes.push(b'\n');
-        }
-        let Incoming::Ready(cmd) = ipc::push(&bytes) else {
-            panic!("command {line:?} failed");
+    #[track_caller]
+    pub fn wait(&mut self, max_ms: u64, pred: impl Fn(&Self) -> bool) -> &mut Self {
+        assert!(self.run_until(max_ms, pred), "condition not met within {max_ms}ms");
+        self
+    }
+    pub fn cmd(&mut self, host: &str, line: &str) -> String {
+        let buf = if line.starts_with("fleet:") && !line.ends_with('\n') {
+            format!("{line}\n")
+        } else {
+            line.into()
         };
+        let Incoming::Ready(cmd) = ipc::push(buf.as_bytes()) else { panic!("cmd {line:?} failed") };
         self.step_host(host, Input::Command(cmd)).unwrap_or_default()
     }
-    pub fn create_fleet(&mut self, from: &str, to: &str, passphrase: &str) -> String {
-        let (addr, clock) = (self.hosts[to].addr(), Clock::new(self.mono, self.unix));
-        let digest = Sha256::digest(format!("{from}:{to}:{}", self.mono).as_bytes());
-        let (fleet_id, admin) =
-            (FleetId::new(digest[..16].try_into().unwrap()), AdminKeypair::generate());
-        let Ok((keybox, wrap_key)) =
-            AdminKeybox::wrap_session(passphrase, fleet_id, &admin, KDF_PROFILE_TEST_FAST)
-        else {
-            return "error: invalid passphrase".into();
-        };
-        let session = AdminSession { keypair: admin, wrap_key };
-        let ok = self
-            .hosts
-            .get_mut(from)
-            .unwrap()
-            .daemon
-            .begin_create_fleet(addr, to, fleet_id, session, keybox, true, clock);
-        self.step_host(from, Input::Tick);
-        (if ok { "ok" } else { "error: create failed" }).into()
+    pub fn fleet_cmd(&mut self, host: &str, action: &str, extra: &str) -> String {
+        self.cmd(host, &format!(r#"fleet:{{"action":"{action}"{extra}}}"#))
+    }
+    pub fn fleet_id(&mut self, host: &str, action: &str) -> String {
+        let id = self.fleet_str(host, "id").unwrap_or_default();
+        self.fleet_cmd(host, action, &format!(r#","id":"{id}""#))
     }
     pub fn unlock_admin(&mut self, host: &str, passphrase: &str, persist: bool) -> bool {
-        let clock = Clock::new(self.mono, self.unix);
-        let Some(fleet) = self.hosts[host].daemon.saved_fleet() else { return false };
+        let clock = self.clock();
+        let Some(fleet) = self[host].daemon.saved_fleet() else { return false };
         let Ok((keypair, wrap_key)) =
             fleet.admin_keybox.unwrap_session(passphrase, fleet.id, fleet.admin_pk)
         else {
@@ -375,137 +341,115 @@ impl World {
         if persist {
             self.saved_admin.insert(host.into(), session.clone());
         }
-        let ok =
-            self.hosts.get_mut(host).unwrap().daemon.on_admin_unlocked(session, persist, clock);
+        let ok = self[host].daemon.on_admin_unlocked(session, persist, clock);
         self.step_host(host, Input::Tick);
         ok
     }
-    pub fn set_fail_keyring_clear(&mut self, host: &str, fail: bool) {
-        let _ = if fail {
-            self.fail_keyring_clear.insert(host.into())
-        } else {
-            self.fail_keyring_clear.remove(host)
-        };
-    }
-    pub fn set_fail_revocation_persist(&mut self, host: &str, times: usize) {
-        let _ = if times > 0 {
-            self.fail_revocation_persist.insert(host.into(), times)
-        } else {
-            self.fail_revocation_persist.remove(host)
-        };
-    }
     pub fn remove_member_revoking(
         &mut self,
-        admin_host: &str,
-        target_host: &str,
-        passphrase: &str,
-        new_passphrase: Option<&str>,
+        admin: &str,
+        target: &str,
+        pass: &str,
+        new_pass: Option<&str>,
     ) -> bool {
-        let (clock, target_addr) =
-            (Clock::new(self.mono, self.unix), self.hosts[target_host].addr());
-        let Some(current) = self.hosts[admin_host].daemon.saved_fleet() else { return false };
-        let key_bytes: [u8; 32] =
-            Sha256::digest(format!("rot:{}:{}", current.epoch, self.mono).as_bytes()).into();
-        let dev = Host::dev_key(self.hosts[admin_host].addr());
-        let Ok((next, session, rev)) = current.rotate(RotationPlan {
+        let (clock, target_addr) = (self.clock(), self[target].addr());
+        let Some(cur) = self[admin].daemon.saved_fleet() else { return false };
+        let key: [u8; 32] =
+            Sha256::digest(format!("rot:{}:{}", cur.epoch, self.mono).as_bytes()).into();
+        let dev = Host::dev_key(self[admin].addr());
+        let plan = RotationPlan {
             device_key: &dev,
             unlocked_admin: None,
             remove: Some(target_addr),
-            passphrase: Some(passphrase),
-            new_passphrase,
+            passphrase: Some(pass),
+            new_passphrase: new_pass,
             kdf_profile: KDF_PROFILE_TEST_FAST,
-            fresh_key: GroupKey::new(key_bytes),
+            fresh_key: GroupKey::new(key),
             now_unix: clock.unix,
             prune_chain: false,
             prune_revocation_chain: false,
             sign_revocation: true,
-        }) else {
-            return false;
         };
-        self.saved.insert(admin_host.into(), next.clone());
-        self.saved_admin.insert(admin_host.into(), session.clone());
-        let d = &mut self.hosts.get_mut(admin_host).unwrap().daemon;
+        let Ok((next, session, rev)) = cur.rotate(plan) else { return false };
+        self.saved.insert(admin.into(), next.clone());
+        self.saved_admin.insert(admin.into(), session.clone());
+        let d = &mut self[admin].daemon;
         d.apply_rotated(next, Some(session), true, false, false, Some((target_addr, rev)), clock);
-        self.step_host(admin_host, Input::Tick);
+        self.step_host(admin, Input::Tick);
         true
     }
     pub fn invite(&mut self, from: &str, to: &str) -> String {
+        let addr = self[to].addr();
         if !self.enrolled(from) {
-            return self.create_fleet(from, to, "secret");
+            let (clock, digest) =
+                (self.clock(), Sha256::digest(format!("{from}:{to}:{}", self.mono).as_bytes()));
+            let (id, admin) =
+                (FleetId::new(digest[..16].try_into().unwrap()), AdminKeypair::generate());
+            let (kb, wk) =
+                AdminKeybox::wrap_session("secret", id, &admin, KDF_PROFILE_TEST_FAST).unwrap();
+            let s = AdminSession { keypair: admin, wrap_key: wk };
+            let ok = self[from].daemon.begin_create_fleet(addr, to, id, s, kb, true, clock);
+            self.step_host(from, Input::Tick);
+            return (if ok { "ok" } else { "error: create failed" }).into();
         }
-        let addr = self.hosts[to].addr().display();
-        self.command(
-            from,
-            &format!(r#"fleet:{{"action":"invite","address":"{addr}","name":"{to}"}}"#),
-        )
+        self.fleet_cmd(from, "invite", &format!(r#","address":"{}","name":"{to}""#, addr.display()))
     }
     pub fn submit(&mut self, host: &str, inviter: &str, code: &str) -> String {
         let id = self
             .fleet_str(host, "id")
             .or_else(|| self.fleet_str(inviter, "id"))
             .unwrap_or_default();
-        self.command(host, &format!(r#"fleet:{{"action":"submit","id":"{id}","code":"{code}"}}"#))
+        self.fleet_cmd(host, "submit", &format!(r#","id":"{id}","code":"{code}""#))
     }
-    pub fn cancel(&mut self, host: &str) -> String {
-        let id = self.fleet_str(host, "id").unwrap_or_default();
-        self.command(host, &format!(r#"fleet:{{"action":"cancel","id":"{id}"}}"#))
-    }
-    pub fn dismiss(&mut self, host: &str) -> String {
-        let id = self.fleet_str(host, "id").unwrap();
-        self.command(host, &format!(r#"fleet:{{"action":"dismiss","id":"{id}"}}"#))
-    }
-    pub fn play(&mut self, host: &str) {
-        if !self.hosts[host].players_primed {
-            self.hosts.get_mut(host).unwrap().players_primed = true;
+    pub fn play(&mut self, host: &str) -> &mut Self {
+        if !std::mem::replace(&mut self[host].players_primed, true) {
             self.step_host(host, Input::Players(vec![]));
         }
-        self.step_host(
-            host,
-            Input::Command(Command::DeskIdle { idle: false, at: UnixMs(self.unix) }),
-        );
+        let idle = Input::Command(Command::DeskIdle { idle: false, at: UnixMs(self.unix) });
+        self.step_host(host, idle);
         self.plays += 1;
         let service = format!("org.mpris.MediaPlayer2.tab-{}", self.plays);
         self.step_host(host, Input::Player { service, playing: Some(true) });
+        self
     }
-    pub fn set_case(&mut self, open: bool) {
-        self.defer(move |w| {
+    pub fn set_case(&mut self, open: bool) -> &mut Self {
+        self.pending.push(Box::new(move |w| {
             w.case_open = open;
             for n in w.host_names() {
                 w.step_host(&n, Input::Lid { open });
             }
-        });
+        }));
+        self
     }
-    pub fn fail_connect(&mut self, host: &str) {
-        let h = host.to_string();
-        self.defer(move |w| {
-            w.faults.insert(h);
-        });
+    pub fn fail_connect(&mut self, host: &str) -> &mut Self {
+        self.defer_host(host, |w, h| {
+            w.net.connect_faults.insert(h.into());
+        })
     }
-    pub fn battery(&mut self, host: &str, slot: Slot, level: u8, charging: bool) {
+    pub fn battery(&mut self, host: &str, slot: Slot, level: u8, charging: bool) -> &mut Self {
         let obs = match slot {
             Slot::Case => Observation::CaseBattery { level, charging },
             Slot::Left => Observation::BudBattery { bud: Bud::Left, level, charging },
             Slot::Right => Observation::BudBattery { bud: Bud::Right, level, charging },
         };
-        self.defer_input(host, Input::Observation(obs));
+        self.defer_input(host, Input::Observation(obs))
     }
-    pub fn ears(&mut self, host: &str, left: Option<bool>, right: Option<bool>) {
-        let (h, at) = (host.to_string(), MonoMs(self.mono));
-        let b = |e: Option<bool>| e.map_or(0xff, |v| u8::from(!v));
+    pub fn ears(&mut self, host: &str, left: Option<bool>, right: Option<bool>) -> &mut Self {
+        let (at, b) = (MonoMs(self.mono), |e: Option<bool>| e.map_or(0xff, |v| u8::from(!v)));
         let packet = vec![4, 0, 4, 0, 6, 0, b(left), b(right)];
-        self.defer(move |w| {
-            let generation = w.hosts[&h].daemon.connection().generation;
+        self.defer_host(host, move |w, h| {
+            let generation = w[h].daemon.connection().generation;
             let clock = Clock::new(at.0, w.unix.saturating_sub(w.mono.saturating_sub(at.0)));
-            let e = w.hosts.get_mut(&h).expect("host");
-            e.effects.extend(e.daemon.step(Input::Accessory { generation, packet }, clock).effects);
-        });
+            let fx = w[h].daemon.step(Input::Accessory { generation, packet }, clock).effects;
+            w[h].effects.extend(fx);
+        })
     }
-    pub fn remote_playing(&mut self, who: &str) {
+    pub fn remote_playing(&mut self, who: &str) -> &mut Self {
         let who = who.to_string();
-        self.defer(move |w| {
-            let remote = w.hosts.get(&who).map_or_else(|| w.iphone.unwrap(), Host::addr);
+        self.pending.push(Box::new(move |w| {
+            let remote = w.hosts.get(&who).map_or_else(|| w.iphone(), Host::addr);
             for n in w.host_names() {
-                let local = w.hosts[&n].addr();
+                let local = w[&n].addr();
                 for obs in [
                     Observation::PodPeers { peers: vec![local, remote], owner: Some(remote) },
                     Observation::Ownership(false),
@@ -515,296 +459,209 @@ impl World {
                     w.step_host(&n, Input::Observation(obs));
                 }
             }
-        });
+        }));
+        self
     }
-    pub fn inject(&mut self, bytes: &[u8]) {
+    pub fn iphone_owns_with_relay(&mut self, host: &str, streaming: bool) -> &mut Self {
+        self.defer_host(host, move |w, h| {
+            let (iphone, local) = (w.iphone(), w[h].addr());
+            for obs in [
+                Observation::PodPeers { peers: vec![iphone, local], owner: Some(iphone) },
+                Observation::Ownership(false),
+            ] {
+                w.step_host(h, Input::Observation(obs));
+            }
+            let mut packet = setup::media_information(local, iphone, "iPhone", streaming);
+            packet[4] = 0x11;
+            let generation = w[h].daemon.connection().generation;
+            w.step_host(h, Input::Accessory { generation, packet });
+        })
+    }
+    pub fn inject(&mut self, bytes: &[u8]) -> &mut Self {
         let bytes = bytes.to_vec();
-        self.defer(move |w| {
+        self.pending.push(Box::new(move |w| {
             for n in w.host_names() {
                 w.step_host(&n, Input::Advertisement(bytes.clone()));
             }
-        });
+        }));
+        self
     }
-    pub fn set_keyring_locked(&mut self, host: &str, locked: bool) {
-        let h = host.to_string();
-        self.defer(move |w| {
-            if locked {
-                w.locked.insert(h.clone());
-            } else {
-                w.locked.remove(&h);
-            }
-            w.step_host(&h, Input::KeyringLocked(locked));
-        });
+    pub fn set_keyring_locked(&mut self, host: &str, locked: bool) -> &mut Self {
+        self.defer_host(host, move |w, h| {
+            let _ = if locked { w.locked.insert(h.into()) } else { w.locked.remove(h) };
+            w.step_host(h, Input::KeyringLocked(locked));
+        })
     }
-    pub fn suspend(&mut self, host: &str) {
-        self.defer_input(host, Input::Suspend);
+    pub fn resume(&mut self, host: &str) -> &mut Self {
+        self.defer_host(host, |w, h| {
+            w.net.delivered_beacons.retain(|(_, r), _| r != h);
+            w.step_host(h, Input::Resume);
+        })
     }
-    pub fn resume(&mut self, host: &str) {
-        let h = host.to_string();
-        self.defer(move |w| {
-            w.delivered_beacons.retain(|(_, r), _| r != &h);
-            w.step_host(&h, Input::Resume);
-        });
-    }
-    pub fn set_offline(&mut self, host: &str, offline: bool) {
-        if offline {
-            if let Some(h) = self.hosts.remove(host) {
-                self.offline.insert(host.into(), h);
-            }
-        } else if let Some(h) = self.offline.remove(host) {
-            self.hosts.insert(host.into(), h);
+    pub fn set_offline(&mut self, host: &str, offline: bool) -> &mut Self {
+        let (src, dst) = if offline {
+            (&mut self.hosts, &mut self.offline)
+        } else {
+            (&mut self.offline, &mut self.hosts)
+        };
+        if let Some(h) = src.remove(host) {
+            dst.insert(host.into(), h);
         }
-        self.delivered_beacons.retain(|(s, r), _| s != host && r != host);
+        self.net.delivered_beacons.retain(|(s, r), _| s != host && r != host);
+        self
     }
-    pub fn restart(&mut self, host: &str) {
-        let h = host.to_string();
-        self.defer(move |w| w.restart_host(&h));
+    pub fn restart(&mut self, host: &str) -> &mut Self {
+        self.defer_host(host, Self::restart_host)
     }
-    pub fn mic(&mut self, host: &str, clients: u32, muted: bool) {
+    pub fn mic(&mut self, host: &str, clients: u32, muted: bool, tone_ms: u64) -> &mut Self {
         let h = host.to_string();
-        self.defer_mic(move |w| {
+        self.mic_pending.push(Box::new(move |w| {
             w.step_host(&h, Input::Microphone { streaming: clients > 0, muted });
-            if !w.hosts[&h].daemon.microphone().capturing() {
-                w.hosts.get_mut(&h).unwrap().samples = 0;
+            w[&h].samples =
+                if w[&h].daemon.microphone().capturing() { tone_ms.saturating_mul(64) } else { 0 };
+        }));
+        self
+    }
+    pub fn drop_letter(&mut self, host: &str, kind: &str, drop: bool) -> &mut Self {
+        let key = (host.into(), kind.into());
+        if drop {
+            self.net.dropped_letters.insert(key);
+            for (src, _, b) in &self.net.letters {
+                if src == host && letter_kind(b) == Some(kind) {
+                    self.net.blocked_frames.insert((host.into(), kind.into(), sha8(b)));
+                }
             }
-        });
-    }
-    pub fn tone(&mut self, host: &str, millis: u64) {
-        let h = host.to_string();
-        self.defer_mic(move |w| {
-            let e = w.hosts.get_mut(&h).expect("host");
-            e.samples =
-                if e.daemon.microphone().capturing() { millis.saturating_mul(64) } else { 0 };
-        });
-    }
-    pub fn advertisements(&self, host: &str) -> Vec<Vec<u8>> {
-        self.advertisements.iter().filter(|(n, _)| n == host).map(|(_, b)| b.clone()).collect()
-    }
-    pub fn set_air_channels(&mut self, host: &str, channels: u8) {
-        self.hosts.get_mut(host).expect("host").daemon.set_air_channels(channels);
-    }
-    pub fn beacon_tx_count(&self, host: &str) -> usize {
-        *self.beacon_tx_counts.get(host).unwrap_or(&0)
-    }
-    pub fn control_tx_count(&self, host: &str) -> usize {
-        *self.control_tx_counts.get(host).unwrap_or(&0)
-    }
-    pub fn reset_tx_counts(&mut self) {
-        self.beacon_tx_counts.clear();
-        self.control_tx_counts.clear();
-    }
-    pub fn drop_route_frames(&mut self, host: &str, count: usize) {
-        self.dropped_routes.insert(host.into(), count);
-    }
-    pub fn drop_initial_letter_slots(&mut self, receiver: &str, slots: usize) {
-        let _ = if slots == 0 {
-            self.drop_initial_letter_slots.remove(receiver)
         } else {
-            self.drop_initial_letter_slots.insert(receiver.into(), slots)
-        };
-    }
-    pub fn keep_one_of_n_letter_slots(&mut self, receiver: &str, period: usize) {
-        let _ = if period <= 1 {
-            self.rx_letter_keep_mod.remove(receiver)
-        } else {
-            self.rx_letter_keep_mod.insert(receiver.into(), period)
-        };
-    }
-    pub fn drop_letter(&mut self, host: &str, kind: &str) {
-        self.dropped_letters.insert((host.into(), kind.into()));
-        for (src, _, bytes) in &self.letters {
-            if src == host && letter_kind(bytes) == Some(kind) {
-                self.blocked_frames.insert((host.into(), kind.into(), sha8(bytes)));
-            }
+            self.net.dropped_letters.remove(&key);
+            self.net.blocked_frames.retain(|(h, k, _)| !(h == host && k == kind));
         }
+        self
     }
-    pub fn allow_letter(&mut self, host: &str, kind: &str) {
-        self.dropped_letters.remove(&(host.into(), kind.into()));
-        self.blocked_frames.retain(|(h, k, _)| !(h == host && k == kind));
-    }
-    pub fn dropped_fragments(&self) -> usize {
-        self.dropped_fragments
-    }
-    pub fn saved_fleet(&self, host: &str) -> Option<Fleet> {
-        self.saved.get(host).cloned()
-    }
-    pub fn revocations(&self, host: &str) -> Vec<StoredRevocation> {
-        self.revocations.get(host).cloned().unwrap_or_default()
-    }
-    pub fn sent_letter_count(&self, from: &str, to: &str, kind: &str) -> usize {
-        let target = self.host_address(to);
-        let letters = self
+    pub fn sent(&self, from: &str, to: &str, kind: &str) -> usize {
+        let dst = self[to].addr();
+        let n = self
+            .net
             .letters
             .iter()
-            .filter(|(s, d, b)| s == from && *d == target && letter_kind(b) == Some(kind))
+            .filter(|(s, d, b)| s == from && *d == dst && letter_kind(b) == Some(kind))
             .count();
-        let proofs = if kind == "roster_confirmation" {
-            *self.beacon_proofs_sent.get(&(from.into(), target)).unwrap_or(&0)
+        let p = self.net.beacon_proofs_sent.get(&(from.into(), dst)).copied().unwrap_or(0);
+        n + if kind == "roster_confirmation" { p } else { 0 }
+    }
+    pub fn replay_letter(&mut self, host: &str, kind: &str) -> &mut Self {
+        let found =
+            self.net.letters.iter().find(|(f, _, b)| f == host && letter_kind(b) == Some(kind));
+        if let Some((_, to, b)) = found.cloned() {
+            for frame in radio::fragments(&b, self[host].addr(), to, [0xfe; 8]) {
+                self.inject(&frame);
+            }
+        } else if kind == "roster_confirmation" {
+            let pf = self.net.beacon_proof_frames.iter().find(|(f, _)| f == host).cloned();
+            self.inject(&pf.expect("captured proof").1);
         } else {
-            0
-        };
-        letters + proofs
-    }
-    pub fn replay_letter(&mut self, host: &str, kind: &str) {
-        if let Some((_, to, bytes)) =
-            self.letters.iter().find(|(f, _, b)| f == host && letter_kind(b) == Some(kind)).cloned()
-        {
-            for frame in radio::fragments(&bytes, self.hosts[host].addr(), to, [0xfe; 8]) {
-                self.inject(&frame);
-            }
-            return;
+            panic!("captured {kind} letter for {host}");
         }
-        if kind == "roster_confirmation" {
-            if let Some((_, frame)) =
-                self.beacon_proof_frames.iter().find(|(f, _)| f == host).cloned()
-            {
-                self.inject(&frame);
-                return;
-            }
-        }
-        panic!("captured {kind} letter for {host}");
+        self
     }
-    pub fn build_same_epoch_roster(&self, signer: &str, member_names: &[&str]) -> Fleet {
-        let current = self.saved_fleet(signer).expect("signer fleet");
-        let admin = self.saved_admin.get(signer).expect("signer admin");
-        let body = RosterBody {
-            id: current.id,
-            epoch: current.epoch,
-            prev_hash: current.prev_hash,
-            issued_at: UnixMs(current.issued_at.0 + 1_000),
-            admin_pk: current.admin_pk,
-            admin_keybox: current.admin_keybox.clone(),
-            admin_key_chain: current.admin_key_chain.clone(),
-            members: member_names
-                .iter()
-                .map(|name| {
-                    let h =
-                        self.hosts.get(*name).or_else(|| self.offline.get(*name)).expect("host");
-                    RosterMember {
-                        address: h.addr(),
-                        label: h.name.clone(),
-                        x25519_pk: Host::dev_key(h.addr()).public(),
-                    }
-                })
-                .collect(),
-        };
-        let raw = seal_envelope(&body, &current.key, &admin.keypair).expect("seal");
-        let opened =
-            open_envelope(raw.as_bytes(), &Host::dev_key(self.hosts[signer].addr())).expect("open");
-        Fleet::from_opened(opened, current.old_keys.clone())
+    pub fn build_same_epoch_roster(&self, signer: &str, names: &[&str]) -> Fleet {
+        let cur = self.saved[signer].clone();
+        let members = names
+            .iter()
+            .map(|&n| {
+                let a = self.hosts.get(n).or_else(|| self.offline.get(n)).expect("host").addr();
+                RosterMember { address: a, label: n.into(), x25519_pk: Host::dev_key(a).public() }
+            })
+            .collect();
+        let body = RosterBody { issued_at: UnixMs(cur.issued_at.0 + 1_000), members, ..cur.body };
+        let (kp, dev) = (&self.saved_admin[signer].keypair, Host::dev_key(self[signer].addr()));
+        Fleet::seal(&body, &cur.key, kp, &dev, cur.old_keys).expect("seal")
     }
-    pub fn deliver_roster_sync(&mut self, from: &str, to: &str, fleet: &Fleet, msg_id: [u8; 8]) {
-        let (sender, target) = (self.hosts[from].addr(), self.host_address(to));
-        let bytes = cppmsg::encode(
-            from,
-            &cppmsg::Letter::RosterSync { envelope: fleet.raw_envelope.clone() },
-            None,
-        )
-        .unwrap();
-        for frame in radio::fragments(&bytes, sender, target, msg_id) {
+    pub fn deliver_roster_sync(&mut self, from: &str, to: &str, f: &Fleet, id: [u8; 8]) {
+        let letter = cppmsg::Letter::RosterSync { envelope: f.raw_envelope.clone() };
+        let b = cppmsg::encode(from, &letter, None).unwrap();
+        for frame in radio::fragments(&b, self[from].addr(), self[to].addr(), id) {
             self.inject(&frame);
         }
     }
     pub fn status(&self, host: &str) -> Value {
-        self.hosts[host].daemon.status_value(Clock::new(self.mono, self.unix))
+        self[host].daemon.status_value(self.clock())
+    }
+    pub fn val(&self, host: &str, path: &str) -> Value {
+        path.split('.').fold(self.status(host), |v, k| v[k].clone())
+    }
+    pub fn str_at(&self, host: &str, path: &str) -> String {
+        self.val(host, path).as_str().unwrap_or("").into()
     }
     pub fn fleet_str(&self, host: &str, key: &str) -> Option<String> {
-        self.status(host)["fleet"][key].as_str().filter(|s| !s.is_empty()).map(str::to_string)
+        let s = self.str_at(host, &format!("fleet.{key}"));
+        (!s.is_empty()).then_some(s)
     }
     pub fn phase(&self, host: &str) -> String {
-        text(&self.status(host), &["fleet", "phase"])
+        self.str_at(host, "fleet.phase")
+    }
+    pub fn phases(&self, hosts: &[&str]) -> Vec<String> {
+        hosts.iter().map(|h| self.phase(h)).collect()
     }
     pub fn stage(&self, host: &str) -> String {
-        text(&self.status(host), &["control_connection", "stage"])
+        self.str_at(host, "control_connection.stage")
+    }
+    pub fn holder(&self, host: &str) -> String {
+        self.str_at(host, "audio_owner.holder")
     }
     pub fn enrolled(&self, host: &str) -> bool {
-        self.status(host)["fleet"]["enrolled"] == true
+        self.val(host, "fleet.enrolled") == true
+    }
+    pub fn reval(&self, host: &str) -> bool {
+        self.val(host, "fleet.revalidating") == true
+    }
+    pub fn hash(&self, host: &str) -> Option<[u8; 32]> {
+        self.saved.get(host).map(Fleet::envelope_hash)
+    }
+    pub fn members(&self, host: &str) -> usize {
+        self.saved.get(host).map_or(0, |f| f.members.len())
+    }
+    pub fn epoch(&self, host: &str) -> u32 {
+        self.saved.get(host).map_or(0, |f| f.epoch)
+    }
+    pub fn roster_peers(&self, host: &str) -> Vec<String> {
+        let v = self.val(host, "fleet.roster.peers");
+        v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect()
+    }
+    pub fn selected_accessory(&self, host: &str) -> Option<String> {
+        let st = self.status(host);
+        let a = st["accessories"].as_array()?.iter().find(|a| a["selected"] == true)?;
+        a["address"].as_str().map(str::to_string)
     }
     pub fn seat_up(&self, host: &str) -> bool {
         let s = self.status(host);
         s["connected"] == true || s["bluez_connected"] == true
     }
     pub fn has_device(&self, host: &str, label: &str, discovered: bool) -> bool {
-        self.status(host)["devices"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|d| d["label"] == label && (d["discovered"] == true) == discovered)
-    }
-    pub fn holder(&self, host: &str) -> String {
-        text(&self.status(host), &["audio_owner", "holder"])
-    }
-    pub fn selected_profile(&self, host: &str) -> Option<String> {
-        self.hosts[host].selected_profile.clone()
-    }
-    pub fn connect_attempts(&self, host: &str) -> u32 {
-        self.hosts[host].connect_attempts
-    }
-    pub fn restorations(&self, host: &str) -> &[StreamTarget] {
-        &self.hosts[host].restorations
-    }
-    pub fn mic_samples(&self, host: &str) -> u64 {
-        self.hosts[host].samples
-    }
-    pub fn mic_shown(&self, host: &str) -> bool {
-        self.hosts[host].mic_shown
-    }
-    pub fn mic_starts(&self, host: &str) -> usize {
-        self.hosts[host].mic_starts
-    }
-    pub fn mic_stops(&self, host: &str) -> usize {
-        self.hosts[host].mic_stops
-    }
-    pub fn iphone_owns_with_relay(&mut self, host: &str, playing_app: &str, streaming: &str) {
-        let (h, app, stream) = (host.to_string(), playing_app.to_string(), streaming.to_string());
-        self.defer(move |w| {
-            let (iphone, local) = (w.iphone.expect("iphone"), w.hosts[&h].addr());
-            w.step_host(
-                &h,
-                Input::Observation(Observation::PodPeers {
-                    peers: vec![iphone, local],
-                    owner: Some(iphone),
-                }),
-            );
-            w.step_host(&h, Input::Observation(Observation::Ownership(false)));
-            let mut body = vec![1, 0xe2];
-            for t in ["playingApp", app.as_str(), "hostStreamingState", stream.as_str()] {
-                body.push(0x40 + t.len() as u8);
-                body.extend_from_slice(t.as_bytes());
-            }
-            let mut packet = vec![4, 0, 4, 0, 0x11, 0];
-            packet.extend(iphone.bytes().into_iter().rev());
-            packet.extend((body.len() as u16).to_le_bytes());
-            packet.extend(body);
-            let generation = w.hosts[&h].daemon.connection().generation;
-            w.step_host(&h, Input::Accessory { generation, packet });
-        });
+        let st = self.status(host);
+        let mut devs = st["devices"].as_array().into_iter().flatten();
+        devs.any(|d| d["label"] == label && (d["discovered"] == true) == discovered)
     }
     fn host_names(&self) -> Vec<String> {
         self.hosts.keys().cloned().collect()
     }
     fn step_host(&mut self, name: &str, input: Input) -> Option<String> {
-        let clock = Clock::new(self.mono, self.unix);
-        let host = self.hosts.get_mut(name).expect("host");
-        let outcome = host.daemon.step(input, clock);
-        host.effects.extend(outcome.effects);
-        outcome.reply
+        let clock = self.clock();
+        let out = self[name].daemon.step(input, clock);
+        self[name].effects.extend(out.effects);
+        out.reply
     }
     fn push_audio_graph(&mut self, name: &str, card: &str, active: Option<&str>) {
-        let def = self.hosts[name].default_sink.clone();
-        self.step_host(name, Input::Audio(card_graph(self.pods.unwrap(), card, active, &def)));
+        let def = self[name].default_sink.clone();
+        self.step_host(name, Input::Audio(card_graph(self.pods(), card, active, &def)));
     }
     fn drain(&mut self) {
         for _ in 0..32 {
-            let batch: Vec<_> = self
-                .host_names()
-                .into_iter()
-                .flat_map(|n| {
-                    std::mem::take(&mut self.hosts.get_mut(&n).unwrap().effects)
-                        .into_iter()
-                        .map(move |e| (n.clone(), e))
-                })
-                .collect();
+            let mut batch = Vec::new();
+            for n in self.host_names() {
+                batch.extend(
+                    std::mem::take(&mut self[&n].effects).into_iter().map(|e| (n.clone(), e)),
+                );
+            }
             if batch.is_empty() {
                 return;
             }
@@ -814,70 +671,55 @@ impl World {
         }
         panic!("effects did not settle");
     }
+    fn set_players(&mut self, name: &str, ps: Vec<String>, playing: bool) {
+        for service in ps {
+            self.step_host(name, Input::Player { service, playing: Some(playing) });
+        }
+    }
     fn run_effect(&mut self, name: &str, effect: Effect) {
         match effect {
             Effect::OpenLink { generation } => self.run_open(name, generation),
             Effect::Send { to, bytes } => {
-                if let Some(kind) = letter_kind(&bytes) {
-                    if self.dropped_letters.contains(&(name.into(), kind.into())) {
-                        self.blocked_frames.insert((name.into(), kind.into(), sha8(&bytes)));
-                    }
+                let drop =
+                    |k: &&str| self.net.dropped_letters.contains(&(name.into(), (*k).into()));
+                if let Some(k) = letter_kind(&bytes).filter(drop) {
+                    self.net.blocked_frames.insert((name.into(), k.into(), sha8(&bytes)));
                 }
-                self.letters.push((name.into(), to, bytes));
+                self.net.letters.push((name.into(), to, bytes));
             }
-            Effect::Advertise(bytes) => {
-                self.advertisements.push((name.into(), bytes.clone()));
-                if bytes.first() == Some(&beacon::VERSION) {
-                    *self.beacon_tx_counts.entry(name.into()).or_insert(0) += 1;
-                    let wire = self.observe_and_filter_beacon(name, bytes);
-                    self.hosts.get_mut(name).unwrap().active_beacon =
-                        Some((wire.clone(), self.mono));
-                    self.delivered_beacons.retain(|(s, _), _| s != name);
-                    self.deliver_beacon_rf(name, &wire);
-                    return;
-                }
-                self.deliver_ephemeral_adv(name, bytes);
+            Effect::Advertise(b) if b.first() == Some(&beacon::VERSION) => {
+                self.net.ads.push((name.into(), b.clone()));
+                *self.net.beacon_tx.entry(name.into()).or_insert(0) += 1;
+                let wire = self.observe_and_filter_beacon(name, b);
+                self[name].active_beacon = Some((wire.clone(), self.mono));
+                self.net.delivered_beacons.retain(|(s, _), _| s != name);
+                self.deliver_beacon_rf(name, &wire);
             }
-            Effect::AdvertiseControl(bytes) => {
-                *self.control_tx_counts.entry(name.into()).or_insert(0) += 1;
-                self.advertisements.push((name.into(), bytes.clone()));
-                self.deliver_ephemeral_adv(name, bytes);
+            Effect::AdvertiseControl(b) => {
+                *self.net.control_tx.entry(name.into()).or_insert(0) += 1;
+                self.deliver_ephemeral_adv(name, b);
             }
-            Effect::AdvertiseSetup(bytes) => {
-                self.advertisements.push((name.into(), bytes.clone()));
-                self.deliver_ephemeral_adv(name, bytes);
-            }
+            Effect::Advertise(b) | Effect::AdvertiseSetup(b) => self.deliver_ephemeral_adv(name, b),
             Effect::ReleaseAir => {
-                self.hosts.get_mut(name).unwrap().active_beacon = None;
-                self.delivered_beacons.retain(|(s, _), _| s != name);
+                self[name].active_beacon = None;
+                self.net.delivered_beacons.retain(|(s, _), _| s != name);
             }
-            Effect::Restore(s) => self.hosts.get_mut(name).unwrap().restorations.extend(s),
-            Effect::PausePlayers(ps) => {
-                for service in ps {
-                    self.step_host(name, Input::Player { service, playing: Some(false) });
-                }
-            }
-            Effect::ResumePlayers(ps) => {
-                for service in ps {
-                    self.step_host(name, Input::Player { service, playing: Some(true) });
-                }
-            }
+            Effect::Restore(s) => self[name].restorations.extend(s),
+            Effect::PausePlayers(ps) => self.set_players(name, ps, false),
+            Effect::ResumePlayers(ps) => self.set_players(name, ps, true),
             Effect::SelectProfile { id, card, profile } => {
-                self.hosts.get_mut(name).unwrap().selected_profile = Some(profile.clone());
+                self[name].selected_profile = Some(profile.clone());
                 self.step_host(name, Input::ProfileResult { id, ok: true });
                 self.push_audio_graph(name, &card, Some(&profile));
             }
             Effect::SetDefaultSink { name: sink } => {
-                let h = self.hosts.get_mut(name).unwrap();
-                h.default_sink = sink;
-                let active = h.selected_profile.clone();
+                self[name].default_sink = sink;
+                let active = self[name].selected_profile.clone();
                 self.push_audio_graph(name, "bluez_card.pods", active.as_deref());
             }
             Effect::StartOutput { id, .. } => {
                 self.step_host(name, Input::OutputStarted { id, ok: true });
-                if let Some(accessory) = self.pods {
-                    self.step_host(name, Input::Transport { accessory, active: true });
-                }
+                self.step_host(name, Input::Transport { accessory: self.pods(), active: true });
             }
             Effect::DeleteKeyringItem { id, item } => {
                 let ok = !self.locked.contains(name);
@@ -886,64 +728,57 @@ impl World {
                 }
                 self.step_host(name, Input::KeyringItemDeleted { id, item, ok });
             }
-            Effect::PersistRevocation { id, ref entry } => {
-                let persist_ok = self.fail_revocation_persist.get_mut(name).is_none_or(|r| {
-                    if *r > 0 {
-                        *r -= 1;
-                        false
-                    } else {
-                        true
-                    }
+            Effect::PersistRevocation { id, entry } => {
+                let persist_ok = self.net.fail_revocation_persist.get_mut(name).is_none_or(|r| {
+                    let ok = *r == 0;
+                    *r = r.saturating_sub(1);
+                    ok
                 });
                 if persist_ok {
-                    keyring::upsert_revocation(
-                        self.revocations.entry(name.into()).or_default(),
-                        (**entry).clone(),
-                    );
+                    let list = self.revocations.entry(name.into()).or_default();
+                    keyring::upsert_revocation(list, *entry);
                 }
                 let clear_ok =
-                    !self.locked.contains(name) && !self.fail_keyring_clear.contains(name);
+                    !self.locked.contains(name) && !self.net.fail_keyring_clear.contains(name);
                 if clear_ok {
                     self.saved.remove(name);
                     self.saved_admin.remove(name);
                 }
                 self.step_host(name, Input::RevocationPersisted { id, ok: persist_ok && clear_ok });
             }
-            Effect::WriteKeyring { id, ref fleet, ref admin } => {
-                let (ok, admin_persisted) = if self.locked.contains(name) {
-                    (false, false)
-                } else {
-                    self.saved.insert(name.into(), (**fleet).clone());
-                    let ap = admin.as_ref().is_some_and(|a| {
-                        self.saved_admin.insert(name.into(), (**a).clone());
-                        true
-                    });
-                    (true, ap)
-                };
-                self.step_host(
-                    name,
-                    Input::KeyringWriteResult { id, ok, admin_persisted, clear_legacy_v1: false },
-                );
+            Effect::WriteKeyring { id, fleet, admin } => {
+                let ok = !self.locked.contains(name);
+                let admin_persisted = ok && admin.is_some();
+                if ok {
+                    self.saved.insert(name.into(), *fleet);
+                    if let Some(a) = admin {
+                        self.saved_admin.insert(name.into(), *a);
+                    }
+                }
+                let r =
+                    Input::KeyringWriteResult { id, ok, admin_persisted, clear_legacy_v1: false };
+                self.step_host(name, r);
             }
             Effect::WriteControl { generation, bytes, .. } => {
                 self.answer_accessory(name, generation, &bytes)
             }
             Effect::Disconnect { accessory } => {
-                let generation = self.hosts[name].daemon.connection().generation;
+                let generation = self[name].daemon.connection().generation;
                 self.step_host(name, Input::ControlSocket { up: false, generation });
                 self.step_host(name, Input::Bluez(false));
                 self.step_host(name, Input::LinkReleased { accessory, generation, ok: true });
             }
-            Effect::ShowMicrophone { .. } => self.hosts.get_mut(name).unwrap().mic_shown = true,
-            Effect::HideMicrophone => self.hosts.get_mut(name).unwrap().mic_shown = false,
-            Effect::StoreWatermark(b) => self.hosts.get_mut(name).unwrap().watermark = Some(b),
-            Effect::StoreActivity(b) => self.hosts.get_mut(name).unwrap().activity = Some(b),
+            Effect::ShowMicrophone { .. } | Effect::HideMicrophone => {
+                self[name].mic_shown = matches!(effect, Effect::ShowMicrophone { .. });
+            }
+            Effect::StoreWatermark(b) => self[name].watermark = Some(b),
+            Effect::StoreActivity(b) => self[name].activity = Some(b),
             _ => {}
         }
     }
     fn observe_and_filter_beacon(&mut self, sender: &str, bytes: Vec<u8>) -> Vec<u8> {
         let Some(fleet) = self.saved.get(sender).cloned() else { return bytes };
-        let keys = crypto::FleetKeys { id: fleet.id.bytes(), key: *fleet.key.as_bytes() };
+        let keys = fleet.keys();
         let Some(mut dec) = beacon::FleetBeacon::decode(&bytes, &keys, None, UnixMs(self.unix))
         else {
             return bytes;
@@ -953,97 +788,83 @@ impl World {
         }
         for e in &dec.proofs {
             if let Some(m) = fleet.member_at(e.target_idx) {
-                *self.beacon_proofs_sent.entry((sender.into(), m.address)).or_insert(0) += 1;
+                *self.net.beacon_proofs_sent.entry((sender.into(), m.address)).or_insert(0) += 1;
             }
         }
-        self.beacon_proof_frames.push((sender.into(), bytes.clone()));
-        if self.dropped_letters.contains(&(sender.into(), "roster_confirmation".into())) {
-            self.dropped_fragments += dec.proofs.len();
+        self.net.beacon_proof_frames.push((sender.into(), bytes.clone()));
+        if self.net.dropped_letters.contains(&(sender.into(), "roster_confirmation".into())) {
+            self.net.dropped_fragments += dec.proofs.len();
             dec.proofs.clear();
-            if let Some(stripped) = dec.encode(&keys) {
-                return stripped;
-            }
+            return dec.encode(&keys).unwrap_or(bytes);
         }
         bytes
     }
     fn deliver_ephemeral_adv(&mut self, name: &str, bytes: Vec<u8>) {
+        self.net.ads.push((name.into(), bytes.clone()));
         if bytes.first() == Some(&route::VERSION) {
-            if let Some(left) = self.dropped_routes.get_mut(name).filter(|l| **l > 0) {
+            if let Some(left) = self.net.dropped_routes.get_mut(name).filter(|l| **l > 0) {
                 *left -= 1;
-                self.dropped_fragments += 1;
+                self.net.dropped_fragments += 1;
                 return;
             }
         }
         let is_v1 = bytes.first() == Some(&1) && bytes.len() > radio::HEADER;
-        if is_v1
-            && self.blocked_frames.iter().any(|(h, _, hash)| h == name && hash == &bytes[23..31])
-        {
-            self.dropped_fragments += 1;
+        let bf = &self.net.blocked_frames;
+        if is_v1 && bf.iter().any(|(h, _, hash)| h == name && hash == &bytes[23..31]) {
+            self.net.dropped_fragments += 1;
             return;
         }
         let msg_id = is_v1.then(|| <[u8; 8]>::try_from(&bytes[13..21]).unwrap());
         for other in self.host_names().into_iter().filter(|o| o != name) {
-            if !self.should_drop_rx(&other, msg_id) {
+            if !self.net.should_drop_rx(&other, msg_id) {
                 self.step_host(&other, Input::Advertisement(bytes.clone()));
             }
         }
     }
     fn answer_accessory(&mut self, name: &str, generation: Generation, bytes: &[u8]) {
         const MIC_STOP: [u8; 12] = [0x04, 0, 0x04, 0, 0x58, 0, 0, 0, 0x02, 0, 0x03, 0x01];
-        if bytes == mic::start_command() {
-            self.hosts.get_mut(name).unwrap().mic_starts += 1;
-            return;
-        }
-        if bytes == MIC_STOP {
-            self.hosts.get_mut(name).unwrap().mic_stops += 1;
-            return;
-        }
-        if bytes == [4, 0, 4, 0, 9, 0, 6, 1, 0, 0, 0] {
-            let mut source = vec![4, 0, 4, 0, 0x0e, 0];
-            source.extend(self.hosts[name].addr().bytes().into_iter().rev());
-            source.push(2);
-            let ready: Vec<_> = self
-                .hosts
+        let ready = |hosts: &BTreeMap<String, Host>| -> Vec<_> {
+            hosts
                 .iter()
                 .filter(|(_, h)| h.daemon.connection().stage() == Stage::Ready)
-                .map(|(n, h)| (n.clone(), h.daemon.connection().generation))
-                .collect();
-            for (target, gen) in ready {
-                let own = vec![4, 0, 4, 0, 9, 0, 6, u8::from(target == name), 0, 0, 0];
-                self.step_host(&target, Input::Accessory { generation: gen, packet: own });
-                self.step_host(
-                    &target,
-                    Input::Accessory { generation: gen, packet: source.clone() },
-                );
-            }
-            return;
-        }
-        if bytes.len() >= 12 && bytes.starts_with(&[4, 0, 4, 0, 0x10, 0]) {
-            if let Some(addr) =
-                Address::new([bytes[11], bytes[10], bytes[9], bytes[8], bytes[7], bytes[6]])
-            {
-                if let Some((target, gen)) = self.hosts.iter().find_map(|(n, h)| {
-                    (h.addr() == addr && h.daemon.connection().stage() == Stage::Ready)
-                        .then(|| (n.clone(), h.daemon.connection().generation))
-                }) {
-                    let mut relayed = bytes.to_vec();
-                    relayed[4] = 0x11;
-                    relayed[6..12].copy_from_slice(
-                        &self.hosts[name].addr().bytes().into_iter().rev().collect::<Vec<_>>(),
-                    );
-                    self.step_host(&target, Input::Accessory { generation: gen, packet: relayed });
-                }
-            }
-            return;
-        }
-        let Some(kind) = setup::classify_outgoing(bytes) else { return };
-        let packets = match kind {
-            Outgoing::Handshake => vec![accessory::handshake_ack()],
-            Outgoing::Features => vec![accessory::features_ack()],
-            Outgoing::Notifications => vec![accessory::sample_battery(), accessory::sample_ears()],
+                .map(|(n, h)| (n.clone(), h.addr(), h.daemon.connection().generation))
+                .collect()
         };
-        for packet in packets {
-            self.step_host(name, Input::Accessory { generation, packet });
+        if bytes == mic::start_command() {
+            self[name].mic_starts += 1;
+        } else if bytes == MIC_STOP {
+            self[name].mic_stops += 1;
+        } else if bytes == [4, 0, 4, 0, 9, 0, 6, 1, 0, 0, 0] {
+            let mut src = vec![4, 0, 4, 0, 0x0e, 0];
+            src.extend(rev_bytes(self[name].addr()));
+            src.push(2);
+            for (t, _, g) in ready(&self.hosts) {
+                let own = vec![4, 0, 4, 0, 9, 0, 6, u8::from(t == name), 0, 0, 0];
+                self.step_host(&t, Input::Accessory { generation: g, packet: own });
+                self.step_host(&t, Input::Accessory { generation: g, packet: src.clone() });
+            }
+        } else if bytes.len() >= 12 && bytes.starts_with(&[4, 0, 4, 0, 0x10, 0]) {
+            let dst = Address::new([bytes[11], bytes[10], bytes[9], bytes[8], bytes[7], bytes[6]]);
+            if let Some((t, _, g)) =
+                dst.and_then(|a| ready(&self.hosts).into_iter().find(|r| r.1 == a))
+            {
+                let mut rel = bytes.to_vec();
+                rel[4] = 0x11;
+                rel[6..12].copy_from_slice(&rev_bytes(self[name].addr()));
+                self.step_host(&t, Input::Accessory { generation: g, packet: rel });
+            }
+        } else if let Some(kind) = setup::classify_outgoing(bytes) {
+            let pkts: &[&[u8]] = match kind {
+                Outgoing::Handshake => &[&[1, 0, 4, 0, 1]],
+                Outgoing::Features => &[&[4, 0, 4, 0, 0x2b, 0, 1]],
+                Outgoing::Notifications => &[
+                    &[4, 0, 4, 0, 4, 0, 3, 4, 1, 80, 2, 1, 2, 1, 60, 1, 1, 8, 1, 40, 2, 1],
+                    &[4, 0, 4, 0, 6, 0, 0, 2],
+                ],
+            };
+            for &p in pkts {
+                self.step_host(name, Input::Accessory { generation, packet: p.to_vec() });
+            }
         }
     }
     fn run_open(&mut self, name: &str, generation: Generation) {
@@ -1057,22 +878,19 @@ impl World {
             host.connect_attempts += 1;
             host.opened = Some(generation);
         }
-        if self.faults.remove(name) {
+        if self.net.connect_faults.remove(name) {
             self.step_host(name, Input::LinkFailed { generation, busy: false });
-            return;
+        } else if self.case_open && !reconnect {
+            let active = self[name].selected_profile.clone().unwrap_or_else(|| "off".into());
+            self.push_audio_graph(name, "bluez_card.pods", Some(&active));
+            self.step_host(name, Input::Bluez(true));
+            self.step_host(name, Input::ControlSocket { up: true, generation });
         }
-        if !self.case_open || reconnect {
-            return;
-        }
-        let active = self.hosts[name].selected_profile.clone().unwrap_or_else(|| "off".into());
-        self.push_audio_graph(name, "bluez_card.pods", Some(&active));
-        self.step_host(name, Input::Bluez(true));
-        self.step_host(name, Input::ControlSocket { up: true, generation });
     }
     fn restart_host(&mut self, name: &str) {
         let Some(prev) = self.hosts.remove(name) else { return };
-        self.delivered_beacons.retain(|(s, r), _| s != name && r != name);
-        let mut next = Host::new(&prev.name, prev.addr(), self.pods.unwrap());
+        self.net.delivered_beacons.retain(|(s, r), _| s != name && r != name);
+        let mut next = Host::new(name, prev.addr(), self.pods());
         let revs = self.revocations.get(name).cloned().unwrap_or_default();
         next.daemon.restore_revocations(revs.clone());
         if let Some(fleet) = self.saved.get(name).cloned() {
@@ -1082,12 +900,9 @@ impl World {
                     self.saved_admin.remove(name);
                 }
             } else {
-                let admin = self
-                    .saved_admin
-                    .get(name)
-                    .filter(|s| s.keypair.public() == fleet.admin_pk)
-                    .cloned();
-                next.daemon.restore_saved_fleet(fleet, admin);
+                let adm =
+                    self.saved_admin.get(name).filter(|s| s.keypair.public() == fleet.admin_pk);
+                next.daemon.restore_saved_fleet(fleet, adm.cloned());
             }
         }
         if let Some(w) = &prev.watermark {
@@ -1097,7 +912,7 @@ impl World {
             next.daemon.restore_activity_preference(a);
         }
         if self.locked.contains(name) {
-            next.daemon.step(Input::KeyringLocked(true), Clock::new(self.mono, self.unix));
+            next.daemon.step(Input::KeyringLocked(true), self.clock());
         }
         (next.restorations, next.watermark, next.activity) =
             (prev.restorations, prev.watermark, prev.activity);
@@ -1109,48 +924,25 @@ pub fn card_graph(pods: Address, card: &str, active: Option<&str>, def: &str) ->
     if active.is_some_and(|p| p.starts_with("a2dp-sink")) {
         sinks.push(Output::simple("pods", Some(pods), active.map(str::to_string)));
     }
-    let profiles = ["off", "a2dp-sink-aac", "a2dp-sink-sbc_xq", "headset-head-unit-msbc"]
-        .map(str::to_string)
-        .to_vec();
-    Graph {
-        default_sink: def.into(),
-        sinks,
-        streams: Vec::new(),
-        cards: vec![Card {
-            name: card.into(),
-            address: Some(pods),
-            active: active.map(str::to_string),
-            profiles,
-        }],
-    }
+    let profiles =
+        ["off", "a2dp-sink-aac", "a2dp-sink-sbc_xq", "headset-head-unit-msbc"].map(str::to_string);
+    let c = Card {
+        name: card.into(),
+        address: Some(pods),
+        active: active.map(str::to_string),
+        profiles: profiles.to_vec(),
+    };
+    Graph { default_sink: def.into(), sinks, streams: Vec::new(), cards: vec![c] }
 }
 fn letter_kind(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.first() != Some(&cppmsg::WIRE_V2) {
-        return None;
-    }
-    const NAMES: &[&str] = &[
-        "",
-        "join_request",
-        "invite",
-        "ready",
-        "offer",
-        "response",
-        "grant",
-        "saved",
-        "commit",
-        "done",
-        "dismiss",
-        "cancel",
-        "code_rejected",
-        "roster_sync",
-        "roster_ack",
-        "",
-        "revoked",
-        "roster_challenge",
-        "roster_confirmation",
-    ];
-    NAMES.get(*bytes.get(1)? as usize).copied().filter(|s| !s.is_empty())
-}
-fn text(value: &Value, path: &[&str]) -> String {
-    path.iter().fold(value, |c, k| &c[*k]).as_str().unwrap_or("").into()
+    (bytes.first() == Some(&cppmsg::WIRE_V2))
+        .then(|| {
+            ",join_request,invite,ready,offer,response,grant,saved,commit,done,dismiss,\
+             cancel,code_rejected,roster_sync,roster_ack,,revoked,roster_challenge,\
+             roster_confirmation"
+                .split(',')
+                .nth(*bytes.get(1)? as usize)
+                .filter(|s| !s.is_empty())
+        })
+        .flatten()
 }

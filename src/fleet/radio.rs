@@ -22,24 +22,15 @@ pub enum RepeatKind {
     Terminal,
     RosterSync,
 }
-pub fn fragments(frame: &[u8], source: Address, target: Address, id: [u8; 8]) -> Vec<Vec<u8>> {
-    let count = frame.len().div_ceil(CHUNK);
-    ret!(frame.is_empty() || frame.len() > MAX_FRAME || count > MAX_PARTS, Vec::new());
-    let digest = Sha256::digest(frame);
+pub fn fragments(frame: &[u8], src: Address, dst: Address, id: [u8; 8]) -> Vec<Vec<u8>> {
+    let n = frame.len().div_ceil(CHUNK);
+    ret!(frame.is_empty() || frame.len() > MAX_FRAME || n > MAX_PARTS, Vec::new());
+    let d = Sha256::digest(frame);
     frame
         .chunks(CHUNK)
         .enumerate()
         .map(|(p, c)| {
-            [
-                &[1][..],
-                &source.bytes(),
-                &target.bytes(),
-                &id,
-                &[p as u8, count as u8],
-                &digest[..8],
-                c,
-            ]
-            .concat()
+            [&[1][..], &src.bytes(), &dst.bytes(), &id, &[p as u8, n as u8], &d[..8], c].concat()
         })
         .collect()
 }
@@ -210,13 +201,13 @@ impl Schedule {
         let next = if let Some(route) = self.route.as_mut() {
             route.burst = if route.burst < ROUTE_DWELL_SLOTS { route.burst + 1 } else { 0 };
             Some(Item::Route(route.frame.clone()))
-        } else if let Some(mut r) = self.repeats.pop_front() {
-            let part = r.parts[r.next % r.parts.len()].clone();
-            r.next = (r.next + 1) % r.parts.len();
-            self.repeats.push_back(r);
-            Some(Item::Letter(part))
         } else {
-            None
+            self.repeats.pop_front().map(|mut r| {
+                let part = r.parts[r.next % r.parts.len()].clone();
+                r.next = (r.next + 1) % r.parts.len();
+                self.repeats.push_back(r);
+                Item::Letter(part)
+            })
         };
         if let Some(item) = next {
             self.on_air = Some(now);
@@ -274,9 +265,7 @@ pub enum Duty {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn addr(b: u8) -> Address {
-        Address::new([b, 0, 0, 0, 0, 1]).unwrap()
-    }
+    use crate::fleet::testutil::addr;
     fn enqueue(s: &mut Schedule, to: u8, body: Vec<u8>, kind: RepeatKind, id: u8) {
         s.push(addr(to), body, kind);
         s.note_source(addr(1), || Some([id; 8]));
@@ -285,7 +274,7 @@ mod tests {
         matches!(d, Duty::Publish(Item::Letter(_)))
     }
     #[test]
-    fn a_split_frame_returns_once_and_a_replay_does_not() {
+    fn a_split_frame_returns_once_and_rejects_replay_wrong_host_bad_checksum_and_oversize() {
         let frame = vec![7u8; 200];
         let parts = fragments(&frame, addr(1), addr(2), [9; 8]);
         assert_eq!(parts.len(), 2);
@@ -296,13 +285,10 @@ mod tests {
         inbox.confirm_done(got.source, got.msg_id);
         assert!(inbox.accept(&parts[0], Some(addr(2)), MonoMs(20)).is_none());
         assert!(inbox.accept(&parts[1], Some(addr(2)), MonoMs(20)).is_none());
-    }
-    #[test]
-    fn the_wrong_host_a_bad_checksum_and_an_oversized_frame_are_dropped() {
-        let mut parts = fragments(b"pf1\n{}", addr(1), addr(2), [3; 8]);
-        assert!(Inbox::default().accept(&parts[0], Some(addr(4)), MonoMs(0)).is_none());
-        parts[0][23] ^= 0xff;
-        assert!(Inbox::default().accept(&parts[0], Some(addr(2)), MonoMs(0)).is_none());
+        let mut bad = fragments(b"pf1\n{}", addr(1), addr(2), [3; 8]);
+        assert!(Inbox::default().accept(&bad[0], Some(addr(4)), MonoMs(0)).is_none());
+        bad[0][23] ^= 0xff;
+        assert!(Inbox::default().accept(&bad[0], Some(addr(2)), MonoMs(0)).is_none());
         assert!(fragments(&vec![1u8; MAX_FRAME + 1], addr(1), addr(2), [0; 8]).is_empty());
     }
     #[test]
@@ -326,16 +312,24 @@ mod tests {
         assert_eq!(s.due(MonoMs(20_000 + AIR_MS + ROSTER_SYNC_REPEAT_MS + 1)), Duty::Release);
     }
     #[test]
-    fn spoofed_fragment_with_mismatched_digest_does_not_evict_valid_assembly() {
+    fn spoofed_or_corrupt_fragments_do_not_evict_or_poison_live_assembly() {
         let frame = vec![7u8; 200];
         let parts = fragments(&frame, addr(1), addr(2), [9; 8]);
-        let mut spoofed = parts[0].clone();
-        spoofed[23] ^= 0xff;
+        let (mut spoofed, mut corrupt) = (parts[0].clone(), parts[0].clone());
+        (spoofed[23], corrupt[HEADER]) = (spoofed[23] ^ 0xff, corrupt[HEADER] ^ 0xff);
         let mut inbox = Inbox::default();
         assert!(inbox.accept(&parts[0], Some(addr(2)), MonoMs(0)).is_none());
-        assert!(inbox.accept(&spoofed, Some(addr(2)), MonoMs(5)).is_none());
+        let garbage = fragments(b"garbage", addr(1), addr(2), [9; 8]);
+        assert_eq!(
+            inbox.accept(&garbage[0], Some(addr(2)), MonoMs(2)).unwrap().payload,
+            b"garbage"
+        );
+        assert!(inbox.accept(&spoofed, Some(addr(2)), MonoMs(4)).is_none());
+        assert!(inbox.accept(&corrupt, Some(addr(2)), MonoMs(5)).is_none());
         let got = inbox.accept(&parts[1], Some(addr(2)), MonoMs(10)).unwrap();
         assert_eq!((got.source, got.payload), (addr(1), frame));
+        inbox.confirm_done(got.source, got.msg_id);
+        assert!(inbox.accept(&parts[1], Some(addr(2)), MonoMs(15)).is_none());
         let mut s = Schedule::default();
         enqueue(&mut s, 2, vec![3u8; 300], RepeatKind::Enrollment, 4);
         for step in 0..3 {
@@ -345,25 +339,6 @@ mod tests {
         assert_eq!(s.outbound_progress(), Some((3, 3)));
         s.stop_repeat();
         assert_eq!(s.outbound_progress(), None);
-    }
-    #[test]
-    fn unauthenticated_garbage_cannot_poison_done_or_corrupt_live_assembly() {
-        let frame = vec![7u8; 200];
-        let parts = fragments(&frame, addr(1), addr(2), [9; 8]);
-        let mut inbox = Inbox::default();
-        assert!(inbox.accept(&parts[0], Some(addr(2)), MonoMs(0)).is_none());
-        let garbage = fragments(b"garbage", addr(1), addr(2), [9; 8]);
-        assert_eq!(
-            inbox.accept(&garbage[0], Some(addr(2)), MonoMs(2)).unwrap().payload,
-            b"garbage"
-        );
-        let mut corrupt = parts[0].clone();
-        corrupt[HEADER] ^= 0xff;
-        assert!(inbox.accept(&corrupt, Some(addr(2)), MonoMs(4)).is_none());
-        let got = inbox.accept(&parts[1], Some(addr(2)), MonoMs(10)).unwrap();
-        assert_eq!((got.source, got.payload), (addr(1), frame));
-        inbox.confirm_done(got.source, got.msg_id);
-        assert!(inbox.accept(&parts[1], Some(addr(2)), MonoMs(15)).is_none());
     }
     #[test]
     fn multi_peer_roster_sync_and_revoked_repeats_round_robin_without_clobbering() {

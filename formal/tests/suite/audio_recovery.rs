@@ -1,85 +1,38 @@
+use super::{accessory, pods_graph, Props, Spec};
 use fleetpods::audio::route::{playback_started, Graph, LiveStream, Router, StreamTarget, Work};
 use fleetpods::linux::pipewire::TemporaryMutes;
 use fleetpods::types::MonoMs;
-use stateright::{Model, Property};
 use std::collections::HashMap;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Bug {
-    None,
-    PrematureResumeDuringRecovery,
-    UnmuteRecycledObjectId,
-    PauseBeforeQuietOnHandoff,
-    SoftMuteReleaseTriggersPlayback,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-enum Loc {
-    Speakers,
-    #[default]
-    Pods,
-    Gone,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-enum Gen {
-    #[default]
-    Gen1,
-    Gen2RecycledObj,
-}
-impl Gen {
-    fn pair(self) -> (u32, u64) {
-        if self == Self::Gen1 {
-            (1, 100)
-        } else {
-            (2, 200)
-        }
-    }
-}
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-struct AudioState {
-    router: Router,
-    mutes: TemporaryMutes,
-    now: MonoMs,
-    default_on_pods: bool,
-    loc: Loc,
-    gen: Gen,
-    soft_muted: bool,
-    muted_by_us: [bool; 2],
-    recovery_id: u64,
-    restart_in_flight: Option<u64>,
-    start_in_flight: Option<u64>,
-    paused_for_recovery: bool,
-    resumed_while_recovering: bool,
-    unmuted_wrong_gen: bool,
-    quiet_order_broken: bool,
-    false_play_started: bool,
-    steps: u8,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Act {
-    ClaimAndBeginRecovery,
-    PumpGraphAndWork,
-    FinishRestart(bool),
-    FinishStart(bool),
-    StartHandoff,
-    RecycleStreamSameObjectId,
-    CleanUpMutes,
-    ReleaseSoftMuteOnSameStream,
-    ForgetServer,
-    Tick(u64),
-}
-struct AudioRecoveryModel(Bug);
 const SPEAKERS: &str = "alsa_output.speakers";
 const PODS: &str = "bluez_output.AA_BB_CC_DD_EE_01.1";
+const P: &[&str] = &[
+    "players are never resumed while Router::recovering() is true",
+    "TemporaryMutes never unmutes a recycled PipeWire object_id",
+    "Work::Quiet always precedes non-quiet work",
+    "releasing FleetPods softMute never triggers playback_started",
+    "Router::forget_server clears recovery and held streams",
+];
+bugs! {
+    PrematureResumeDuringRecovery, UnmuteRecycledObjectId,
+    PauseBeforeQuietOnHandoff, SoftMuteReleaseTriggersPlayback
+}
+state!(viol AudioState {
+    router: Router, mutes: TemporaryMutes, now: MonoMs, default_on_pods: bool,
+    loc: Option<bool>, recycled: bool, soft_muted: bool, muted_by_us: [bool; 2],
+    recovery_id: u64, restart_in_flight: Option<u64>, start_in_flight: Option<u64>,
+    paused_for_recovery: bool, steps: u8,
+});
+acts!(Act {
+    ClaimAndBeginRecovery, PumpGraphAndWork, FinishRestart(bool), FinishStart(bool),
+    StartHandoff, RecycleStreamSameObjectId, CleanUpMutes, ReleaseSoftMuteOnSameStream,
+    ForgetServer, Tick(u64),
+});
 fn build_graph(s: &AudioState) -> Graph {
-    let (id, generation) = s.gen.pair();
-    let sink = match s.loc {
-        Loc::Speakers => Some(SPEAKERS),
-        Loc::Pods => Some(PODS),
-        Loc::Gone => None,
-    };
-    let stream = sink.map(|sink| LiveStream {
+    let (id, generation) = if s.recycled { (2, 200) } else { (1, 100) };
+    let stream = s.loc.map(|pods| LiveStream {
         id,
         generation,
-        sink: sink.into(),
+        sink: if pods { PODS } else { SPEAKERS }.into(),
         role: "Music".into(),
         node: "firefox".into(),
         binary: String::new(),
@@ -89,27 +42,16 @@ fn build_graph(s: &AudioState) -> Graph {
         corked: false,
         pinned: false,
     });
-    super::pods_graph(PODS, SPEAKERS, "a2dp-sink-sbc_xq", s.default_on_pods, true, true, stream)
+    pods_graph([PODS, SPEAKERS, "a2dp-sink-sbc_xq"], [s.default_on_pods, true, true], stream)
 }
 fn live_mutes(s: &AudioState) -> HashMap<u32, (u64, Option<u32>)> {
-    (s.loc != Loc::Gone)
-        .then(|| {
-            let (id, g) = s.gen.pair();
-            (id, (g, Some(42)))
-        })
-        .into_iter()
-        .collect()
+    let (id, g) = if s.recycled { (2, 200) } else { (1, 100) };
+    s.loc.map(|_| (id, (g, Some(42)))).into_iter().collect()
 }
-impl AudioRecoveryModel {
-    fn apply_work(&self, s: &mut AudioState, work: Vec<Work>) {
-        let mut non_quiet = false;
-        for item in &work {
-            if matches!(item, Work::Quiet(_)) {
-                s.quiet_order_broken |= non_quiet;
-            } else {
-                non_quiet = true;
-            }
-        }
+impl Bug {
+    fn apply_work(self, s: &mut AudioState, work: Vec<Work>) {
+        let quiet_end = work.iter().take_while(|w| matches!(w, Work::Quiet(_))).count();
+        s.viol |= u8::from(work[quiet_end..].iter().any(|w| matches!(w, Work::Quiet(_)))) << 2;
         for item in work {
             match item {
                 Work::Quiet(targets) => {
@@ -123,8 +65,8 @@ impl AudioRecoveryModel {
                                 true
                             });
                             if muted {
-                                s.soft_muted = true;
-                                s.muted_by_us[usize::from(gen == 200)] = true;
+                                (s.soft_muted, s.muted_by_us[usize::from(gen == 200)]) =
+                                    (true, true);
                             }
                         }
                     }
@@ -134,124 +76,105 @@ impl AudioRecoveryModel {
                 Work::SetDefault(name) => s.default_on_pods = name.contains("bluez_output"),
                 Work::Move(mv) => {
                     let on_pods = mv.sink.contains("bluez_output");
-                    if s.loc != Loc::Gone {
-                        s.loc = if on_pods { Loc::Pods } else { Loc::Speakers };
+                    if s.loc.is_some() {
+                        s.loc = Some(on_pods);
                     }
-                    if self.0 == Bug::PrematureResumeDuringRecovery
+                    if self == Bug::PrematureResumeDuringRecovery
                         && s.paused_for_recovery
                         && on_pods
                         && s.router.recovering()
                     {
-                        (s.paused_for_recovery, s.resumed_while_recovering) = (false, true);
+                        s.paused_for_recovery = false;
+                        s.viol |= 1;
                     }
                 }
-                Work::Restore(snaps) => {
-                    for snap in snaps {
-                        s.mutes.release(StreamTarget { id: snap.id, generation: snap.generation });
-                    }
-                }
+                Work::Restore(snaps) => snaps.into_iter().for_each(|n| {
+                    s.mutes.release(StreamTarget { id: n.id, generation: n.generation });
+                }),
             }
         }
         s.mutes.observe(&live_mutes(s));
     }
 }
-impl Model for AudioRecoveryModel {
+impl Spec for Bug {
     type State = AudioState;
     type Action = Act;
-    fn init_states(&self) -> Vec<Self::State> {
-        vec![AudioState::default()]
+    const PROPS: &'static [&'static str] = P.split_at(4).0;
+    fn init(self) -> Vec<AudioState> {
+        vec![AudioState { loc: Some(true), ..Default::default() }]
     }
-    fn actions(&self, s: &Self::State, out: &mut Vec<Self::Action>) {
+    fn actions(self, s: &AudioState, out: &mut Vec<Act>) {
+        use Act::*;
         if s.steps >= 9 {
             return;
         }
-        if !s.router.wants_output() && !s.router.recovering() && s.recovery_id == 0 {
-            out.push(Act::ClaimAndBeginRecovery);
-        }
-        out.push(Act::PumpGraphAndWork);
-        if s.restart_in_flight.is_some() {
-            out.extend([Act::FinishRestart(true), Act::FinishRestart(false)]);
-        }
-        if s.start_in_flight.is_some() {
-            out.extend([Act::FinishStart(true), Act::FinishStart(false)]);
-        }
-        if s.router.wants_output() && s.steps <= 4 {
-            out.push(Act::StartHandoff);
-        }
-        if !s.mutes.is_empty() {
-            if s.gen == Gen::Gen1 {
-                out.push(Act::RecycleStreamSameObjectId);
-            }
-            out.push(Act::CleanUpMutes);
-        }
-        if s.soft_muted && s.loc != Loc::Gone {
-            out.push(Act::ReleaseSoftMuteOnSameStream);
-        }
-        if (s.router.recovering() || s.router.wants_output()) && s.steps <= 3 {
-            out.push(Act::ForgetServer);
-        }
-        if s.now.0 < 1_800 {
-            out.push(Act::Tick(600));
-        }
+        out.push(PumpGraphAndWork);
+        let (want, rec) = (s.router.wants_output(), s.router.recovering());
+        push_if!(out,
+            !want && !rec && s.recovery_id == 0 => ClaimAndBeginRecovery,
+            s.restart_in_flight.is_some() => [FinishRestart(true), FinishRestart(false)],
+            s.start_in_flight.is_some() => [FinishStart(true), FinishStart(false)],
+            want && s.steps <= 4 => StartHandoff,
+            !s.mutes.is_empty() && !s.recycled => RecycleStreamSameObjectId,
+            !s.mutes.is_empty() => CleanUpMutes,
+            s.soft_muted && s.loc.is_some() => ReleaseSoftMuteOnSameStream,
+            (rec || want) && s.steps <= 3 => ForgetServer,
+            s.now.0 < 1_800 => Tick(600),
+        );
     }
-    fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
-        let mut s = state.clone();
+    fn step(self, s: &mut AudioState, action: Act) -> Option<()> {
+        use Act::*;
         s.steps += 1;
         match action {
-            Act::ClaimAndBeginRecovery => {
+            ClaimAndBeginRecovery => {
                 s.router.claim();
                 s.recovery_id += 1;
-                let g = build_graph(&s);
-                if s.router.begin_recovery(s.recovery_id, super::accessory(), &g, s.now) {
-                    s.paused_for_recovery = true;
-                }
+                let g = build_graph(s);
+                s.paused_for_recovery |=
+                    s.router.begin_recovery(s.recovery_id, accessory(), &g, s.now);
             }
-            Act::PumpGraphAndWork => {
-                let g = build_graph(&s);
-                if s.router.on_graph(Some(super::accessory()), &g, false, s.now).failure.is_some() {
-                    s.paused_for_recovery = false;
-                }
+            PumpGraphAndWork => {
+                let g = build_graph(s);
+                s.paused_for_recovery &=
+                    s.router.on_graph(Some(accessory()), &g, false, s.now).failure.is_none();
                 let work = s.router.take_work(s.now, false);
-                self.apply_work(&mut s, work);
+                self.apply_work(s, work);
             }
-            Act::FinishRestart(ok) => {
+            FinishRestart(ok) => {
                 let id = s.restart_in_flight.take()?;
                 let _ = s.router.finish_recovery(id, ok);
-                if !ok {
-                    s.paused_for_recovery = false;
-                }
+                s.paused_for_recovery &= ok;
             }
-            Act::FinishStart(ok) => {
+            FinishStart(ok) => {
                 let id = s.start_in_flight.take()?;
                 if s.router.finish_start(id, ok) && s.paused_for_recovery {
-                    s.resumed_while_recovering |= s.router.recovering();
+                    s.viol |= u8::from(s.router.recovering());
                     s.paused_for_recovery = false;
                 }
             }
-            Act::StartHandoff => {
-                let g = build_graph(&s);
-                s.router.handoff(Some(super::accessory()), Some(&g), s.now);
+            StartHandoff => {
+                let g = build_graph(s);
+                s.router.handoff(Some(accessory()), Some(&g), s.now);
                 s.paused_for_recovery = false;
                 let mut work = s.router.take_work(s.now, true);
-                if self.0 == Bug::PauseBeforeQuietOnHandoff && !work.is_empty() {
+                if self == Bug::PauseBeforeQuietOnHandoff && !work.is_empty() {
                     work.insert(0, Work::SetDefault(SPEAKERS.into()));
                 }
-                self.apply_work(&mut s, work);
+                self.apply_work(s, work);
             }
-            Act::RecycleStreamSameObjectId => {
+            RecycleStreamSameObjectId => {
                 s.mutes.release(StreamTarget { id: 1, generation: 100 });
-                (s.gen, s.loc, s.soft_muted) = (Gen::Gen2RecycledObj, Loc::Speakers, false);
+                (s.recycled, s.loc, s.soft_muted) = (true, Some(false), false);
             }
-            Act::CleanUpMutes => {
-                let live = live_mutes(&s);
-                let idx = usize::from(s.gen == Gen::Gen2RecycledObj);
-                if self.0 == Bug::UnmuteRecycledObjectId && idx == 1 && !s.muted_by_us[1] {
-                    s.unmuted_wrong_gen = true;
+            CleanUpMutes => {
+                let (live, idx) = (live_mutes(s), usize::from(s.recycled));
+                if self == Bug::UnmuteRecycledObjectId && idx == 1 && !s.muted_by_us[1] {
+                    s.viol |= 2;
                 } else {
                     s.mutes.clean_up(&live, s.now, |obj, mute| {
                         if !mute && obj == 42 {
                             if !s.muted_by_us[idx] {
-                                s.unmuted_wrong_gen = true;
+                                s.viol |= 2;
                             } else {
                                 (s.soft_muted, s.muted_by_us[idx]) = (false, false);
                             }
@@ -260,67 +183,42 @@ impl Model for AudioRecoveryModel {
                     });
                 }
             }
-            Act::ReleaseSoftMuteOnSameStream => {
-                let prev = build_graph(&s);
+            ReleaseSoftMuteOnSameStream => {
+                let prev = build_graph(s);
                 s.soft_muted = false;
-                let curr = build_graph(&s);
-                s.false_play_started |= if self.0 == Bug::SoftMuteReleaseTriggersPlayback {
+                let curr = build_graph(s);
+                let on = |st: &LiveStream| !st.mute && !st.temporarily_muted;
+                let bad = if self == Bug::SoftMuteReleaseTriggersPlayback {
                     curr.streams.iter().any(|st| {
-                        !st.mute
-                            && !st.temporarily_muted
-                            && !prev.streams.iter().any(|o| {
-                                o.generation == st.generation && !o.mute && !o.temporarily_muted
-                            })
+                        on(st)
+                            && !prev.streams.iter().any(|o| o.generation == st.generation && on(o))
                     })
                 } else {
-                    playback_started(Some(&prev), &curr, super::accessory(), s.router.source_sink())
+                    playback_started(Some(&prev), &curr, accessory(), s.router.source_sink())
                 };
+                s.viol |= u8::from(bad) << 3;
             }
-            Act::ForgetServer => {
+            ForgetServer => {
                 s.router.forget_server();
                 s.mutes.release_all();
                 (s.restart_in_flight, s.start_in_flight, s.paused_for_recovery) =
                     (None, None, false);
             }
-            Act::Tick(ms) => s.now = s.now.saturating_add(ms),
+            Tick(ms) => s.now = s.now.saturating_add(ms),
         }
-        Some(s)
+        Some(())
     }
-    fn properties(&self) -> Vec<Property<Self>> {
-        vec![
-            prop!("players are never resumed while Router::recovering() is true", |s| {
-                !s.resumed_while_recovering
-            }),
-            prop!("TemporaryMutes never unmutes a recycled PipeWire object_id", |s| {
-                !s.unmuted_wrong_gen
-            }),
-            prop!("Work::Quiet always precedes non-quiet work", |s| !s.quiet_order_broken),
-            prop!("releasing FleetPods softMute never triggers playback_started", |s| {
-                !s.false_play_started
-            }),
-            prop!("Router::forget_server clears recovery and held streams", |s| {
-                s.router.wants_output()
-                    || s.restart_in_flight.is_some()
-                    || s.start_in_flight.is_some()
-                    || s.router.recovering()
-                    || !s.paused_for_recovery
-            }),
-        ]
+    fn extra_props(self) -> Props<Self> {
+        vec![prop!(P[4], |s| {
+            s.router.wants_output()
+                || s.restart_in_flight.is_some()
+                || s.start_in_flight.is_some()
+                || s.router.recovering()
+                || !s.paused_for_recovery
+        })]
     }
 }
-suite_tests!(
-    "audio_recovery",
-    AudioRecoveryModel,
-    [
-        (
-            Bug::PrematureResumeDuringRecovery,
-            "players are never resumed while Router::recovering() is true",
-        ),
-        (Bug::UnmuteRecycledObjectId, "TemporaryMutes never unmutes a recycled PipeWire object_id"),
-        (Bug::PauseBeforeQuietOnHandoff, "Work::Quiet always precedes non-quiet work"),
-        (
-            Bug::SoftMuteReleaseTriggersPlayback,
-            "releasing FleetPods softMute never triggers playback_started",
-        ),
-    ]
-);
+suite_tests!("audio_recovery", [
+    PrematureResumeDuringRecovery => 0, UnmuteRecycledObjectId => 1,
+    PauseBeforeQuietOnHandoff => 2, SoftMuteReleaseTriggersPlayback => 3
+]);

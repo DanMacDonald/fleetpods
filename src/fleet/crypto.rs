@@ -10,6 +10,7 @@ use rand::RngCore;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Deref;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -57,21 +58,9 @@ pub struct RosterAckProof {
     pub hash_prefix: [u8; 8],
     pub mac: [u8; 16],
 }
-#[derive(Clone, PartialEq, Eq)]
-pub struct SealedRosterAck(Vec<u8>);
-impl fmt::Debug for SealedRosterAck {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SealedRosterAck").field("len", &self.0.len()).finish()
-    }
-}
+sealed_wire!(SealedRosterAck, |b| b.len() == Self::WIRE_LEN);
 impl SealedRosterAck {
     pub const WIRE_LEN: usize = 1 + 12 + 28 + 16;
-    pub fn from_wire(bytes: Vec<u8>) -> Option<Self> {
-        (bytes.len() == Self::WIRE_LEN).then_some(Self(bytes))
-    }
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
     pub fn open(&self, keys: &FleetKeys) -> Option<RosterAckProof> {
         let clear = keys.open_fixed(2, 28, ROSTER_ACK_DOMAIN, &self.0)?;
         let mut r = Reader::new(&clear);
@@ -80,33 +69,28 @@ impl SealedRosterAck {
         r.finish().then_some(p)
     }
 }
+pub(super) type Key32 = Zeroizing<[u8; 32]>;
+type H = Hmac<Sha256>;
 impl RosterAckProof {
-    fn mac_for(
-        k: &FleetKeys,
-        ep: u32,
-        pfx: &[u8; 8],
-        s: Address,
-        t: Address,
-        dh: &[u8; 32],
-    ) -> Hmac<Sha256> {
+    fn mac_for(k: &FleetKeys, ep: u32, p: &[u8; 8], a: [Address; 2], dh: &[u8; 32]) -> H {
         let mut ikm = Zeroizing::new([0u8; 64]);
         ikm[..32].copy_from_slice(dh);
         ikm[32..].copy_from_slice(&k.key);
         let key = hkdf_sha256(Some(&k.id), ikm.as_ref(), b"fleetpods-roster-ack-key-v2").unwrap();
         let parts: [&[u8]; 6] =
-            [b"fleetpods-roster-ack-v2", &k.id, &ep.to_be_bytes(), pfx, &s.bytes(), &t.bytes()];
+            [b"fleetpods-roster-ack-v2", &k.id, &ep.to_be_bytes(), p, &a[0].bytes(), &a[1].bytes()];
         hmac_sha256(key.as_ref(), &parts).unwrap()
     }
     pub fn sign(
         k: &FleetKeys,
-        ep: u32,
+        e: u32,
         h: &[u8; 32],
         s: Address,
         t: Address,
         dh: &[u8; 32],
     ) -> Self {
         let hash_prefix: [u8; 8] = h[..8].try_into().unwrap();
-        Self { epoch: ep, hash_prefix, mac: mac16(Self::mac_for(k, ep, &hash_prefix, s, t, dh)) }
+        Self { epoch: e, hash_prefix, mac: mac16(Self::mac_for(k, e, &hash_prefix, [s, t], dh)) }
     }
     pub fn seal_wire(&self, keys: &FleetKeys) -> Option<SealedRosterAck> {
         let clear = [&self.epoch.to_be_bytes()[..], &self.hash_prefix, &self.mac].concat();
@@ -123,7 +107,7 @@ impl RosterAckProof {
     ) -> bool {
         self.epoch == ep
             && self.hash_prefix == h[..8]
-            && Self::mac_for(k, self.epoch, &self.hash_prefix, s, t, dh)
+            && Self::mac_for(k, self.epoch, &self.hash_prefix, [s, t], dh)
                 .verify_truncated_left(&self.mac)
                 .is_ok()
     }
@@ -210,8 +194,8 @@ impl Dismissal {
 impl Pake {
     pub fn start(initiator: bool, code: &[u8], context: &[u8]) -> (Self, Vec<u8>) {
         let id = |r: &[u8]| [ENROLLMENT_CONTEXT.as_bytes(), b"/", r, b"/", context].concat();
-        let (inv, join) = (id(b"inviter"), id(b"joiner"));
-        let (i, j, pw) = (Identity::new(&inv), Identity::new(&join), Password::new(code));
+        let (inv, join, pw) = (id(b"inviter"), id(b"joiner"), Password::new(code));
+        let (i, j) = (Identity::new(&inv), Identity::new(&join));
         let (pending, msg) =
             if initiator { Spake2::start_a(&pw, &i, &j) } else { Spake2::start_b(&pw, &i, &j) };
         (Self { state: PakeState::Pending(pending), context: context.to_vec(), initiator }, msg)
@@ -221,13 +205,8 @@ impl Pake {
             return false;
         };
         let Ok(shared) = p.finish(message).map(Zeroizing::new) else { return false };
-        let Some(key) = hkdf_sha256(
-            Some(&self.context),
-            &shared,
-            &[ENROLLMENT_CONTEXT.as_bytes(), b"/session"].concat(),
-        ) else {
-            return false;
-        };
+        let info = [ENROLLMENT_CONTEXT.as_bytes(), b"/session"].concat();
+        let Some(key) = hkdf_sha256(Some(&self.context), &shared, &info) else { return false };
         self.state = PakeState::Ready(key);
         true
     }
@@ -235,10 +214,8 @@ impl Pake {
         matches!(self.state, PakeState::Ready(_))
     }
     fn key(&self) -> Option<&[u8; 32]> {
-        match &self.state {
-            PakeState::Ready(k) => Some(k),
-            _ => None,
-        }
+        let PakeState::Ready(k) = &self.state else { return None };
+        Some(k)
     }
     pub fn seal_response_pk(&self, pk: [u8; 32]) -> Option<[u8; 48]> {
         (!self.initiator && is_contributory_x25519(pk)).then(|| {
@@ -305,10 +282,8 @@ impl FleetKeys {
     }
     pub fn seal(&self, version: u8, domain: &[u8], body: &[u8]) -> Option<Vec<u8>> {
         let ctx = self.ctx(version, domain);
-        Some(
-            [&[version][..], &hkdf_aead(Some(&self.id), &self.key, &ctx, &ctx, true, body)?]
-                .concat(),
-        )
+        let ct = hkdf_aead(Some(&self.id), &self.key, &ctx, &ctx, true, body)?;
+        Some([&[version][..], &ct].concat())
     }
     pub fn open(&self, version: u8, domain: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
         let ctx = self.ctx(version, domain);
@@ -320,7 +295,7 @@ impl FleetKeys {
     }
 }
 pub fn cap_oldest<K: Ord + Copy, V, T: Ord>(
-    m: &mut std::collections::BTreeMap<K, V>,
+    m: &mut BTreeMap<K, V>,
     lim: usize,
     k: impl Fn(&V) -> T,
 ) {
@@ -330,6 +305,11 @@ pub fn cap_oldest<K: Ord + Copy, V, T: Ord>(
     }
 }
 pub struct Reader<'a>(&'a [u8]);
+macro_rules! read_ints {
+    ($($m:ident => $t:ty : $f:ident),+) => {
+        $(pub fn $m(&mut self) -> Option<$t> { Some(<$t>::$f(self.take()?)) })+
+    };
+}
 impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
         Self(bytes)
@@ -342,15 +322,7 @@ impl<'a> Reader<'a> {
     pub fn u8(&mut self) -> Option<u8> {
         Some(self.take::<1>()?[0])
     }
-    pub fn u16(&mut self) -> Option<u16> {
-        Some(u16::from_be_bytes(self.take::<2>()?))
-    }
-    pub fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_be_bytes(self.take::<4>()?))
-    }
-    pub fn u64(&mut self) -> Option<u64> {
-        Some(u64::from_be_bytes(self.take::<8>()?))
-    }
+    read_ints!(u16 => u16: from_be_bytes, u16_le => u16: from_le_bytes, u32 => u32: from_be_bytes, u64 => u64: from_be_bytes);
     pub fn unix(&mut self) -> Option<UnixMs> {
         Some(UnixMs(self.u64()?))
     }
@@ -373,6 +345,18 @@ impl<'a> Reader<'a> {
     ) -> Option<Vec<T>> {
         (0..n).map(|_| f(self)).collect()
     }
+    pub fn read_str_u8(&mut self, max: usize) -> Option<&'a str> {
+        let len = usize::from(self.u8()?);
+        (1..=max).contains(&len).then(|| std::str::from_utf8(self.take_slice(len)?).ok())?
+    }
+    pub fn read_bytes_u8(&mut self) -> Option<Vec<u8>> {
+        let len = usize::from(self.u8().filter(|&n| n > 0)?);
+        Some(self.take_slice(len)?.to_vec())
+    }
+    pub fn read_opt_bytes_u8(&mut self) -> Option<Option<Vec<u8>>> {
+        let len = usize::from(self.u8()?);
+        Some(if len == 0 { None } else { Some(self.take_slice(len)?.to_vec()) })
+    }
     pub fn finish(self) -> bool {
         self.0.is_empty()
     }
@@ -391,25 +375,20 @@ pub(super) fn rand_bytes<const N: usize>() -> [u8; N] {
     OsRng.fill_bytes(&mut out);
     out
 }
-pub(super) fn hkdf_sha256(
-    salt: Option<&[u8]>,
-    ikm: &[u8],
-    info: &[u8],
-) -> Option<Zeroizing<[u8; 32]>> {
+pub(super) fn hkdf_sha256(salt: Option<&[u8]>, ikm: &[u8], info: &[u8]) -> Option<Key32> {
     let mut key = Zeroizing::new([0u8; 32]);
     Hkdf::<Sha256>::new(salt, ikm).expand(info, key.as_mut()).ok()?;
     Some(key)
 }
+fn aead(key: &[u8; 32]) -> Option<ChaCha20Poly1305> {
+    ChaCha20Poly1305::new_from_slice(key).ok()
+}
 pub(super) fn aead_seal_zero(key: &[u8; 32], aad: &[u8], msg: &[u8]) -> Option<Vec<u8>> {
-    ChaCha20Poly1305::new_from_slice(key)
-        .ok()?
-        .encrypt(Nonce::from_slice(&[0u8; 12]), Payload { msg, aad })
-        .ok()
+    aead(key)?.encrypt(Nonce::from_slice(&[0; 12]), Payload { msg, aad }).ok()
 }
 pub(super) fn aead_open_zero(key: &[u8; 32], aad: &[u8], ct: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-    ChaCha20Poly1305::new_from_slice(key)
-        .ok()?
-        .decrypt(Nonce::from_slice(&[0u8; 12]), Payload { msg: ct, aad })
+    aead(key)?
+        .decrypt(Nonce::from_slice(&[0; 12]), Payload { msg: ct, aad })
         .ok()
         .map(Zeroizing::new)
 }
@@ -421,7 +400,7 @@ pub(super) fn hkdf_aead(
     enc: bool,
     inp: &[u8],
 ) -> Option<Vec<u8>> {
-    let cipher = ChaCha20Poly1305::new_from_slice(hkdf_sha256(salt, ikm, info)?.as_ref()).ok()?;
+    let cipher = aead(&*hkdf_sha256(salt, ikm, info)?)?;
     if enc {
         let nonce = rand_bytes::<12>();
         let body = cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: inp, aad }).ok()?;
@@ -440,19 +419,12 @@ pub(super) fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> Option<Hmac<Sha256>> {
 pub(super) fn mac16(mac: Hmac<Sha256>) -> [u8; 16] {
     mac.finalize().into_bytes()[..16].try_into().unwrap()
 }
-fn up_hmac(
-    sec: &[u8; 32],
-    id: InvitationId,
-    s: Address,
-    d: Address,
-    name: &str,
-    at: UnixMs,
-) -> Hmac<Sha256> {
+fn up_hmac(sec: &[u8; 32], id: InvitationId, a: [Address; 2], name: &str, at: UnixMs) -> H {
     let p: [&[u8]; 6] = [
         b"fleetpods-v1-hello-v2",
         &id.bytes(),
-        &s.bytes(),
-        &d.bytes(),
+        &a[0].bytes(),
+        &a[1].bytes(),
         &at.0.to_be_bytes(),
         name.as_bytes(),
     ];
@@ -466,7 +438,7 @@ pub fn upgrade_hello_mac(
     name: &str,
     at: UnixMs,
 ) -> [u8; 16] {
-    mac16(up_hmac(sec, id, s, d, name, at))
+    mac16(up_hmac(sec, id, [s, d], name, at))
 }
 pub fn verify_upgrade_hello_mac(
     sec: &[u8; 32],
@@ -477,7 +449,7 @@ pub fn verify_upgrade_hello_mac(
     at: UnixMs,
     tag: &[u8; 16],
 ) -> bool {
-    up_hmac(sec, id, s, d, n, at).verify_truncated_left(tag).is_ok()
+    up_hmac(sec, id, [s, d], n, at).verify_truncated_left(tag).is_ok()
 }
 pub fn verify_upgrade_control_mac(
     sec: &[u8; 32],
@@ -496,19 +468,10 @@ pub fn verify_upgrade_control_mac(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::envelope::{
-        AdminKeybox, AdminKeypair, RosterBody, RosterMember, KDF_PROFILE_TEST_FAST,
-    };
-    use crate::fleet::members::GroupKey;
-    use crate::types::FleetId;
-    use std::collections::VecDeque;
+    use crate::fleet::testutil::{addr, adm, dev, fleet, inv, pake_pair};
     #[test]
     fn both_roles_bind_the_same_context_and_spake2_rejects_wrong_code() {
-        let id = InvitationId::new([1; 16]);
-        let (gram, xps) = (
-            Address::parse("11:22:33:44:55:66").unwrap(),
-            Address::parse("AA:BB:CC:DD:EE:FF").unwrap(),
-        );
+        let (id, gram, xps) = (inv(1), addr(1), addr(2));
         let ctx = enrollment_context(id, true, gram, xps, "gram", "xps", 0);
         assert_eq!(ctx, enrollment_context(id, false, xps, gram, "xps", "gram", 0));
         let text = String::from_utf8(ctx.clone()).unwrap();
@@ -516,19 +479,13 @@ mod tests {
         assert!(String::from_utf8(enrollment_context(id, true, gram, xps, "gram", "xps", 2))
             .unwrap()
             .ends_with(",2]"));
-        let pk = DeviceKeypair::from_secret([0x42; 32]).public();
-        let pair = |c1, c2| {
-            let (mut inv, offer) = Pake::start(true, c1, &ctx);
-            let (mut join, resp) = Pake::start(false, c2, &ctx);
-            assert!(join.finish(&offer) && inv.finish(&resp));
-            (inv, join)
-        };
-        let (inv, join) = pair(b"012345", b"012345");
+        let pk = dev(0x42).public();
+        let (inv_p, join, _, _) = pake_pair(b"012345", b"012345", &ctx);
         let sealed = join.seal_response_pk(pk).unwrap();
-        assert_eq!(inv.open_response_pk(&sealed).map(|k| k.0), Some(pk));
+        assert_eq!(inv_p.open_response_pk(&sealed).map(|k| k.0), Some(pk));
         assert!(join.seal_response_pk([0; 32]).is_none());
-        let (inv, join) = pair(b"012345", b"999999");
-        assert!(inv.open_response_pk(&join.seal_response_pk(pk).unwrap()).is_none());
+        let (inv_p, join, _, _) = pake_pair(b"012345", b"999999", &ctx);
+        assert!(inv_p.open_response_pk(&join.seal_response_pk(pk).unwrap()).is_none());
     }
     #[test]
     fn secrets_never_print_their_bytes() {
@@ -540,47 +497,14 @@ mod tests {
     }
     #[test]
     fn pairwise_proof_verifies_and_rejects_forgery_reflection_and_stale_epoch() {
-        let addr = |b| Address::new([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, b]).unwrap();
-        let make = |epoch, members: &[(u8, &str, &DeviceKeypair)]| {
-            let (admin, id) = (AdminKeypair::from_secret([0x42; 32]), FleetId::new([0x11; 16]));
-            let body = RosterBody {
-                id,
-                epoch,
-                prev_hash: [0; 32],
-                issued_at: UnixMs(1_000),
-                admin_pk: admin.public(),
-                admin_keybox: AdminKeybox::wrap("secret", id, &admin, KDF_PROFILE_TEST_FAST)
-                    .unwrap(),
-                admin_key_chain: Vec::new(),
-                members: members
-                    .iter()
-                    .map(|(n, l, k)| RosterMember {
-                        x25519_pk: k.public(),
-                        address: addr(*n),
-                        label: (*l).into(),
-                    })
-                    .collect(),
-            };
-            Fleet::seal(&body, &GroupKey::new([0x77; 32]), &admin, members[0].2, VecDeque::new())
-                .unwrap()
-        };
-        let (ka, kb, kc) = (
-            DeviceKeypair::from_secret([1; 32]),
-            DeviceKeypair::from_secret([2; 32]),
-            DeviceKeypair::from_secret([3; 32]),
-        );
-        let devs = [(1, "a", &ka), (2, "b", &kb), (3, "c", &kc)];
-        let (fleet, fleet_e2, nonce) = (make(1, &devs), make(2, &devs), [0x99; 16]);
-        let ch_b = RosterChannel::new(&fleet, &kb, addr(2), addr(1)).unwrap();
-        let ch_a = RosterChannel::new(&fleet, &ka, addr(1), addr(2)).unwrap();
-        let tag = ch_b.proof(&nonce).unwrap();
-        assert!(ch_a.verify_proof(&nonce, &tag) && !ch_a.verify_proof(&[0x98; 16], &tag));
-        assert!(!ch_b.verify_proof(&nonce, &tag));
-        let forged =
-            RosterChannel::new(&fleet, &kc, addr(3), addr(1)).unwrap().proof(&nonce).unwrap();
-        assert!(!ch_a.verify_proof(&nonce, &forged));
-        assert!(!RosterChannel::new(&fleet_e2, &ka, addr(1), addr(2))
-            .unwrap()
-            .verify_proof(&nonce, &tag));
+        let (a, h, n) = (adm(0x42), [(1, "a"), (2, "b"), (3, "c")], [0x99; 16]);
+        let (f1, f2) = (fleet(0x11, 0x77, 1, &a, &h), fleet(0x11, 0x77, 2, &a, &h));
+        let ch = |f, d, l, p| RosterChannel::new(f, &dev(d), addr(l), addr(p)).unwrap();
+        let (ch_a, ch_b) = (ch(&f1, 1, 1, 2), ch(&f1, 2, 2, 1));
+        let tag = ch_b.proof(&n).unwrap();
+        assert!(ch_a.verify_proof(&n, &tag) && !ch_a.verify_proof(&[0x98; 16], &tag));
+        assert!(!ch_b.verify_proof(&n, &tag));
+        assert!(!ch_a.verify_proof(&n, &ch(&f1, 3, 3, 1).proof(&n).unwrap()));
+        assert!(!ch(&f2, 1, 1, 2).verify_proof(&n, &tag));
     }
 }

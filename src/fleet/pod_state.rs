@@ -41,17 +41,12 @@ impl State {
             .any(|p| p.is_some_and(|r| r.value.in_ear == Some(true)))
     }
     pub(crate) fn same_values(&self, o: &Self) -> bool {
-        let v = |s: &Self| {
-            (
-                s.left.map(|r| r.value),
-                s.right.map(|r| r.value),
-                s.left_place.map(|r| r.value),
-                s.right_place.map(|r| r.value),
-                s.case.map(|r| r.value),
-                s.lid.map(|r| r.value),
-            )
-        };
-        v(self) == v(o)
+        self.left.map(|r| r.value) == o.left.map(|r| r.value)
+            && self.right.map(|r| r.value) == o.right.map(|r| r.value)
+            && self.left_place.map(|r| r.value) == o.left_place.map(|r| r.value)
+            && self.right_place.map(|r| r.value) == o.right_place.map(|r| r.value)
+            && self.case.map(|r| r.value) == o.case.map(|r| r.value)
+            && self.lid.map(|r| r.value) == o.lid.map(|r| r.value)
     }
     pub(crate) fn encode_compact(&self, sent: UnixMs, out: &mut Vec<u8>) {
         fn push<T>(out: &mut Vec<u8>, s: UnixMs, r: Option<Reading<T>>, f: impl Fn(T) -> [u8; 2]) {
@@ -90,18 +85,17 @@ impl State {
         }
         let cell = |v: [u8; 2]| (v[1] <= 1).then(|| Battery::new(v[0], v[1] == 1)).flatten();
         let bit = |v| match v {
-            0 => Some(Some(false)),
-            1 => Some(Some(true)),
+            0 | 1 => Some(Some(v == 1)),
             255 => Some(None),
             _ => None,
         };
         let place = |v: [u8; 2]| {
             Some(Placement { in_ear: bit(v[0])?, in_case: bit(v[1])?, from_control: false })
         };
-        let lid = |v: [u8; 2]| match v {
-            [0, 255] => Some(LidState::Open),
-            [1, 255] => Some(LidState::Closed),
-            _ => None,
+        let lid = |v: [u8; 2]| {
+            (v[1] == 255)
+                .then(|| [LidState::Open, LidState::Closed].get(v[0] as usize).copied())
+                .flatten()
         };
         Some(Self {
             left: parse(r, sent, now, cell)?,
@@ -114,29 +108,26 @@ impl State {
     }
     pub(crate) fn project(
         &self,
-        direct: &Accessory,
+        dir: &Accessory,
         linked: bool,
         now: Clock,
     ) -> (Accessory, Vec<&'static str>) {
-        let (mut d, mut used) = (direct.clone(), Vec::new());
+        let (mut d, mut used) = (dir.clone(), Vec::new());
         let mono =
             |obs: UnixMs| MonoMs(now.mono.0.saturating_sub(now.unix.0.saturating_sub(obs.0)));
-        let later = |obs: UnixMs, prior: Option<MonoMs>| {
-            !linked || prior.is_none_or(|at| obs > now.unix_at(at))
-        };
+        let later =
+            |obs: UnixMs, p: Option<MonoMs>| !linked || p.is_none_or(|at| obs > now.unix_at(at));
         for (right, bat, plc, label) in [
             (false, self.left, self.left_place, "left"),
             (true, self.right, self.right_place, "right"),
         ] {
-            let (bat_at, plc_at) = if right {
+            let (ba, pa) = if right {
                 (d.right.at(), d.right_placement.at())
             } else {
                 (d.left.at(), d.left_placement.at())
             };
-            let (bat, plc) = (
-                bat.filter(|r| later(r.observed, bat_at)),
-                plc.filter(|r| later(r.observed, plc_at)),
-            );
+            let (bat, plc) =
+                (bat.filter(|r| later(r.observed, ba)), plc.filter(|r| later(r.observed, pa)));
             if let Some(r) = bat {
                 d.note_battery(right, r.value, mono(r.observed));
             }
@@ -147,9 +138,9 @@ impl State {
                 used.push(label);
             }
         }
-        let newer = |obs: UnixMs, prior: Option<MonoMs>| {
+        let newer = |obs: UnixMs, p: Option<MonoMs>| {
             now.unix.0.saturating_sub(obs.0) <= REPORT_TTL_MS
-                && prior.is_none_or(|at| obs > now.unix_at(at))
+                && p.is_none_or(|at| obs > now.unix_at(at))
         };
         if let Some(r) = self.case.filter(|r| newer(r.observed, d.case_battery.at())) {
             d.case_battery = Evidence::fresh(r.value, mono(r.observed));
@@ -231,9 +222,7 @@ impl Sharing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn addr(n: u8) -> Address {
-        Address::new([2, 0, 0, 0, 0, n]).unwrap()
-    }
+    use crate::fleet::testutil::addr;
     fn clock(ms: u64) -> Clock {
         Clock::new(ms, ms + 1_000_000)
     }
@@ -249,18 +238,17 @@ mod tests {
     #[test]
     fn compact_state_rejects_invalid_values_and_future_readings() {
         let now = clock(1000);
-        let state = State::capture(&direct(now), now);
-        let (mut buf, mut reencoded) = (Vec::new(), Vec::new());
-        state.encode_compact(now.unix, &mut buf);
+        let (mut buf, mut re) = (Vec::new(), Vec::new());
+        State::capture(&direct(now), now).encode_compact(now.unix, &mut buf);
         assert_eq!(buf.len(), COMPACT_STATE_LEN);
         State::decode_compact(&mut Reader::new(&buf), now.unix, now.unix)
             .unwrap()
-            .encode_compact(now.unix, &mut reencoded);
-        assert_eq!(reencoded, buf);
-        for (offset, value) in [(0, 101), (1, 2), (8, 3), (20, 2), (21, 0)] {
-            let mut invalid = buf.clone();
-            invalid[offset] = value;
-            assert!(State::decode_compact(&mut Reader::new(&invalid), now.unix, now.unix).is_none());
+            .encode_compact(now.unix, &mut re);
+        assert_eq!(re, buf);
+        for (o, v) in [(0, 101), (1, 2), (8, 3), (20, 2), (21, 0)] {
+            let mut bad = buf.clone();
+            bad[o] = v;
+            assert!(State::decode_compact(&mut Reader::new(&bad), now.unix, now.unix).is_none());
         }
         assert!(State::decode_compact(
             &mut Reader::new(&buf),
@@ -272,19 +260,16 @@ mod tests {
     #[test]
     fn membership_scope_ttl_and_session_bound_the_cache() {
         let now = clock(1000);
-        let (st, mut sharing) = (State::capture(&direct(now), now), Sharing::default());
-        let rec = |s: &mut Sharing, sel, sess, seq, t: Clock, ok| {
-            s.record([3; 16], addr(sel), addr(1), [sess; 16], seq, t.unix, addr(9), st, t, |_| ok)
+        let (st, mut sh) = (State::capture(&direct(now), now), Sharing::default());
+        let rec = |s: &mut Sharing, sel, ses, seq, t: Clock, ok| {
+            s.record([3; 16], addr(sel), addr(1), [ses; 16], seq, t.unix, addr(9), st, t, |_| ok)
         };
-        assert!(!rec(&mut sharing, 8, 2, 1, now, true) && !rec(&mut sharing, 9, 2, 1, now, false));
-        assert!(rec(&mut sharing, 9, 2, 1, now, true));
-        assert!(sharing.current([3; 16], addr(1), addr(9), [2; 16], now).is_some());
-        assert!(sharing.current([3; 16], addr(1), addr(9), [4; 16], now).is_none());
-        assert!(rec(&mut sharing, 9, 4, 2, clock(1500), true));
-        assert!(sharing
-            .current([3; 16], addr(1), addr(9), [4; 16], clock(1500 + TTL_MS))
-            .is_none());
-        sharing.scope(None);
-        assert!(sharing.current([3; 16], addr(1), addr(9), [4; 16], clock(1600)).is_none());
+        let get =
+            |s: &Sharing, ses, t| s.current([3; 16], addr(1), addr(9), [ses; 16], t).is_some();
+        assert!(!rec(&mut sh, 8, 2, 1, now, true) && !rec(&mut sh, 9, 2, 1, now, false));
+        assert!(rec(&mut sh, 9, 2, 1, now, true) && get(&sh, 2, now) && !get(&sh, 4, now));
+        assert!(rec(&mut sh, 9, 4, 2, clock(1500), true) && !get(&sh, 4, clock(1500 + TTL_MS)));
+        sh.scope(None);
+        assert!(!get(&sh, 4, clock(1600)));
     }
 }

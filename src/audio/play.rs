@@ -1,26 +1,13 @@
 use crate::audio::route::StreamTarget;
 use crate::types::{EarBehavior, MonoMs};
 use std::collections::BTreeMap;
-pub fn codec_rank(name: &str, desc: &str) -> u8 {
-    let rank = |c: &str| match c {
-        "AAC" => 3,
-        "SBC" => 2,
-        "SBC-XQ" => 1,
+pub fn codec_rank(name: &str) -> u8 {
+    match name.rsplit_once('-').map(|(_, s)| s.to_ascii_uppercase()) {
+        Some(s) if s == "AAC" => 3,
+        Some(s) if s == "SBC" => 2,
+        Some(s) if s == "SBC_XQ" || s == "SBC-XQ" => 1,
+        _ if name == "a2dp-sink" => 3,
         _ => 0,
-    };
-    let from_name = name
-        .rsplit_once('-')
-        .map(|(_, s)| s)
-        .filter(|s| !matches!(*s, "sink" | "source" | "unit" | "headset"))
-        .map_or(0, |s| rank(&s.to_ascii_uppercase().replace('_', "-")));
-    if from_name != 0 {
-        from_name
-    } else if let Some((_, r)) = desc.split_once("codec ") {
-        rank(r.split(')').next().unwrap_or(r).trim())
-    } else if name == "a2dp-sink" {
-        3
-    } else {
-        0
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]

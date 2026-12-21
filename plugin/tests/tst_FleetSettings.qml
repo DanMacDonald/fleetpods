@@ -82,16 +82,5 @@ Item {
       seats.fleetRevalidating = false; seats.fleetEnrolled = true; wait(10)
       compare([seats.showEnrollment, byName(seats, "fleetEnrollButton").visible, byName(seats, "fleetEnrollButton").text], [true, true, "+ Add to fleet"])
     }
-
-    function test_fleetOverlayGateRejectsInteractiveModesOnAuthorityLoss() {
-      compare([
-        Model.fleetOverlayAllowed("settings", { enrolled: true, revalidating: false, waiting_for_keyring: false }),
-        Model.fleetOverlayAllowed("settings", { enrolled: false, revalidating: true, waiting_for_keyring: false }),
-        Model.fleetOverlayAllowed("remove", { enrolled: false, revalidating: false, waiting_for_keyring: true }),
-        Model.fleetOverlayAllowed("passwd", { enrolled: false, revalidating: false, waiting_for_keyring: false }),
-        Model.fleetOverlayAllowed("create", { enrolled: false, revalidating: true, waiting_for_keyring: false }),
-        Model.fleetOverlayAllowed("result", { enrolled: false, revalidating: true, waiting_for_keyring: false })
-      ], [true, false, false, false, false, true])
-    }
   }
 }

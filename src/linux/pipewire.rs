@@ -7,9 +7,8 @@ use crate::step::Input;
 use crate::types::{Address, Generation, MonoMs};
 use libpulse_binding::callbacks::ListResult;
 use libpulse_binding::context::introspect::{CardInfo, ServerInfo, SinkInputInfo};
-use libpulse_binding::context::{
-    subscribe::InterestMaskSet, Context, FlagSet as ContextFlagSet, State,
-};
+use libpulse_binding::context::subscribe::InterestMaskSet;
+use libpulse_binding::context::{Context, FlagSet as ContextFlagSet, State};
 use libpulse_binding::def::BufferAttr;
 use libpulse_binding::mainloop::standard::{IterateResult, Mainloop};
 use libpulse_binding::operation::Operation;
@@ -25,10 +24,8 @@ use std::os::raw::{c_ulong, c_void};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{
-    mpsc::{self, Receiver},
-    Arc,
-};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 pub enum Op {
@@ -46,18 +43,13 @@ pub enum Op {
 }
 pub type Handle = Worker<Vec<Op>>;
 type StreamIdentity = (u64, Option<u32>);
-const SOFT_MUTE_RELEASE_POLICY: Policy = Policy {
-    delay: Delay::Staged(&[100, 250, 1_000, 5_000]),
-    limit: Limit::UntilCancelled,
-    request_timeout_ms: None,
-    confirmation_timeout_ms: None,
-};
-const DEFAULT_SOURCE_POLICY: Policy = Policy {
-    delay: Delay::Staged(&[50, 150, 350, 750]),
-    limit: Limit::Attempts(6),
-    request_timeout_ms: Some(2_000),
-    confirmation_timeout_ms: None,
-};
+const fn policy(delay: Delay, limit: Limit, request_timeout_ms: Option<u64>) -> Policy {
+    Policy { delay, limit, request_timeout_ms, confirmation_timeout_ms: None }
+}
+const SOFT_MUTE_RELEASE_POLICY: Policy =
+    policy(Delay::Staged(&[100, 250, 1_000, 5_000]), Limit::UntilCancelled, None);
+const DEFAULT_SOURCE_POLICY: Policy =
+    policy(Delay::Staged(&[50, 150, 350, 750]), Limit::Attempts(6), Some(2_000));
 struct DefaultSourceSelection {
     target: Option<String>,
     task: Task,
@@ -86,21 +78,20 @@ impl DefaultSourceSelection {
         }
         self.task.tick(now);
         match self.task.state() {
-            TaskState::Succeeded { .. } => {
-                self.set_target(None);
-                return None;
-            }
+            TaskState::Succeeded { .. } => self.set_target(None),
             TaskState::Exhausted => {
                 if let Some(n) = self.target.take() {
                     eprintln!("fleetpodsd: default source {n} was not selected");
                 }
                 self.task.reset();
-                return None;
             }
-            _ => {}
+            _ => {
+                let target = self.target.as_ref()?;
+                let id = self.task.launch(&mut self.requests, Generation(0), now)?;
+                return Some((id, target.clone()));
+            }
         }
-        let target = self.target.as_ref()?;
-        Some((self.task.launch(&mut self.requests, Generation(0), now)?, target.clone()))
+        None
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -128,15 +119,16 @@ impl TemporaryMutes {
         h.release = None;
         h.confirmed |= set(obj, true);
     }
+    fn arm_release(h: &mut TemporaryMute) {
+        h.release.get_or_insert_with(|| Task::new(SOFT_MUTE_RELEASE_POLICY));
+    }
     pub fn release(&mut self, stream: StreamTarget) {
         if let Some(h) = self.held.get_mut(&stream.generation) {
-            h.release.get_or_insert_with(|| Task::new(SOFT_MUTE_RELEASE_POLICY));
+            Self::arm_release(h);
         }
     }
     pub fn release_all(&mut self) {
-        self.held.values_mut().for_each(|h| {
-            h.release.get_or_insert_with(|| Task::new(SOFT_MUTE_RELEASE_POLICY));
-        });
+        self.held.values_mut().for_each(Self::arm_release);
     }
     fn live_match(cached: &HashMap<u32, StreamIdentity>, gen: u64, obj: u32) -> bool {
         cached.values().any(|&(g, o)| g == gen && o == Some(obj))
@@ -151,8 +143,10 @@ impl TemporaryMutes {
         mut f: impl FnMut(u32, bool) -> bool,
     ) {
         self.held.retain(|&gen, h| {
-            let Some(rel) = &mut h.release else { return true };
-            ret!(!Self::live_match(c, gen, h.object_id), true);
+            let Some(rel) = h.release.as_mut().filter(|_| Self::live_match(c, gen, h.object_id))
+            else {
+                return true;
+            };
             let Some(id) = rel.launch(&mut self.requests, Generation(gen), now) else {
                 return true;
             };
@@ -232,7 +226,7 @@ impl PeakStream {
         stream.borrow_mut().set_read_callback(Some(Box::new(move |_| {
             let Some(cell) = weak.upgrade() else { return };
             let mut s = cell.borrow_mut();
-            match s.peek() {
+            let discard = match s.peek() {
                 Ok(PeekResult::Data(bytes)) => {
                     let max = bytes
                         .as_chunks::<4>()
@@ -242,25 +236,20 @@ impl PeakStream {
                         .filter(|v| v.is_finite())
                         .fold(0.0f32, |m, v| m.max(v.abs()));
                     slot.set(Some(slot.get().map_or(max, |cur| cur.max(max))));
-                    let _ = s.discard();
+                    true
                 }
-                Ok(PeekResult::Hole(_)) => {
-                    let _ = s.discard();
-                }
-                _ => {}
+                Ok(PeekResult::Hole(_)) => true,
+                _ => false,
+            };
+            if discard {
+                let _ = s.discard();
             }
         })));
-        let attr = BufferAttr {
-            maxlength: u32::MAX,
-            tlength: u32::MAX,
-            prebuf: u32::MAX,
-            minreq: u32::MAX,
-            fragsize: std::mem::size_of::<f32>() as u32,
-        };
-        let flags = StreamFlagSet::PEAK_DETECT
-            | StreamFlagSet::DONT_MOVE
-            | StreamFlagSet::DONT_INHIBIT_AUTO_SUSPEND
-            | StreamFlagSet::ADJUST_LATENCY;
+        let m = u32::MAX;
+        let attr = BufferAttr { maxlength: m, tlength: m, prebuf: m, minreq: m, fragsize: 4 };
+        use StreamFlagSet as F;
+        let flags =
+            F::PEAK_DETECT | F::DONT_MOVE | F::DONT_INHIBIT_AUTO_SUSPEND | F::ADJUST_LATENCY;
         if stream.borrow_mut().connect_record(None, Some(&attr), flags).is_err() {
             stream.borrow_mut().set_read_callback(None);
             return None;
@@ -303,17 +292,9 @@ impl StreamMeters {
             if let Some((st, _)) = self.meters.get_mut(&target) {
                 st.temporarily_muted = muted;
             } else if let Some(stream) = PeakStream::open(context, target.id) {
-                self.meters.insert(
-                    target,
-                    (
-                        MeterState {
-                            startup_until,
-                            temporarily_muted: muted,
-                            ..Default::default()
-                        },
-                        stream,
-                    ),
-                );
+                let st =
+                    MeterState { startup_until, temporarily_muted: muted, ..Default::default() };
+                self.meters.insert(target, (st, stream));
             }
         }
     }
@@ -349,6 +330,7 @@ impl StreamMeters {
     }
 }
 type RawStream = (LiveStream, u32, Option<u32>);
+#[derive(Default)]
 struct Picture {
     remaining: u8,
     failed: bool,
@@ -371,22 +353,20 @@ impl Picture {
                     slot(self).push(v);
                 }
             }
-            ListResult::End => self.remaining = self.remaining.saturating_sub(1),
-            ListResult::Error => {
-                self.failed |= fail_on_err;
+            ListResult::End | ListResult::Error => {
+                self.failed |= fail_on_err && matches!(item, ListResult::Error);
                 self.remaining = self.remaining.saturating_sub(1);
             }
         }
     }
 }
-type StreamQuery = Operation<dyn FnMut(ListResult<&SinkInputInfo>)>;
-type CardQuery = Operation<dyn FnMut(ListResult<&CardInfo>)>;
+#[allow(clippy::type_complexity)]
 struct Query {
     picture: Rc<RefCell<Picture>>,
     _sinks: Option<SinkList>,
-    _streams: StreamQuery,
+    _streams: Operation<dyn FnMut(ListResult<&SinkInputInfo>)>,
     _server: Operation<dyn FnMut(&ServerInfo)>,
-    _cards: CardQuery,
+    _cards: Operation<dyn FnMut(ListResult<&CardInfo>)>,
 }
 struct SinkList {
     op: *mut pa::pa_operation,
@@ -407,14 +387,7 @@ impl Drop for SinkList {
 }
 impl Query {
     fn start(context: &Context, raw: *mut pa::pa_context) -> Self {
-        let picture = Rc::new(RefCell::new(Picture {
-            remaining: 4,
-            failed: false,
-            default_sink: String::new(),
-            sinks: Vec::new(),
-            streams: Vec::new(),
-            cards: Vec::new(),
-        }));
+        let picture = Rc::new(RefCell::new(Picture { remaining: 4, ..Picture::default() }));
         let watch = Box::into_raw(Box::new(Rc::clone(&picture)));
         let op = unsafe { pa::pa_context_get_sink_info_list(raw, Some(on_sink), watch.cast()) };
         let _sinks = if op.is_null() {
@@ -429,31 +402,7 @@ impl Query {
             st.borrow_mut().feed(item, true, |p| &mut p.streams, |info| Some(raw_stream(info)));
         });
         let _cards = context.introspect().get_card_info_list(move |item| {
-            cd.borrow_mut().feed(
-                item,
-                false,
-                |p| &mut p.cards,
-                |info| {
-                    Some(Card {
-                        name: info.name.as_deref()?.to_string(),
-                        address: info
-                            .proplist
-                            .get_str("api.bluez5.address")
-                            .as_deref()
-                            .and_then(Address::parse),
-                        profiles: info
-                            .profiles
-                            .iter()
-                            .filter(|pr| pr.available)
-                            .filter_map(|pr| pr.name.as_deref().map(str::to_string))
-                            .collect(),
-                        active: info
-                            .active_profile
-                            .as_ref()
-                            .and_then(|pr| pr.name.as_deref().map(str::to_string)),
-                    })
-                },
-            );
+            cd.borrow_mut().feed(item, false, |p| &mut p.cards, card_from);
         });
         let _server = context.introspect().get_server_info(move |info| {
             let mut p = sv.borrow_mut();
@@ -468,24 +417,19 @@ impl Query {
         let mut p = self.picture.borrow_mut();
         ret!(p.failed, None);
         let sinks = std::mem::take(&mut p.sinks);
-        let names: HashMap<u32, String> = sinks.iter().map(|s| (s.index, s.name.clone())).collect();
+        let names: HashMap<_, _> = sinks.iter().map(|s| (s.index, s.name.as_str())).collect();
         let mut cache = HashMap::new();
         let streams = std::mem::take(&mut p.streams)
             .into_iter()
-            .filter_map(|(s, sink_idx, obj)| {
+            .filter_map(|(s, idx, obj)| {
                 cache.insert(s.id, (s.generation, obj));
-                Some(LiveStream { sink: names.get(&sink_idx)?.clone(), ..s })
+                Some(LiveStream { sink: (*names.get(&idx)?).into(), ..s })
             })
             .collect();
-        Some((
-            Graph {
-                default_sink: std::mem::take(&mut p.default_sink),
-                sinks,
-                streams,
-                cards: std::mem::take(&mut p.cards),
-            },
-            cache,
-        ))
+        drop(names);
+        let (default_sink, cards) =
+            (std::mem::take(&mut p.default_sink), std::mem::take(&mut p.cards));
+        Some((Graph { default_sink, sinks, streams, cards }, cache))
     }
 }
 pub fn spawn(reports: WakingSender<Input>) -> Option<Handle> {
@@ -501,6 +445,13 @@ struct PipeWireSession {
     sinks: SinkContext,
 }
 impl PipeWireSession {
+    fn is_ready(&self) -> bool {
+        self.context.get_state() == State::Ready
+    }
+    fn clear_ops(&mut self) {
+        (self.query, self.profile_op, self.source_op) = (None, None, None);
+        self.stream_meters.clear();
+    }
     fn open(mainloop: &Mainloop, dirty: &Arc<AtomicBool>) -> Option<Self> {
         let mut context = Context::new(mainloop, "FleetPods")?;
         let sinks = SinkContext::open(mainloop)?;
@@ -531,7 +482,7 @@ impl WorkerState {
         self.soft_mutes.clean_up(&self.cached, self.soft_mutes.origin.ms(), soft_mute_once);
     }
     fn advance_default_source(&mut self, pw: &mut PipeWireSession) {
-        ret!(pw.context.get_state() != State::Ready);
+        ret!(!pw.is_ready());
         if let Some((id, name)) = self.default_source.advance(self.soft_mutes.origin.ms()) {
             let reply = Rc::clone(&self.default_source.reply);
             pw.source_op =
@@ -569,14 +520,12 @@ fn run(jobs: Receiver<Option<Vec<Op>>>, reports: WakingSender<Input>, wake: Wake
         match (pw.context.get_state(), pw.sinks.state()) {
             (State::Ready, pa::pa_context_state_t::Ready) => {
                 server_up = true;
-                if !subscribed {
-                    let mask = InterestMaskSet::SINK
-                        | InterestMaskSet::SOURCE
-                        | InterestMaskSet::SINK_INPUT
-                        | InterestMaskSet::SERVER
-                        | InterestMaskSet::CARD;
-                    let _ = pw.context.subscribe(mask, |_| {});
-                    subscribed = true;
+                if !std::mem::replace(&mut subscribed, true) {
+                    use InterestMaskSet as M;
+                    let _ = pw.context.subscribe(
+                        M::SINK | M::SOURCE | M::SINK_INPUT | M::SERVER | M::CARD,
+                        |_| {},
+                    );
                     dirty.store(true, Ordering::Relaxed);
                 }
             }
@@ -585,17 +534,15 @@ fn run(jobs: Receiver<Option<Vec<Op>>>, reports: WakingSender<Input>, wake: Wake
                 if std::mem::take(&mut server_up) {
                     let _ = reports.send(Input::AudioLost);
                 }
-                subscribed = false;
+                (subscribed, last) = (false, None);
                 st.soft_mutes.release_all();
                 st.default_source.set_target(None);
                 st.cached.clear();
-                last = None;
                 if let Some(next) = PipeWireSession::open(&mainloop, &dirty) {
                     pw = next;
                     dirty.store(true, Ordering::Relaxed);
                 } else {
-                    (pw.query, pw.profile_op, pw.source_op) = (None, None, None);
-                    pw.stream_meters.clear();
+                    pw.clear_ops();
                     wake.wait(1_000);
                     continue;
                 }
@@ -611,7 +558,7 @@ fn run(jobs: Receiver<Option<Vec<Op>>>, reports: WakingSender<Input>, wake: Wake
                     s.temporarily_muted =
                         st.soft_mutes.held.get(&s.generation).is_some_and(|h| h.confirmed);
                 }
-                if pw.context.get_state() == State::Ready {
+                if pw.is_ready() {
                     pw.stream_meters.reconcile(&graph, &mut pw.context);
                 }
                 if last.as_ref() != Some(&graph) {
@@ -620,40 +567,39 @@ fn run(jobs: Receiver<Option<Vec<Op>>>, reports: WakingSender<Input>, wake: Wake
                 }
             }
         }
-        if pw.context.get_state() == State::Ready {
-            if let Some(audible) = pw.stream_meters.poll() {
-                let _ = reports.send(Input::AudibleStreams(audible));
-            }
-        }
         if refreshed.elapsed() >= Duration::from_secs(1) {
             refreshed = Instant::now();
             dirty.store(true, Ordering::Relaxed);
         }
-        if pw.query.is_none()
-            && pw.context.get_state() == State::Ready
-            && pw.sinks.state() == pa::pa_context_state_t::Ready
-            && dirty.swap(false, Ordering::Relaxed)
-        {
-            pw.query = Some(Query::start(&pw.context, pw.sinks.raw));
+        if pw.is_ready() {
+            if let Some(audible) = pw.stream_meters.poll() {
+                let _ = reports.send(Input::AudibleStreams(audible));
+            }
+            if pw.query.is_none()
+                && pw.sinks.state() == pa::pa_context_state_t::Ready
+                && dirty.swap(false, Ordering::Relaxed)
+            {
+                pw.query = Some(Query::start(&pw.context, pw.sinks.raw));
+            }
         }
         st.advance_default_source(&mut pw);
         if matches!(mainloop.iterate(true), IterateResult::Quit(_) | IterateResult::Err(_)) {
             break;
         }
     }
-    st.output_starts.drain(..).for_each(|t| {
+    for t in st.output_starts.drain(..) {
         let _ = t.join();
-    });
+    }
     drop(pw);
     st.soft_mutes.release_all();
     let until = Instant::now() + Duration::from_secs(7);
-    while !st.soft_mutes.held.is_empty() && Instant::now() < until {
+    while !st.soft_mutes.is_empty() && Instant::now() < until {
         st.clean_up_mutes();
-        if !st.soft_mutes.held.is_empty() {
+        if !st.soft_mutes.is_empty() {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    if !st.soft_mutes.held.is_empty() {
+    if !st.soft_mutes.is_empty() {
         eprintln!(
             "fleetpodsd: {} temporary stream mutes could not be released before shutdown",
             st.soft_mutes.held.len()
@@ -675,7 +621,7 @@ extern "C" fn poll_with_wake(u: *mut libc::pollfd, n: c_ulong, t: i32, d: *mut c
     res
 }
 fn apply(pw: &mut PipeWireSession, st: &mut WorkerState, rep: &WakingSender<Input>, ops: &[Op]) {
-    let ready = pw.context.get_state() == State::Ready;
+    let ready = pw.is_ready();
     if ready {
         for op in ops {
             if let Op::Default(name) = op {
@@ -706,13 +652,14 @@ fn apply(pw: &mut PipeWireSession, st: &mut WorkerState, rep: &WakingSender<Inpu
             Op::StartOutput { id, name } => {
                 st.output_starts.retain(|t| !t.is_finished());
                 let (id, name, tx) = (*id, name.clone(), rep.clone());
-                match std::thread::Builder::new().name("fleetpods-output-start".into()).spawn(
-                    move || {
+                let spawn = std::thread::Builder::new()
+                    .name("fleetpods-output-start".into())
+                    .spawn(move || {
                         let ok = run_pw_cli(&["send-command", &name, "Start", "{}"], 1_000, 10)
                             .unwrap_or(false);
                         let _ = tx.send(Input::OutputStarted { id, ok });
-                    },
-                ) {
+                    });
+                match spawn {
                     Ok(t) => st.output_starts.push(t),
                     Err(_) => {
                         let _ = rep.send(Input::OutputStarted { id, ok: false });
@@ -720,8 +667,8 @@ fn apply(pw: &mut PipeWireSession, st: &mut WorkerState, rep: &WakingSender<Inpu
                 }
             }
             Op::Mute(s) => {
-                if let Some(&(g, Some(obj))) = st.cached.get(&s.id) {
-                    if s.generation != 0 && g == s.generation {
+                if let Some(&(g, Some(obj))) = st.cached.get(&s.id).filter(|_| s.generation != 0) {
+                    if g == s.generation {
                         st.soft_mutes.hold(*s, obj, soft_mute_once);
                     }
                 }
@@ -738,31 +685,26 @@ fn apply(pw: &mut PipeWireSession, st: &mut WorkerState, rep: &WakingSender<Inpu
             }
             Op::Profile { id, card, name } => {
                 let (id, tx, card_name) = (*id, rep.clone(), card.clone());
-                pw.profile_op = Some(pw.context.introspect().set_card_profile_by_name(
-                    card,
-                    name,
-                    Some(Box::new(move |ok| {
-                        let _ = tx.send(Input::ProfileResult { id, ok });
-                        if !ok {
-                            eprintln!("fleetpodsd: card profile on {card_name} was not selected");
-                        }
-                    })),
-                ));
+                let cb = Some(Box::new(move |ok| {
+                    let _ = tx.send(Input::ProfileResult { id, ok });
+                    if !ok {
+                        eprintln!("fleetpodsd: card profile on {card_name} was not selected");
+                    }
+                }) as Box<dyn FnMut(bool)>);
+                pw.profile_op =
+                    Some(pw.context.introspect().set_card_profile_by_name(card, name, cb));
             }
             Op::Refresh { card, name, restart } => {
-                let mut intro = pw.context.introspect();
+                let (mut intro, tx, card_name, id) =
+                    (pw.context.introspect(), rep.clone(), card.clone(), *restart);
                 let _ = intro.set_card_profile_by_name(card, "off", None);
-                let (tx, card_name, id) = (rep.clone(), card.clone(), *restart);
-                let _ = intro.set_card_profile_by_name(
-                    card,
-                    name,
-                    Some(Box::new(move |ok| {
-                        if !ok {
-                            eprintln!("fleetpodsd: audio output refresh on {card_name} failed");
-                        }
-                        let _ = tx.send(Input::OutputRestarted { id, ok });
-                    })),
-                );
+                let cb = Some(Box::new(move |ok: bool| {
+                    if !ok {
+                        eprintln!("fleetpodsd: audio output refresh on {card_name} failed");
+                    }
+                    let _ = tx.send(Input::OutputRestarted { id, ok });
+                }) as Box<dyn FnMut(bool)>);
+                let _ = intro.set_card_profile_by_name(card, name, cb);
             }
         }
     }
@@ -805,15 +747,15 @@ impl SinkContext {
     }
     fn open(mainloop: &Mainloop) -> Option<Self> {
         let s = Self::new(mainloop)?;
-        let ok = unsafe {
+        (unsafe {
             pa::pa_context_connect(
                 s.raw,
                 std::ptr::null(),
                 pa::PA_CONTEXT_NOFLAGS,
                 std::ptr::null(),
-            ) >= 0
-        };
-        ok.then_some(s)
+            )
+        } >= 0)
+            .then_some(s)
     }
     fn state(&self) -> pa::pa_context_state_t {
         unsafe { pa::pa_context_get_state(self.raw) }
@@ -877,10 +819,20 @@ fn prop(list: *mut pa::pa_proplist, key: &CStr) -> Option<String> {
     let v = unsafe { pa::pa_proplist_gets(list, key.as_ptr()) };
     (!v.is_null()).then(|| unsafe { CStr::from_ptr(v) }.to_str().ok().map(str::to_string)).flatten()
 }
+fn card_from(info: &CardInfo) -> Option<Card> {
+    let address = info.proplist.get_str("api.bluez5.address").as_deref().and_then(Address::parse);
+    let profiles = info
+        .profiles
+        .iter()
+        .filter(|p| p.available)
+        .filter_map(|p| p.name.as_deref().map(str::to_string))
+        .collect();
+    let active = info.active_profile.as_ref().and_then(|p| p.name.as_deref().map(str::to_string));
+    Some(Card { name: info.name.as_deref()?.to_string(), address, profiles, active })
+}
 fn raw_stream(info: &SinkInputInfo) -> RawStream {
     let p = |k| info.proplist.get_str(k);
-    let mut role = p("media.role").unwrap_or_default();
-    let node_name = p("node.name");
+    let (mut role, node_name) = (p("media.role").unwrap_or_default(), p("node.name"));
     let canberra = node_name.as_deref().is_some_and(|n| {
         matches!(n.to_ascii_lowercase().as_str(), "libcanberra" | "canberra-gtk-play")
     });
@@ -900,7 +852,7 @@ fn raw_stream(info: &SinkInputInfo) -> RawStream {
         corked: info.corked,
         pinned: ["node.dont-reconnect", "node.dont-move"]
             .iter()
-            .any(|k| p(k).is_some_and(|v| v == "true")),
+            .any(|k| p(k).as_deref() == Some("true")),
     };
     (stream, info.sink, p("object.id").and_then(|t| t.parse().ok()))
 }
@@ -913,12 +865,10 @@ mod tests {
         let mut info = std::mem::MaybeUninit::<libpulse_sys::pa_sink_info>::zeroed();
         let ptr = info.as_mut_ptr();
         unsafe {
-            (*ptr).name = name.as_ptr();
-            (*ptr).index = 7;
-            (*ptr).mute = 1;
-            (*ptr).volume.channels = 2;
-            (*ptr).volume.values[0] = Volume::NORMAL.0 / 2;
-            (*ptr).volume.values[1] = Volume::NORMAL.0;
+            ((*ptr).name, (*ptr).index, (*ptr).mute, (*ptr).volume.channels) =
+                (name.as_ptr(), 7, 1, 2);
+            ((*ptr).volume.values[0], (*ptr).volume.values[1]) =
+                (Volume::NORMAL.0 / 2, Volume::NORMAL.0);
             let state = (ptr as *mut u8)
                 .add(std::mem::offset_of!(libpulse_sys::pa_sink_info, state))
                 .cast::<i32>();
@@ -931,10 +881,10 @@ mod tests {
             assert!(
                 sink.address.is_none() && sink.muted && (sink.volume_percent - 100.0).abs() < 1e-6
             );
-            state.write(-2);
-            assert_eq!(read_sink(ptr).unwrap().state, SinkState::Init);
-            state.write(99);
-            assert_eq!(read_sink(ptr).unwrap().state, SinkState::Other(99));
+            for (raw, want) in [(-2, SinkState::Init), (99, SinkState::Other(99))] {
+                state.write(raw);
+                assert_eq!(read_sink(ptr).unwrap().state, want);
+            }
         }
     }
     #[test]
@@ -948,17 +898,11 @@ mod tests {
     #[test]
     fn peak_meter_ignores_notification_chimes_and_reverb_tails() {
         let mut meter = MeterState::default();
-        for t in (0..=800).step_by(40) {
-            meter.observe_peak(0.4, MonoMs(t));
-            assert!(!meter.audible);
-        }
-        for t in (840..=1_600).step_by(40) {
-            meter.observe_peak(0.003, MonoMs(t));
-            assert!(!meter.audible);
-        }
-        for t in (2_000..3_500).step_by(40) {
-            meter.observe_peak(0.08, MonoMs(t));
-            assert!(!meter.audible);
+        for (range, peak) in [(0..=800, 0.4), (840..=1_600, 0.003), (2_000..=3_480, 0.08)] {
+            for t in range.step_by(40) {
+                meter.observe_peak(peak, MonoMs(t));
+                assert!(!meter.audible);
+            }
         }
         meter.observe_peak(0.08, MonoMs(3_500));
         assert!(meter.audible && !meter.initial);

@@ -83,7 +83,7 @@ pub fn decide(irk_match: bool, model_ok: bool, headset: bool, irk_known: bool) -
 }
 fn rpa_hash(irk: &[u8; 16], prand: [u8; 3]) -> [u8; 3] {
     let (mut secret, mut block) = (*irk, [0u8; 16]);
-    (block[15], block[14], block[13]) = (prand[2], prand[1], prand[0]);
+    block[13..16].copy_from_slice(&prand);
     secret.reverse();
     let mut hashed = aes_block(&secret, &block, true);
     hashed.reverse();
@@ -129,110 +129,89 @@ pub(crate) fn rpa_for_irk(irk: &[u8; 16], prand: [u8; 3]) -> Address {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn header(byte8: u8) -> Vec<u8> {
-        let mut frame = vec![0x07, 0x19, 0x01, 0x27, 0x20, 0x55, 0x87, 0xb1, byte8, 0x00, 0x04];
-        frame.extend_from_slice(&[0; 16]);
-        frame
+    fn header(b8: u8) -> Vec<u8> {
+        [&[7, 0x19, 1, 0x27, 0x20, 0x55, 0x87, 0xb1, b8, 0, 4][..], &[0; 16]].concat()
     }
     #[test]
     fn max2_wear_uses_either_sensor_without_inventing_case_or_older_max_wear() {
-        let mut frame: Vec<u8> =
-            "07 19 01 2d 20 23 f9 8f 06 13 04 74 0f 4d 64 71 ed 5b b0 11 06 6e 42 36 72 eb 01"
-                .split_whitespace()
-                .map(|b| u8::from_str_radix(b, 16).unwrap())
-                .collect();
-        for (status, worn) in
-            [(0x20, false), (0x21, false), (0x23, true), (0x28, true), (0x2b, true)]
-        {
-            frame[5] = status;
-            let p = parse(&frame).unwrap();
+        let mut f = vec![
+            7, 0x19, 1, 0x2d, 0x20, 0x23, 0xf9, 0x8f, 6, 0x13, 4, 0x74, 0x0f, 0x4d, 0x64, 0x71,
+            0xed, 0x5b, 0xb0, 0x11, 6, 0x6e, 0x42, 0x36, 0x72, 0xeb, 1,
+        ];
+        for (st, worn) in [(0x20, false), (0x21, false), (0x23, true), (0x28, true), (0x2b, true)] {
+            f[5] = st;
+            let p = parse(&f).unwrap();
             assert_eq!((p.model, p.head_worn, p.lid), (Model::AirPodsMax2, Some(worn), None));
         }
-        frame[5] = 0x64;
-        assert_eq!(parse(&frame).unwrap().lid, None);
-        for product in [0x0a, 0x1f, 0x27, 0xff] {
-            frame[3] = product;
-            assert_eq!(parse(&frame).unwrap().head_worn, None);
+        f[5] = 0x64;
+        assert_eq!(parse(&f).unwrap().lid, None);
+        for prod in [0x0a, 0x1f, 0x27, 0xff] {
+            f[3] = prod;
+            assert_eq!(parse(&f).unwrap().head_worn, None);
         }
     }
     #[test]
-    fn pairing_envelope_is_separate_from_placement_and_recognizes_known_models() {
-        let mut frame = header(0x31);
-        frame[2] = 7;
-        assert_eq!(pairing_model(&frame), Some(Model::AirPodsPro3));
-        assert!(parse(&frame).is_none() && pairing_model(&frame[..26]).is_none());
-        for (b, want) in
+    fn pairing_and_case_header_validation() {
+        let mut f = header(0x31);
+        f[2] = 7;
+        assert!(pairing_model(&f) == Some(Model::AirPodsPro3) && parse(&f).is_none());
+        assert!(pairing_model(&f[..26]).is_none());
+        for (b, w) in
             [(0x2d, Some(Model::AirPodsMax2)), (0x24, Some(Model::AirPodsPro2Usbc)), (0xff, None)]
         {
-            frame[3] = b;
-            assert_eq!(pairing_model(&frame), want);
+            f[3] = b;
+            assert_eq!(pairing_model(&f), w);
         }
-        (frame[3], frame[1]) = (0x27, 24);
-        assert!(pairing_model(&frame).is_none() && pairing_model(&header(0x31)).is_none());
-    }
-    #[test]
-    fn a_captured_case_header_names_the_lid_and_drops_a_short_frame() {
+        (f[3], f[1]) = (0x27, 24);
+        assert!(pairing_model(&f).is_none() && pairing_model(&header(0x31)).is_none());
         let c = parse(&header(0x39)).unwrap();
         assert_eq!(
             (c.model, c.lid, c.case_level, c.case_charging, c.both_in_case),
             (Model::AirPodsPro3, Some(LidState::Closed), Some(10), false, true)
         );
-        assert_eq!(c.connection, BleLinkState::from_raw(0x04));
+        assert_eq!(c.connection, BleLinkState::from_raw(4));
         assert!(c.connection.indicates_connection() && !c.connection.streaming());
         assert!(BleLinkState::from_raw(0x0d).streaming());
         assert_eq!(parse(&header(0x31)).unwrap().lid, Some(LidState::Open));
         assert!(parse(&header(0x39)[..26]).is_none());
-        for (idx, val) in [(2, 0x00), (0, 0x01)] {
+        for (i, v) in [(2, 0), (0, 1)] {
             let mut bad = header(0x39);
-            bad[idx] = val;
+            bad[i] = v;
             assert!(parse(&bad).is_none());
         }
     }
     #[test]
-    fn the_stored_resolving_key_matches_one_address() {
+    fn irk_resolution_encrypted_levels_and_decide_guards() {
         let irk: [u8; 16] = std::array::from_fn(|i| i as u8);
         let addr = Address::parse("40:11:22:83:AC:CD").unwrap();
-        assert!(resolves(&irk, addr));
         let mut other = irk;
         other[0] ^= 1;
-        assert!(!resolves(&other, addr));
+        assert!(resolves(&irk, addr) && !resolves(&other, addr));
         assert!(!resolves(&irk, Address::parse("00:11:22:83:AC:CD").unwrap()));
-    }
-    #[test]
-    fn the_encrypted_block_is_a_battery_and_an_unknown_byte_is_absent() {
-        let cipher = [
-            0x55, 0xde, 0xd4, 0x4f, 0xf0, 0x65, 0x42, 0xdc, 0x10, 0xa8, 0x03, 0xc1, 0xdb, 0x77,
-            0x45, 0x85,
+        let ct = [
+            0x55, 0xde, 0xd4, 0x4f, 0xf0, 0x65, 0x42, 0xdc, 0x10, 0xa8, 3, 0xc1, 0xdb, 0x77, 0x45,
+            0x85,
         ];
-        let plain = open_block(&[0x22; 16], &cipher);
-        let r = levels(&plain, true, true, false);
-        assert_eq!(r.left, Some(Cell { level: 83, charging: true }));
-        assert_eq!(r.right, Some(Cell { level: 60, charging: false }));
-        assert_eq!(r.case, Some(Cell { level: 40, charging: true }));
-        assert!(r.headset.is_none());
-        let mut unknown = plain;
-        unknown[3] = 0x7f;
-        assert!(levels(&unknown, true, false, false).case.is_none());
-        unknown[3] = 0x00;
-        assert!(levels(&unknown, true, false, false).case.is_none());
+        let pt = open_block(&[0x22; 16], &ct);
+        let c = |level, charging| Some(Cell { level, charging });
+        let r = levels(&pt, true, true, false);
         assert_eq!(
-            levels(&unknown, true, true, false).case,
-            Some(Cell { level: 0, charging: false })
+            (r.left, r.right, r.case, r.headset),
+            (c(83, true), c(60, false), c(40, true), None)
         );
-        assert_eq!(
-            levels(&plain, true, true, true).headset,
-            Some(Cell { level: 83, charging: true })
-        );
-    }
-    #[test]
-    fn a_foreign_key_is_rejected_and_a_recognized_model_is_not() {
+        let mut unk = pt;
+        unk[3] = 0x7f;
+        assert!(levels(&unk, true, false, false).case.is_none());
+        unk[3] = 0;
+        assert!(levels(&unk, true, false, false).case.is_none());
+        assert_eq!(levels(&unk, true, true, false).case, c(0, false));
+        assert_eq!(levels(&pt, true, true, true).headset, c(83, true));
         assert!(
             decide(false, true, false, true).is_none()
                 && decide(false, false, false, false).is_none()
         );
-        let open = decide(false, true, false, false).unwrap();
-        assert!(open.adopt_model && open.case_battery && !open.encrypted);
-        let matched = decide(true, true, true, true).unwrap();
-        assert!(matched.encrypted && !matched.case_battery);
+        let (o, m) =
+            (decide(false, true, false, false).unwrap(), decide(true, true, true, true).unwrap());
+        assert!(o.adopt_model && o.case_battery && !o.encrypted && m.encrypted && !m.case_battery);
     }
 }

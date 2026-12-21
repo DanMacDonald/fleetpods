@@ -98,29 +98,16 @@ impl Accessory {
     pub fn note_battery(&mut self, right: bool, b: Battery, at: MonoMs) {
         *(if right { &mut self.right } else { &mut self.left }) = Evidence::fresh(b, at);
     }
-    fn store_placement(
-        &mut self,
-        r: bool,
-        ear: Option<bool>,
-        case: Option<bool>,
-        at: MonoMs,
-        ctrl: bool,
-    ) {
-        ret!(!ctrl && self.control_ear_reported());
+    fn store_placement(&mut self, r: bool, e: Option<bool>, c: Option<bool>, at: MonoMs, k: bool) {
+        ret!(!k && self.control_ear_reported());
         *(if r { &mut self.right_placement } else { &mut self.left_placement }) =
-            Evidence::fresh(Placement { in_ear: ear, in_case: case, from_control: ctrl }, at);
+            Evidence::fresh(Placement { in_ear: e, in_case: c, from_control: k }, at);
     }
     pub fn note_placement(&mut self, r: bool, ear: Option<bool>, case: Option<bool>, at: MonoMs) {
         self.store_placement(r, ear, case, at, true);
     }
-    pub fn note_ble_placement(
-        &mut self,
-        r: bool,
-        ear: Option<bool>,
-        case: Option<bool>,
-        at: MonoMs,
-    ) {
-        self.store_placement(r, ear, case, at, false);
+    pub fn note_ble_placement(&mut self, r: bool, e: Option<bool>, c: Option<bool>, at: MonoMs) {
+        self.store_placement(r, e, c, at, false);
     }
     pub fn apply_ble_frame(&mut self, frame: &Frame, case_battery: bool, now: MonoMs) {
         self.note_advertisement(now, frame.connection);
@@ -131,12 +118,8 @@ impl Accessory {
             for r in [false, true] {
                 let ear =
                     !frame.both_in_case && if r { frame.right_in_ear } else { frame.left_in_ear };
-                self.note_ble_placement(
-                    r,
-                    Some(ear),
-                    if frame.both_in_case { Some(true) } else { ear.then_some(false) },
-                    now,
-                );
+                let case = if frame.both_in_case { Some(true) } else { ear.then_some(false) };
+                self.note_ble_placement(r, Some(ear), case, now);
             }
             if case_battery {
                 if let Some(b) = frame.case_level.and_then(|l| Battery::new(l, frame.case_charging))
@@ -214,8 +197,7 @@ impl Accessory {
         matches!(self.head_worn.as_fresh(), Some(HeadWear::Control { .. }))
     }
     pub fn head_worn(&self) -> Option<bool> {
-        let (p, s) = self.head_wear_state()?;
-        any_worn(p, s)
+        self.head_wear_state().and_then(|(p, s)| any_worn(p, s))
     }
     pub fn wear_state(&self) -> (Option<bool>, Option<bool>) {
         if let Some(w) = self.head_wear_state() {
@@ -257,18 +239,20 @@ impl Accessory {
                 self.wearing() == Some(false)
             }
     }
-    fn docked_both(&self, fresh: bool) -> bool {
-        let ok = |p: &Evidence<Placement>| {
-            (if fresh { p.as_fresh() } else { p.known() })
-                .is_some_and(|p| p.in_case == Some(true) && p.in_ear != Some(true))
-        };
-        !self.model.is_headset() && ok(&self.left_placement) && ok(&self.right_placement)
+    pub(crate) fn docked_with(
+        &self,
+        get: impl Fn(&Evidence<Placement>) -> Option<&Placement>,
+    ) -> bool {
+        !self.model.is_headset()
+            && [&self.left_placement, &self.right_placement]
+                .into_iter()
+                .all(|p| get(p).is_some_and(|p| p.in_case == Some(true) && p.in_ear != Some(true)))
     }
     pub fn stowed(&self) -> bool {
-        self.lid.known() == Some(&LidState::Closed) && self.docked_both(false)
+        self.lid.known() == Some(&LidState::Closed) && self.docked_with(Evidence::known)
     }
     pub fn both_docked(&self) -> bool {
-        self.docked_both(true)
+        self.docked_with(Evidence::as_fresh)
     }
     pub fn expire(&mut self, now: MonoMs, linked: bool) {
         macro_rules! exp { ($($f:expr),+) => { $($f = std::mem::take(&mut $f).expire(now, REPORT_TTL_MS);)+ }; }

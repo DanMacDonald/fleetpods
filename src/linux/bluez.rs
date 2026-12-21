@@ -10,6 +10,9 @@ pub const HANDSFREE: &str = "0000111e-0000-1000-8000-00805f9b34fb";
 pub const CONTROL_PSM: u16 = 0x1001;
 pub(crate) type Props = HashMap<String, Variant<Box<dyn RefArg>>>;
 type Objects = HashMap<dbus::Path<'static>, HashMap<String, Props>>;
+pub(crate) fn var<T: RefArg + 'static>(v: T) -> Variant<Box<dyn RefArg>> {
+    Variant(Box::new(v))
+}
 pub(crate) fn finish_bus(mut ch: dbus::channel::Channel) -> Connection {
     ch.set_watch_enabled(true);
     Connection::from(ch)
@@ -70,23 +73,21 @@ pub fn adapter_has_apple_vendor(m: &str) -> bool {
     m.to_ascii_lowercase().starts_with("bluetooth:v004c")
 }
 pub fn main_conf_privacy_enabled(contents: &str) -> Option<String> {
-    let (mut sec, mut priv_val) = ("", None);
-    for line in
-        contents.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with(['#', ';']))
+    let (mut sec, mut val) = ("", None);
+    for l in contents.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with(['#', ';']))
     {
-        if let Some(r) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if let Some(r) = l.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             sec = r.trim();
         } else if sec.eq_ignore_ascii_case("General") {
             if let Some((_, v)) =
-                line.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case("Privacy"))
+                l.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case("Privacy"))
             {
-                let val = v.split(['#', ';']).next().unwrap_or("").trim();
-                priv_val =
-                    (!val.is_empty() && !val.eq_ignore_ascii_case("off")).then(|| val.to_string());
+                let v = v.split(['#', ';']).next().unwrap_or("").trim();
+                val = (!v.is_empty() && !v.eq_ignore_ascii_case("off")).then(|| v.to_string());
             }
         }
     }
-    priv_val
+    val
 }
 pub fn kernel_rpa_bug_affected(release: &str) -> bool {
     let mut p = release.split('.');
@@ -133,13 +134,12 @@ impl Bus {
                     adapter_modalias.insert(p.to_string(), m);
                 }
             }
-            if let Some(sup) = ifaces
-                .get("org.bluez.LEAdvertisingManager1")
-                .and_then(|m| m.get("SupportedInstances")?.0.as_u64().map(|s| (m, s)))
-            {
-                let act = sup.0.get("ActiveInstances").and_then(|v| v.0.as_u64()).unwrap_or(0);
-                adapter_adv_instances
-                    .insert(p.to_string(), ((sup.1.min(255) + act).min(255) as u8).max(1));
+            if let Some(m) = ifaces.get("org.bluez.LEAdvertisingManager1") {
+                if let Some(sup) = m.get("SupportedInstances").and_then(|v| v.0.as_u64()) {
+                    let act = m.get("ActiveInstances").and_then(|v| v.0.as_u64()).unwrap_or(0);
+                    let cap = ((sup.min(255) + act).min(255) as u8).max(1);
+                    adapter_adv_instances.insert(p.to_string(), cap);
+                }
             }
             if let Some(Notice::Transport { device: Some(d), active }) =
                 ifaces.get("org.bluez.MediaTransport1").and_then(|pr| transport_notice(p, pr))
@@ -159,15 +159,10 @@ impl Bus {
     pub fn connected(&self, path: &str) -> Result<bool, String> {
         self.get_bool(path, "org.bluez.Device1", "Connected")
     }
-    pub fn enable_pairing(&self, adapter: &str) -> Result<bool, String> {
-        ret!(self.get_bool(adapter, "org.bluez.Adapter1", "Pairable")?, Ok(false));
-        self.proxy(adapter)
-            .set("org.bluez.Adapter1", "Pairable", true)
-            .map_err(|e| e.to_string())?;
+    pub fn set_pairable(&self, adapter: &str, on: bool) -> Result<bool, String> {
+        ret!(on && self.get_bool(adapter, "org.bluez.Adapter1", "Pairable")?, Ok(false));
+        self.proxy(adapter).set("org.bluez.Adapter1", "Pairable", on).map_err(|e| e.to_string())?;
         Ok(true)
-    }
-    pub fn disable_pairing(&self, adapter: &str) -> Result<(), String> {
-        self.proxy(adapter).set("org.bluez.Adapter1", "Pairable", false).map_err(|e| e.to_string())
     }
     pub fn name_owner(&self, name: &str) -> Option<String> {
         name_owner(&self.connection, name, 2_000)
@@ -192,20 +187,10 @@ impl Bus {
         self.connection.channel().pop_message()
     }
     pub fn submit(&self, message: Message) -> Result<u32, String> {
-        let s = self
-            .connection
-            .channel()
-            .send(message)
-            .map_err(|_| "bluetooth send failed".to_string())?;
-        self.connection.channel().flush();
+        let ch = self.connection.channel();
+        let s = ch.send(message).map_err(|_| "bluetooth send failed".to_string())?;
+        ch.flush();
         Ok(s)
-    }
-    pub fn call(&self, path: &str, method: &str, arg: Option<&str>) -> Result<u32, String> {
-        let mut msg = Message::new_method_call("org.bluez", path, "org.bluez.Device1", method)?;
-        if let Some(a) = arg {
-            msg = msg.append1(a);
-        }
-        self.submit(msg)
     }
 }
 pub enum Notice {
@@ -256,15 +241,13 @@ impl VerifiedMessage {
     ) -> Option<Self> {
         let s = m.sender();
         let is_bz = bz.is_some() && s.as_deref() == bz;
-        let ok = match m.get_reply_serial() {
-            Some(ser) => is_bz && pend(ser),
-            None => match m.msg_type() {
-                MessageType::Signal => {
-                    sender_allowed(s.as_deref(), m.interface().as_deref().unwrap_or(""), bz, l1)
-                }
-                MessageType::MethodCall => is_bz,
-                _ => false,
-            },
+        let ok = match (m.get_reply_serial(), m.msg_type()) {
+            (Some(ser), _) => is_bz && pend(ser),
+            (None, MessageType::Signal) => {
+                sender_allowed(s.as_deref(), m.interface().as_deref().unwrap_or(""), bz, l1)
+            }
+            (None, MessageType::MethodCall) => is_bz,
+            _ => false,
         };
         ok.then_some(Self(m))
     }
@@ -297,13 +280,10 @@ pub fn interpret(verified: VerifiedMessage) -> Option<Notice> {
         (Some("org.freedesktop.DBus.ObjectManager"), Some("InterfacesAdded")) => added(&msg),
         (Some("org.freedesktop.DBus.ObjectManager"), Some("InterfacesRemoved")) => {
             let (path, ifaces): (dbus::Path, Vec<String>) = msg.read2().ok()?;
-            if ifaces.iter().any(|i| i == "org.bluez.Device1") {
-                Some(Notice::Removed(path.to_string()))
-            } else if ifaces.iter().any(|i| i == "org.bluez.Adapter1") {
-                Some(Notice::AdapterRemoved(path.to_string()))
-            } else {
-                None
-            }
+            let has = |i| ifaces.iter().any(|x| x == i);
+            has("org.bluez.Device1").then(|| Notice::Removed(path.to_string())).or_else(|| {
+                has("org.bluez.Adapter1").then(|| Notice::AdapterRemoved(path.to_string()))
+            })
         }
         _ => None,
     }
@@ -400,13 +380,10 @@ fn dict_bytes(props: &Props, key: &str, matches: impl Fn(&dyn RefArg) -> bool) -
     None
 }
 fn collect_bytes(v: &dyn RefArg, out: &mut Vec<u8>) {
-    match v.as_iter() {
-        Some(items) => items.for_each(|i| collect_bytes(i, out)),
-        None => {
-            if let Some(b) = v.as_u64().filter(|&n| n <= 255) {
-                out.push(b as u8);
-            }
-        }
+    if let Some(items) = v.as_iter() {
+        items.for_each(|i| collect_bytes(i, out));
+    } else if let Some(b) = v.as_u64().filter(|&n| n <= 255) {
+        out.push(b as u8);
     }
 }
 fn added(msg: &Message) -> Option<Notice> {
@@ -425,10 +402,8 @@ fn prop_rssi(props: &Props) -> Option<i16> {
     props.get("RSSI").and_then(|v| i16::try_from(v.0.as_i64()?).ok())
 }
 fn transport_notice(path: &str, props: &Props) -> Option<Notice> {
-    Some(Notice::Transport {
-        device: address_of_path(path),
-        active: prop_text(props, "State")? == "active",
-    })
+    let active = prop_text(props, "State")? == "active";
+    Some(Notice::Transport { device: address_of_path(path), active })
 }
 fn flag(props: &Props, key: &str) -> Option<bool> {
     props.get(key).map(|v| v.0.as_i64().unwrap_or(0) != 0)
@@ -445,18 +420,15 @@ mod tests {
     #[test]
     fn saved_bond_allows_reconnect_but_trust_alone_does_not() {
         let mut props = Props::from([
-            (
-                "Address".into(),
-                Variant(Box::new("40:11:22:83:AC:CD".to_string()) as Box<dyn RefArg>),
-            ),
-            ("Name".into(), Variant(Box::new("AirPods".to_string()) as Box<dyn RefArg>)),
-            ("Trusted".into(), Variant(Box::new(true) as Box<dyn RefArg>)),
-            ("Paired".into(), Variant(Box::new(false) as Box<dyn RefArg>)),
+            ("Address".into(), var("40:11:22:83:AC:CD".to_string())),
+            ("Name".into(), var("AirPods".to_string())),
+            ("Trusted".into(), var(true)),
+            ("Paired".into(), var(false)),
         ]);
         for bonded in [false, true] {
-            props.insert("Bonded".into(), Variant(Box::new(bonded)));
-            let dev = device_from("/org/bluez/hci0/dev_40_11_22_83_AC_CD", &props, &HashMap::new())
-                .unwrap();
+            props.insert("Bonded".into(), var(bonded));
+            let p = "/org/bluez/hci0/dev_40_11_22_83_AC_CD";
+            let dev = device_from(p, &props, &HashMap::new()).unwrap();
             for cfg in [None, Some(dev.address)] {
                 assert_eq!(select(std::slice::from_ref(&dev), cfg).is_some(), bonded);
             }
@@ -464,18 +436,18 @@ mod tests {
     }
     #[test]
     fn only_the_owning_service_may_send_its_signals() {
-        let (bluez, login1) = (Some(":1.7"), Some(":1.3"));
-        for (sender, iface, bo, expect) in [
-            (Some(":1.7"), "org.freedesktop.DBus.Properties", bluez, true),
-            (Some(":1.3"), "org.freedesktop.login1.Manager", bluez, true),
-            (Some("org.freedesktop.DBus"), "org.freedesktop.DBus", bluez, true),
-            (Some(":1.99"), "org.freedesktop.login1.Manager", bluez, false),
-            (Some(":1.99"), "org.freedesktop.DBus.Properties", bluez, false),
-            (Some(":1.7"), "org.freedesktop.login1.Manager", bluez, false),
-            (None, "org.freedesktop.DBus.Properties", bluez, false),
+        let (bz, l1) = (Some(":1.7"), Some(":1.3"));
+        for (s, i, b, ok) in [
+            (Some(":1.7"), "org.freedesktop.DBus.Properties", bz, true),
+            (Some(":1.3"), "org.freedesktop.login1.Manager", bz, true),
+            (Some("org.freedesktop.DBus"), "org.freedesktop.DBus", bz, true),
+            (Some(":1.99"), "org.freedesktop.login1.Manager", bz, false),
+            (Some(":1.99"), "org.freedesktop.DBus.Properties", bz, false),
+            (Some(":1.7"), "org.freedesktop.login1.Manager", bz, false),
+            (None, "org.freedesktop.DBus.Properties", bz, false),
             (Some(":1.7"), "org.freedesktop.DBus.Properties", None, false),
         ] {
-            assert_eq!(sender_allowed(sender, iface, bo, login1), expect);
+            assert_eq!(sender_allowed(s, i, b, l1), ok);
         }
     }
     #[test]
@@ -483,8 +455,9 @@ mod tests {
         assert!(
             adapter_has_apple_vendor("bluetooth:v004Cp0000d0000")
                 && adapter_has_apple_vendor("bluetooth:v004cp1234d5678")
+                && !adapter_has_apple_vendor("usb:v1D6Bp0246d0558")
+                && !adapter_has_apple_vendor("")
         );
-        assert!(!adapter_has_apple_vendor("usb:v1D6Bp0246d0558") && !adapter_has_apple_vendor(""));
     }
     #[test]
     fn main_conf_privacy_parser_detects_active_non_off_privacy() {
@@ -502,24 +475,9 @@ mod tests {
     }
     #[test]
     fn kernel_rpa_bug_affected_retires_on_patched_kernels() {
-        for r in [
-            "6.12.119-1-lts",
-            "6.18.65-1-arch",
-            "7.3.6-13-omarchy",
-            "6.19.2-arch1-1",
-            "unparseable",
-        ] {
-            assert!(kernel_rpa_bug_affected(r));
-        }
-        for r in [
-            "6.12.120-1-lts",
-            "6.18.66-1-arch",
-            "7.3.7-1-omarchy",
-            "7.4.0-rc1",
-            "7.4.1-arch1",
-            "8.0.0",
-        ] {
-            assert!(!kernel_rpa_bug_affected(r));
-        }
+        let bad = "6.12.119-1-lts 6.18.65-1-arch 7.3.6-13-omarchy 6.19.2-arch1-1 unparseable";
+        let good = "6.12.120-1-lts 6.18.66-1-arch 7.3.7-1-omarchy 7.4.0-rc1 7.4.1-arch1 8.0.0";
+        assert!(bad.split_whitespace().all(kernel_rpa_bug_affected));
+        assert!(!good.split_whitespace().any(kernel_rpa_bug_affected));
     }
 }

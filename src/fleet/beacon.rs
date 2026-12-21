@@ -67,17 +67,12 @@ fn valid_activity(rep: Address, sent: UnixMs, now: Option<UnixMs>, a: &ActivityS
         && rep != a.accessory
         && a.owner != a.accessory
 }
-pub const fn max_proofs_for(
-    roster: bool,
-    activity: bool,
-    pod_state: bool,
-    challenge: bool,
-) -> usize {
+pub const fn max_proofs_for(r: bool, a: bool, p: bool, c: bool) -> usize {
     let base = 69
-        + if roster { 33 } else { 0 }
-        + if activity { 20 } else { 0 }
-        + if pod_state { 6 + pod_state::COMPACT_STATE_LEN } else { 0 }
-        + if challenge { 21 } else { 0 };
+        + if r { 33 } else { 0 }
+        + if a { 20 } else { 0 }
+        + if p { 6 + pod_state::COMPACT_STATE_LEN } else { 0 }
+        + if c { 21 } else { 0 };
     let fit = MAX_BEACON_BYTES.saturating_sub(base + 1) / 18;
     if fit < MAX_PROOFS {
         fit
@@ -168,7 +163,14 @@ impl FleetBeacon {
                 || ((flags & FLAG_ROSTER) == 0 && rbits != 0),
             None
         );
-        let roster = if (flags & FLAG_ROSTER) != 0 {
+        fn opt<T>(on: bool, f: impl FnOnce() -> Option<T>) -> Option<Option<T>> {
+            if on {
+                Some(Some(f()?))
+            } else {
+                Some(None)
+            }
+        }
+        let roster = opt((flags & FLAG_ROSTER) != 0, || {
             let (accessory, count) = (r.addr()?, usize::from(r.u8()?));
             let mut peers = (count <= 2).then(|| Vec::with_capacity(count))?;
             for slot in 0..2 {
@@ -186,32 +188,27 @@ impl FleetBeacon {
                 last_use: r.unix()?,
                 flag: RosterFlag::from_u8(rbits)?,
             };
-            Some(roster::valid_roster(reporter, seq, sent, &s).then_some(s)?)
-        } else {
-            None
-        };
-        let activity = if (flags & FLAG_ACTIVITY) != 0 {
+            roster::valid_roster(reporter, seq, sent, &s).then_some(s)
+        })?;
+        let activity = opt((flags & FLAG_ACTIVITY) != 0, || {
             let s = ActivitySection { accessory: r.addr()?, owner: r.addr()?, at: r.unix()? };
-            Some(valid_activity(reporter, sent, Some(now), &s).then_some(s)?)
-        } else {
-            None
-        };
-        let pod_state = if (flags & FLAG_POD_STATE) != 0 {
+            valid_activity(reporter, sent, Some(now), &s).then_some(s)
+        })?;
+        let pod_state = opt((flags & FLAG_POD_STATE) != 0, || {
             let accessory = r.addr().filter(|&a| reporter != a)?;
             Some(PodStateSection {
                 accessory,
                 state: pod_state::State::decode_compact(&mut r, sent, now)?,
             })
-        } else {
-            None
-        };
-        let challenge = if (flags & FLAG_CHALLENGE) != 0 {
-            let id = r.u8().filter(|&id| id != 0)?;
-            Some(ChallengeSection { id, nonce: r.take::<16>()?, confirmed_mask: r.u32()? })
-        } else {
-            None
-        };
-        let proofs = if (flags & FLAG_PROOFS) != 0 {
+        })?;
+        let challenge = opt((flags & FLAG_CHALLENGE) != 0, || {
+            Some(ChallengeSection {
+                id: r.u8().filter(|&id| id != 0)?,
+                nonce: r.take::<16>()?,
+                confirmed_mask: r.u32()?,
+            })
+        })?;
+        let proofs = opt((flags & FLAG_PROOFS) != 0, || {
             let count = usize::from(r.u8()?);
             (1..=MAX_PROOFS).contains(&count).then(|| {
                 r.read_vec(count, |r| {
@@ -222,10 +219,9 @@ impl FleetBeacon {
                         tag,
                     })
                 })
-            })??
-        } else {
-            Vec::new()
-        };
+            })?
+        })?
+        .unwrap_or_default();
         r.finish().then_some(Self {
             sent,
             reporter,
@@ -242,26 +238,11 @@ impl FleetBeacon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::testutil::{addr, beacon};
     use crate::pods::reports::Accessory;
     use crate::types::{Battery, Clock, Evidence, LidState, MonoMs};
-    fn addr(n: u8) -> Address {
-        Address::new([0x22, 0, 0, 0, 0, n]).unwrap()
-    }
     fn keys() -> FleetKeys {
         FleetKeys { id: [0x33; 16], key: [0x77; 32] }
-    }
-    fn base(sent: UnixMs, session: u8, seq: u64) -> FleetBeacon {
-        FleetBeacon {
-            sent,
-            reporter: addr(1),
-            session: [session; 16],
-            seq,
-            roster: None,
-            activity: None,
-            pod_state: None,
-            challenge: None,
-            proofs: Vec::new(),
-        }
     }
     #[test]
     fn full_playing_host_beacon_fits_budget_and_round_trips() {
@@ -273,111 +254,97 @@ mod tests {
         acc.note_placement(true, Some(false), Some(true), MonoMs(9_000));
         acc.case_battery = Evidence::fresh(Battery::new(60, false).unwrap(), MonoMs(8_000));
         acc.lid = Evidence::fresh(LidState::Open, MonoMs(7_000));
-        let mut beacon = base(now.unix, 0xAA, 42);
-        beacon.roster = Some(RosterSection {
-            accessory: addr(9),
-            peers: vec![addr(1), addr(2)],
-            audio_source: Some(addr(1)),
-            last_use: UnixMs(now.unix.0 - 500),
-            flag: RosterFlag::AudioIdle,
-        });
-        beacon.activity = Some(ActivitySection {
-            accessory: addr(9),
-            owner: addr(1),
-            at: UnixMs(now.unix.0 - 2_000),
-        });
-        beacon.pod_state = Some(PodStateSection {
-            accessory: addr(9),
-            state: pod_state::State::capture(&acc, now),
-        });
-        beacon.challenge =
-            Some(ChallengeSection { id: 7, nonce: [0x55; 16], confirmed_mask: 0b0110 });
-        let wire = beacon.encode(&keys()).unwrap();
-        assert_eq!(wire.len(), 173);
-        assert!(wire.len() <= MAX_BEACON_BYTES);
-        assert_eq!(
-            (
-                max_proofs_for(true, true, true, true),
-                max_proofs_for(true, true, false, true),
-                max_proofs_for(false, false, false, true),
-            ),
-            (0, 2, 4)
+        let mut b = FleetBeacon {
+            roster: Some(RosterSection {
+                accessory: addr(9),
+                peers: vec![addr(1), addr(2)],
+                audio_source: Some(addr(1)),
+                last_use: UnixMs(now.unix.0 - 500),
+                flag: RosterFlag::AudioIdle,
+            }),
+            activity: Some(ActivitySection {
+                accessory: addr(9),
+                owner: addr(1),
+                at: UnixMs(now.unix.0 - 2_000),
+            }),
+            pod_state: Some(PodStateSection {
+                accessory: addr(9),
+                state: pod_state::State::capture(&acc, now),
+            }),
+            challenge: Some(ChallengeSection { id: 7, nonce: [0x55; 16], confirmed_mask: 0b0110 }),
+            ..beacon(now.unix, 1, 0xAA, 42)
+        };
+        let (k, wire) = (keys(), b.encode(&keys()).unwrap());
+        let dec = |w: &[u8], k: &FleetKeys, l: u8, t| FleetBeacon::decode(w, k, Some(addr(l)), t);
+        assert!(wire.len() == 173 && wire.len() <= MAX_BEACON_BYTES);
+        let mp = (
+            max_proofs_for(true, true, true, true),
+            max_proofs_for(true, true, false, true),
+            max_proofs_for(false, false, false, true),
         );
-        let mut with_proofs = beacon.clone();
-        with_proofs.pod_state = None;
-        with_proofs.proofs = vec![
-            ProofEntry { target_idx: 1, challenge_id: 3, tag: [0x11; 16] },
-            ProofEntry { target_idx: 2, challenge_id: 9, tag: [0x22; 16] },
-        ];
-        let proof_wire = with_proofs.encode(&keys()).unwrap();
-        assert_eq!(proof_wire.len(), 180);
-        assert_eq!(
-            FleetBeacon::decode(&proof_wire, &keys(), Some(addr(2)), now.unix).unwrap(),
-            with_proofs
-        );
-        let mut decoded = FleetBeacon::decode(&wire, &keys(), Some(addr(2)), now.unix).unwrap();
-        let (dp, bp) = (decoded.pod_state.take().unwrap(), beacon.pod_state.take().unwrap());
-        assert_eq!((decoded, dp.accessory), (beacon, bp.accessory));
+        assert_eq!(mp, (0, 2, 4));
+        let wp = FleetBeacon {
+            pod_state: None,
+            proofs: vec![
+                ProofEntry { target_idx: 1, challenge_id: 3, tag: [0x11; 16] },
+                ProofEntry { target_idx: 2, challenge_id: 9, tag: [0x22; 16] },
+            ],
+            ..b.clone()
+        };
+        let pw = wp.encode(&k).unwrap();
+        assert!(pw.len() == 180 && dec(&pw, &k, 2, now.unix).unwrap() == wp);
+        let mut decoded = dec(&wire, &k, 2, now.unix).unwrap();
+        let (dp, bp) = (decoded.pod_state.take().unwrap(), b.pod_state.take().unwrap());
+        assert_eq!((decoded, dp.accessory), (b, bp.accessory));
         let proj = dp.state.project(&Accessory::default(), false, now).0;
         assert_eq!(
-            (proj.left.known(), proj.right.known(), proj.case_battery.known()),
-            (acc.left.known(), acc.right.known(), acc.case_battery.known())
+            (proj.left.known(), proj.right.known(), proj.case_battery.known(), proj.lid.known()),
+            (acc.left.known(), acc.right.known(), acc.case_battery.known(), Some(&LidState::Open))
         );
-        assert_eq!(proj.left_placement.known().and_then(|p| p.in_ear), Some(true));
-        assert_eq!(proj.right_placement.known().and_then(|p| p.in_case), Some(true));
-        assert_eq!(proj.lid.known(), Some(&LidState::Open));
-        assert!(FleetBeacon::decode(&wire, &keys(), Some(addr(1)), now.unix).is_none());
-        let other = FleetKeys { id: [0x33; 16], key: [0x88; 32] };
-        assert!(FleetBeacon::decode(&wire, &other, Some(addr(2)), now.unix).is_none());
-        let mut tampered = wire.clone();
-        *tampered.last_mut().unwrap() ^= 1;
-        assert!(FleetBeacon::decode(&tampered, &keys(), Some(addr(2)), now.unix).is_none());
-        assert!(FleetBeacon::decode(
-            &wire,
-            &keys(),
-            Some(addr(2)),
-            UnixMs(now.unix.0 + FRESH_MS + 1)
-        )
-        .is_none());
+        let (l_ear, r_case) = (
+            proj.left_placement.known().and_then(|p| p.in_ear),
+            proj.right_placement.known().and_then(|p| p.in_case),
+        );
+        assert_eq!((l_ear, r_case), (Some(true), Some(true)));
+        assert!(dec(&wire, &k, 1, now.unix).is_none());
+        assert!(dec(&wire, &FleetKeys { id: [0x33; 16], key: [0x88; 32] }, 2, now.unix).is_none());
+        let mut tam = wire.clone();
+        *tam.last_mut().unwrap() ^= 1;
+        assert!(dec(&tam, &k, 2, now.unix).is_none());
+        assert!(dec(&wire, &k, 2, UnixMs(now.unix.0 + FRESH_MS + 1)).is_none());
     }
     #[test]
-    fn paused_beacon_carries_only_challenge_and_proofs_within_hardware_limit() {
-        let now = UnixMs(1_700_000_010_000);
-        let mut beacon = base(now, 0xBB, 1);
-        beacon.challenge = Some(ChallengeSection { id: 1, nonce: [0x44; 16], confirmed_mask: 0 });
-        beacon.proofs =
-            (1..=4).map(|i| ProofEntry { target_idx: i, challenge_id: i, tag: [i; 16] }).collect();
-        let wire = beacon.encode(&keys()).unwrap();
-        assert_eq!(wire.len(), 163);
-        assert!(wire.len() <= MAX_BEACON_BYTES);
-        let decoded = FleetBeacon::decode(&wire, &keys(), Some(addr(2)), now).unwrap();
-        assert_eq!(decoded, beacon);
+    fn paused_beacon_and_invalid_flag_guards() {
+        let (now, k) = (UnixMs(1_700_000_010_000), keys());
+        let b = FleetBeacon {
+            challenge: Some(ChallengeSection { id: 1, nonce: [0x44; 16], confirmed_mask: 0 }),
+            proofs: (1..=4)
+                .map(|i| ProofEntry { target_idx: i, challenge_id: i, tag: [i; 16] })
+                .collect(),
+            ..beacon(now, 1, 0xBB, 1)
+        };
+        let wire = b.encode(&k).unwrap();
+        assert!(wire.len() == 163 && wire.len() <= MAX_BEACON_BYTES);
+        let dec = FleetBeacon::decode(&wire, &k, Some(addr(2)), now).unwrap();
         assert!(
-            decoded.roster.is_none() && decoded.activity.is_none() && decoded.pod_state.is_none()
+            dec == b && dec.roster.is_none() && dec.activity.is_none() && dec.pod_state.is_none()
         );
-    }
-    #[test]
-    fn rejects_invalid_flags_and_trailing_bytes() {
-        let now = UnixMs(1_700_000_010_000);
         let try_flags = |flags: u16, extra: &[u8]| {
             let body = [
                 &now.0.to_be_bytes()[..],
                 &addr(1).bytes(),
-                &[1u8; 16],
+                &[1; 16],
                 &1u64.to_be_bytes(),
                 &flags.to_be_bytes(),
                 extra,
             ]
             .concat();
-            FleetBeacon::decode(
-                &keys().seal(VERSION, DOMAIN, &body).unwrap(),
-                &keys(),
-                Some(addr(2)),
-                now,
-            )
+            FleetBeacon::decode(&k.seal(VERSION, DOMAIN, &body).unwrap(), &k, Some(addr(2)), now)
         };
-        assert!(try_flags(1 << 7, &[]).is_none());
-        assert!(try_flags(1 << ROSTER_FLAG_SHIFT, &[]).is_none());
-        assert!(try_flags(0, &[0xFF]).is_none());
+        assert!(
+            try_flags(1 << 7, &[]).is_none()
+                && try_flags(1 << ROSTER_FLAG_SHIFT, &[]).is_none()
+                && try_flags(0, &[0xFF]).is_none()
+        );
     }
 }

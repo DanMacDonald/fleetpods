@@ -119,6 +119,30 @@ impl Wake {
         let _ = poll_in_or_wake(self.raw(), None, timeout_ms);
     }
 }
+pub fn remaining_ms(until: Instant, now: Instant) -> i32 {
+    until.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32
+}
+pub fn wait_retry<J>(
+    jobs: &Receiver<Option<J>>,
+    wake: &Wake,
+    delay: Duration,
+    mut on_job: impl FnMut(J),
+) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        loop {
+            match jobs.try_recv() {
+                Ok(Some(job)) => on_job(job),
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => return false,
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        let now = Instant::now();
+        ret!(now >= deadline, true);
+        wake.wait(remaining_ms(deadline, now));
+        wake.drain();
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct MonoOrigin(Instant);
 impl Default for MonoOrigin {

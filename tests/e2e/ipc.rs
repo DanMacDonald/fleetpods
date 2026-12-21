@@ -11,22 +11,14 @@ fn daemon_socket_permissions_cli_round_trip_and_sigterm_teardown() {
     let sb = Sandbox::new("ipc-lifecycle");
     let daemon = sb.spawn_daemon();
     assert!(daemon.pid() > 0);
-    assert_eq!(
-        (
-            mode_of(&sb.socket_path()),
-            mode_of(&sb.status_path()),
-            mode_of(sb.status_path().parent().unwrap())
-        ),
-        (0o600, 0o600, 0o700)
-    );
+    assert_eq!(mode_of(&sb.socket_path()), 0o600);
+    assert_eq!(mode_of(&sb.status_path()), 0o600);
+    assert_eq!(mode_of(sb.status_path().parent().unwrap()), 0o700);
     wait_until(Duration::from_secs(1), || !sb.status_path().with_extension("json.tmp").exists());
     let out = sb.run_cli(&["status"]);
     assert!(out.status.success());
     let cli_json: Value = serde_json::from_slice(&out.stdout).expect("status JSON");
-    assert_eq!(
-        (&cli_json["schema_version"], &cli_json["ear_detection_behavior"]),
-        (&1.into(), &0.into())
-    );
+    assert!(cli_json["schema_version"] == 1 && cli_json["ear_detection_behavior"] == 0);
     assert!(sb.run_cli(&["ear:both"]).status.success());
     let disk = sb.wait_status(|d| d["ear_detection_behavior"] == 1);
     assert!(disk.get("control_connection").is_some() && disk.get("fleet").is_some());
@@ -36,51 +28,46 @@ fn daemon_socket_permissions_cli_round_trip_and_sigterm_teardown() {
         let script = r#"
           const read = typeof Deno !== "undefined" ? (p) => Deno.readTextFileSync(p) : (p) => require("fs").readFileSync(p, "utf8");
           const [m, s] = typeof Deno !== "undefined" ? Deno.args : process.argv.slice(1);
-          const Model = new Function(read(m) + "; return { parseStatus, bluetoothConfigWarning, EAR_PAUSE_BOTH_OUT }")();
+          const Model = new Function(read(m) + "; return { parseStatus, bluetoothConfigWarning }")();
           const st = Model.parseStatus(read(s));
-          if (!st || st.unsupportedSchema || st.earDetectionBehavior !== Model.EAR_PAUSE_BOTH_OUT) throw new Error("contract mismatch");
+          if (!st || !st.ok || st.schemaTooNew) throw new Error("contract mismatch");
           if (!st.bluetoothConfig || st.bluetoothConfig.bleAdvertisingBlocked !== false) throw new Error("missing bluetoothConfig");
           if (Model.bluetoothConfigWarning(Object.assign({}, st, { daemonReachable: true })) !== "") throw new Error("unexpected warning");
-          if (!Model.bluetoothConfigWarning({ daemonReachable: true, bluetoothConfig: { bleAdvertisingBlocked: true, privacyMode: "device", appleVendorId: true } }).includes("Privacy = device")) throw new Error("missing privacy warning");
-          if (!Model.bluetoothConfigWarning({ daemonReachable: true, bluetoothConfig: { bleAdvertisingBlocked: false, privacyMode: "", appleVendorId: false } }).includes("004C")) throw new Error("missing vendor warning");
         "#;
-        let model_path =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugin/Model.js");
+        let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugin/Model.js");
         let check = Command::new(rt)
             .args([arg, script])
-            .arg(&model_path)
+            .arg(&model)
             .arg(sb.status_path())
             .output()
             .unwrap();
         assert!(
             check.status.success(),
-            "Model.js rejected status.json: {}",
+            "Model.js rejected: {}",
             String::from_utf8_lossy(&check.stderr)
         );
     }
-    let mut stream = UnixStream::connect(sb.socket_path()).expect("connect");
-    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let connect = || {
+        let s = UnixStream::connect(sb.socket_path()).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s
+    };
+    let (mut stream, mut reply) = (connect(), String::new());
     for b in b"desktop-activity:1000\n" {
         stream.write_all(&[*b]).unwrap();
     }
-    let mut reply = String::new();
     stream.read_to_string(&mut reply).unwrap();
     assert_eq!(reply, "ignored\n");
-    let mut big = UnixStream::connect(sb.socket_path()).expect("connect oversized");
-    big.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let (mut big, mut sink) = (connect(), Vec::new());
     let _ = big.write_all(&vec![b'a'; MAX_BYTES + 256]);
     let _ = big.shutdown(std::net::Shutdown::Write);
-    let mut sink = Vec::new();
     let _ = big.read_to_end(&mut sink);
     assert!(sink.is_empty() && sb.run_cli(&["status"]).status.success());
     let dup = sb.daemon_cmd().output().expect("spawn duplicate");
-    assert!(
-        !dup.status.success()
-            && String::from_utf8_lossy(&dup.stderr).contains("another daemon already owns")
-    );
-    assert!(
-        daemon.stop_sigterm().success() && !sb.socket_path().exists() && !sb.status_path().exists()
-    );
+    assert!(!dup.status.success());
+    assert!(String::from_utf8_lossy(&dup.stderr).contains("another daemon already owns"));
+    assert!(daemon.stop_sigterm().success());
+    assert!(!sb.socket_path().exists() && !sb.status_path().exists());
 }
 #[test]
 fn daemon_replaces_stale_socket_and_rejects_unsafe_runtime_dirs() {

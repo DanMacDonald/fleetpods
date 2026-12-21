@@ -13,31 +13,17 @@ pub enum Kind {
     Connection = 3,
     Complete = 4,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Answer {
-    Ok = 0,
-    Busy = 1,
-    Unavailable = 2,
-    RosterChanged = 3,
-    WriteFailed = 4,
-    TimedOut = 5,
-    ConnectionFailed = 6,
-    VerifyConnection = 7,
-}
-impl Answer {
-    pub fn text(self) -> &'static str {
-        const S: [&str; 8] = [
-            "ok",
-            "peer_busy",
-            "control_unavailable",
-            "roster_changed",
-            "priority_write_failed",
-            "timed_out",
-            "connection_failed",
-            "verify_connection",
-        ];
-        S[self as usize]
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Answer => text {
+        Ok = "ok",
+        Busy = "peer_busy",
+        Unavailable = "control_unavailable",
+        RosterChanged = "roster_changed",
+        WriteFailed = "priority_write_failed",
+        TimedOut = "timed_out",
+        ConnectionFailed = "connection_failed",
+        VerifyConnection = "verify_connection",
     }
 }
 #[derive(Clone)]
@@ -73,23 +59,12 @@ pub fn advertise(m: &Message, keys: &FleetKeys) -> Option<Vec<u8>> {
     })?
 }
 pub fn read(packet: &[u8], keys: &FleetKeys) -> Option<Message> {
-    use Answer::*;
     const KINDS: [Kind; 4] = [Kind::Request, Kind::Admission, Kind::Connection, Kind::Complete];
-    const ANSWERS: [Answer; 8] = [
-        Ok,
-        Busy,
-        Unavailable,
-        RosterChanged,
-        WriteFailed,
-        TimedOut,
-        ConnectionFailed,
-        VerifyConnection,
-    ];
     let body = keys.open_fixed(VERSION, PACKET_LEN - 29, ROUTE_DOMAIN, packet)?;
     let mut r = Reader::new(&body);
     let m = Message {
         kind: *KINDS.get(usize::from(r.u8()?.checked_sub(1)?))?,
-        result: *ANSWERS.get(usize::from(r.u8()?))?,
+        result: Answer::from_idx(r.u8()?)?,
         source: r.addr()?,
         target: r.addr()?,
         source_session: r.take::<16>()?,
@@ -135,48 +110,32 @@ fn valid_message(m: &Message) -> bool {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum Phase {
-    #[default]
-    Idle,
-    WaitingAdmission,
-    Admitting,
-    Connecting,
-    WaitingConnection,
-    WaitingCompletion,
-    Success,
-    Failed,
+wire_enum! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum Phase => wire {
+        #[default]
+        Idle = "idle",
+        WaitingAdmission = "waiting_admission",
+        Admitting = "admitting",
+        Connecting = "connecting",
+        WaitingConnection = "waiting_connection",
+        WaitingCompletion = "waiting_completion",
+        Success = "success",
+        Failed = "failed",
+    }
 }
 impl Phase {
-    pub fn wire(self) -> &'static str {
-        const S: [&str; 8] = [
-            "idle",
-            "waiting_admission",
-            "admitting",
-            "connecting",
-            "waiting_connection",
-            "waiting_completion",
-            "success",
-            "failed",
-        ];
-        S[self as usize]
-    }
     pub fn busy(self) -> bool {
         !matches!(self, Self::Idle | Self::Success | Self::Failed)
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum Intent {
-    #[default]
-    None,
-    Claim,
-    Release,
-}
-impl Intent {
-    pub fn wire(self) -> &'static str {
-        ["none", "claim", "release"][self as usize]
+wire_enum! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum Intent => wire {
+        #[default]
+        None = "none",
+        Claim = "claim",
+        Release = "release",
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,38 +213,42 @@ impl Routing {
             .then(|| self.phase = Phase::WaitingCompletion)
             .is_some()
     }
+    fn finish(
+        &mut self,
+        phase: Phase,
+        result: &'static str,
+        error: &'static str,
+        at: UnixMs,
+    ) -> bool {
+        let Some(peer) = self.peer else { return false };
+        (self.phase, self.error) = (phase, error);
+        self.outcome = Some(Outcome { at, result, peer, retain: self.retain });
+        true
+    }
     pub fn complete(&mut self, tx: u64, alongside: bool, at: UnixMs) -> bool {
-        let (true, Some(peer)) = (tx == self.tx && self.phase.busy(), self.peer) else {
-            return false;
-        };
+        ret!(tx != self.tx || !self.phase.busy(), false);
         let helper = matches!(self.phase, Phase::Admitting | Phase::WaitingConnection);
-        let result = match (helper, alongside) {
+        let res = match (helper, alongside) {
             (true, true) => "admitted_alongside",
             (true, false) => "admitted",
             (false, true) => "joined_alongside",
             (false, false) => "joined",
         };
-        (self.phase, self.error) = (Phase::Success, "");
-        self.outcome = Some(Outcome { at, result, peer, retain: self.retain });
-        true
+        self.finish(Phase::Success, res, "", at)
     }
     pub fn fail(&mut self, tx: u64, reason: &'static str, at: UnixMs) -> bool {
         let ok = matches!(
             self.phase,
             Phase::WaitingAdmission | Phase::Admitting | Phase::WaitingConnection
         );
-        let (true, Some(peer)) = (tx == self.tx && ok, self.peer) else { return false };
-        (self.phase, self.error) = (Phase::Failed, reason);
-        self.outcome = Some(Outcome { at, result: reason, peer, retain: self.retain });
-        true
+        ret!(tx != self.tx || !ok, false);
+        self.finish(Phase::Failed, reason, reason, at)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn addr(b: u8) -> Address {
-        Address::new([b, 0, 0, 0, 0, 1]).unwrap()
-    }
+    use crate::fleet::testutil::addr;
     #[test]
     fn route_aead_round_trip_tamper_and_retain_guard() {
         let (keys, other) = (

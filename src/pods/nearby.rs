@@ -1,8 +1,8 @@
 use super::{
     air,
-    reports::{Accessory, Placement, REPORT_TTL_MS},
+    reports::{Accessory, REPORT_TTL_MS},
 };
-use crate::types::{Address, Evidence, LidState, Model, MonoMs};
+use crate::types::{Address, LidState, Model, MonoMs};
 use serde_json::{json, Value};
 const MAX_CANDIDATES: usize = 32;
 const SESSION_MS: u64 = 120_000;
@@ -16,15 +16,8 @@ pub(crate) struct Candidate {
 }
 impl Candidate {
     fn open_and_docked(&self, now: MonoMs) -> bool {
-        let r = &self.report;
-        let docked = |p: &Evidence<Placement>| {
-            p.fresh_at(now, REPORT_TTL_MS)
-                .is_some_and(|p| p.in_case == Some(true) && p.in_ear != Some(true))
-        };
-        !r.model.is_headset()
-            && r.lid.fresh_at(now, REPORT_TTL_MS) == Some(&LidState::Open)
-            && docked(&r.left_placement)
-            && docked(&r.right_placement)
+        self.report.lid.fresh_at(now, REPORT_TTL_MS) == Some(&LidState::Open)
+            && self.report.docked_with(|p| p.fresh_at(now, REPORT_TTL_MS))
     }
     pub(crate) fn pairing(&self, now: MonoMs) -> bool {
         self.report.pairing(now)
@@ -47,27 +40,31 @@ impl Nearby {
         self.candidates.retain(|c| {
             Some(c.address) == self.selected || now.saturating_since(c.seen) < SESSION_MS
         });
-        if !self.candidates.iter().any(|c| c.address == addr) {
-            if self.candidates.len() >= MAX_CANDIDATES {
-                let oldest = self
-                    .candidates
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| Some(c.address) != self.selected)
-                    .max_by_key(|(_, c)| now.saturating_since(c.seen))
-                    .unwrap()
-                    .0;
-                self.candidates.remove(oldest);
+        let i = match self.candidates.iter().position(|c| c.address == addr) {
+            Some(i) => i,
+            None => {
+                if self.candidates.len() >= MAX_CANDIDATES {
+                    let old = self
+                        .candidates
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| Some(c.address) != self.selected)
+                        .max_by_key(|(_, c)| now.saturating_since(c.seen))
+                        .unwrap()
+                        .0;
+                    self.candidates.remove(old);
+                }
+                self.candidates.push(Candidate {
+                    address: addr,
+                    report: Accessory::default(),
+                    seen: now,
+                    rssi: None,
+                    signal: None,
+                });
+                self.candidates.len() - 1
             }
-            self.candidates.push(Candidate {
-                address: addr,
-                report: Accessory::default(),
-                seen: now,
-                rssi: None,
-                signal: None,
-            });
-        }
-        let cand = self.candidates.iter_mut().find(|c| c.address == addr).unwrap();
+        };
+        let cand = &mut self.candidates[i];
         cand.seen = now;
         cand.report.note_model(model);
         if pairing.is_some() {
@@ -110,7 +107,7 @@ impl Nearby {
     }
     fn prefer_signal(&mut self, now: MonoMs) {
         ret!(self.focused_at.is_some_and(|at| now.saturating_since(at) < PAIRING_MS));
-        let signal = |c: &Candidate| {
+        let sig = |c: &Candidate| {
             c.signal
                 .filter(|(_, at)| {
                     now.saturating_since(*at) < SESSION_MS
@@ -119,24 +116,20 @@ impl Nearby {
                 .map_or(f64::NEG_INFINITY, |(s, _)| s)
         };
         let have_open = self.candidates.iter().any(|c| c.open_and_docked(now));
-        let eligible = |c: &&Candidate| {
+        let elig = |c: &&Candidate| {
             (c.report.ear_reported() || c.report.model.is_headset())
                 && (!have_open || c.open_and_docked(now))
         };
         let best = self
             .candidates
             .iter()
-            .filter(eligible)
-            .map(|c| (c.address, signal(c)))
+            .filter(elig)
+            .map(|c| (c.address, sig(c)))
             .max_by(|a, b| a.1.total_cmp(&b.1));
-        let cur = self
-            .candidates
-            .iter()
-            .filter(eligible)
-            .find(|c| Some(c.address) == self.selected)
-            .map(signal);
-        if let Some((addr, str)) = best {
-            if cur.is_none_or(|c| str > c && str >= c + 8.0) {
+        let cur =
+            self.candidates.iter().filter(elig).find(|c| Some(c.address) == self.selected).map(sig);
+        if let Some((addr, s)) = best {
+            if cur.is_none_or(|c| s > c && s >= c + 8.0) {
                 self.selected = Some(addr);
             }
         }
@@ -181,13 +174,9 @@ impl Nearby {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn addr(n: u8) -> Address {
-        Address::new([2, 0, 0, 0, 0, n]).unwrap()
-    }
+    use crate::fleet::testutil::addr;
     fn frame(model: u8, mode: u8, lid: u8) -> Vec<u8> {
-        let mut b = vec![7, 0x19, mode, model, 0x20, 0x55, 0x87, 0xb1, lid, 0, 4];
-        b.extend_from_slice(&[0; 16]);
-        b
+        [&[7, 0x19, mode, model, 0x20, 0x55, 0x87, 0xb1, lid, 0, 4][..], &[0; 16]].concat()
     }
     #[test]
     fn candidates_are_bounded_and_metadata_cannot_create_or_refresh_presence() {

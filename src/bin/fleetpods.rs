@@ -1,9 +1,8 @@
 use fleetpods::{linux::paths::SOCKET_NAME, panel::ipc, types::Address};
-use std::env;
-use std::fmt::Write as _;
 use std::io::{self, BufRead, Read, Write};
 use std::os::{fd::AsRawFd, unix::net::UnixStream};
-use std::{path::PathBuf, time::Duration};
+use std::path::{Path, PathBuf};
+use std::{env, fmt::Write as _, time::Duration};
 use zeroize::Zeroizing;
 fn die(msg: &str) -> ! {
     eprintln!("{msg}");
@@ -12,16 +11,14 @@ fn die(msg: &str) -> ! {
 fn read_pw(prompt: &str) -> Zeroizing<String> {
     let mut line = Zeroizing::new(String::new());
     if let Ok(mut file) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") {
-        let fd = file.as_raw_fd();
-        let mut old: libc::termios = unsafe { std::mem::zeroed() };
+        let (fd, mut old): (_, libc::termios) = (file.as_raw_fd(), unsafe { std::mem::zeroed() });
         let echoed = unsafe { libc::tcgetattr(fd, &mut old) == 0 };
         if echoed {
             let mut hidden = old;
             hidden.c_lflag &= !libc::ECHO;
             let _ = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &hidden) };
         }
-        let _ = write!(file, "{prompt}");
-        let _ = file.flush();
+        let _ = write!(file, "{prompt}").and_then(|_| file.flush());
         let res = io::BufReader::new(&file).read_line(&mut line);
         if echoed {
             let _ = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &old) };
@@ -33,9 +30,8 @@ fn read_pw(prompt: &str) -> Zeroizing<String> {
     } else if io::stdin().read_line(&mut line).is_err() {
         die("Could not read passphrase from stdin");
     }
-    while line.ends_with(['\n', '\r']) {
-        line.pop();
-    }
+    let len = line.trim_end_matches(['\n', '\r']).len();
+    line.truncate(len);
     line
 }
 fn read_new_pw() -> Zeroizing<String> {
@@ -72,38 +68,25 @@ fn fleet_json(act: &str, flag: Option<(&str, bool)>, fields: &[(&str, &str)]) ->
 }
 fn main() {
     let mut args = env::args();
-    let argv0 = args.next().unwrap_or_else(|| "fleetpods".to_string());
-    let name = PathBuf::from(&argv0)
-        .file_name()
-        .and_then(|t| t.to_str())
-        .unwrap_or("fleetpods")
-        .to_string();
+    let argv0 = args.next().unwrap_or_default();
+    let name = Path::new(&argv0).file_name().and_then(|t| t.to_str()).unwrap_or("fleetpods");
     let Some(cmd) = args.next() else {
-        usage(&name);
+        usage(name);
         std::process::exit(1);
     };
-    if matches!(cmd.as_str(), "--help" | "-h") {
-        usage(&name);
-        return;
-    }
-    if matches!(cmd.as_str(), "--version" | "-V") {
-        println!("{name} {}", env!("CARGO_PKG_VERSION"));
-        return;
+    match cmd.as_str() {
+        "--help" | "-h" => return usage(name),
+        "--version" | "-V" => return println!("{name} {}", env!("CARGO_PKG_VERSION")),
+        _ => {}
     }
     let rest: Vec<String> = args.collect();
     let rs: Vec<&str> = rest.iter().map(String::as_str).collect();
     let (command, wire): (String, Zeroizing<String>) = match (cmd.as_str(), rs.as_slice()) {
-        ("fleet", ["remove", addr]) | ("fleet", ["remove", addr, "--change-passphrase"]) => {
-            let Some(address) = Address::parse(addr) else {
-                die(&format!(
-                    "Usage: {name} fleet remove <Bluetooth address> [--change-passphrase]"
-                ));
-            };
-            let (pw, disp, npw) = (
-                read_pw("Fleet passphrase: "),
-                address.display(),
-                (rs.len() == 3).then(read_new_pw),
-            );
+        ("fleet", ["remove", addr]) | ("fleet", ["remove", addr, "--change-passphrase"])
+            if Address::parse(addr).is_some() =>
+        {
+            let disp = Address::parse(addr).unwrap().display();
+            let (pw, npw) = (read_pw("Fleet passphrase: "), (rs.len() == 3).then(read_new_pw));
             let mut fields = vec![("address", disp.as_str()), ("passphrase", pw.as_str())];
             if let Some(ref np) = npw {
                 fields.push(("new_passphrase", np.as_str()));
@@ -113,17 +96,14 @@ fn main() {
         ("fleet", ["remove", ..]) => {
             die(&format!("Usage: {name} fleet remove <Bluetooth address> [--change-passphrase]"))
         }
-        ("fleet", ["admin", "unlock"]) | ("fleet", ["admin", "unlock", "--session"]) => {
-            let pw = read_pw("Fleet passphrase: ");
-            (
-                cmd,
-                fleet_json(
-                    "admin_unlock",
-                    Some(("stay_signed_in", rs.len() == 2)),
-                    &[("passphrase", &pw)],
-                ),
-            )
-        }
+        ("fleet", ["admin", "unlock"]) | ("fleet", ["admin", "unlock", "--session"]) => (
+            cmd,
+            fleet_json(
+                "admin_unlock",
+                Some(("stay_signed_in", rs.len() == 2)),
+                &[("passphrase", &read_pw("Fleet passphrase: "))],
+            ),
+        ),
         ("fleet", ["admin", "lock"]) => (cmd, fleet_json("admin_lock", None, &[])),
         ("fleet", ["admin", "passwd"]) => {
             let (pw, npw) = (read_pw("Current fleet passphrase: "), read_new_pw());
@@ -141,11 +121,8 @@ fn main() {
         }
         ("fleet", ["reset"]) => ("fleet-reset".into(), Zeroizing::new("fleet-reset".into())),
         ("audio", ["reset"]) => ("audio-reset".into(), Zeroizing::new("audio-reset".into())),
-        ("select", [addr]) => {
-            let Some(a) = Address::parse(addr) else {
-                die(&format!("Usage: {name} select <Bluetooth address>"));
-            };
-            let s = format!("select:{}", a.display());
+        ("select", [addr]) if Address::parse(addr).is_some() => {
+            let s = format!("select:{}", Address::parse(addr).unwrap().display());
             (s.clone(), Zeroizing::new(s))
         }
         ("select", _) => die(&format!("Usage: {name} select <Bluetooth address>")),
@@ -167,7 +144,7 @@ fn main() {
             (cmd, Zeroizing::new(wire))
         }
         _ => {
-            usage(&name);
+            usage(name);
             std::process::exit(1);
         }
     };
@@ -191,15 +168,11 @@ fn main() {
     let secs = if matches!(command.as_str(), "fleet-reset" | "fleet") { 120 } else { 1 };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(secs)));
     let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
-    loop {
+    while buf.len() <= ipc::MAX_BYTES {
         match stream.read(&mut tmp) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-        if buf.len() > ipc::MAX_BYTES {
-            break;
+            _ => break,
         }
     }
     if buf.is_empty() {

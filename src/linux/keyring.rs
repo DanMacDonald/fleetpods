@@ -3,7 +3,8 @@ use crate::fleet::crypto::{Reader, SecretBytes, KEYRING_APP, KEYRING_SCHEMA};
 use crate::fleet::envelope::{open_envelope, AdminSession, DeviceKeypair, RevocationNotice};
 use crate::fleet::envelope::{SealedRevocation, OLD_KEY_RING_LIMIT};
 use crate::fleet::members::{AccessoryKeys, Fleet, GroupKey, LegacyV1, REVOKED_PROOF_LIMIT};
-use crate::linux::{bluez::Props, os, paths};
+use crate::linux::bluez::{var, Props};
+use crate::linux::{os, paths};
 use crate::types::{Address, FleetId};
 use dbus::arg::{AppendAll, ReadAll, RefArg, Variant};
 use dbus::{blocking::Connection, Path};
@@ -143,17 +144,14 @@ fn persist_revocation_paths(
 ) -> Result<(), (Vec<StoredRevocation>, String)> {
     let mut merged = Vec::new();
     for p in [pri, bak].into_iter().flatten() {
-        if let Ok(entries) = load_revocations_at(p) {
-            merge_revs(&mut merged, entries);
-        }
+        merge_revs(&mut merged, load_revocations_at(p).unwrap_or_default());
     }
     upsert_revocation(&mut merged, e);
-    let write = |p: Option<&FsPath>, m: &str| {
-        p.map_or_else(|| Err(m.to_string()), |p| write_revocations_at(p, &merged))
+    let w = |p: Option<&FsPath>, m: &str| {
+        p.map_or_else(|| Err(m.into()), |p| write_revocations_at(p, &merged))
     };
-    let p_res = write(pri, "state directory is not set");
-    let b_res = write(bak, "config directory is not set");
-    p_res.or(b_res).map_err(|err| (merged, err))
+    let (pr, br) = (w(pri, "state directory is not set"), w(bak, "config directory is not set"));
+    pr.or(br).map_err(|err| (merged, err))
 }
 pub(super) fn persist_revocation(entry: StoredRevocation) -> Result<(), String> {
     let primary = revocations_path();
@@ -203,11 +201,9 @@ fn decode_v1_legacy(bytes: &[u8]) -> Option<LegacyV1> {
 }
 pub fn encode(fleet: &Fleet) -> SecretBytes {
     let raw = fleet.raw_envelope.as_bytes();
-    let (env_len, old_n, proof_n) = (
-        u16::try_from(raw.len()).unwrap_or(0),
-        fleet.old_keys.len().min(OLD_KEY_RING_LIMIT),
-        fleet.revoked_proofs.len().min(REVOKED_PROOF_LIMIT),
-    );
+    let env_len = u16::try_from(raw.len()).unwrap_or(0);
+    let old_n = fleet.old_keys.len().min(OLD_KEY_RING_LIMIT);
+    let proof_n = fleet.revoked_proofs.len().min(REVOKED_PROOF_LIMIT);
     let mut out = Vec::with_capacity(4 + raw.len() + old_n * 32);
     out.push(RECORD_VERSION);
     out.extend_from_slice(&env_len.to_be_bytes());
@@ -258,6 +254,7 @@ pub fn encode_keys(keys: &BTreeMap<Address, AccessoryKeys>) -> SecretBytes {
     SecretBytes::new(serde_json::to_vec(&json!({ "keys": entries })).unwrap_or_default())
 }
 pub fn decode_keys(bytes: &[u8]) -> Option<BTreeMap<Address, AccessoryKeys>> {
+    let b16 = |e: &Value, k| unb64(e.get(k)?.as_str()?)?.try_into().ok();
     serde_json::from_slice::<Value>(bytes)
         .ok()?
         .get("keys")?
@@ -266,10 +263,7 @@ pub fn decode_keys(bytes: &[u8]) -> Option<BTreeMap<Address, AccessoryKeys>> {
         .map(|e| {
             Some((
                 Address::parse(e.get("address")?.as_str()?)?,
-                AccessoryKeys {
-                    irk: unb64(e.get("irk")?.as_str()?)?.try_into().ok()?,
-                    encryption: unb64(e.get("enc")?.as_str()?)?.try_into().ok()?,
-                },
+                AccessoryKeys { irk: b16(e, "irk")?, encryption: b16(e, "enc")? },
             ))
         })
         .collect()
@@ -304,53 +298,35 @@ impl Client {
     ) -> Result<R, String> {
         self.bus.with_proxy(SERVICE, p, TIMEOUT).method_call(i, m, a).map_err(|e| e.to_string())
     }
+    fn svc<R: ReadAll, A: AppendAll>(&self, m: &str, a: A) -> Result<R, String> {
+        self.call("/org/freedesktop/secrets", "org.freedesktop.Secret.Service", m, a)
+    }
     fn session_path(&mut self) -> Result<Path<'static>, String> {
-        if self.session.is_none() {
-            let (_, p): (Variant<Box<dyn RefArg>>, Path<'static>) = self.call(
-                "/org/freedesktop/secrets",
-                "org.freedesktop.Secret.Service",
-                "OpenSession",
-                ("plain", Variant(String::new())),
-            )?;
-            self.session = Some(p);
+        if let Some(p) = &self.session {
+            return Ok(p.clone());
         }
-        Ok(self.session.clone().unwrap())
+        let (_, p): (Variant<Box<dyn RefArg>>, Path<'static>) =
+            self.svc("OpenSession", ("plain", Variant(String::new())))?;
+        self.session = Some(p.clone());
+        Ok(p)
     }
     fn search(&self, name: &str) -> Result<(Vec<Path<'static>>, Vec<Path<'static>>), String> {
-        self.call(
-            "/org/freedesktop/secrets",
-            "org.freedesktop.Secret.Service",
-            "SearchItems",
-            (attributes(name),),
-        )
+        self.svc("SearchItems", (attributes(name),))
     }
     fn load_item(&mut self, name: &str) -> Result<SecretLoad, String> {
-        let (unlocked, locked) = self.search(name)?;
-        ret!(
-            unlocked.is_empty(),
-            Ok(if locked.is_empty() { SecretLoad::Missing } else { SecretLoad::Locked })
-        );
-        let session = self.session_path()?;
-        let (s,): (Secret,) =
-            self.call(&unlocked[0], "org.freedesktop.Secret.Item", "GetSecret", (&session,))?;
-        Ok(if s.2.is_empty() {
-            SecretLoad::Missing
-        } else {
-            SecretLoad::Found(SecretBytes::new(s.2))
-        })
+        let (u, l) = self.search(name)?;
+        ret!(u.is_empty(), Ok(if l.is_empty() { SecretLoad::Missing } else { SecretLoad::Locked }));
+        let s = self.session_path()?;
+        let ((_, _, v, _),): (Secret,) =
+            self.call(&u[0], "org.freedesktop.Secret.Item", "GetSecret", (&s,))?;
+        Ok(if v.is_empty() { SecretLoad::Missing } else { SecretLoad::Found(SecretBytes::new(v)) })
     }
     fn store_secret(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
         let session = self.session_path()?;
         let secret = (&session, &[] as &[u8], bytes, "application/octet-stream");
         let props: Props = HashMap::from([
-            (
-                "org.freedesktop.Secret.Item.Label".into(),
-                Variant(Box::new(format!("FleetPods {name}")) as Box<dyn RefArg>),
-            ),
-            (
-                "org.freedesktop.Secret.Item.Attributes".into(),
-                Variant(Box::new(attributes(name)) as Box<dyn RefArg>),
-            ),
+            ("org.freedesktop.Secret.Item.Label".into(), var(format!("FleetPods {name}"))),
+            ("org.freedesktop.Secret.Item.Attributes".into(), var(attributes(name))),
         ]);
         let (item, prompt): (Path<'static>, Path<'static>) = self.call(
             "/org/freedesktop/secrets/aliases/default",
@@ -365,16 +341,16 @@ impl Client {
         Ok(())
     }
     fn delete_item(&self, name: &str) -> Result<(), String> {
-        let (unlocked, locked) = self.search(name)?;
+        let (u, l) = self.search(name)?;
         ret!(
-            !locked.is_empty(),
+            !l.is_empty(),
             Err(format!("{name} keyring item is locked; unlock the keyring and retry"))
         );
-        for item in unlocked {
-            let (prompt,): (Path<'static>,) =
+        for item in u {
+            let (p,): (Path<'static>,) =
                 self.call(item, "org.freedesktop.Secret.Item", "Delete", ())?;
             ret!(
-                prompt.as_str() != Some("/"),
+                p.as_str() != Some("/"),
                 Err(format!("{name} deletion requires keyring confirmation; unlock and retry"))
             );
         }
@@ -386,12 +362,53 @@ impl Client {
         Ok(())
     }
     fn clear_fleet(&self) -> Result<(), String> {
-        let mut err =
-            self.delete_item(FLEET_V1_ITEM).err().or_else(|| self.delete_item(FLEET_ITEM).err());
-        if let Err(e) = self.delete_item(ADMIN_KEY_ITEM) {
-            err.get_or_insert(e);
+        let mut err = Ok(());
+        for item in [FLEET_V1_ITEM, FLEET_ITEM, ADMIN_KEY_ITEM] {
+            err = err.and(self.delete_item(item));
         }
-        err.map_or(Ok(()), Err)
+        err
+    }
+    fn resolve_fleet(
+        &mut self,
+        dk: DeviceKeypair,
+        revs: &[StoredRevocation],
+    ) -> Result<Load, String> {
+        Ok(match self.load_item(FLEET_ITEM)? {
+            SecretLoad::Locked => Load::Locked,
+            SecretLoad::Found(s) => match resolve_loaded_fleet(&s, &dk, revs) {
+                Ok(Some(fleet)) => {
+                    let admin_session = match self.load_item(ADMIN_KEY_ITEM) {
+                        Ok(SecretLoad::Found(s)) => AdminSession::decode(&s)
+                            .filter(|a| a.keypair.public() == fleet.admin_pk)
+                            .or_else(|| {
+                                let _ = self.delete_item(ADMIN_KEY_ITEM);
+                                None
+                            }),
+                        _ => None,
+                    };
+                    Load::Open { device_key: dk, fleet: Box::new(fleet), admin_session }
+                }
+                Ok(None) => {
+                    match self.clear_fleet() {
+                        Ok(()) => eprintln!("fleetpodsd: rejected revoked saved fleet roster; cleared keyring"),
+                        Err(e) => eprintln!("fleetpodsd: rejected revoked saved fleet roster, but could not clear keyring yet: {e}"),
+                    }
+                    Load::Missing { device_key: dk }
+                }
+                Err(m) => Load::Invalid(m.to_string()),
+            },
+            SecretLoad::Missing => match self.load_item(FLEET_V1_ITEM)? {
+                SecretLoad::Locked => Load::Locked,
+                SecretLoad::Found(b) => match decode_v1_legacy(&b) {
+                    Some(legacy) => Load::LegacyV1 { device_key: dk, legacy },
+                    None => {
+                        let _ = self.delete_item(FLEET_V1_ITEM);
+                        Load::Missing { device_key: dk }
+                    }
+                },
+                SecretLoad::Missing => Load::Missing { device_key: dk },
+            },
+        })
     }
 }
 pub fn load() -> Result<(Load, Vec<StoredRevocation>), String> {
@@ -421,54 +438,17 @@ pub fn load() -> Result<(Load, Vec<StoredRevocation>), String> {
             key
         }
     };
-    let load = match client.load_item(FLEET_ITEM)? {
-        SecretLoad::Locked => Load::Locked,
-        SecretLoad::Found(s) => match resolve_loaded_fleet(&s, &device_key, &revs) {
-            Ok(Some(fleet)) => {
-                let admin_session = match client.load_item(ADMIN_KEY_ITEM) {
-                    Ok(SecretLoad::Found(s)) => AdminSession::decode(&s)
-                        .filter(|a| a.keypair.public() == fleet.admin_pk)
-                        .or_else(|| {
-                            let _ = client.delete_item(ADMIN_KEY_ITEM);
-                            None
-                        }),
-                    _ => None,
-                };
-                Load::Open { device_key, fleet: Box::new(fleet), admin_session }
-            }
-            Ok(None) => {
-                match client.clear_fleet() {
-                    Ok(()) => eprintln!("fleetpodsd: rejected revoked saved fleet roster; cleared keyring"),
-                    Err(e) => eprintln!("fleetpodsd: rejected revoked saved fleet roster, but could not clear keyring yet: {e}"),
-                }
-                Load::Missing { device_key }
-            }
-            Err(m) => Load::Invalid(m.to_string()),
-        },
-        SecretLoad::Missing => match client.load_item(FLEET_V1_ITEM)? {
-            SecretLoad::Locked => Load::Locked,
-            SecretLoad::Found(b) => match decode_v1_legacy(&b) {
-                Some(legacy) => Load::LegacyV1 { device_key, legacy },
-                None => {
-                    let _ = client.delete_item(FLEET_V1_ITEM);
-                    Load::Missing { device_key }
-                }
-            },
-            SecretLoad::Missing => Load::Missing { device_key },
-        },
-    };
-    Ok((load, revs))
+    Ok((client.resolve_fleet(device_key, &revs)?, revs))
 }
 pub(crate) struct KeyringCleared(());
 pub(super) fn store(fleet: &Fleet) -> Result<bool, String> {
     let mut client = Client::open()?;
     client.store_secret(FLEET_ITEM, &encode(fleet))?;
-    Ok(client
-        .delete_item(FLEET_V1_ITEM)
-        .inspect_err(|e| {
-            eprintln!("fleetpodsd: stored fleet-v2, but could not delete legacy fleet-v1 yet: {e}")
-        })
-        .is_err())
+    let del = client.delete_item(FLEET_V1_ITEM);
+    if let Err(e) = &del {
+        eprintln!("fleetpodsd: stored fleet-v2, but could not delete legacy fleet-v1 yet: {e}");
+    }
+    Ok(del.is_err())
 }
 pub(super) fn clear_fleet() -> Result<KeyringCleared, String> {
     Client::open()?.clear_fleet().map(|()| KeyringCleared(()))
@@ -494,68 +474,40 @@ fn attributes(name: &str) -> HashMap<String, String> {
     ])
 }
 #[cfg(test)]
-impl KeyringCleared {
-    pub(crate) fn for_test() -> Self {
-        Self(())
-    }
-}
-#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::envelope::{
-        AdminKeybox, AdminKeypair, AdminRotationLink, RosterBody, RosterMember,
-        KDF_PROFILE_TEST_FAST,
-    };
-    use crate::types::{FleetId, UnixMs};
-    fn addr(n: u8) -> Address {
-        Address::new([0x10, 0, 0, 0, 0, n]).unwrap()
-    }
-    fn test_fleet(
-        fleet_id: FleetId,
-        epoch: u32,
-        admin: &AdminKeypair,
-        chain: Vec<AdminRotationLink>,
-        d1: &DeviceKeypair,
-        d2: &DeviceKeypair,
-        old: VecDeque<GroupKey>,
-    ) -> Fleet {
-        let body = RosterBody {
-            id: fleet_id,
-            epoch,
-            prev_hash: [epoch as u8; 32],
-            issued_at: UnixMs(5_000 + u64::from(epoch)),
-            admin_pk: admin.public(),
-            admin_keybox: AdminKeybox::wrap("secret", fleet_id, admin, KDF_PROFILE_TEST_FAST)
-                .unwrap(),
-            admin_key_chain: chain,
-            members: vec![
-                RosterMember { x25519_pk: d1.public(), address: addr(1), label: "gram".into() },
-                RosterMember { x25519_pk: d2.public(), address: addr(2), label: "xps".into() },
-            ],
-        };
-        Fleet::seal(&body, &GroupKey::new([0x11; 32]), admin, d1, old).unwrap()
-    }
-    fn test_rev(
-        fleet_id: FleetId,
-        epoch: u32,
-        a: Address,
-        dev: &DeviceKeypair,
-        admin: &AdminKeypair,
-        chain: Vec<AdminRotationLink>,
-    ) -> StoredRevocation {
-        StoredRevocation {
-            fleet_id,
-            device_pk: dev.public(),
-            address: a,
-            notice: RevocationNotice::sign(fleet_id, epoch, a, dev.public(), admin, chain),
+    use crate::fleet::envelope::{AdminKeypair, AdminRotationLink};
+    use crate::fleet::testutil::{addr, adm, body, dev, fid};
+    impl KeyringCleared {
+        pub(crate) fn for_test() -> Self {
+            Self(())
         }
+    }
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let rand = crate::linux::os::random_array::<4>().unwrap()[0];
+        let d = std::env::temp_dir().join(format!("fleetpods-{tag}-{}-{rand}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn test_fleet(id: u8, ep: u32, a: &AdminKeypair, ch: Vec<AdminRotationLink>) -> Fleet {
+        let mut b = body(id, ep, a, &[(1, "gram"), (2, "xps")]);
+        b.admin_key_chain = ch;
+        Fleet::seal(&b, &GroupKey::new([0x11; 32]), a, &dev(1), VecDeque::new()).unwrap()
+    }
+    fn test_rev(id: u8, ep: u32, n: u8, a: &AdminKeypair) -> StoredRevocation {
+        let (fleet_id, device_pk, address) = (fid(id), dev(n).public(), addr(n));
+        let notice = RevocationNotice::sign(fleet_id, ep, address, device_pk, a, vec![]);
+        StoredRevocation { fleet_id, device_pk, address, notice }
     }
     #[test]
     fn fleet_deletion_attributes_cannot_match_accessory_or_device_keys() {
         let fleet = attributes(FLEET_ITEM);
-        assert_eq!(fleet.get("application").map(String::as_str), Some(KEYRING_APP));
-        assert_eq!(fleet.get("name").map(String::as_str), Some("fleet-v2"));
-        assert_eq!(fleet.get("xdg:schema").map(String::as_str), Some(KEYRING_SCHEMA));
+        let get = |k| fleet.get(k).map(String::as_str);
+        assert_eq!(
+            (get("application"), get("name"), get("xdg:schema")),
+            (Some(KEYRING_APP), Some("fleet-v2"), Some(KEYRING_SCHEMA))
+        );
         for name in [IRK_ITEM, ENC_ITEM, KEYS_ITEM, DEVICE_KEY_ITEM, REVOCATIONS_ITEM] {
             let keys = attributes(name);
             assert!(!fleet.iter().all(|(k, v)| keys.get(k) == Some(v)));
@@ -563,101 +515,60 @@ mod tests {
     }
     #[test]
     fn accessory_keys_round_trip_per_address() {
+        let a = |s| Address::parse(s).unwrap();
         let keys = BTreeMap::from([
-            (
-                Address::parse("10:B5:88:96:4D:AE").unwrap(),
-                AccessoryKeys { irk: [1; 16], encryption: [2; 16] },
-            ),
-            (
-                Address::parse("CC:22:FE:54:DF:C7").unwrap(),
-                AccessoryKeys { irk: [3; 16], encryption: [4; 16] },
-            ),
+            (a("10:B5:88:96:4D:AE"), AccessoryKeys { irk: [1; 16], encryption: [2; 16] }),
+            (a("CC:22:FE:54:DF:C7"), AccessoryKeys { irk: [3; 16], encryption: [4; 16] }),
         ]);
         assert_eq!(decode_keys(&encode_keys(&keys)), Some(keys));
-        assert!(decode_keys(b"{\"keys\":[]}").is_some_and(|m| m.is_empty()));
-        assert!(decode_keys(b"not json").is_none());
+        assert!(
+            decode_keys(b"{\"keys\":[]}").is_some_and(|m| m.is_empty())
+                && decode_keys(b"not json").is_none()
+        );
     }
     #[test]
     fn fleet_v2_record_round_trips_and_verifies_under_device_key() {
-        let (dev1, dev2, stranger) = (
-            DeviceKeypair::from_secret([1; 32]),
-            DeviceKeypair::from_secret([2; 32]),
-            DeviceKeypair::from_secret([9; 32]),
-        );
-        let (admin, fleet_id) = (AdminKeypair::from_secret([7; 32]), FleetId::new([0xab; 16]));
-        let mut fleet = test_fleet(
-            fleet_id,
-            3,
-            &admin,
-            vec![],
-            &dev1,
-            &dev2,
-            VecDeque::from([GroupKey::new([0x09; 32])]),
-        );
-        let removed_dev = DeviceKeypair::from_secret([3; 32]);
-        let sealed_rev =
-            RevocationNotice::sign(fleet_id, 4, addr(3), removed_dev.public(), &admin, vec![])
-                .seal_for(removed_dev.public())
-                .unwrap();
+        let (d1, admin, id) = (dev(1), adm(7), fid(0xab));
+        let mut fleet = test_fleet(0xab, 3, &admin, vec![]);
+        fleet.old_keys.push_back(GroupKey::new([0x09; 32]));
+        let sealed_rev = test_rev(0xab, 4, 3, &admin).notice.seal_for(dev(3).public()).unwrap();
         fleet.record_revoked_proof(addr(3), sealed_rev.clone());
         let bytes = encode(&fleet);
-        let decoded = decode(&bytes, &dev1).unwrap();
-        assert_eq!(
-            (decoded.id, decoded.epoch, decoded.members[0].label.as_str()),
-            (fleet_id, 3, "gram")
-        );
+        let decoded = decode(&bytes, &d1).unwrap();
+        assert_eq!((decoded.id, decoded.epoch, decoded.members[0].label.as_str()), (id, 3, "gram"));
         assert_eq!(decoded.old_keys.iter().collect::<Vec<_>>(), vec![&GroupKey::new([0x09; 32])]);
         assert_eq!(decoded.revoked_proofs.get(&addr(3)), Some(&sealed_rev));
-        assert!(decode(&bytes, &stranger).is_none() && decode(b"bad", &dev1).is_none());
-        // Record without trailing revoked_proofs section still decodes cleanly.
+        assert!(decode(&bytes, &dev(9)).is_none() && decode(b"bad", &d1).is_none());
         let raw = fleet.raw_envelope.as_bytes();
         let v2 = [&[RECORD_VERSION][..], &(raw.len() as u16).to_be_bytes(), raw, &[1], &[0x09; 32]]
             .concat();
-        let decoded_v2 = decode(&v2, &dev1).unwrap();
-        assert_eq!(decoded_v2.id, fleet_id);
-        assert!(decoded_v2.revoked_proofs.is_empty());
+        let decoded_v2 = decode(&v2, &d1).unwrap();
+        assert!(decoded_v2.id == id && decoded_v2.revoked_proofs.is_empty());
     }
     #[test]
     fn persisted_revocation_rejects_retained_roster_and_allows_reenrollment() {
-        let (dev1, dev2) =
-            (DeviceKeypair::from_secret([1; 32]), DeviceKeypair::from_secret([2; 32]));
-        let (admin1, admin2) =
-            (AdminKeypair::from_secret([7; 32]), AdminKeypair::from_secret([8; 32]));
-        let fleet_id = FleetId::new([0xcd; 16]);
-        let enc2 = encode(&test_fleet(fleet_id, 2, &admin1, vec![], &dev1, &dev2, VecDeque::new()));
-        let dir =
-            std::env::temp_dir().join(format!("fleetpods-revocations-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let (d1, a1, a2) = (dev(1), adm(7), adm(8));
+        let enc2 = encode(&test_fleet(0xcd, 2, &a1, vec![]));
+        let dir = tmp_dir("revocations");
         let rev_path = dir.join(REVOCATIONS_FILE);
         let empty = load_revocations_at(&rev_path).unwrap();
-        assert!(empty.is_empty() && resolve_loaded_fleet(&enc2, &dev1, &empty).unwrap().is_some());
-        // Forged (no continuity chain) and stale (epoch <= current) revocations cannot reject.
-        assert!(resolve_loaded_fleet(
-            &enc2,
-            &dev1,
-            &[test_rev(fleet_id, 3, addr(1), &dev1, &admin2, vec![])]
-        )
-        .unwrap()
-        .is_some());
-        assert!(resolve_loaded_fleet(
-            &enc2,
-            &dev1,
-            &[test_rev(fleet_id, 2, addr(1), &dev1, &admin1, vec![])]
-        )
-        .unwrap()
-        .is_some());
-        let link = AdminRotationLink::sign(fleet_id, &admin1, admin2.public());
-        let valid = test_rev(fleet_id, 3, addr(1), &dev1, &admin2, vec![link.clone()]);
+        assert!(empty.is_empty() && resolve_loaded_fleet(&enc2, &d1, &empty).unwrap().is_some());
+        for bad in [test_rev(0xcd, 3, 1, &a2), test_rev(0xcd, 2, 1, &a1)] {
+            assert!(resolve_loaded_fleet(&enc2, &d1, &[bad]).unwrap().is_some());
+        }
+        let link = AdminRotationLink::sign(fid(0xcd), &a1, a2.public());
+        let mut valid = test_rev(0xcd, 3, 1, &a2);
+        valid.notice =
+            RevocationNotice::sign(fid(0xcd), 3, addr(1), d1.public(), &a2, vec![link.clone()]);
         persist_revocation_at(&rev_path, valid.clone()).unwrap();
         let loaded = load_revocations_at(&rev_path).unwrap();
         assert_eq!(loaded, vec![valid.clone()]);
-        assert!(resolve_loaded_fleet(&enc2, &dev1, &loaded).unwrap().is_none());
-        let enc4 =
-            encode(&test_fleet(fleet_id, 4, &admin2, vec![link], &dev1, &dev2, VecDeque::new()));
-        assert!(resolve_loaded_fleet(&enc4, &dev1, &loaded).unwrap().is_some());
+        assert!(resolve_loaded_fleet(&enc2, &d1, &loaded).unwrap().is_none());
+        let enc4 = encode(&test_fleet(0xcd, 4, &a2, vec![link]));
+        assert!(resolve_loaded_fleet(&enc4, &d1, &loaded).unwrap().is_some());
         fs::write(&rev_path, b"corrupt").unwrap();
         assert!(matches!(load_revocations_at(&rev_path), Err(RevocationLoadError::Corrupt(_))));
-        let newer = test_rev(fleet_id, 5, addr(1), &dev1, &admin2, vec![]);
+        let newer = test_rev(0xcd, 5, 1, &a2);
         persist_revocation_at(&rev_path, newer.clone()).unwrap();
         assert_eq!(load_revocations_at(&rev_path).unwrap(), vec![newer.clone()]);
         use std::os::unix::fs::PermissionsExt;
@@ -673,32 +584,16 @@ mod tests {
     }
     #[test]
     fn persist_revocation_merges_healthy_backup_when_healing_corrupt_primary() {
-        let dir = std::env::temp_dir().join(format!(
-            "fleetpods-rev-merge-{}-{}",
-            std::process::id(),
-            crate::linux::os::random_array::<8>().unwrap()[0]
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let (primary, backup) = (dir.join("primary.rev"), dir.join("backup.rev"));
-        let (dev1, dev2, admin) = (
-            DeviceKeypair::from_secret([11; 32]),
-            DeviceKeypair::from_secret([12; 32]),
-            AdminKeypair::from_secret([13; 32]),
-        );
-        let r1 = test_rev(FleetId::new([0x11; 16]), 2, addr(11), &dev1, &admin, vec![]);
-        let r2 = test_rev(FleetId::new([0x22; 16]), 3, addr(12), &dev2, &admin, vec![]);
+        let dir = tmp_dir("rev-merge");
+        let (primary, backup, admin) = (dir.join("primary.rev"), dir.join("backup.rev"), adm(13));
+        let (r1, r2) = (test_rev(0x11, 2, 11, &admin), test_rev(0x22, 3, 12, &admin));
         persist_revocation_at(&backup, r1.clone()).unwrap();
         fs::write(&primary, b"corrupt-primary").unwrap();
         persist_revocation_paths(Some(&primary), Some(&backup), r2.clone()).unwrap();
-        let (healed, updated) =
-            (load_revocations_at(&primary).unwrap(), load_revocations_at(&backup).unwrap());
-        assert!(
-            healed.contains(&r1)
-                && healed.contains(&r2)
-                && updated.contains(&r1)
-                && updated.contains(&r2)
-        );
+        for p in [&primary, &backup] {
+            let entries = load_revocations_at(p).unwrap();
+            assert!(entries.contains(&r1) && entries.contains(&r2));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

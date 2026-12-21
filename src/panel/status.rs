@@ -19,8 +19,21 @@ fn opt_addr(a: Option<Address>) -> String {
 fn unix_at(c: Clock, at: Option<MonoMs>) -> u64 {
     at.map_or(0, |at| c.unix_at(at).0)
 }
-fn battery_map(b: &Battery) -> Map<String, Value> {
-    as_map(json!({ "available": true, "charging": b.charging, "level": b.level() }))
+fn addrs(list: &[Address]) -> Vec<String> {
+    list.iter().map(|a| a.display()).collect()
+}
+fn bat(b: Option<&Battery>, p: bool, kv: &[(&str, Option<bool>)]) -> Option<Value> {
+    ret!(b.is_none() && !p && kv.iter().all(|(_, v)| v.is_none()), None);
+    let mut m = b.map_or_else(
+        || as_map(json!({ "available": true })),
+        |b| as_map(json!({ "available": true, "charging": b.charging, "level": b.level() })),
+    );
+    for &(k, v) in kv {
+        if let Some(v) = v {
+            m.insert(k.into(), json!(v));
+        }
+    }
+    Some(Value::Object(m))
 }
 pub fn project(d: &Daemon, now: Clock) -> Value {
     let (res, tel) = (d.resolved(now), d.fleet_pod_state(now));
@@ -57,11 +70,13 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
         Holder::Remote { address: Some(a), .. } => Some(a),
         _ => roster.and_then(|r| r.audio_source),
     };
-    let pod_list = (d.link_up() && d.pod_peers_known())
-        .then(|| d.pod_broadcast(now))
-        .filter(|l| !l.is_empty());
-    let peer_list_at = match &pod_list {
-        Some(_) => d.selected.pod_peers.at.map_or(0, |at| at.0),
+    let (pod_list, pod_list_at) = (d.link_up() && d.pod_peers_known())
+        .then(|| (d.pod_broadcast(now), d.selected.pod_peers.at.map_or(0, |at| at.0)))
+        .filter(|(l, _)| !l.is_empty())
+        .or_else(|| d.direct_audio_peers().map(|(l, at)| (l, now.unix_at(at).0)))
+        .map_or((None, None), |(l, at)| (Some(l), Some(at)));
+    let peer_list_at = match pod_list_at {
+        Some(at) => at,
         None if conn => 0,
         None => roster.map_or(0, |r| r.sent.0),
     };
@@ -152,34 +167,20 @@ fn insert_accessory_fields(obj: &mut Map<String, Value>, acc: &Accessory, now: C
         "lid_state": acc.lid.as_fresh().copied().map_or(2, LidState::wire),
         "last_known_lid_state": acc.lid.known().copied().map_or(2, LidState::wire),
     })));
-    for (k, bat, place) in
+    let mut put = |k: &str, v: Option<Value>| {
+        if let Some(v) = v {
+            obj.insert(k.into(), v);
+        }
+    };
+    for (k, b, place) in
         [("left", &acc.left, &acc.left_placement), ("right", &acc.right, &acc.right_placement)]
     {
-        let (battery, p) = (bat.known(), place.as_fresh().copied());
-        if battery.is_none() && p.is_none() {
-            continue;
-        }
-        let mut m = battery
-            .map(battery_map)
-            .unwrap_or_else(|| Map::from_iter([("available".into(), json!(true))]));
-        if let Some(v) = p.and_then(|p| p.in_ear) {
-            m.insert("in_ear".into(), json!(v));
-        }
-        if let Some(v) = p.and_then(|p| p.in_case) {
-            m.insert("in_case".into(), json!(v));
-        }
-        obj.insert(k.into(), Value::Object(m));
+        let p = place.as_fresh().copied();
+        let kv = [("in_ear", p.and_then(|x| x.in_ear)), ("in_case", p.and_then(|x| x.in_case))];
+        put(k, bat(b.known(), p.is_some(), &kv));
     }
-    if let Some(b) = acc.case_battery.known() {
-        obj.insert("case".into(), Value::Object(battery_map(b)));
-    }
-    let mut hs = acc.headset.known().map(|b| Value::Object(battery_map(b)));
-    if let Some(w) = acc.head_worn() {
-        hs.get_or_insert_with(|| json!({"available": true}))["worn"] = json!(w);
-    }
-    if let Some(hs) = hs {
-        obj.insert("headset".into(), hs);
-    }
+    put("case", bat(acc.case_battery.known(), false, &[]));
+    put("headset", bat(acc.headset.known(), false, &[("worn", acc.head_worn())]));
 }
 fn accessories(d: &Daemon, now: Clock) -> Vec<Value> {
     let mut list = Vec::new();
@@ -194,9 +195,7 @@ fn accessories(d: &Daemon, now: Clock) -> Vec<Value> {
     if let Some(a) = d.config.accessory {
         push(a, &d.accessory, true);
     }
-    for (&a, r) in &d.tracked {
-        push(a, r, false);
-    }
+    d.tracked.iter().for_each(|(&a, r)| push(a, r, false));
     let empty = Accessory::default();
     for &a in d.membership.accessory_keys.keys() {
         if d.config.accessory != Some(a) && !d.tracked.contains_key(&a) {
@@ -210,9 +209,9 @@ fn connected_peers(
     conn: bool,
     pod_list: Option<Vec<Address>>,
     roster: Option<&RosterReport>,
-) -> Vec<Value> {
+) -> Vec<String> {
     let direct = pod_list.is_some();
-    let mut peers: Vec<Address> = if let Some(l) = pod_list {
+    let mut peers = if let Some(l) = pod_list {
         l
     } else if let Some(r) = roster.filter(|r| conn && !r.peers.is_empty()) {
         r.peers.clone()
@@ -225,13 +224,11 @@ fn connected_peers(
     };
     if !direct && matches!(d.routing.phase, RoutePhase::Connecting | RoutePhase::WaitingCompletion)
     {
-        if let (Some(helper), Some(retained)) = (d.routing.peer, d.routing.retain) {
-            if helper != retained {
-                peers.retain(|p| *p != helper);
-            }
+        if let Some(h) = d.routing.peer.filter(|h| d.routing.retain.is_some_and(|r| *h != r)) {
+            peers.retain(|p| *p != h);
         }
     }
-    peers.into_iter().map(|a| Value::String(a.display())).collect()
+    addrs(&peers)
 }
 fn fleet_value(d: &Daemon, roster: Option<&RosterReport>, now: Clock) -> Value {
     let (e, cur) = (&d.enrollment, d.enrollment.current.as_ref());
@@ -239,8 +236,7 @@ fn fleet_value(d: &Daemon, roster: Option<&RosterReport>, now: Clock) -> Value {
         e.peer().map_or_else(Default::default, |(a, n)| (a.display(), n.to_string()));
     let roster_json = roster.map_or_else(|| json!({}), |r| json!({
         "reporter": r.reporter_address.display(), "accessory": r.accessory.display(),
-        "peers": r.peers.iter().map(|a| a.display()).collect::<Vec<_>>(),
-        "audio_source": opt_addr(r.audio_source), "sent_ms": r.sent.0,
+        "peers": addrs(&r.peers), "audio_source": opt_addr(r.audio_source), "sent_ms": r.sent.0,
         "pending": r.flag == RosterFlag::Pending, "audio_idle": r.flag == RosterFlag::AudioIdle,
     }));
     let mut fleet = json!({
@@ -254,7 +250,7 @@ fn fleet_value(d: &Daemon, roster: Option<&RosterReport>, now: Clock) -> Value {
         "admin_unlocked": d.admin_unlocked(), "admin_persisted": d.admin_persisted(),
         "epoch": d.active_fleet().map_or(0, |f| f.epoch),
         "legacy_upgrade": d.membership.legacy_v1().is_some(),
-        "legacy_members": d.membership.legacy_v1_members().iter().map(|a| a.display()).collect::<Vec<_>>(),
+        "legacy_members": addrs(d.membership.legacy_v1_members()),
         "waiting_for_keyring": d.membership.waiting_for_keyring(),
         "routing": {
             "phase": d.routing.phase.wire(), "busy": d.routing.phase.busy(), "error": d.routing.error,

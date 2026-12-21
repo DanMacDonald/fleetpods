@@ -153,7 +153,7 @@ impl Peers {
         let Ok(text) = std::str::from_utf8(bytes) else { return false };
         let mut lines = text.lines();
         ret!(lines.next() != Some("v1"), false);
-        let Some(parsed) = lines
+        let parsed = lines
             .filter(|l| !l.trim().is_empty())
             .map(|line| {
                 let [a, h, seq, sent]: [&str; 4] =
@@ -167,20 +167,14 @@ impl Peers {
                     },
                 ))
             })
-            .collect::<Option<BTreeMap<_, _>>>()
-        else {
-            return false;
-        };
-        self.air_seen = parsed;
-        true
+            .collect::<Option<BTreeMap<_, _>>>();
+        parsed.map(|p| self.air_seen = p).is_some()
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn addr(b: u8) -> Address {
-        Address::new([b, 0, 0, 0, 0, 1]).unwrap()
-    }
+    use crate::fleet::testutil::addr;
     fn sample(flag: RosterFlag) -> RosterSection {
         RosterSection {
             accessory: addr(3),
@@ -190,27 +184,17 @@ mod tests {
             flag,
         }
     }
-    #[allow(clippy::too_many_arguments)]
-    fn make_report(
-        rep: Address,
-        acc: Address,
-        seq: u64,
-        sent: u64,
-        peers: Vec<Address>,
-        src: Option<Address>,
-        flag: RosterFlag,
-        sess: u8,
-    ) -> RosterReport {
+    fn report(rep: Address, acc: Address, seq: u64, sent: u64) -> RosterReport {
         RosterReport {
             reporter_address: rep,
             accessory: acc,
             seq,
             at: MonoMs(0),
             sent: UnixMs(sent),
-            peers,
-            audio_source: src,
-            flag,
-            air_session: [sess; 16],
+            peers: vec![rep],
+            audio_source: None,
+            flag: RosterFlag::AudioIdle,
+            air_session: [1; 16],
         }
     }
     #[test]
@@ -229,17 +213,17 @@ mod tests {
         plain.peers = vec![addr(2)];
         assert!(!valid_roster(addr(1), 4, sent, &plain));
         let (rep, pods, foreign, mut peers) = (addr(2), addr(10), addr(11), Peers::default());
-        let r = |seq, sent, acc| {
-            make_report(rep, acc, seq, sent, vec![rep], None, RosterFlag::AudioIdle, 1)
-        };
-        assert_eq!(peers.ingest_air(r(1, 5_000, pods), Some(pods)), Ingest::Stored);
-        assert_eq!(peers.ingest_air(r(1, 5_000, pods), Some(pods)), Ingest::Replay);
-        assert_eq!(peers.ingest_air(r(2, 6_000, foreign), Some(pods)), Ingest::Mismatched);
+        assert_eq!(peers.ingest_air(report(rep, pods, 1, 5_000), Some(pods)), Ingest::Stored);
+        assert_eq!(peers.ingest_air(report(rep, pods, 1, 5_000), Some(pods)), Ingest::Replay);
+        assert_eq!(
+            peers.ingest_air(report(rep, foreign, 2, 6_000), Some(pods)),
+            Ingest::Mismatched
+        );
         assert!(peers.fresh(Clock::new(0, 19_999), pods).is_some());
         assert!(peers.fresh(Clock::new(90_000, 20_000), pods).is_none());
         for seq in 3..=12 {
             assert_eq!(
-                peers.ingest_air(r(seq, 6_000 + seq * 100, pods), Some(pods)),
+                peers.ingest_air(report(rep, pods, seq, 6_000 + seq * 100), Some(pods)),
                 Ingest::Stored
             );
         }
@@ -247,7 +231,7 @@ mod tests {
             (peers.latest.len(), peers.latest.values().next().map(|r| r.seq)),
             (1, Some(12))
         );
-        assert_eq!(peers.ingest_air(r(20, 60_000, pods), Some(pods)), Ingest::Stored);
+        assert_eq!(peers.ingest_air(report(rep, pods, 20, 60_000), Some(pods)), Ingest::Stored);
         assert!(
             peers.fresh(Clock::new(0, 1_000), pods).is_none()
                 && peers.fresh_from(Clock::new(0, 1_000), pods, rep).is_none()
@@ -259,26 +243,24 @@ mod tests {
     fn disconnected_third_peer_empty_roster_does_not_shadow_connected_peer() {
         let (mut peers, pods, mbp, gram, iphone) =
             (Peers::default(), addr(10), addr(1), addr(2), addr(9));
-        let r = |rep, seq, sent, list, src, flag, sess| {
-            make_report(rep, pods, seq, sent, list, src, flag, sess)
+        let r1 = RosterReport {
+            peers: vec![iphone, mbp],
+            audio_source: Some(mbp),
+            ..report(mbp, pods, 1, 10_000)
         };
-        assert_eq!(
-            peers.ingest_air(
-                r(mbp, 1, 10_000, vec![iphone, mbp], Some(mbp), RosterFlag::AudioIdle, 1),
-                Some(pods)
-            ),
-            Ingest::Stored
-        );
-        assert_eq!(
-            peers.ingest_air(r(gram, 1, 12_000, vec![], None, RosterFlag::Plain, 2), Some(pods)),
-            Ingest::Stored
-        );
+        let r2 = RosterReport {
+            peers: vec![],
+            flag: RosterFlag::Plain,
+            air_session: [2; 16],
+            ..report(gram, pods, 1, 12_000)
+        };
+        let r3 =
+            RosterReport { peers: vec![], flag: RosterFlag::Plain, ..report(mbp, pods, 2, 14_000) };
+        assert_eq!(peers.ingest_air(r1, Some(pods)), Ingest::Stored);
+        assert_eq!(peers.ingest_air(r2, Some(pods)), Ingest::Stored);
         let chosen = peers.fresh(Clock::new(0, 13_000), pods).unwrap();
         assert_eq!((chosen.reporter_address, chosen.peers.as_slice()), (mbp, &[iphone, mbp][..]));
-        assert_eq!(
-            peers.ingest_air(r(mbp, 2, 14_000, vec![], None, RosterFlag::Plain, 1), Some(pods)),
-            Ingest::Stored
-        );
+        assert_eq!(peers.ingest_air(r3, Some(pods)), Ingest::Stored);
         let chosen = peers.fresh(Clock::new(0, 15_000), pods).unwrap();
         assert!(chosen.reporter_address == mbp && chosen.peers.is_empty());
     }

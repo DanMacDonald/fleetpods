@@ -14,16 +14,11 @@ pub struct Sight {
     pub sent: UnixMs,
     pub enrolled: Option<bool>,
 }
-pub fn advertise_setup(
-    addr: Address,
-    name: &str,
-    sent: UnixMs,
-    enr: Option<bool>,
-) -> Option<Vec<u8>> {
-    let encoded = name.as_bytes();
-    (valid_name(name) && !encoded.is_empty() && encoded.len() <= MAX_NAME).then(|| {
-        let flag = enr.map_or(0, |e| if e { 2 } else { 1 });
-        [&[SETUP, flag][..], &sent.0.to_be_bytes(), &addr.bytes(), encoded].concat()
+pub fn advertise_setup(a: Address, n: &str, s: UnixMs, e: Option<bool>) -> Option<Vec<u8>> {
+    let b = n.as_bytes();
+    (valid_name(n) && !b.is_empty() && b.len() <= MAX_NAME).then(|| {
+        let flag = e.map_or(0, |e| if e { 2 } else { 1 });
+        [&[SETUP, flag][..], &s.0.to_be_bytes(), &a.bytes(), b].concat()
     })
 }
 pub fn observe(data: &[u8], local: Option<Address>, now: UnixMs) -> Option<Sight> {
@@ -84,14 +79,16 @@ impl Discovery {
             }
         } else {
             if self.hosts.len() >= MAX_HOSTS {
-                let Some((i, v)) =
-                    self.hosts.iter().enumerate().min_by_key(|(_, h)| (h.authenticated, h.sent))
-                else {
-                    return false;
-                };
+                let (i, v) = self
+                    .hosts
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, h)| (h.authenticated, h.sent))
+                    .unwrap();
                 ret!(!beats(v), false);
                 self.hosts.remove(i);
             }
+            let enrolled = if authenticated { Some(true) } else { enrolled };
             self.hosts.push(Nearby {
                 address,
                 name,
@@ -99,7 +96,7 @@ impl Discovery {
                 fresh: sent,
                 authenticated,
                 session,
-                enrolled: if authenticated { Some(true) } else { enrolled },
+                enrolled,
             });
         }
         if authenticated {
@@ -142,9 +139,7 @@ impl Discovery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn addr(b: u8) -> Address {
-        Address::new([b, 0, 0, 0, 0, 1]).unwrap()
-    }
+    use crate::fleet::testutil::addr;
     #[test]
     fn presence_public_setup_validation() {
         let now = UnixMs(1_700_000_000_000);
@@ -192,7 +187,7 @@ mod tests {
         assert!(!sealed.observe(addr(90), "n", UnixMs(10_000), false, None));
     }
     #[test]
-    fn discovery_rejects_post_expiry_replay() {
+    fn discovery_rejects_post_expiry_replay_and_backward_clock_jump() {
         let mut d = Discovery::default();
         assert!(d.observe(addr(2), "fresh", UnixMs(5_000), true, Some([1; 16])));
         d.expire(UnixMs(5_000 + FRESH_MS + 1));
@@ -200,14 +195,11 @@ mod tests {
         assert!(!d.observe(addr(2), "stale", UnixMs(5_000), true, Some([1; 16])));
         assert!(!d.observe(addr(2), "older", UnixMs(4_000), true, Some([1; 16])));
         assert!(d.observe(addr(2), "newer", UnixMs(6_000), true, Some([2; 16])));
-    }
-    #[test]
-    fn discovery_expire_drops_entries_pinned_in_future_after_backward_clock_jump() {
-        let mut d = Discovery::default();
-        assert!(d.observe(addr(2), "xps", UnixMs(100_000), true, Some([1; 16])));
-        d.expire(UnixMs(100_000 - SKEW_MS));
-        assert_eq!(d.hosts().len(), 1);
-        d.expire(UnixMs(100_000 - SKEW_MS - 1));
-        assert!(d.hosts().is_empty());
+        let mut jump = Discovery::default();
+        assert!(jump.observe(addr(2), "xps", UnixMs(100_000), true, Some([1; 16])));
+        jump.expire(UnixMs(100_000 - SKEW_MS));
+        assert_eq!(jump.hosts().len(), 1);
+        jump.expire(UnixMs(100_000 - SKEW_MS - 1));
+        assert!(jump.hosts().is_empty());
     }
 }

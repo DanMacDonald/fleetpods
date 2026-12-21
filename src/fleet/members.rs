@@ -152,6 +152,7 @@ pub struct RotationPlan<'a> {
     pub prune_revocation_chain: bool,
     pub sign_revocation: bool,
 }
+type Rotated = Result<(Fleet, AdminSession, Option<SealedRevocation>), String>;
 impl Fleet {
     pub fn from_opened(o: OpenedEnvelope, old_keys: VecDeque<GroupKey>) -> Self {
         Self {
@@ -177,10 +178,7 @@ impl Fleet {
     pub fn member(&self, address: Address) -> Option<&Member> {
         self.members.iter().find(|m| m.address == address)
     }
-    pub fn rotate(
-        &self,
-        plan: RotationPlan<'_>,
-    ) -> Result<(Fleet, AdminSession, Option<SealedRevocation>), String> {
+    pub fn rotate(&self, plan: RotationPlan<'_>) -> Rotated {
         let err = |e: EnvelopeError| e.message().to_string();
         let old = match plan.passphrase {
             Some(pw) => {
@@ -188,62 +186,46 @@ impl Fleet {
                     self.admin_keybox.unwrap_session(pw, self.id, self.admin_pk).map_err(err)?;
                 AdminSession { keypair, wrap_key }
             }
-            None => {
-                plan.unlocked_admin.ok_or_else(|| "sign in as fleet admin first".to_string())?
-            }
+            None => plan.unlocked_admin.ok_or("sign in as fleet admin first")?,
         };
-        let next_epoch =
-            self.epoch.checked_add(1).ok_or_else(|| "fleet epoch overflow".to_string())?;
-        let revocation = plan
+        let ep = self.epoch.checked_add(1).ok_or("fleet epoch overflow")?;
+        let rev = plan
             .sign_revocation
             .then(|| plan.remove.and_then(|p| self.member(p)))
             .flatten()
             .map(|m| {
-                let ch = if plan.prune_revocation_chain {
-                    Vec::new()
-                } else {
-                    self.admin_key_chain.clone()
-                };
-                RevocationNotice::sign(
-                    self.id,
-                    next_epoch,
-                    m.address,
-                    m.x25519_pk,
-                    &old.keypair,
-                    ch,
-                )
-                .seal_for(m.x25519_pk)
-                .map_err(err)
+                let ch =
+                    if plan.prune_revocation_chain { vec![] } else { self.admin_key_chain.clone() };
+                RevocationNotice::sign(self.id, ep, m.address, m.x25519_pk, &old.keypair, ch)
+                    .seal_for(m.x25519_pk)
+                    .map_err(err)
             })
             .transpose()?;
         let new_admin = AdminKeypair::generate();
         let link = AdminRotationLink::sign(self.id, &old.keypair, new_admin.public());
-        let chain =
+        let ch =
             push_rotation_link(if plan.prune_chain { &[] } else { &self.admin_key_chain }, link);
-        let (keybox, wrap_key) = match plan.new_passphrase {
-            Some(pw) => {
-                AdminKeybox::wrap_session(pw, self.id, &new_admin, plan.kdf_profile).map_err(err)?
-            }
-            None => (
-                AdminKeybox::wrap_with_key(&old.wrap_key, self.id, &new_admin).map_err(err)?,
-                old.wrap_key.clone(),
-            ),
-        };
-        let next_session = AdminSession { keypair: new_admin, wrap_key };
+        let (kb, wk) = match plan.new_passphrase {
+            Some(pw) => AdminKeybox::wrap_session(pw, self.id, &new_admin, plan.kdf_profile),
+            None => AdminKeybox::wrap_with_key(&old.wrap_key, self.id, &new_admin)
+                .map(|kb| (kb, old.wrap_key.clone())),
+        }
+        .map_err(err)?;
+        let next_session = AdminSession { keypair: new_admin, wrap_key: wk };
         let body = RosterBody {
-            id: self.id,
-            epoch: next_epoch,
+            epoch: ep,
             prev_hash: self.envelope_hash(),
             issued_at: plan.now_unix,
             admin_pk: next_session.keypair.public(),
-            admin_keybox: keybox,
-            admin_key_chain: chain,
+            admin_keybox: kb,
+            admin_key_chain: ch,
             members: self
                 .members
                 .iter()
                 .filter(|m| Some(m.address) != plan.remove)
                 .cloned()
                 .collect(),
+            ..self.body
         };
         let mut ring = self.old_keys.clone();
         ring.push_front(self.key.clone());
@@ -252,11 +234,11 @@ impl Fleet {
             Fleet::seal(&body, &plan.fresh_key, &next_session.keypair, plan.device_key, ring)
                 .map_err(err)?;
         next.revoked_proofs = self.revoked_proofs.clone();
-        if let (Some(peer), Some(notice)) = (plan.remove, revocation.as_ref()) {
+        if let (Some(peer), Some(notice)) = (plan.remove, rev.as_ref()) {
             next.record_revoked_proof(peer, notice.clone());
         }
         next.prune_revoked_proofs();
-        Ok((next, next_session, revocation))
+        Ok((next, next_session, rev))
     }
     pub fn record_revoked_proof(&mut self, peer: Address, notice: SealedRevocation) {
         if self.revoked_proofs.len() >= REVOKED_PROOF_LIMIT
@@ -320,28 +302,25 @@ pub struct Membership {
 }
 impl Membership {
     fn open(&self) -> Option<&EnrolledFleet> {
-        match &self.store {
-            Store::Open(ef) => Some(ef),
-            _ => None,
-        }
+        let Store::Open(ef) = &self.store else { return None };
+        Some(ef)
     }
     fn open_mut(&mut self) -> Option<&mut EnrolledFleet> {
-        match &mut self.store {
-            Store::Open(ef) => Some(ef),
-            _ => None,
-        }
+        let Store::Open(ef) = &mut self.store else { return None };
+        Some(ef)
     }
     fn cached(&self) -> Option<&EnrolledFleet> {
-        match &self.store {
-            Store::Open(ef) | Store::Unavailable { cached: Some(ef), .. } => Some(ef),
-            _ => None,
-        }
+        let (Store::Open(ef) | Store::Unavailable { cached: Some(ef), .. }) = &self.store else {
+            return None;
+        };
+        Some(ef)
     }
     fn cached_mut(&mut self) -> Option<&mut EnrolledFleet> {
-        match &mut self.store {
-            Store::Open(ef) | Store::Unavailable { cached: Some(ef), .. } => Some(ef),
-            _ => None,
-        }
+        let (Store::Open(ef) | Store::Unavailable { cached: Some(ef), .. }) = &mut self.store
+        else {
+            return None;
+        };
+        Some(ef)
     }
     pub fn is_unavailable(&self) -> bool {
         matches!(self.store, Store::Unavailable { .. })
@@ -353,10 +332,8 @@ impl Membership {
         matches!(self.store, Store::Unavailable { invalid: true, .. })
     }
     pub fn legacy_v1(&self) -> Option<&LegacyV1> {
-        match &self.store {
-            Store::Legacy(l) => Some(l),
-            _ => None,
-        }
+        let Store::Legacy(l) = &self.store else { return None };
+        Some(l)
     }
     pub fn set_legacy_v1(&mut self, legacy: LegacyV1) {
         if matches!(self.store, Store::Empty | Store::Legacy(_)) {
@@ -395,11 +372,9 @@ impl Membership {
         ef.broadcast_challenges.retain(|c| c.is_valid(now));
         let was_active = ef.is_revalidated();
         let mut expired = Vec::new();
-        if let Some(peers) = &mut ef.checks {
-            for (&peer, check) in peers.iter_mut() {
-                if check.valid_until.take_if(|end| now >= *end).is_some() {
-                    expired.push(peer);
-                }
+        for (&peer, c) in ef.checks.iter_mut().flatten() {
+            if c.valid_until.take_if(|end| now >= *end).is_some() {
+                expired.push(peer);
             }
         }
         if was_active && !ef.is_revalidated() {
@@ -410,9 +385,7 @@ impl Membership {
     }
     pub(crate) fn reset_confirmations(&mut self) {
         if let Some(ef) = self.open_mut() {
-            if let Some(peers) = &mut ef.checks {
-                peers.values_mut().for_each(|c| c.valid_until = None);
-            }
+            ef.checks.iter_mut().flatten().for_each(|(_, c)| c.valid_until = None);
             ef.broadcast_challenges.clear();
         }
     }
@@ -436,14 +409,14 @@ impl Membership {
     }
     pub(crate) fn broadcast_challenge_due(&self, now: MonoMs, piggyback: bool) -> bool {
         let Some(ef) = self.open().filter(|ef| ef.has_peers()) else { return false };
-        let thresh = if piggyback {
+        let t = if piggyback {
             BROADCAST_CHALLENGE_PIGGYBACK_MS
         } else {
             BROADCAST_CHALLENGE_ROTATE_MS
         };
         ef.broadcast_challenges
             .back()
-            .is_none_or(|c| !c.is_valid(now) || now.saturating_since(c.sent) >= thresh)
+            .is_none_or(|c| !c.is_valid(now) || now.saturating_since(c.sent) >= t)
     }
     pub(crate) fn ensure_broadcast_challenge(
         &mut self,
@@ -470,20 +443,20 @@ impl Membership {
     pub(crate) fn find_broadcast_challenge(
         &self,
         id: u8,
-        now: MonoMs,
+        t: MonoMs,
     ) -> Option<&BroadcastChallenge> {
-        self.open()?.broadcast_challenges.iter().rev().find(|c| c.id == id && c.is_valid(now))
+        self.open()?.broadcast_challenges.iter().rev().find(|c| c.id == id && c.is_valid(t))
     }
     pub(crate) fn confirm_peer_broadcast(
         &mut self,
-        peer: Address,
+        p: Address,
         cid: u8,
-        now: MonoMs,
+        t: MonoMs,
     ) -> Option<bool> {
         let ef = self.open_mut()?;
-        ef.broadcast_challenges.retain(|c| c.is_valid(now));
-        let bit = 1u32.checked_shl(u32::from(ef.fleet.member_index(peer)?))?;
-        let check = ef.checks.as_mut()?.get_mut(&peer)?;
+        ef.broadcast_challenges.retain(|c| c.is_valid(t));
+        let bit = 1u32.checked_shl(u32::from(ef.fleet.member_index(p)?))?;
+        let check = ef.checks.as_mut()?.get_mut(&p)?;
         let c = ef.broadcast_challenges.iter_mut().rev().find(|c| c.id == cid)?;
         let until = c.sent.saturating_add(CONFIRMATION_LEASE_MS);
         check.valid_until = Some(check.valid_until.map_or(until, |cur| cur.max(until)));
@@ -540,21 +513,24 @@ impl Membership {
     pub fn set_locked(&mut self, locked: bool) {
         if locked {
             self.mark_unavailable(false);
-        } else if matches!(self.store, Store::Unavailable { invalid: false, cached: Some(_) }) {
-            if let Store::Unavailable { cached: Some(ef), .. } = std::mem::take(&mut self.store) {
-                self.store = Store::Open(ef);
-            }
+        } else if let Store::Unavailable { invalid: false, cached: c @ Some(_) } = &mut self.store {
+            self.store = Store::Open(c.take().unwrap());
         }
     }
     pub fn clear_to_empty(&mut self) {
         self.store = Store::Empty;
     }
     pub fn prepare(&self, mut next: Proposal) -> Result<Fleet, Reject> {
-        validate_member_list(&next.members).map_err(|e| match e {
+        let empty = next.members.is_empty();
+        let map_err = |e| match e {
             EnvelopeError::TooManyMembers => Reject::Oversized,
-            _ if next.members.is_empty() => Reject::Empty,
-            _ => Reject::InvalidMember,
-        })?;
+            EnvelopeError::ForeignFleet => Reject::ForeignFleet,
+            EnvelopeError::StaleEpoch => Reject::StaleEpoch,
+            EnvelopeError::InvalidMembers if empty => Reject::Empty,
+            EnvelopeError::InvalidMembers => Reject::InvalidMember,
+            _ => Reject::InvalidSignature,
+        };
+        validate_member_list(&next.members).map_err(map_err)?;
         ret!(next.epoch == 0 || next.raw_envelope.is_empty(), Err(Reject::InvalidMember));
         match &self.store {
             Store::Unavailable { .. } => return Err(Reject::Unavailable),
@@ -571,11 +547,7 @@ impl Membership {
                     (&cur.body, cur.envelope_hash()),
                     (&next.body, next.envelope_hash()),
                 )
-                .map_err(|e| match e {
-                    EnvelopeError::ForeignFleet => Reject::ForeignFleet,
-                    EnvelopeError::StaleEpoch => Reject::StaleEpoch,
-                    _ => Reject::InvalidSignature,
-                })?;
+                .map_err(map_err)?;
                 let mut ring = cur.old_keys.clone();
                 if next.key != cur.key && !ring.contains(&cur.key) {
                     ring.push_front(cur.key.clone());
@@ -598,18 +570,20 @@ impl Membership {
     pub fn apply(&mut self, prop: Proposal, repl: Option<UnlockedAdmin>) -> Result<bool, Reject> {
         let next = self.prepare(prop)?;
         if let Some(ef) = self.open_mut() {
-            let next_pk = next.admin_pk;
+            let pk = next.admin_pk;
             if next.envelope_hash() != ef.fleet.envelope_hash() {
                 (ef.checks, ef.broadcast_challenges) = (None, VecDeque::new());
             }
             ef.fleet = next;
-            return Ok(if let Some(a) = repl.filter(|a| a.session.keypair.public() == next_pk) {
-                let was = ef.admin.replace(a).is_some_and(|old| old.persisted);
-                was && !ef.admin.as_ref().is_some_and(|a| a.persisted)
-            } else {
-                ef.admin
-                    .take_if(|a| a.session.keypair.public() != next_pk)
-                    .is_some_and(|a| a.persisted)
+            return Ok(match repl.filter(|a| a.session.keypair.public() == pk) {
+                Some(a) => {
+                    ef.admin.replace(a).is_some_and(|o| o.persisted)
+                        && !ef.admin.as_ref().is_some_and(|a| a.persisted)
+                }
+                None => ef
+                    .admin
+                    .take_if(|a| a.session.keypair.public() != pk)
+                    .is_some_and(|a| a.persisted),
             });
         }
         let mut ef = EnrolledFleet::new(next);
@@ -624,13 +598,10 @@ impl Membership {
 impl Membership {
     pub(crate) fn clear_peer_epoch_confirmed(&mut self, peer: Option<Address>) {
         if let Some(peers) = self.open_mut().and_then(|ef| ef.checks.as_mut()) {
-            match peer {
-                Some(addr) => {
-                    if let Some(c) = peers.get_mut(&addr) {
-                        c.epoch_confirmed = false;
-                    }
+            for (&a, c) in peers.iter_mut() {
+                if peer.is_none_or(|p| p == a) {
+                    c.epoch_confirmed = false;
                 }
-                None => peers.values_mut().for_each(|c| c.epoch_confirmed = false),
             }
         }
     }
@@ -638,114 +609,60 @@ impl Membership {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet::envelope::{
-        AdminKeybox, AdminKeypair, AdminRotationLink, AdminWrapKey, DeviceKeypair, RosterBody,
-        RosterMember, KDF_PROFILE_TEST_FAST,
-    };
-    fn addr(n: u8) -> Address {
-        Address::new([n, 1, 2, 3, 4, 5]).unwrap()
-    }
-    fn dev(s: u8) -> DeviceKeypair {
-        DeviceKeypair::from_secret([s; 32])
-    }
-    fn adm(s: u8) -> AdminKeypair {
-        AdminKeypair::from_secret([s; 32])
-    }
-    fn sess(admin: &AdminKeypair) -> AdminSession {
-        AdminSession {
-            keypair: admin.clone(),
-            wrap_key: AdminWrapKey::from_parts([1; 32], [2; 16], KDF_PROFILE_TEST_FAST),
-        }
-    }
-    fn signed_fleet(
-        id: u8,
-        key: u8,
-        epoch: u32,
-        issued_at: u64,
-        admin: &AdminKeypair,
-        chain: Vec<AdminRotationLink>,
-        devs: &[(u8, &str, &DeviceKeypair)],
-    ) -> Fleet {
-        let fid = FleetId::new([id; 16]);
-        let body = RosterBody {
-            id: fid,
-            epoch,
-            prev_hash: [0; 32],
-            issued_at: UnixMs(issued_at),
-            admin_pk: admin.public(),
-            admin_keybox: AdminKeybox::wrap("secret", fid, admin, KDF_PROFILE_TEST_FAST).unwrap(),
-            admin_key_chain: chain,
-            members: devs
-                .iter()
-                .map(|(n, l, d)| RosterMember {
-                    x25519_pk: d.public(),
-                    address: addr(*n),
-                    label: (*l).into(),
-                })
-                .collect(),
-        };
-        Fleet::seal(&body, &GroupKey::new([key; 32]), admin, devs[0].2, VecDeque::new()).unwrap()
-    }
+    use crate::fleet::testutil::{addr, adm, body, dev, fid, fleet, seal, sess};
+    use Reject::*;
     #[test]
     fn fleet_isolation_rotation_continuity_and_redaction() {
-        let (d1, d2, d3) = (dev(1), dev(2), dev(3));
-        let (admin1, admin2, rogue) = (adm(10), adm(20), adm(99));
-        let f1 = signed_fleet(1, 9, 1, 100, &admin1, vec![], &[(1, "gram", &d1), (2, "xps", &d2)]);
-        let mut locked = Membership::default();
+        let (a1, a2, rogue) = (adm(10), adm(20), adm(99));
+        let f1 = fleet(1, 9, 1, &a1, &[(1, "gram"), (2, "xps")]);
+        let (mut locked, mut open) = (Membership::default(), Membership::default());
         locked.mark_unavailable(false);
-        assert_eq!(locked.apply(f1.clone(), None).err(), Some(Reject::Unavailable));
-        assert!(locked.is_unavailable());
-        let mut open = Membership::default();
+        assert!(locked.apply(f1.clone(), None) == Err(Unavailable) && locked.is_unavailable());
         assert!(!open.apply(f1.clone(), None).unwrap() && !open.apply(f1.clone(), None).unwrap());
         assert_eq!(open.fleet().unwrap().members.len(), 2);
-        assert!(open.unlock_admin(UnlockedAdmin::session(sess(&admin1), MonoMs(0))));
-        let foreign =
-            signed_fleet(2, 9, 1, 100, &admin1, vec![], &[(1, "gram", &d1), (3, "other", &d3)]);
-        assert_eq!(open.apply(foreign, None).err(), Some(Reject::ForeignFleet));
-        let forged =
-            signed_fleet(1, 8, 2, 200, &rogue, vec![], &[(1, "gram", &d1), (3, "other", &d3)]);
-        assert_eq!(open.apply(forged, None).err(), Some(Reject::InvalidSignature));
-        let link = AdminRotationLink::sign(FleetId::new([1; 16]), &admin1, admin2.public());
-        let f2 =
-            signed_fleet(1, 8, 2, 200, &admin2, vec![link], &[(1, "gram", &d1), (3, "mbp", &d3)]);
-        assert!(!open.apply(f2, None).unwrap() && open.admin().is_none());
-        let updated = open.fleet().unwrap();
-        assert_eq!((updated.epoch, updated.admin_pk), (2, admin2.public()));
-        assert_eq!(updated.old_keys.iter().collect::<Vec<_>>(), vec![&GroupKey::new([9; 32])]);
-        assert_eq!(open.apply(f1, None).err(), Some(Reject::StaleEpoch));
+        assert!(open.unlock_admin(UnlockedAdmin::session(sess(&a1), MonoMs(0))));
+        let foreign = fleet(2, 9, 1, &a1, &[(1, "gram"), (3, "other")]);
+        let forged = fleet(1, 8, 2, &rogue, &[(1, "gram"), (3, "other")]);
+        assert_eq!(
+            (open.apply(foreign, None), open.apply(forged, None)),
+            (Err(ForeignFleet), Err(InvalidSignature))
+        );
+        let mut b2 = body(1, 2, &a2, &[(1, "gram"), (3, "mbp")]);
+        b2.admin_key_chain = vec![AdminRotationLink::sign(fid(1), &a1, a2.public())];
+        assert!(!open.apply(seal(&b2, 8, &a2, 1), None).unwrap() && open.admin().is_none());
+        let u = open.fleet().unwrap();
+        assert_eq!((u.epoch, u.admin_pk), (2, a2.public()));
+        assert_eq!(u.old_keys.iter().collect::<Vec<_>>(), vec![&GroupKey::new([9; 32])]);
+        assert_eq!(open.apply(f1, None).err(), Some(StaleEpoch));
         assert!(!format!("{:?}", GroupKey::new([0xab; 32])).contains("ab"));
     }
     #[test]
-    fn accessory_keys_are_isolated_per_accessory() {
+    fn accessory_keys_and_unavailable_state_guards() {
         let mut m = Membership::default();
-        let k2 = AccessoryKeys { irk: [3; 16], encryption: [4; 16] };
-        let rotated = AccessoryKeys { irk: [9; 16], encryption: [9; 16] };
-        m.accessory_keys.insert(addr(1), AccessoryKeys { irk: [1; 16], encryption: [2; 16] });
-        m.accessory_keys.insert(addr(2), k2.clone());
-        m.accessory_keys.insert(addr(1), rotated.clone());
+        let ak = |a, b| AccessoryKeys { irk: [a; 16], encryption: [b; 16] };
+        let (k2, rot) = (ak(3, 4), ak(9, 9));
+        m.accessory_keys.extend([
+            (addr(1), ak(1, 2)),
+            (addr(2), k2.clone()),
+            (addr(1), rot.clone()),
+        ]);
         assert_eq!(
             (m.accessory_keys.get(&addr(1)), m.accessory_keys.get(&addr(2))),
-            (Some(&rotated), Some(&k2))
+            (Some(&rot), Some(&k2))
         );
         assert!(
             m.accessory_keys.contains_key(&addr(2)) && !m.accessory_keys.contains_key(&addr(3))
         );
         assert_eq!(m.accessory_for_advertiser(addr(7), |irk, _| *irk == [3; 16]), Some(addr(2)));
-    }
-    #[test]
-    fn mark_unlocked_preserves_invalid_and_unloaded_unavailable_state() {
-        let (mut invalid, mut unloaded, mut cached) =
-            (Membership::default(), Membership::default(), Membership::default());
-        invalid.mark_unavailable(true);
-        invalid.set_locked(false);
-        assert!(invalid.is_unavailable() && invalid.is_invalid());
-        unloaded.mark_unavailable(false);
-        unloaded.set_locked(false);
-        assert!(unloaded.is_unavailable() && unloaded.waiting_for_keyring());
-        let (d1, admin) = (dev(1), adm(10));
-        cached
-            .apply(signed_fleet(1, 9, 1, 100, &admin, vec![], &[(1, "gram", &d1)]), None)
-            .unwrap();
+        let (mut inv_m, mut unl, mut cached) = Default::default();
+        let _: (&Membership, &Membership, &Membership) = (&inv_m, &unl, &cached);
+        inv_m.mark_unavailable(true);
+        inv_m.set_locked(false);
+        assert!(inv_m.is_unavailable() && inv_m.is_invalid());
+        unl.mark_unavailable(false);
+        unl.set_locked(false);
+        assert!(unl.is_unavailable() && unl.waiting_for_keyring());
+        cached.apply(fleet(1, 9, 1, &adm(10), &[(1, "gram")]), None).unwrap();
         cached.set_locked(true);
         assert!(cached.is_unavailable() && !cached.is_invalid());
         cached.set_locked(false);
@@ -756,58 +673,50 @@ mod tests {
     }
     #[test]
     fn session_admin_expires_monotonically_locks_on_unavailable_and_replace_signals_clear() {
-        let (d1, admin) = (dev(1), adm(10));
-        let session = sess(&admin);
-        let f1 = signed_fleet(1, 9, 1, 100, &admin, vec![], &[(1, "gram", &d1)]);
-        let f2 = signed_fleet(1, 8, 2, 200, &admin, vec![], &[(1, "gram", &d1)]);
-        let mut m = Membership::default();
-        m.apply(f1, None).unwrap();
-        m.identify_local(Some(addr(1)), d1.public());
-        assert!(m.unlock_admin(UnlockedAdmin::session(session.clone(), MonoMs(1_000))));
+        let (admin, mut m) = (adm(10), Membership::default());
+        let s = sess(&admin);
+        m.apply(fleet(1, 9, 1, &admin, &[(1, "gram")]), None).unwrap();
+        m.identify_local(Some(addr(1)), dev(1).public());
+        assert!(m.unlock_admin(UnlockedAdmin::session(s.clone(), MonoMs(1_000))));
         assert!(m.admin().is_some() && !m.expire_admin(MonoMs(1_000 + ADMIN_SESSION_TTL_MS - 1)));
         assert!(m.admin().is_some() && m.expire_admin(MonoMs(1_000 + ADMIN_SESSION_TTL_MS)));
-        assert!(m.admin().is_none());
-        assert!(m.unlock_admin(UnlockedAdmin::session(session.clone(), MonoMs(5_000))));
+        assert!(
+            m.admin().is_none() && m.unlock_admin(UnlockedAdmin::session(s.clone(), MonoMs(5_000)))
+        );
         m.set_locked(true);
         m.set_locked(false);
-        assert!(m.admin().is_none());
-        assert!(m.unlock_admin(UnlockedAdmin::persisted(session.clone())) && m.admin_persisted());
-        assert!(m.apply(f2, Some(UnlockedAdmin::session(session, MonoMs(6_000)))).unwrap());
+        assert!(
+            m.admin().is_none()
+                && m.unlock_admin(UnlockedAdmin::persisted(s.clone()))
+                && m.admin_persisted()
+        );
+        let f2 = fleet(1, 8, 2, &admin, &[(1, "gram")]);
+        assert!(m.apply(f2, Some(UnlockedAdmin::session(s, MonoMs(6_000)))).unwrap());
     }
     #[test]
     fn broadcast_challenge_enforces_30s_lease_and_clears_on_reset() {
-        let (d1, d2, d3, admin) = (dev(1), dev(2), dev(3), adm(10));
-        let f = signed_fleet(
-            1,
-            9,
-            1,
-            100,
-            &admin,
-            vec![],
-            &[(1, "xps", &d1), (2, "mbp", &d2), (3, "gram", &d3)],
-        );
         let mut m = Membership::default();
-        m.apply(f, None).unwrap();
-        m.identify_local(Some(addr(1)), d1.public());
-        let (c1, rotated) = m.ensure_broadcast_challenge(MonoMs(0), false).unwrap();
-        assert!(rotated && c1.id == 1 && c1.confirmed == 0);
+        m.apply(fleet(1, 9, 1, &adm(10), &[(1, "xps"), (2, "mbp"), (3, "gram")]), None).unwrap();
+        m.identify_local(Some(addr(1)), dev(1).public());
+        let (c1, rot) = m.ensure_broadcast_challenge(MonoMs(0), false).unwrap();
+        assert!(rot && c1.id == 1 && c1.confirmed == 0);
         assert_eq!(m.confirm_peer_broadcast(addr(2), c1.id, MonoMs(1_000)), Some(true));
         assert_eq!(m.confirm_peer_broadcast(addr(2), c1.id, MonoMs(5_000)), Some(false));
         assert!(m.active_fleet().is_none());
         assert_eq!(m.confirm_peer_broadcast(addr(3), c1.id, MonoMs(2_000)), Some(true));
-        assert!(m.active_fleet().is_some());
-        assert_eq!(m.current_broadcast_challenge().unwrap().confirmed, (1 << 1) | (1 << 2));
-        let (c2, rotated) = m.ensure_broadcast_challenge(MonoMs(12_000), false).unwrap();
-        assert!(rotated && c2.id == 2 && c2.confirmed == 0);
+        assert!(
+            m.active_fleet().is_some() && m.current_broadcast_challenge().unwrap().confirmed == 6
+        );
+        let (c2, rot) = m.ensure_broadcast_challenge(MonoMs(12_000), false).unwrap();
+        assert!(rot && c2.id == 2 && c2.confirmed == 0);
         assert!(m.find_broadcast_challenge(c1.id, MonoMs(29_999)).is_some());
         assert!(m.find_broadcast_challenge(c1.id, MonoMs(30_000)).is_none());
         assert_eq!(m.confirm_peer_broadcast(addr(2), c2.id, MonoMs(13_000)), Some(true));
         assert!(m.expire_confirmations(MonoMs(29_999)).is_empty());
-        assert_eq!(m.expire_confirmations(MonoMs(30_000)), vec![addr(3)]);
-        assert!(m.needs_revalidation());
+        assert!(m.expire_confirmations(MonoMs(30_000)) == vec![addr(3)] && m.needs_revalidation());
         m.reset_confirmations();
         assert!(m.find_broadcast_challenge(c2.id, MonoMs(30_500)).is_none());
-        let (c3, rotated) = m.ensure_broadcast_challenge(MonoMs(31_000), false).unwrap();
-        assert!(rotated && c3.id == 3);
+        let (c3, rot) = m.ensure_broadcast_challenge(MonoMs(31_000), false).unwrap();
+        assert!(rot && c3.id == 3);
     }
 }

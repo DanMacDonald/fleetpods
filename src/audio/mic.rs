@@ -54,13 +54,15 @@ pub fn format_for_sku(sku: &str) -> Option<Format> {
         samples_per_frame: 480,
     })
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Phase {
-    #[default]
-    Down,
-    Idle,
-    Capturing,
-    NeedsReopen,
+crate::fleet::wire_enum! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum Phase => wire {
+        #[default]
+        Down = "down",
+        Idle = "idle",
+        Capturing = "capturing",
+        NeedsReopen = "needs_reopen",
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Motion {
@@ -83,12 +85,14 @@ impl Microphone {
         self.phase == Phase::Capturing
     }
     pub fn phase_wire(&self) -> &'static str {
-        ["down", "idle", "capturing", "needs_reopen"][self.phase as usize]
+        self.phase.wire()
+    }
+    fn reset_to(&mut self, phase: Phase) {
+        (self.phase, self.restarts, self.started_at, self.last_packet) = (phase, 0, None, None);
     }
     pub fn set_control_ready(&mut self, ready: bool) {
         if !ready {
-            (self.phase, self.restarts, self.started_at, self.last_packet) =
-                (Phase::Down, 0, None, None);
+            self.reset_to(Phase::Down);
         } else if self.phase == Phase::Down {
             (self.phase, self.restarts) = (Phase::Idle, 0);
         }
@@ -96,9 +100,8 @@ impl Microphone {
     pub fn note_live(&mut self, live: bool) -> Motion {
         ret!(self.phase == Phase::Down, Motion::None);
         if !live {
-            let stop = self.phase == Phase::Capturing;
-            (self.phase, self.restarts, self.started_at, self.last_packet) =
-                (Phase::Idle, 0, None, None);
+            let stop = self.capturing();
+            self.reset_to(Phase::Idle);
             return if stop { Motion::Stop } else { Motion::None };
         }
         ret!(self.phase != Phase::Idle, Motion::None);

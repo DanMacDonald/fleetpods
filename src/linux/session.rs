@@ -2,10 +2,8 @@ use super::bluez::{self, Bus, CallResult, Device, Notice, Props};
 use super::control::{Attach, ControlLink, LinkState, CONNECT_DEADLINE};
 use super::keyring::{self, KeyringCleared, Load, ADMIN_KEY_ITEM, FLEET_V1_ITEM};
 use super::os::{self, MonoOrigin, Wake, WakingSender, Worker};
-use super::{
-    pipewire::{self, Op},
-    players,
-};
+use super::pipewire::{self, Op};
+use super::players;
 use crate::audio::mic::{MicConsumer, MicPath};
 use crate::fleet::crypto::{SecretBytes, SecretText};
 use crate::fleet::envelope::{AdminKeybox, AdminKeypair, AdminSession, KDF_PROFILE_ARGON2ID_V1};
@@ -18,17 +16,12 @@ use crate::types::{Address, Clock, FleetId, Generation, MonoMs};
 use crate::Daemon;
 use dbus::arg::{RefArg, Variant};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    atomic::Ordering,
-    mpsc::{self, Receiver, Sender},
-    Arc,
-};
-use std::{
-    fs,
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
-};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{atomic::Ordering, Arc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 const SCAN_CHECK: Duration = Duration::from_secs(30);
 const EXTERNAL_PAUSE: Duration = Duration::from_secs(120);
 const DEFAULT_SCAN_ON: Duration = Duration::from_secs(10);
@@ -58,61 +51,38 @@ pub enum AdvChannel {
 }
 impl AdvChannel {
     const ALL: [Self; 3] = [Self::Beacon, Self::Control, Self::Setup];
-    const SPECS: [(&'static str, u32, u32); 3] = [
-        ("/org/fleetpods/advertisement", 100, 150),
-        ("/org/fleetpods/advertisement/control", 60, 100),
-        ("/org/fleetpods/advertisement/setup", 250, 400),
-    ];
     fn spec(self) -> (&'static str, u32, u32) {
-        Self::SPECS[self as usize]
+        match self {
+            Self::Beacon => ("/org/fleetpods/advertisement", 100, 150),
+            Self::Control => ("/org/fleetpods/advertisement/control", 60, 100),
+            Self::Setup => ("/org/fleetpods/advertisement/setup", 250, 400),
+        }
     }
 }
 enum Job {
-    Open { generation: Generation },
-    Write { address: Address, bytes: Vec<u8> },
-    ConnectProfile { address: Address, id: RequestId, handsfree: bool },
-    RestartOutput { id: u64, address: Address },
-    Disconnect { address: Address },
-    Remove { address: Address },
-    Air { channel: AdvChannel, bytes: Option<Vec<u8>> },
+    Open(Generation),
+    Write(Address, Vec<u8>),
+    ConnectProfile(Address, RequestId, bool),
+    RestartOutput(u64, Address),
+    Disconnect(Address),
+    Remove(Address),
+    Air(AdvChannel, Option<Vec<u8>>),
     ReleaseAllAir,
     Scan(bool),
     ScanPause(bool),
     PairingPause,
     Follow,
-    Select { address: Option<Address> },
+    Select(Option<Address>),
 }
+type UnlockArgs = (FleetId, [u8; 32], AdminKeybox, SecretText, bool);
 enum SecretJob {
-    ResetFleet {
-        revocation: Option<Box<keyring::StoredRevocation>>,
-        reply: Sender<Result<KeyringCleared, String>>,
-    },
-    UnlockAdmin {
-        fleet_id: FleetId,
-        admin_pk: [u8; 32],
-        keybox: AdminKeybox,
-        passphrase: SecretText,
-        stay_signed_in: bool,
-        reply: Sender<Result<AdminSession, String>>,
-    },
+    ResetFleet(Option<Box<keyring::StoredRevocation>>, Sender<Result<KeyringCleared, String>>),
+    UnlockAdmin(Box<UnlockArgs>, Sender<Result<AdminSession, String>>),
     Run(Box<dyn FnOnce() + Send>),
-    DeleteKeyringItem {
-        id: WriteId,
-        item: KeyringCleanup,
-    },
-    PersistRevocation {
-        id: WriteId,
-        entry: Box<keyring::StoredRevocation>,
-    },
-    WriteKeyring {
-        id: WriteId,
-        fleet: Box<Fleet>,
-        admin: Option<AdminSession>,
-    },
-    Item {
-        name: String,
-        bytes: SecretBytes,
-    },
+    DeleteKeyringItem(WriteId, KeyringCleanup),
+    PersistRevocation(WriteId, Box<keyring::StoredRevocation>),
+    WriteKeyring(WriteId, Box<Fleet>, Option<AdminSession>),
+    Item(String, SecretBytes),
     Reload,
     Stop,
 }
@@ -181,10 +151,8 @@ impl Session {
             }
             Err(err) => {
                 eprintln!("fleetpodsd: keyring unavailable; retrying: {err}");
-                daemon
-                    .membership
-                    .accessory_keys
-                    .extend(load_accessory_keys().into_iter().flatten());
+                let keys = load_accessory_keys().into_iter().flatten();
+                daemon.membership.accessory_keys.extend(keys);
             }
         }
         let mut s = Self::shell(daemon, rx);
@@ -214,88 +182,76 @@ impl Session {
     }
     pub fn command(&mut self, command: Command, now: Clock) -> Option<String> {
         self.daemon.expire_fleet(now.mono);
-        let done = |r: Result<String, String>| Some(r.unwrap_or_else(|e| e));
-        let passthrough = match command {
+        let cmd = match command {
             Command::ScanPause | Command::ScanResume => {
                 self.radio(Job::ScanPause(matches!(command, Command::ScanPause)));
                 return Some("ok\n".into());
             }
-            Command::FleetReset => return done(self.reset_fleet(now)),
-            Command::Fleet(Ok(fc)) => match fc {
-                FleetCommand::Create { address, name, passphrase, stay_signed_in } => {
-                    return done(self.create_fleet(
-                        address,
-                        &name,
-                        passphrase,
-                        stay_signed_in,
-                        now,
-                    ));
-                }
-                FleetCommand::AdminUnlock { passphrase, stay_signed_in } => {
-                    return done(self.unlock_admin(passphrase, stay_signed_in, now));
-                }
-                FleetCommand::AdminLock => {
-                    return done(
-                        self.run_secret_rpc(
-                            now,
-                            false,
-                            || keyring::delete_item(ADMIN_KEY_ITEM),
-                            "could not clear saved admin sign-in",
-                            "admin sign-out failed",
-                        )
-                        .map(|(_, after)| {
-                            self.daemon.on_admin_locked();
-                            self.step_and_perform(Input::Tick, after);
-                            "ok\n".into()
-                        }),
-                    );
-                }
-                FleetCommand::Remove { address, passphrase, new_passphrase } => {
-                    return done(self.rotate_fleet(Some(address), passphrase, new_passphrase, now));
-                }
-                FleetCommand::ChangePassphrase { passphrase, new_passphrase } => {
-                    return done(self.rotate_fleet(
-                        None,
-                        Some(passphrase),
-                        Some(new_passphrase),
-                        now,
-                    ));
-                }
-                FleetCommand::LeaveInvitation { id } => {
-                    return done(self.daemon.take_invitation(id).map_err(Into::into).and_then(
-                        |save| {
-                            let res = self.reset_fleet(now);
-                            self.daemon.enrollment = save;
-                            res.map(|_| "ok\n".into())
-                        },
-                    ));
-                }
-                FleetCommand::Join { address, name, leave: true } => {
-                    if let Err(e) = self
-                        .daemon
-                        .check_rejoin(address)
-                        .map_err(String::from)
-                        .and_then(|()| self.reset_fleet(now).map(|_| ()))
-                    {
-                        return Some(e);
-                    }
-                    Command::Fleet(Ok(FleetCommand::Join { address, name, leave: false }))
-                }
-                other => Command::Fleet(Ok(other)),
+            Command::FleetReset => return Some(self.reset_fleet(now).unwrap_or_else(|e| e)),
+            Command::Fleet(Ok(fc)) => match self.fleet_command(fc, now) {
+                Ok(reply) => return Some(reply),
+                Err(passthrough) => Command::Fleet(Ok(passthrough)),
             },
             other => other,
         };
-        let reply = self.step_and_perform(Input::Command(passthrough), now);
+        let reply = self.step_and_perform(Input::Command(cmd), now);
         self.observe_microphone(now);
         reply
     }
-    fn timed_secret_rpc<T>(
+    fn fleet_command(&mut self, fc: FleetCommand, now: Clock) -> Result<String, FleetCommand> {
+        let res = match fc {
+            FleetCommand::Create { address, name, passphrase, stay_signed_in } => {
+                self.create_fleet(address, &name, passphrase, stay_signed_in, now)
+            }
+            FleetCommand::AdminUnlock { passphrase, stay_signed_in } => {
+                self.unlock_admin(passphrase, stay_signed_in, now)
+            }
+            FleetCommand::AdminLock => self
+                .run_rpc(
+                    now,
+                    false,
+                    ("could not clear saved admin sign-in", "admin sign-out failed"),
+                    || keyring::delete_item(ADMIN_KEY_ITEM),
+                )
+                .map(|(_, after)| {
+                    self.daemon.on_admin_locked();
+                    self.step_and_perform(Input::Tick, after);
+                    "ok\n".into()
+                }),
+            FleetCommand::Remove { address, passphrase, new_passphrase } => {
+                self.rotate_fleet(Some(address), passphrase, new_passphrase, now)
+            }
+            FleetCommand::ChangePassphrase { passphrase, new_passphrase } => {
+                self.rotate_fleet(None, Some(passphrase), Some(new_passphrase), now)
+            }
+            FleetCommand::LeaveInvitation { id } => {
+                self.daemon.take_invitation(id).map_err(Into::into).and_then(|save| {
+                    let res = self.reset_fleet(now);
+                    self.daemon.enrollment = save;
+                    res.map(|_| "ok\n".into())
+                })
+            }
+            FleetCommand::Join { address, name, leave: true } => {
+                let r = self
+                    .daemon
+                    .check_rejoin(address)
+                    .map_err(String::from)
+                    .and_then(|()| self.reset_fleet(now));
+                return match r {
+                    Ok(_) => Err(FleetCommand::Join { address, name, leave: false }),
+                    Err(e) => Ok(e),
+                };
+            }
+            other => return Err(other),
+        };
+        Ok(res.unwrap_or_else(|e| e))
+    }
+    fn secret_rpc<T>(
         &mut self,
         now: Clock,
         note_fail: bool,
+        (action, fail): (&str, &str),
         make: impl FnOnce(Sender<Result<T, String>>) -> SecretJob,
-        action: &str,
-        fail: &str,
     ) -> Result<(T, Clock), String> {
         let (started, (reply, done)) = (os::boot_us(), mpsc::channel());
         let unavail = || format!("error: keyring worker unavailable; {action}\n");
@@ -311,43 +267,35 @@ impl Session {
             });
         let ms = os::boot_us().saturating_sub(started).max(0) as u64 / 1_000;
         let after = Clock::new(now.mono.0.saturating_add(ms), now.unix.0.saturating_add(ms));
-        match res {
-            Ok(v) => {
-                self.daemon.expire_fleet(after.mono);
-                Ok((v, after))
+        res.map(|v| {
+            self.daemon.expire_fleet(after.mono);
+            (v, after)
+        })
+        .inspect_err(|_| {
+            if note_fail {
+                self.daemon.note_admin_fail(after);
             }
-            Err(e) => {
-                if note_fail {
-                    self.daemon.note_admin_fail(after);
-                }
-                Err(e)
-            }
-        }
+        })
     }
-    fn run_secret_rpc<T: Send + 'static>(
+    fn run_rpc<T: Send + 'static>(
         &mut self,
         now: Clock,
         note_fail: bool,
+        msgs: (&str, &str),
         work: impl FnOnce() -> Result<T, String> + Send + 'static,
-        action: &str,
-        fail: &str,
     ) -> Result<(T, Clock), String> {
-        let mk = |r: Sender<Result<T, String>>| {
+        self.secret_rpc(now, note_fail, msgs, |r| {
             SecretJob::Run(Box::new(move || {
                 let _ = r.send(work());
             }))
-        };
-        self.timed_secret_rpc(now, note_fail, mk, action, fail)
+        })
     }
     fn reset_fleet(&mut self, now: Clock) -> Result<String, String> {
         let rev = self.daemon.pending_revocation_entry().map(Box::new);
-        let (cleared, after) = self.timed_secret_rpc(
-            now,
-            false,
-            |reply| SecretJob::ResetFleet { revocation: rev, reply },
-            "fleet was not reset",
-            "fleet reset failed",
-        )?;
+        let (cleared, after) =
+            self.secret_rpc(now, false, ("fleet was not reset", "fleet reset failed"), |r| {
+                SecretJob::ResetFleet(rev, r)
+            })?;
         self.daemon.reset_fleet(cleared);
         self.keyring_retry.reset();
         self.radio(Job::ReleaseAllAir);
@@ -364,20 +312,15 @@ impl Session {
         now: Clock,
     ) -> Result<String, String> {
         self.daemon.check_create_fleet(addr, name, &pw).map_err(|e| format!("error: {e}\n"))?;
-        let ((id, admin, kb), after) = self.run_secret_rpc(
-            now,
-            false,
-            move || {
+        let ((id, admin, kb), after) =
+            self.run_rpc(now, false, ("fleet was not started", "fleet setup failed"), move || {
                 let id = FleetId::new(os::random_array().ok_or("OS randomness unavailable")?);
                 let admin = AdminKeypair::generate();
                 let (kb, wrap_key) =
                     AdminKeybox::wrap_session(&pw, id, &admin, KDF_PROFILE_ARGON2ID_V1)
                         .map_err(|e| e.message().to_string())?;
                 Ok((id, AdminSession { keypair: admin, wrap_key }, kb))
-            },
-            "fleet was not started",
-            "fleet setup failed",
-        )?;
+            })?;
         ret!(
             !self.daemon.begin_create_fleet(addr, name, id, admin, kb, stay, after),
             Err("error: fleet request could not be completed\n".into())
@@ -386,29 +329,21 @@ impl Session {
         Ok("ok\n".into())
     }
     fn unlock_admin(&mut self, pw: SecretText, stay: bool, now: Clock) -> Result<String, String> {
-        let (fleet_id, admin_pk, keybox) =
+        let (fid, pk, kb) =
             self.daemon.admin_unlock_target(now).map_err(|e| format!("error: {e}\n"))?;
-        let mk = |reply| SecretJob::UnlockAdmin {
-            fleet_id,
-            admin_pk,
-            keybox,
-            passphrase: pw,
-            stay_signed_in: stay,
-            reply,
-        };
+        let args = Box::new((fid, pk, kb, pw, stay));
         let (admin, after) =
-            self.timed_secret_rpc(now, true, mk, "admin sign-in failed", "admin sign-in failed")?;
+            self.secret_rpc(now, true, ("admin sign-in failed", "admin sign-in failed"), |r| {
+                SecretJob::UnlockAdmin(args, r)
+            })?;
         let ok = self.daemon.on_admin_unlocked(admin, stay, after);
         if !ok && stay {
             self.daemon.schedule_cleanup(KeyringCleanup::AdminKey);
         }
         self.step_and_perform(Input::Tick, after);
-        if ok {
-            Ok("ok\n".into())
-        } else {
-            Err("error: admin sign-in could not be applied because fleet state changed; retry\n"
-                .into())
-        }
+        ok.then(|| "ok\n".into()).ok_or_else(|| {
+            "error: admin sign-in could not be applied because fleet state changed; retry\n".into()
+        })
     }
     fn rotate_fleet(
         &mut self,
@@ -422,10 +357,8 @@ impl Session {
             .rotation_target(rm, pw.is_some(), npw.as_deref(), now)
             .map_err(|e| format!("error: {e}\n"))?;
         let was_unlocked = t.unlocked_admin.is_some();
-        let ((next, admin, persisted, clear, rev, stored), after) = self.run_secret_rpc(
-            now,
-            true,
-            move || {
+        let ((next, admin, persisted, clear, rev, stored), after) =
+            self.run_rpc(now, true, ("fleet was not updated", "fleet update failed"), move || {
                 let fresh_key =
                     GroupKey::new(os::random_array().ok_or("OS randomness unavailable")?);
                 let (next_fleet, next_s, rev) = t.fleet.rotate(RotationPlan {
@@ -449,10 +382,7 @@ impl Session {
                     );
                 let clear = !persisted && keyring::delete_item(ADMIN_KEY_ITEM).is_err();
                 Ok((next_fleet, next_s, persisted, clear, rev, stored))
-            },
-            "fleet was not updated",
-            "fleet update failed",
-        )?;
+            })?;
         let applied = self.daemon.apply_rotated(
             next,
             was_unlocked.then_some(admin),
@@ -594,131 +524,115 @@ impl Session {
     fn perform(&mut self, effects: &[Effect], now: MonoMs) {
         let mut ops = Vec::new();
         for effect in effects {
-            let op = match effect {
-                Effect::MuteStreams(s) => {
-                    ops.extend(s.iter().copied().map(Op::Mute));
-                    continue;
-                }
-                Effect::MoveStreams(m) => {
-                    ops.extend(
-                        m.streams.iter().map(|&stream| Op::Move { sink: m.sink.clone(), stream }),
-                    );
-                    continue;
-                }
-                Effect::Restore(s) => {
-                    ops.extend(s.iter().cloned().map(Op::Restore));
-                    continue;
-                }
-                Effect::SetDefaultSink { name } => Some(Op::Default(name.clone())),
-                Effect::StartOutput { id, name } => {
-                    Some(Op::StartOutput { id: *id, name: name.clone() })
-                }
-                Effect::RecheckAudio => Some(Op::RecheckAudio),
-                Effect::SelectProfile { id, card, profile } => {
-                    Some(Op::Profile { id: *id, card: card.clone(), name: profile.clone() })
-                }
-                Effect::SuspendOutput { name } => Some(Op::Suspend(name.clone())),
-                Effect::RestartOutput { id, card: Some((c, p)), .. } if self.audio.is_some() => {
-                    Some(Op::Refresh { card: c.clone(), name: p.clone(), restart: *id })
-                }
-                _ => None,
-            };
-            if let Some(op) = op {
-                ops.push(op);
-                continue;
-            }
-            self.flush_audio(&mut ops);
-            let air = |ch, b: Option<&Vec<u8>>| Job::Air { channel: ch, bytes: b.cloned() };
-            let job = match effect {
-                Effect::OpenLink { generation } => Some(Job::Open { generation: *generation }),
-                Effect::SelectAccessory { accessory } => {
-                    store_configured_accessory(*accessory);
-                    Some(Job::Select { address: *accessory })
-                }
-                Effect::FollowLink => Some(Job::Follow),
-                Effect::WriteControl { accessory, bytes, .. } => {
-                    Some(Job::Write { address: *accessory, bytes: bytes.clone() })
-                }
-                Effect::ConnectTransport { accessory, id }
-                | Effect::ConnectHandsfree { accessory, id } => Some(Job::ConnectProfile {
-                    address: *accessory,
-                    id: *id,
-                    handsfree: matches!(effect, Effect::ConnectHandsfree { .. }),
-                }),
-                Effect::RestartOutput { id, accessory, .. } => {
-                    Some(Job::RestartOutput { id: *id, address: *accessory })
-                }
-                Effect::Disconnect { accessory } => Some(Job::Disconnect { address: *accessory }),
-                Effect::RemoveDevice { accessory } => Some(Job::Remove { address: *accessory }),
-                Effect::Advertise(b) => Some(air(AdvChannel::Beacon, Some(b))),
-                Effect::AdvertiseControl(b) => Some(air(AdvChannel::Control, Some(b))),
-                Effect::ReleaseControl => Some(air(AdvChannel::Control, None)),
-                Effect::AdvertiseSetup(b) => Some(air(AdvChannel::Setup, Some(b))),
-                Effect::ReleaseSetup => Some(air(AdvChannel::Setup, None)),
-                Effect::ReleaseAir => Some(Job::ReleaseAllAir),
-                Effect::Listen => Some(Job::Scan(true)),
-                Effect::StopListen => Some(Job::Scan(false)),
-                Effect::PauseForPairing => Some(Job::PairingPause),
-                _ => None,
-            };
-            if let Some(j) = job {
-                self.radio(j);
-                continue;
-            }
             match effect {
-                Effect::ShowMicrophone { address, rate, description } => {
-                    self.park_microphone();
-                    if let Some(MicSlot::Parked(c)) = self.mic.take() {
-                        let r = super::micsource::Running::start(
-                            Arc::clone(&self.mic_path),
-                            c,
-                            *address,
-                            *rate,
-                            description.clone(),
-                        );
-                        self.mic = Some(r.map_or_else(MicSlot::Parked, MicSlot::Running));
-                    }
-                    ops.push(Op::DefaultSource(crate::audio::mic::SOURCE_NAME.into()));
+                Effect::MuteStreams(s) => ops.extend(s.iter().copied().map(Op::Mute)),
+                Effect::MoveStreams(m) => ops.extend(
+                    m.streams.iter().map(|&stream| Op::Move { sink: m.sink.clone(), stream }),
+                ),
+                Effect::Restore(s) => ops.extend(s.iter().cloned().map(Op::Restore)),
+                Effect::SetDefaultSink { name } => ops.push(Op::Default(name.clone())),
+                Effect::StartOutput { id, name } => {
+                    ops.push(Op::StartOutput { id: *id, name: name.clone() })
                 }
-                Effect::HideMicrophone => {
-                    self.park_microphone();
-                    ops.push(Op::CancelDefaultSource);
+                Effect::RecheckAudio => ops.push(Op::RecheckAudio),
+                Effect::SelectProfile { id, card, profile } => {
+                    ops.push(Op::Profile { id: *id, card: card.clone(), name: profile.clone() })
                 }
-                Effect::PausePlayers(n) | Effect::ResumePlayers(n) => {
-                    if let (Some(p), false) = (&self.players, n.is_empty()) {
-                        let m = if matches!(effect, Effect::PausePlayers(_)) {
-                            "Pause"
-                        } else {
-                            "Play"
-                        };
-                        p.send((m, n.clone()));
-                    }
+                Effect::SuspendOutput { name } => ops.push(Op::Suspend(name.clone())),
+                Effect::RestartOutput { id, card: Some((c, p)), .. } if self.audio.is_some() => {
+                    ops.push(Op::Refresh { card: c.clone(), name: p.clone(), restart: *id })
                 }
-                Effect::WriteSecret { name, bytes } => {
-                    self.secret(SecretJob::Item { name: name.clone(), bytes: bytes.clone() });
+                _ => {
+                    self.flush_audio(&mut ops);
+                    self.perform_other(effect, now, &mut ops);
                 }
-                Effect::WriteKeyring { id, fleet, admin } => self.secret(SecretJob::WriteKeyring {
-                    id: *id,
-                    fleet: fleet.clone(),
-                    admin: admin.as_deref().cloned(),
-                }),
-                Effect::DeleteKeyringItem { id, item } => {
-                    self.secret(SecretJob::DeleteKeyringItem { id: *id, item: *item });
-                }
-                Effect::PersistRevocation { id, entry } => {
-                    self.secret(SecretJob::PersistRevocation { id: *id, entry: entry.clone() });
-                }
-                Effect::StoreWatermark(b) => self.store_roster_file(None, b, now),
-                Effect::StoreActivity(b) => {
-                    self.store_roster_file(Some("activity.preference"), b, now)
-                }
-                Effect::StoreDevices(labels) => {
-                    log_ok(crate::devices::store(labels), "save device names");
-                }
-                _ => {}
             }
         }
         self.flush_audio(&mut ops);
+    }
+    fn perform_other(&mut self, effect: &Effect, now: MonoMs, ops: &mut Vec<Op>) {
+        use AdvChannel as C;
+        let job = match effect {
+            Effect::OpenLink { generation } => Job::Open(*generation),
+            Effect::SelectAccessory { accessory } => {
+                store_configured_accessory(*accessory);
+                Job::Select(*accessory)
+            }
+            Effect::FollowLink => Job::Follow,
+            Effect::WriteControl { accessory, bytes, .. } => Job::Write(*accessory, bytes.clone()),
+            Effect::ConnectTransport { accessory, id } => {
+                Job::ConnectProfile(*accessory, *id, false)
+            }
+            Effect::ConnectHandsfree { accessory, id } => {
+                Job::ConnectProfile(*accessory, *id, true)
+            }
+            Effect::RestartOutput { id, accessory, .. } => Job::RestartOutput(*id, *accessory),
+            Effect::Disconnect { accessory } => Job::Disconnect(*accessory),
+            Effect::RemoveDevice { accessory } => Job::Remove(*accessory),
+            Effect::Advertise(b) => Job::Air(C::Beacon, Some(b.clone())),
+            Effect::AdvertiseControl(b) => Job::Air(C::Control, Some(b.clone())),
+            Effect::ReleaseControl => Job::Air(C::Control, None),
+            Effect::AdvertiseSetup(b) => Job::Air(C::Setup, Some(b.clone())),
+            Effect::ReleaseSetup => Job::Air(C::Setup, None),
+            Effect::ReleaseAir => Job::ReleaseAllAir,
+            Effect::Listen => Job::Scan(true),
+            Effect::StopListen => Job::Scan(false),
+            Effect::PauseForPairing => Job::PairingPause,
+            _ => {
+                match effect {
+                    Effect::ShowMicrophone { address, rate, description } => {
+                        self.park_microphone();
+                        if let Some(MicSlot::Parked(c)) = self.mic.take() {
+                            let r = super::micsource::Running::start(
+                                Arc::clone(&self.mic_path),
+                                c,
+                                *address,
+                                *rate,
+                                description.clone(),
+                            );
+                            self.mic = Some(r.map_or_else(MicSlot::Parked, MicSlot::Running));
+                        }
+                        ops.push(Op::DefaultSource(crate::audio::mic::SOURCE_NAME.into()));
+                    }
+                    Effect::HideMicrophone => {
+                        self.park_microphone();
+                        ops.push(Op::CancelDefaultSource);
+                    }
+                    Effect::PausePlayers(n) | Effect::ResumePlayers(n) => {
+                        if let (Some(p), false) = (&self.players, n.is_empty()) {
+                            let m = if matches!(effect, Effect::PausePlayers(_)) {
+                                "Pause"
+                            } else {
+                                "Play"
+                            };
+                            p.send((m, n.clone()));
+                        }
+                    }
+                    Effect::WriteSecret { name, bytes } => {
+                        self.secret(SecretJob::Item(name.clone(), bytes.clone()))
+                    }
+                    Effect::WriteKeyring { id, fleet, admin } => self.secret(
+                        SecretJob::WriteKeyring(*id, fleet.clone(), admin.as_deref().cloned()),
+                    ),
+                    Effect::DeleteKeyringItem { id, item } => {
+                        self.secret(SecretJob::DeleteKeyringItem(*id, *item))
+                    }
+                    Effect::PersistRevocation { id, entry } => {
+                        self.secret(SecretJob::PersistRevocation(*id, entry.clone()))
+                    }
+                    Effect::StoreWatermark(b) => self.store_roster_file(None, b, now),
+                    Effect::StoreActivity(b) => {
+                        self.store_roster_file(Some("activity.preference"), b, now)
+                    }
+                    Effect::StoreDevices(labels) => {
+                        log_ok(crate::devices::store(labels), "save device names");
+                    }
+                    _ => {}
+                }
+                return;
+            }
+        };
+        self.radio(job);
     }
     fn park_microphone(&mut self) {
         self.mic = match self.mic.take() {
@@ -763,16 +677,16 @@ impl Session {
             (self.secrets, self.secret_thread) = spawn_secrets(tx.clone());
         }
         let report = match failed {
-            SecretJob::WriteKeyring { id, .. } => Some(Input::KeyringWriteResult {
+            SecretJob::WriteKeyring(id, ..) => Some(Input::KeyringWriteResult {
                 id,
                 ok: false,
                 admin_persisted: false,
                 clear_legacy_v1: false,
             }),
-            SecretJob::PersistRevocation { id, .. } => {
+            SecretJob::PersistRevocation(id, _) => {
                 Some(Input::RevocationPersisted { id, ok: false })
             }
-            SecretJob::DeleteKeyringItem { id, item } => {
+            SecretJob::DeleteKeyringItem(id, item) => {
                 Some(Input::KeyringItemDeleted { id, item, ok: false })
             }
             _ => None,
@@ -791,16 +705,15 @@ fn log_ok<T, E: std::fmt::Display>(res: Result<T, E>, action: &str) -> bool {
     res.inspect_err(|e| eprintln!("fleetpodsd: could not {action}: {e}")).is_ok()
 }
 fn load_accessory_keys() -> Option<BTreeMap<Address, AccessoryKeys>> {
-    match keyring::load_secret(keyring::KEYS_ITEM) {
-        Ok(Some(b)) => match keyring::decode_keys(&b) {
-            Some(m) if !m.is_empty() => Some(m),
-            Some(_) => None,
+    match keyring::load_secret(keyring::KEYS_ITEM).ok()? {
+        Some(b) => match keyring::decode_keys(&b) {
+            Some(m) => (!m.is_empty()).then_some(m),
             None => {
                 eprintln!("fleetpodsd: ignoring malformed accessory keys keyring item");
                 None
             }
         },
-        Ok(None) => {
+        None => {
             let (addr, irk, enc) = (
                 configured_accessory()?,
                 keyring::load_secret(keyring::IRK_ITEM).ok().flatten()?,
@@ -814,15 +727,14 @@ fn load_accessory_keys() -> Option<BTreeMap<Address, AccessoryKeys>> {
                 },
             )]))
         }
-        Err(_) => None,
     }
 }
 fn handle_secret_job(job: SecretJob, reports: &WakingSender<Input>) -> bool {
     match job {
         SecretJob::Stop => return false,
         SecretJob::Run(f) => f(),
-        SecretJob::ResetFleet { revocation, reply } => {
-            if let Some(e) = revocation {
+        SecretJob::ResetFleet(rev, reply) => {
+            if let Some(e) = rev {
                 log_ok(
                     keyring::persist_revocation(*e),
                     "persist pending revocation during fleet reset",
@@ -830,20 +742,14 @@ fn handle_secret_job(job: SecretJob, reports: &WakingSender<Input>) -> bool {
             }
             let _ = reply.send(keyring::clear_fleet());
         }
-        SecretJob::UnlockAdmin {
-            fleet_id,
-            admin_pk,
-            keybox,
-            passphrase,
-            stay_signed_in,
-            reply,
-        } => {
-            let res = keybox
-                .unwrap_session(&passphrase, fleet_id, admin_pk)
+        SecretJob::UnlockAdmin(args, reply) => {
+            let (fid, pk, kb, pw, stay) = *args;
+            let res = kb
+                .unwrap_session(&pw, fid, pk)
                 .map_err(|e| e.message().to_string())
                 .and_then(|(keypair, wrap_key)| {
                     let s = AdminSession { keypair, wrap_key };
-                    if stay_signed_in {
+                    if stay {
                         keyring::store_secret(ADMIN_KEY_ITEM, &s.encode())?;
                     } else {
                         keyring::delete_item(ADMIN_KEY_ITEM)?;
@@ -852,7 +758,7 @@ fn handle_secret_job(job: SecretJob, reports: &WakingSender<Input>) -> bool {
                 });
             let _ = reply.send(res);
         }
-        SecretJob::DeleteKeyringItem { id, item } => {
+        SecretJob::DeleteKeyringItem(id, item) => {
             let k = match item {
                 KeyringCleanup::AdminKey => ADMIN_KEY_ITEM,
                 KeyringCleanup::LegacyV1 => FLEET_V1_ITEM,
@@ -860,12 +766,12 @@ fn handle_secret_job(job: SecretJob, reports: &WakingSender<Input>) -> bool {
             let ok = log_ok(keyring::delete_item(k), &format!("clear {}", item.label()));
             let _ = reports.send(Input::KeyringItemDeleted { id, item, ok });
         }
-        SecretJob::PersistRevocation { id, entry } => {
+        SecretJob::PersistRevocation(id, entry) => {
             let ok = log_ok(keyring::persist_revocation(*entry), "persist fleet revocation")
                 & log_ok(keyring::clear_fleet(), "clear revoked fleet keyring item yet");
             let _ = reports.send(Input::RevocationPersisted { id, ok });
         }
-        SecretJob::WriteKeyring { id, fleet, admin } => {
+        SecretJob::WriteKeyring(id, fleet, admin) => {
             let (ok, admin_persisted, clear_legacy_v1) = match keyring::store(&fleet) {
                 Ok(stored) => (
                     true,
@@ -889,7 +795,7 @@ fn handle_secret_job(job: SecretJob, reports: &WakingSender<Input>) -> bool {
                 clear_legacy_v1,
             });
         }
-        SecretJob::Item { name, bytes } => {
+        SecretJob::Item(name, bytes) => {
             if log_ok(keyring::store_secret(&name, &bytes), &format!("store {name}"))
                 && name == keyring::KEYS_ITEM
             {
@@ -924,17 +830,16 @@ fn spawn_secrets(
     (t.is_some().then_some(tx), t)
 }
 enum CallKind {
-    ScanFilter { transport: Option<&'static str> },
+    ScanFilter(Option<&'static str>),
     StartDiscovery,
     StopDiscovery,
-    Disconnect { address: Address, generation: Generation },
-    Profile { id: RequestId },
-    Handsfree { id: RequestId },
-    Advertise { channel: AdvChannel, id: RequestId },
-    Unadvertise { channel: AdvChannel, id: RequestId },
+    Disconnect(Address, Generation),
+    Profile(RequestId),
+    Handsfree(RequestId),
+    Adv(AdvChannel, RequestId, bool),
     Remove,
-    RestartDisconnect { id: u64, address: Address },
-    RestartConnect { id: u64 },
+    RestartDisconnect(u64, Address),
+    RestartConnect(u64),
 }
 struct PendingCall {
     serial: u32,
@@ -951,8 +856,7 @@ fn open_system_bus(
     wake: &Wake,
     mut on_job: impl FnMut(Job),
 ) -> Option<Bus> {
-    let mut logged = false;
-    let mut delay_ms = 1_000u64;
+    let (mut logged, mut delay_ms) = (false, 1_000u64);
     loop {
         match bluez::open_bus(dbus::channel::BusType::System).and_then(|connection| {
             let bus = Bus { connection };
@@ -966,23 +870,9 @@ fn open_system_bus(
                 }
             }
         }
-        let deadline = Instant::now() + Duration::from_millis(delay_ms);
+        let d = Duration::from_millis(delay_ms);
         delay_ms = (delay_ms * 2).min(5_000);
-        loop {
-            loop {
-                match jobs.try_recv() {
-                    Ok(Some(job)) => on_job(job),
-                    Ok(None) | Err(mpsc::TryRecvError::Disconnected) => return None,
-                    Err(mpsc::TryRecvError::Empty) => break,
-                }
-            }
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            wake.wait(rem.as_millis().clamp(1, i32::MAX as u128) as i32);
-            wake.drain();
-        }
+        ret!(!os::wait_retry(jobs, wake, d, &mut on_job), None);
     }
 }
 fn worker(
@@ -1058,23 +948,31 @@ impl Radio {
         self.calls.iter().any(|c| f(&c.kind))
     }
     fn has_adv_call(&self, ch: AdvChannel) -> bool {
-        self.has_call(|k| matches!(k, CallKind::Advertise { channel, .. } | CallKind::Unadvertise { channel, .. } if *channel == ch))
+        self.has_call(|k| matches!(k, CallKind::Adv(c, ..) if *c == ch))
+    }
+    fn fail_link(&mut self) {
+        self.drop_socket();
+        self.emit(Input::LinkFailed { generation: self.link.generation, busy: false });
+    }
+    fn still_paired(&self) -> bool {
+        self.pending_unpair
+            .is_some_and(|(a, _)| self.devices.iter().any(|d| d.address == a && d.has_pairing()))
     }
     fn profile_busy(&self, hf: bool) -> bool {
         self.has_call(|k| {
             matches!(
                 k,
-                CallKind::Profile { .. }
-                    | CallKind::RestartDisconnect { .. }
-                    | CallKind::RestartConnect { .. }
-            ) || (hf && matches!(k, CallKind::Handsfree { .. }))
+                CallKind::Profile(_)
+                    | CallKind::RestartDisconnect(..)
+                    | CallKind::RestartConnect(_)
+            ) || (hf && matches!(k, CallKind::Handsfree(_)))
         })
     }
     fn scan_busy(&self) -> bool {
         self.has_call(|k| {
             matches!(
                 k,
-                CallKind::StartDiscovery | CallKind::StopDiscovery | CallKind::ScanFilter { .. }
+                CallKind::StartDiscovery | CallKind::StopDiscovery | CallKind::ScanFilter(_)
             )
         })
     }
@@ -1085,7 +983,7 @@ impl Radio {
             self.remember_inventory(inv);
             self.sync();
         }
-        loop {
+        'outer: loop {
             let timeout = self.poll_timeout(Instant::now());
             let polled_sock = self.link.socket.identity();
             let (dbus_ready, sock_ready) = self.wait(&wake, timeout);
@@ -1099,101 +997,65 @@ impl Radio {
             }
             if matches!(self.link.socket.state, LinkState::Connecting { since, .. } if since.elapsed() >= CONNECT_DEADLINE)
             {
-                self.drop_socket();
-                self.emit(Input::LinkFailed { generation: self.link.generation, busy: false });
+                self.fail_link();
             }
-            let mut stop = false;
             while let Ok(item) = jobs.try_recv() {
                 match item {
                     Some(job) => self.handle_job(job),
                     None => {
                         self.release_air();
-                        stop = true;
-                        break;
+                        break 'outer;
                     }
                 }
-            }
-            if stop {
-                break;
             }
             if dbus_ready {
                 if self.bus.connection.channel().read_write(Some(Duration::ZERO)).is_err() {
                     eprintln!("fleetpodsd: bluetooth bus closed; reconnecting");
-                    self.reset_after_bus_loss(Instant::now());
+                    self.reset_bluez(BluezService::Lost, true, Instant::now());
                     let mut deferred = Vec::new();
                     let Some(bus) = open_system_bus(&jobs, &wake, |job| deferred.push(job)) else {
-                        return;
+                        break 'outer;
                     };
                     eprintln!("fleetpodsd: bluetooth bus reconnected");
                     self.bus = bus;
-                    bz_owner = self.bus.name_owner("org.bluez");
-                    l1_owner = self.bus.name_owner("org.freedesktop.login1");
+                    (bz_owner, l1_owner) = (
+                        self.bus.name_owner("org.bluez"),
+                        self.bus.name_owner("org.freedesktop.login1"),
+                    );
                     self.bluez = BluezService::Returning;
-                    for job in deferred {
-                        self.handle_job(job);
-                    }
-                    self.bluez_returned(self.bus.inventory().ok());
-                    if self.air.want_scan {
-                        self.ensure_scan();
-                    }
-                    self.service_advertisement();
-                    continue;
-                }
-                while let Some(msg) = self.bus.pop() {
-                    let iface = msg.interface().map(|v| v.to_string()).unwrap_or_default();
-                    let member = msg.member().map(|v| v.to_string()).unwrap_or_default();
-                    let Some(v) = bluez::VerifiedMessage::verify(
-                        msg,
-                        bz_owner.as_deref(),
-                        l1_owner.as_deref(),
-                        |ser| self.calls.iter().any(|c| c.serial == ser),
-                    ) else {
-                        eprintln!("fleetpodsd: ignored untrusted bus message ({iface}.{member})");
-                        continue;
-                    };
-                    if iface == "org.freedesktop.DBus" && member == "NameOwnerChanged" {
-                        if let Ok((name, _, new)) = v.message().read3::<String, String, String>() {
-                            let owner = (!new.is_empty()).then_some(new);
-                            if name == "org.bluez" {
-                                bz_owner = owner;
-                            } else if name == "org.freedesktop.login1" {
-                                l1_owner = owner;
-                            }
-                        }
-                    }
-                    if !self.serve_advertisement(v.message()) {
-                        if let Some(n) = bluez::interpret(v) {
-                            self.on_notice(n);
-                        }
-                    }
+                    deferred.into_iter().for_each(|j| self.handle_job(j));
+                } else {
+                    self.drain_bus(&mut bz_owner, &mut l1_owner);
                 }
             }
             if sock_ready && polled_sock == self.link.socket.identity() {
-                if self.link.socket.connecting() {
-                    match self.link.socket.finish_connect() {
-                        Ok(false) => {}
-                        Ok(true) => {
-                            self.announce_socket();
-                            let _ = self.read_socket();
-                        }
-                        Err(_) => {
-                            self.drop_socket();
-                            self.emit(Input::LinkFailed {
-                                generation: self.link.generation,
-                                busy: false,
-                            });
-                        }
+                if !self.link.socket.connecting() {
+                    let _ = self.read_socket();
+                } else if let Ok(done) = self.link.socket.finish_connect() {
+                    if done {
+                        self.announce_socket();
+                        let _ = self.read_socket();
                     }
                 } else {
-                    let _ = self.read_socket();
+                    self.fail_link();
                 }
             }
             self.report_profiles();
             if self.bluez == BluezService::Returning {
                 self.bluez_returned(self.bus.inventory().ok());
             }
-            self.flush_pending_unpair(Instant::now());
-            self.observe_foreign_pairing_devices(Instant::now());
+            let now = Instant::now();
+            let still = self.still_paired();
+            if let Some(address) = due_unpair(
+                &mut self.pending_unpair,
+                self.bluez,
+                !self.adapters.is_empty(),
+                still,
+                now,
+            ) {
+                self.emit(Input::Unpaired { address });
+            }
+            self.observe_foreign_pairing_devices(now);
             if self.air.pairable_enabled {
                 self.observe_pairing(None);
             }
@@ -1205,86 +1067,90 @@ impl Radio {
         }
         self.link.socket.close();
     }
-    fn report_profiles(&mut self) {
-        let Some(sel) = &self.selected else { return };
-        let address = sel.address;
-        let dev = self.devices.iter().find(|d| d.address == address);
-        let p = Profiles {
-            accessory: address,
-            connected: sel.connected == Some(true) && self.link.held == Some(address),
-            services_resolved: dev.is_some_and(|d| d.connected && d.services_resolved),
-            handsfree: dev.is_some_and(|d| d.handsfree),
-            busy: self.profile_busy(true),
-        };
-        if let Some(sel) = &mut self.selected {
-            if sel.reported_profiles != Some(p) {
-                sel.reported_profiles = Some(p);
-                self.emit(Input::BluetoothProfiles(p));
-            }
-        }
-    }
-    fn poll_timeout(&self, now: Instant) -> i32 {
-        let mut t: Option<i32> = None;
-        let mut cap = |ms: i32| t = Some(t.map_or(ms, |c| c.min(ms)));
-        let cap_at = |at: Instant, cap: &mut dyn FnMut(i32)| {
-            cap(at.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32);
-        };
-        if !self.calls.is_empty()
-            || self.bluez == BluezService::Returning
-            || self.link.socket.connecting()
-        {
-            cap(1_000);
-        }
-        if self.air.want_scan {
-            if let Some(at) = self.air.scan_wake(now) {
-                cap_at(at, &mut cap);
-            }
-            if self.air.scanning() {
-                cap(SCAN_CHECK.as_millis() as i32);
-            } else if !self.air.duty_resting(now) {
-                cap(1_000);
-            }
-        }
-        if self.adapter.is_some() {
-            for ch in AdvChannel::ALL {
-                if !self.has_adv_call(ch) {
-                    if let Some(at) = self.air.channel_wake(ch, now) {
-                        cap_at(at, &mut cap);
+    fn drain_bus(&mut self, bz: &mut Option<String>, l1: &mut Option<String>) {
+        while let Some(msg) = self.bus.pop() {
+            let iface = msg.interface().map(|v| v.to_string()).unwrap_or_default();
+            let member = msg.member().map(|v| v.to_string()).unwrap_or_default();
+            let Some(v) = bluez::VerifiedMessage::verify(msg, bz.as_deref(), l1.as_deref(), |s| {
+                self.calls.iter().any(|c| c.serial == s)
+            }) else {
+                eprintln!("fleetpodsd: ignored untrusted bus message ({iface}.{member})");
+                continue;
+            };
+            if iface == "org.freedesktop.DBus" && member == "NameOwnerChanged" {
+                if let Ok((name, _, new)) = v.message().read3::<String, String, String>() {
+                    let owner = (!new.is_empty()).then_some(new);
+                    match name.as_str() {
+                        "org.bluez" => *bz = owner,
+                        "org.freedesktop.login1" => *l1 = owner,
+                        _ => {}
                     }
                 }
             }
+            if !self.serve_advertisement(v.message()) {
+                if let Some(n) = bluez::interpret(v) {
+                    self.on_notice(n);
+                }
+            }
         }
-        if let Some((_, at)) = self.pending_unpair {
-            cap_at(at, &mut cap);
+    }
+    fn report_profiles(&mut self) {
+        let busy = self.profile_busy(true);
+        let Some(sel) = &mut self.selected else { return };
+        let dev = self.devices.iter().find(|d| d.address == sel.address);
+        let p = Profiles {
+            accessory: sel.address,
+            connected: sel.connected == Some(true) && self.link.held == Some(sel.address),
+            services_resolved: dev.is_some_and(|d| d.connected && d.services_resolved),
+            handsfree: dev.is_some_and(|d| d.handsfree),
+            busy,
+        };
+        if sel.reported_profiles != Some(p) {
+            sel.reported_profiles = Some(p);
+            let _ = self.reports.send(Input::BluetoothProfiles(p));
+        }
+    }
+    fn poll_timeout(&self, now: Instant) -> i32 {
+        let mut t = (!self.calls.is_empty()
+            || self.bluez == BluezService::Returning
+            || self.link.socket.connecting()
+            || (self.air.want_scan && !self.air.scanning() && !self.air.duty_resting(now)))
+        .then_some(1_000);
+        if self.air.want_scan && self.air.scanning() {
+            let ms = SCAN_CHECK.as_millis() as i32;
+            t = Some(t.map_or(ms, |c| c.min(ms)));
+        }
+        let wake = AdvChannel::ALL
+            .into_iter()
+            .filter(|&ch| self.adapter.is_some() && !self.has_adv_call(ch))
+            .filter_map(|ch| self.air.channel_wake(ch, now))
+            .chain(self.air.want_scan.then(|| self.air.scan_wake(now)).flatten())
+            .chain(self.pending_unpair.map(|(_, at)| at))
+            .min();
+        if let Some(at) = wake {
+            let ms = os::remaining_ms(at, now);
+            t = Some(t.map_or(ms, |c| c.min(ms)));
         }
         t.unwrap_or(-1)
     }
     fn wait(&self, wake: &Wake, timeout_ms: i32) -> (bool, bool) {
+        let sock = self.link.socket.fd();
+        let ev = if self.link.socket.connecting() { libc::POLLOUT } else { libc::POLLIN };
         let mut fds = [
             libc::pollfd { fd: wake.raw(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: self.bus.fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: -1, events: 0, revents: 0 },
+            libc::pollfd { fd: sock.unwrap_or(-1), events: ev, revents: 0 },
         ];
-        let n = if let Some(fd) = self.link.socket.fd() {
-            fds[2] = libc::pollfd {
-                fd,
-                events: if self.link.socket.connecting() { libc::POLLOUT } else { libc::POLLIN },
-                revents: 0,
-            };
-            3
-        } else {
-            2
-        };
-        unsafe { libc::poll(fds.as_mut_ptr(), n, timeout_ms) };
+        unsafe { libc::poll(fds.as_mut_ptr(), if sock.is_some() { 3 } else { 2 }, timeout_ms) };
         wake.drain();
         (
             fds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0,
-            n == 3 && fds[2].revents != 0,
+            sock.is_some() && fds[2].revents != 0,
         )
     }
     fn handle_job(&mut self, job: Job) {
         match job {
-            Job::Open { generation } => {
+            Job::Open(generation) => {
                 if self.link.generation != generation {
                     self.tear_down_socket(false);
                 }
@@ -1296,7 +1162,7 @@ impl Radio {
                 self.link.defer_attach = false;
                 self.sync();
             }
-            Job::Select { address } if self.configured != address => {
+            Job::Select(address) if self.configured != address => {
                 self.configured = address;
                 if self.sel_addr() != address {
                     self.tear_down_socket(false);
@@ -1304,8 +1170,8 @@ impl Radio {
                 }
                 self.sync();
             }
-            Job::Select { .. } => {}
-            Job::ConnectProfile { address, id, handsfree } => {
+            Job::Select(_) => {}
+            Job::ConnectProfile(address, id, handsfree) => {
                 let fail =
                     if id.generation != self.link.generation || self.link.held != Some(address) {
                         Some(TransportReply::Failed)
@@ -1313,11 +1179,11 @@ impl Radio {
                         Some(TransportReply::Busy)
                     } else {
                         let (uuid, kind) = if handsfree {
-                            (bluez::HANDSFREE, CallKind::Handsfree { id })
+                            (bluez::HANDSFREE, CallKind::Handsfree(id))
                         } else {
-                            (bluez::A2DP_SINK, CallKind::Profile { id })
+                            (bluez::A2DP_SINK, CallKind::Profile(id))
                         };
-                        self.device_call(address, "ConnectProfile", Some(uuid), kind)
+                        self.dev_call(address, "ConnectProfile", Some(uuid), kind)
                             .is_err()
                             .then_some(TransportReply::Failed)
                     };
@@ -1329,21 +1195,24 @@ impl Radio {
                     });
                 }
             }
-            Job::RestartOutput { id, address } => {
-                let kind = CallKind::RestartDisconnect { id, address };
+            Job::RestartOutput(id, address) => {
+                let kind = CallKind::RestartDisconnect(id, address);
                 if self
-                    .device_call(address, "DisconnectProfile", Some(bluez::A2DP_SINK), kind)
+                    .dev_call(address, "DisconnectProfile", Some(bluez::A2DP_SINK), kind)
                     .is_err()
                 {
                     self.emit(Input::OutputRestarted { id, ok: false });
                 }
             }
-            Job::Disconnect { address } => {
-                let kind = CallKind::Disconnect { address, generation: self.link.generation };
-                if self.device_call(address, "Disconnect", None, kind).is_err() {
+            Job::Disconnect(address) => {
+                let gen = self.link.generation;
+                if self
+                    .dev_call(address, "Disconnect", None, CallKind::Disconnect(address, gen))
+                    .is_err()
+                {
                     self.emit(Input::LinkReleased {
                         accessory: address,
-                        generation: self.link.generation,
+                        generation: gen,
                         ok: false,
                     });
                 }
@@ -1351,10 +1220,10 @@ impl Radio {
                     self.drop_socket();
                 }
             }
-            Job::Remove { address } => {
+            Job::Remove(address) => {
                 self.tear_down_socket(false);
                 if let Some(dev) = self.dev_path(address).and_then(|p| dbus::Path::new(p).ok()) {
-                    let _ = self.adapter_call(
+                    let _ = self.ad_call(
                         "org.bluez.Adapter1",
                         "RemoveDevice",
                         |m| m.append1(dev),
@@ -1362,11 +1231,11 @@ impl Radio {
                     );
                 }
             }
-            Job::Air { channel, bytes } => {
+            Job::Air(ch, bytes) => {
                 let want = bytes.is_some();
                 match bytes {
-                    Some(b) => self.air.request_channel(channel, b),
-                    None => self.air.release_channel(channel),
+                    Some(b) => self.air.request_channel(ch, b),
+                    None => self.air.release_channel(ch),
                 }
                 self.service_advertisement();
                 if want {
@@ -1399,7 +1268,7 @@ impl Radio {
                 self.stop_if_scanning();
                 self.service_advertisement();
             }
-            Job::Write { address, bytes } => {
+            Job::Write(address, bytes) => {
                 if self.link.held == Some(address) && self.link.socket.is_open() {
                     if self.link.socket.send(&bytes).is_err() {
                         self.drop_socket();
@@ -1443,31 +1312,44 @@ impl Radio {
             }
         }
     }
-    fn device_call(
+    fn call(
         &mut self,
-        addr: Address,
+        (path, iface, m): (&str, &str, &str),
+        f: impl FnOnce(dbus::Message) -> dbus::Message,
+        kind: CallKind,
+    ) -> Result<(), String> {
+        let msg = dbus::Message::new_method_call("org.bluez", path, iface, m)
+            .map_err(|e| e.to_string())?;
+        self.calls.push(PendingCall {
+            serial: self.bus.submit(f(msg))?,
+            kind,
+            sent: Instant::now(),
+        });
+        Ok(())
+    }
+    fn dev_call(
+        &mut self,
+        a: Address,
         m: &str,
         arg: Option<&str>,
         k: CallKind,
     ) -> Result<(), String> {
-        let path = self.dev_path(addr).ok_or_else(|| format!("no device {addr}"))?.to_owned();
-        let serial = self.bus.call(&path, m, arg)?;
-        self.calls.push(PendingCall { serial, kind: k, sent: Instant::now() });
-        Ok(())
+        let p = self.dev_path(a).ok_or_else(|| format!("no device {a}"))?.to_owned();
+        self.call(
+            (&p, "org.bluez.Device1", m),
+            |msg| if let Some(a) = arg { msg.append1(a) } else { msg },
+            k,
+        )
     }
-    fn adapter_call(
+    fn ad_call(
         &mut self,
         iface: &str,
         m: &str,
         f: impl FnOnce(dbus::Message) -> dbus::Message,
         k: CallKind,
     ) -> Result<(), String> {
-        let path = self.ad_path().ok_or_else(|| "no adapter".to_string())?;
-        let msg = dbus::Message::new_method_call("org.bluez", path, iface, m)
-            .map_err(|e| e.to_string())?;
-        let serial = self.bus.submit(f(msg))?;
-        self.calls.push(PendingCall { serial, kind: k, sent: Instant::now() });
-        Ok(())
+        let p = self.ad_path().ok_or_else(|| "no adapter".to_string())?.to_owned();
+        self.call((&p, iface, m), f, k)
     }
     fn finish_call(&mut self, kind: CallKind, outcome: CallOutcome, now: Instant) {
         let ok_or = |r: &CallResult, suf: &str| {
@@ -1481,8 +1363,8 @@ impl Radio {
         };
         let done_or_to = reply.is_some() || timed_out;
         match kind {
-            CallKind::ScanFilter { transport } if done_or_to => {
-                self.air.scan_filter_result(transport, matches!(reply, Some(CallResult::Done)), now);
+            CallKind::ScanFilter(tr) if done_or_to => {
+                self.air.scan_filter_result(tr, matches!(reply, Some(CallResult::Done)), now);
                 if reply.is_some() && self.air.should_stop_scan(now) {
                     self.stop_if_scanning();
                 }
@@ -1503,34 +1385,34 @@ impl Radio {
                     self.set_scan_filter(None);
                 }
             }
-            CallKind::Advertise { channel, id } if done_or_to => {
-                self.air.channel_reply(channel, id, reply.is_some_and(|r| ok_or(r, "AlreadyExists")), now);
+            CallKind::Adv(ch, id, true) if done_or_to => {
+                self.air.channel_reply(ch, id, reply.is_some_and(|r| ok_or(r, "AlreadyExists")), now);
                 if timed_out {
-                    self.air.retire_channel(channel);
+                    self.air.retire_channel(ch);
                 }
             }
-            CallKind::Unadvertise { channel, id } if done_or_to => {
-                self.air.channel_removal_reply(channel, id, reply.is_some_and(|r| ok_or(r, "DoesNotExist")), now);
+            CallKind::Adv(ch, id, false) if done_or_to => {
+                let ok = reply.is_some_and(|r| ok_or(r, "DoesNotExist"));
+                self.air.channel_removal_reply(ch, id, ok, now);
             }
-            CallKind::RestartDisconnect { id, address } => {
+            CallKind::RestartDisconnect(id, address) => {
+                let k = CallKind::RestartConnect(id);
                 let sent = reply.is_some()
-                    && self
-                        .device_call(address, "ConnectProfile", Some(bluez::A2DP_SINK), CallKind::RestartConnect { id })
-                        .is_ok();
+                    && self.dev_call(address, "ConnectProfile", Some(bluez::A2DP_SINK), k).is_ok();
                 if !sent {
                     self.emit(Input::OutputRestarted { id, ok: false });
                 }
             }
-            CallKind::RestartConnect { id } => {
+            CallKind::RestartConnect(id) => {
                 let ok = reply.is_some_and(|r| ok_or(r, "InProgress") || ok_or(r, "AlreadyConnected"));
                 self.emit(Input::OutputRestarted { id, ok });
             }
-            CallKind::Disconnect { address, generation } => {
+            CallKind::Disconnect(accessory, generation) => {
                 let ok = reply.is_some_and(|r| ok_or(r, "NotConnected"));
-                self.emit(Input::LinkReleased { accessory: address, generation, ok });
+                self.emit(Input::LinkReleased { accessory, generation, ok });
             }
-            CallKind::Profile { id } => {
-                let r = match reply {
+            CallKind::Profile(id) => {
+                let reply = match reply {
                     None if timed_out => TransportReply::TimedOut,
                     None => TransportReply::Failed,
                     Some(CallResult::Failed { name, message })
@@ -1541,9 +1423,9 @@ impl Radio {
                     Some(r) if ok_or(r, "AlreadyConnected") => TransportReply::Connected,
                     Some(_) => TransportReply::Failed,
                 };
-                self.emit(Input::TransportReply { id, reply: r });
+                self.emit(Input::TransportReply { id, reply });
             }
-            CallKind::Handsfree { id } => {
+            CallKind::Handsfree(id) => {
                 self.emit(Input::HandsfreeReply { id, ok: matches!(reply, Some(CallResult::Done)) });
             }
             _ => {}
@@ -1563,19 +1445,14 @@ impl Radio {
             }
             Notice::AdapterRemoved(path) => {
                 self.adapters.remove(&path);
-                if self.adapter.as_ref().is_some_and(|(_, p)| p == &path) {
+                if self.ad_path() == Some(path.as_str()) {
                     self.adapter = self.adapters.iter().next().map(|(p, a)| (*a, p.clone()));
                 }
                 self.devices.retain(|d| d.adapter_path != path);
                 self.pending_unpair = None;
-                if self
-                    .selected
-                    .as_ref()
-                    .is_some_and(|s| !self.devices.iter().any(|d| d.address == s.address))
-                {
-                    self.selected = None;
+                if self.sel_addr().is_some_and(|a| !self.devices.iter().any(|d| d.address == a)) {
+                    (self.selected, self.link.defer_attach) = (None, false);
                     self.tear_down_socket(false);
-                    self.link.defer_attach = false;
                     self.note_connected(false);
                 }
                 self.report_known_accessories(self.sel_addr());
@@ -1583,17 +1460,13 @@ impl Radio {
             Notice::Upsert { mut device, fleet, apple } => {
                 self.observe_pairing(apple.as_deref());
                 self.report_adv(Some(device.address), fleet, apple);
-                self.emit(Input::NearbyMetadata {
-                    address: device.address,
-                    name: device.name.clone(),
-                    rssi: device.rssi,
-                });
+                let (address, name, rssi) = (device.address, device.name.clone(), device.rssi);
+                self.emit(Input::NearbyMetadata { address, name, rssi });
                 device.adapter =
                     device.adapter.or_else(|| self.adapters.get(&device.adapter_path).copied());
-                if let Some(s) = self.devices.iter_mut().find(|k| k.path == device.path) {
-                    *s = device;
-                } else {
-                    self.devices.push(device);
+                match self.devices.iter_mut().find(|k| k.path == device.path) {
+                    Some(s) => *s = device,
+                    None => self.devices.push(device),
                 }
                 self.sync();
             }
@@ -1603,29 +1476,15 @@ impl Radio {
                     self.adapter = Some((address, path.clone()));
                     self.emit(Input::Controller(address));
                 }
-                for d in &mut self.devices {
-                    if d.adapter_path == path {
-                        d.adapter = Some(address);
-                    }
-                }
+                self.devices
+                    .iter_mut()
+                    .filter(|d| d.adapter_path == path)
+                    .for_each(|d| d.adapter = Some(address));
                 self.sync();
             }
             Notice::Name { present } => {
-                self.bluez = if present { BluezService::Returning } else { BluezService::Lost };
-                self.pending_unpair = None;
-                let now = Instant::now();
-                for c in std::mem::take(&mut self.calls) {
-                    self.finish_call(c.kind, CallOutcome::Aborted, now);
-                }
-                self.air.reset_all_channels();
-                self.air.scan_result(false, now);
-                self.air.scan_transport = None;
-                if let Some(s) = &mut self.selected {
-                    s.reported_profiles = None;
-                }
-                self.air.hold.clear_foreign();
-                self.devices.clear();
-                self.adapters.clear();
+                let st = if present { BluezService::Returning } else { BluezService::Lost };
+                self.reset_bluez(st, false, Instant::now());
                 self.report_known_accessories(self.sel_addr());
                 if present {
                     self.bluez_returned(self.bus.inventory().ok());
@@ -1639,15 +1498,13 @@ impl Radio {
                 self.emit(if sleeping { Input::Suspend } else { Input::Resume });
                 if sleeping {
                     self.pending_unpair = None;
-                    self.link.defer_attach = true;
-                    self.tear_down_socket(false);
+                    self.tear_down_socket(true);
                 }
             }
             Notice::AdapterPower { path, up } if self.ad_path() == Some(path.as_str()) => {
                 if !up {
                     self.air.scan_result(false, Instant::now());
-                    self.link.defer_attach = true;
-                    self.tear_down_socket(false);
+                    self.tear_down_socket(true);
                 }
                 self.emit(Input::AdapterPower(up));
             }
@@ -1669,10 +1526,12 @@ impl Radio {
                 if let Some(c) = p.connected {
                     (d.connected, d.services_resolved) = (c, c && d.services_resolved);
                 }
-                d.services_resolved = p.services_resolved.unwrap_or(d.services_resolved);
-                d.paired = p.paired.unwrap_or(d.paired);
-                d.bonded = p.bonded.unwrap_or(d.bonded);
-                d.rssi = p.rssi.or(d.rssi);
+                (d.services_resolved, d.paired, d.bonded, d.rssi) = (
+                    p.services_resolved.unwrap_or(d.services_resolved),
+                    p.paired.unwrap_or(d.paired),
+                    p.bonded.unwrap_or(d.bonded),
+                    p.rssi.or(d.rssi),
+                );
                 if let Some(n) = p.name {
                     d.name = n;
                 }
@@ -1694,7 +1553,9 @@ impl Radio {
             self.emit(Input::Proximity { address, payload });
         }
     }
-    fn reset_after_bus_loss(&mut self, now: Instant) {
+    fn reset_bluez(&mut self, state: BluezService, bus_lost: bool, now: Instant) {
+        self.bluez = state;
+        self.pending_unpair = None;
         for c in std::mem::take(&mut self.calls) {
             self.finish_call(c.kind, CallOutcome::Aborted, now);
         }
@@ -1704,17 +1565,16 @@ impl Radio {
         self.air.hold.clear_foreign();
         self.devices.clear();
         self.adapters.clear();
-        self.adapter = None;
-        self.known_reported.clear();
-        self.pending_unpair = None;
-        self.tear_down_socket(false);
-        self.link.defer_attach = true;
         if let Some(s) = &mut self.selected {
             s.reported_profiles = None;
         }
-        self.bluez = BluezService::Lost;
-        self.emit(Input::BluezLost);
-        self.note_connected(false);
+        if bus_lost {
+            self.adapter = None;
+            self.known_reported.clear();
+            self.tear_down_socket(true);
+            self.emit(Input::BluezLost);
+            self.note_connected(false);
+        }
     }
     fn bluez_returned(&mut self, inv: Option<bluez::Inventory>) {
         if let Some(inv) = inv {
@@ -1773,25 +1633,21 @@ impl Radio {
         }
     }
     fn report_known_accessories(&mut self, selected: Option<Address>) {
+        let is_pod = |d: &Device| d.has_pairing() && bluez::looks_like_pods(d);
         let mut stale = Vec::new();
-        self.known_reported.retain(|addr, (name, conn)| {
-            ret!(selected == Some(*addr), false);
-            ret!(
-                self.devices
-                    .iter()
-                    .any(|d| d.address == *addr && d.has_pairing() && bluez::looks_like_pods(d)),
-                true
-            );
-            if *conn {
-                stale.push((*addr, name.clone()));
+        self.known_reported.retain(|&addr, (name, conn)| {
+            ret!(selected == Some(addr), false);
+            let keep = self.devices.iter().any(|d| d.address == addr && is_pod(d));
+            if !keep && *conn {
+                stale.push((addr, name.clone()));
             }
-            false
+            keep
         });
         for (address, name) in stale {
             self.emit(Input::KnownAccessory { address, name, connected: false });
         }
         for d in &self.devices {
-            if !d.has_pairing() || !bluez::looks_like_pods(d) || selected == Some(d.address) {
+            if !is_pod(d) || selected == Some(d.address) {
                 continue;
             }
             let st = (d.name.clone(), d.connected);
@@ -1805,34 +1661,19 @@ impl Radio {
             }
         }
     }
-    fn flush_pending_unpair(&mut self, now: Instant) {
-        let still_paired = self
-            .pending_unpair
-            .is_some_and(|(a, _)| self.devices.iter().any(|d| d.address == a && d.has_pairing()));
-        if let Some(address) = due_unpair(
-            &mut self.pending_unpair,
-            self.bluez,
-            !self.adapters.is_empty(),
-            still_paired,
-            now,
-        ) {
-            self.emit(Input::Unpaired { address });
-        }
-    }
     fn sync(&mut self) {
         self.observe_foreign_pairing_devices(Instant::now());
-        if self
-            .pending_unpair
-            .is_some_and(|(a, _)| self.devices.iter().any(|d| d.address == a && d.has_pairing()))
-        {
+        if self.still_paired() {
             self.pending_unpair = None;
         }
-        if self.sel_addr().is_some_and(|a| self.devices.iter().any(|d| d.address == a))
-            && self.bluez == BluezService::Lost
+        let dev = bluez::select(&self.devices, self.configured).cloned();
+        if self.bluez == BluezService::Lost
+            && (dev.is_some()
+                || self.sel_addr().is_some_and(|a| self.devices.iter().any(|d| d.address == a)))
         {
             self.bluez = BluezService::Ready;
         }
-        let Some(dev) = bluez::select(&self.devices, self.configured).cloned() else {
+        let Some(dev) = dev else {
             if self.bluez == BluezService::Ready && !self.adapters.is_empty() {
                 if let Some(prev) = self.selected.take() {
                     self.tear_down_socket(false);
@@ -1844,17 +1685,10 @@ impl Radio {
             self.note_connected(false);
             return;
         };
-        if self.bluez == BluezService::Lost {
-            self.bluez = BluezService::Ready;
-        }
         self.note_device(&dev);
         self.report_known_accessories(Some(dev.address));
-        if !dev.connected {
-            self.note_connected(false);
-            return;
-        }
-        self.note_connected(true);
-        ret!(self.link.defer_attach);
+        self.note_connected(dev.connected);
+        ret!(!dev.connected || self.link.defer_attach);
         if !self.link.socket.is_open() && !self.link.socket.connecting() {
             self.link.defer_attach = true;
             self.emit(Input::AttachAvailable { generation: self.link.generation });
@@ -1918,7 +1752,7 @@ impl Radio {
         }
         ret!(self.air.pairing_prepare_at.is_some_and(|at| now < at));
         let Some(ad) = self.ad_path() else { return };
-        self.air.pairing_prepare_at = match self.bus.enable_pairing(ad) {
+        self.air.pairing_prepare_at = match self.bus.set_pairable(ad, true) {
             Ok(ch) => {
                 self.air.pairable_enabled |= ch;
                 self.air.hold.pairing_until
@@ -1929,7 +1763,7 @@ impl Radio {
     fn restore_pairable(&mut self) {
         if std::mem::take(&mut self.air.pairable_enabled) {
             if let Some(ad) = self.ad_path() {
-                let _ = self.bus.disable_pairing(ad);
+                let _ = self.bus.set_pairable(ad, false);
             }
         }
     }
@@ -1944,12 +1778,10 @@ impl Radio {
             .hold
             .foreign_devices
             .iter()
-            .filter(|&&a| !self.devices.iter().any(|d| d.address == a && self.is_foreign(a)))
             .copied()
+            .filter(|&a| !self.devices.iter().any(|d| d.address == a && self.is_foreign(a)))
             .collect();
-        for addr in gone {
-            self.air.hold.observe_foreign(addr, false, false, now);
-        }
+        gone.into_iter().for_each(|a| self.air.hold.observe_foreign(a, false, false, now));
     }
     fn service_advertisement(&mut self) {
         ret!(self.adapter.is_none());
@@ -1958,41 +1790,36 @@ impl Radio {
             let Some(action) = self.air.advance_channel(ch, now, self.has_adv_call(ch)) else {
                 continue;
             };
+            let path = ch.spec().0;
             match action {
                 AdvertisementAction::Update => {
-                    let changed: Props = HashMap::from([(
-                        "ServiceData".into(),
-                        adv_service_data(self.air.channel_payload(ch)),
-                    )]);
-                    if let Ok(msg) = dbus::Message::new_signal(
-                        ch.spec().0,
+                    let data = adv_service_data(self.air.channel_payload(ch));
+                    let changed: Props = HashMap::from([("ServiceData".into(), data)]);
+                    let sig = dbus::Message::new_signal(
+                        path,
                         "org.freedesktop.DBus.Properties",
                         "PropertiesChanged",
-                    ) {
-                        let _ = self.bus.submit(msg.append3(
+                    );
+                    if let Ok(m) = sig {
+                        let empty = Vec::<String>::new();
+                        let _ = self.bus.submit(m.append3(
                             "org.bluez.LEAdvertisement1",
                             changed,
-                            Vec::<String>::new(),
+                            empty,
                         ));
                     }
                 }
                 AdvertisementAction::Register(id) | AdvertisementAction::Unregister(id) => {
-                    let Ok(obj) = dbus::Path::new(ch.spec().0) else { continue };
+                    let Ok(obj) = dbus::Path::new(path) else { continue };
                     let reg = matches!(action, AdvertisementAction::Register(_));
-                    let (method, kind) = if reg {
-                        ("RegisterAdvertisement", CallKind::Advertise { channel: ch, id })
-                    } else {
-                        ("UnregisterAdvertisement", CallKind::Unadvertise { channel: ch, id })
-                    };
-                    if self
-                        .adapter_call(
-                            "org.bluez.LEAdvertisingManager1",
-                            method,
-                            |m| if reg { m.append2(obj, Props::new()) } else { m.append1(obj) },
-                            kind,
-                        )
-                        .is_err()
-                    {
+                    let m = if reg { "RegisterAdvertisement" } else { "UnregisterAdvertisement" };
+                    let call = self.ad_call(
+                        "org.bluez.LEAdvertisingManager1",
+                        m,
+                        |msg| if reg { msg.append2(obj, Props::new()) } else { msg.append1(obj) },
+                        CallKind::Adv(ch, id, reg),
+                    );
+                    if call.is_err() {
                         if reg {
                             self.air.channel_reply(ch, id, false, Instant::now());
                         } else {
@@ -2060,32 +1887,28 @@ impl Radio {
         }
     }
     fn stop_discovery(&mut self) {
-        if !self.has_call(|k| matches!(k, CallKind::StopDiscovery | CallKind::ScanFilter { .. })) {
-            let _ = self.adapter_call(
-                "org.bluez.Adapter1",
-                "StopDiscovery",
-                |m| m,
-                CallKind::StopDiscovery,
-            );
+        if !self.has_call(|k| matches!(k, CallKind::StopDiscovery | CallKind::ScanFilter(_))) {
+            let _ =
+                self.ad_call("org.bluez.Adapter1", "StopDiscovery", |m| m, CallKind::StopDiscovery);
         }
     }
-    fn set_scan_filter(&mut self, transport: Option<&'static str>) {
+    fn set_scan_filter(&mut self, tr: Option<&'static str>) {
         ret!(self.adapter.is_none());
-        let mut filter = Props::new();
-        if let Some(t) = transport {
-            filter.insert("Transport".into(), Variant(Box::new(t.to_string())));
-            filter.insert("DuplicateData".into(), Variant(Box::new(true)));
+        let mut f = Props::new();
+        if let Some(t) = tr {
+            f.extend([
+                ("Transport".into(), bluez::var(t.to_string())),
+                ("DuplicateData".into(), bluez::var(true)),
+            ]);
         }
-        if self
-            .adapter_call(
-                "org.bluez.Adapter1",
-                "SetDiscoveryFilter",
-                |m| m.append1(filter),
-                CallKind::ScanFilter { transport },
-            )
-            .is_err()
-        {
-            self.air.scan_filter_result(transport, false, Instant::now());
+        let call = self.ad_call(
+            "org.bluez.Adapter1",
+            "SetDiscoveryFilter",
+            |m| m.append1(f),
+            CallKind::ScanFilter(tr),
+        );
+        if call.is_err() {
+            self.air.scan_filter_result(tr, false, Instant::now());
         }
     }
     fn verify_scan(&mut self) {
@@ -2096,10 +1919,10 @@ impl Radio {
         if let ScanPhase::Active { checked_at, .. } = &mut self.air.scan {
             *checked_at = now;
         }
-        if let Some(p) = self.ad_path() {
-            if matches!(self.bus.get_bool(p, "org.bluez.Adapter1", "Discovering"), Ok(false)) {
-                self.stop_discovery();
-            }
+        if self.ad_path().is_some_and(|p| {
+            matches!(self.bus.get_bool(p, "org.bluez.Adapter1", "Discovering"), Ok(false))
+        }) {
+            self.stop_discovery();
         }
     }
     fn ensure_scan(&mut self) {
@@ -2117,7 +1940,7 @@ impl Radio {
         if self.air.scan_transport != Some(tr) {
             self.set_scan_filter(Some(tr));
         } else if self
-            .adapter_call("org.bluez.Adapter1", "StartDiscovery", |m| m, CallKind::StartDiscovery)
+            .ad_call("org.bluez.Adapter1", "StartDiscovery", |m| m, CallKind::StartDiscovery)
             .is_err()
         {
             self.air.scan_result(false, Instant::now());
@@ -2133,47 +1956,43 @@ impl Radio {
         };
         ret!(msg.msg_type() != dbus::message::MessageType::MethodCall, false);
         let (iface, member) = (msg.interface(), msg.member());
-        if member.as_deref() == Some("Release") {
-            self.air.channel_removed(ch);
-        }
-        let err = |code: &str, text: &str| {
+        let err = |code, text| {
             let n = dbus::strings::ErrorName::new(format!("org.freedesktop.DBus.Error.{code}"));
             msg.error(&n.unwrap(), &std::ffi::CString::new(text).unwrap())
         };
         let (path, min_ms, max_ms) = ch.spec();
         let adv_if = "org.bluez.LEAdvertisement1";
         let props = || {
-            let v = |x: Box<dyn RefArg>| Variant(x);
             HashMap::from([
-                ("Type".into(), v(Box::new("broadcast".to_string()))),
-                ("SecondaryChannel".into(), v(Box::new("1M".to_string()))),
-                ("MinInterval".into(), v(Box::new(min_ms))),
-                ("MaxInterval".into(), v(Box::new(max_ms))),
+                ("Type".into(), bluez::var("broadcast".to_string())),
+                ("SecondaryChannel".into(), bluez::var("1M".to_string())),
+                ("MinInterval".into(), bluez::var(min_ms)),
+                ("MaxInterval".into(), bluez::var(max_ms)),
                 ("ServiceData".into(), adv_service_data(self.air.channel_payload(ch))),
             ])
         };
         let reply = match (iface.as_deref().unwrap_or(""), member.as_deref().unwrap_or("")) {
             ("org.freedesktop.DBus.ObjectManager", "GetManagedObjects") => {
-                let objs = HashMap::from([(
+                msg.method_return().append1(HashMap::from([(
                     dbus::Path::new(path).unwrap(),
                     HashMap::from([(adv_if.to_string(), props())]),
-                )]);
-                msg.method_return().append1(objs)
+                )]))
             }
-            ("org.freedesktop.DBus.Properties", "GetAll") => match msg.read1::<String>() {
-                Ok(n) => {
-                    msg.method_return().append1(if n == adv_if { props() } else { Props::new() })
-                }
-                Err(_) => err("InvalidArgs", "Expected interface name"),
-            },
-            ("org.freedesktop.DBus.Properties", "Get") => match msg.read2::<String, String>() {
-                Ok((n, p)) if n == adv_if => props().remove(&p).map_or_else(
-                    || err("UnknownProperty", "Unknown property"),
-                    |v| msg.method_return().append1(v),
-                ),
-                Ok(_) => err("UnknownProperty", "Unknown property"),
-                Err(_) => err("InvalidArgs", "Expected interface/property"),
-            },
+            ("org.freedesktop.DBus.Properties", "GetAll") => msg.read1::<String>().map_or_else(
+                |_| err("InvalidArgs", "Expected interface name"),
+                |n| msg.method_return().append1(if n == adv_if { props() } else { Props::new() }),
+            ),
+            ("org.freedesktop.DBus.Properties", "Get") => {
+                msg.read2::<String, String>().map_or_else(
+                    |_| err("InvalidArgs", "Expected interface/property"),
+                    |(n, p)| {
+                        (n == adv_if).then(|| props().remove(&p)).flatten().map_or_else(
+                            || err("UnknownProperty", "Unknown property"),
+                            |v| msg.method_return().append1(v),
+                        )
+                    },
+                )
+            }
             ("org.freedesktop.DBus.Properties", "Set") => {
                 if let Ok((n, p, _)) = msg.read3::<String, String, Variant<Box<dyn RefArg>>>() {
                     if n == adv_if && p == "TxPower" {
@@ -2185,7 +2004,10 @@ impl Radio {
             ("org.freedesktop.DBus.Introspectable", "Introspect") => {
                 msg.method_return().append1(ADVERTISEMENT_XML)
             }
-            ("org.bluez.LEAdvertisement1", "Release") => msg.method_return(),
+            ("org.bluez.LEAdvertisement1", "Release") => {
+                self.air.channel_removed(ch);
+                msg.method_return()
+            }
             _ => err("UnknownMethod", "Unknown method"),
         };
         let _ = self.bus.submit(reply);
@@ -2324,14 +2146,14 @@ impl RadioHold {
                 self.foreign_until = Some(now + Duration::from_secs(5));
                 self.shorten_pairing(now);
             }
-        } else if self.preexisting_foreign.contains(&addr) {
-        } else if conn {
-            if self.foreign_devices.insert(addr) {
+        } else if !self.preexisting_foreign.contains(&addr) {
+            if conn && self.foreign_devices.insert(addr) {
                 let u = now + Duration::from_secs(30);
                 self.foreign_until = Some(self.foreign_until.map_or(u, |c| c.max(u)));
+            } else if !conn && self.foreign_devices.remove(&addr) && self.foreign_devices.is_empty()
+            {
+                self.foreign_until = Some(now + Duration::from_secs(10));
             }
-        } else if self.foreign_devices.remove(&addr) && self.foreign_devices.is_empty() {
-            self.foreign_until = Some(now + Duration::from_secs(10));
         }
     }
 }
@@ -2451,23 +2273,32 @@ impl Air {
     pub fn hold(&self) -> &RadioHold {
         &self.hold
     }
+    fn slot(&self, ch: AdvChannel) -> &SlotChannel {
+        &self.channels[ch as usize]
+    }
+    fn slot_mut(&mut self, ch: AdvChannel) -> &mut SlotChannel {
+        &mut self.channels[ch as usize]
+    }
+    fn set_backoff(&mut self, now: Instant) {
+        self.scan = ScanPhase::Backoff { until: now + Duration::from_secs(1) };
+    }
     pub fn channel_registered(&self, ch: AdvChannel) -> bool {
-        self.channels[ch as usize].slot.is_registered()
+        self.slot(ch).slot.is_registered()
     }
     pub fn channel_payload(&self, ch: AdvChannel) -> &[u8] {
-        &self.channels[ch as usize].current
+        &self.slot(ch).current
     }
     #[cfg(feature = "formal")]
     pub fn channel_wanted(&self, ch: AdvChannel) -> bool {
-        self.channels[ch as usize].wanted
+        self.slot(ch).wanted
     }
     #[cfg(feature = "formal")]
     pub fn channel_tx_power_reported(&self, ch: AdvChannel) -> bool {
-        self.channels[ch as usize].tx_power_reported
+        self.slot(ch).tx_power_reported
     }
     #[cfg(feature = "formal")]
     pub fn force_update_at(&mut self, at: Instant) {
-        let ch = &mut self.channels[AdvChannel::Beacon as usize];
+        let ch = self.slot_mut(AdvChannel::Beacon);
         if ch.slot.is_registered() {
             (ch.dirty, ch.settle_since) = (false, Some(at));
         }
@@ -2476,7 +2307,7 @@ impl Air {
         self.clock_origin.instant(now)
     }
     pub fn budget(&self) -> u32 {
-        let ch = &self.channels[AdvChannel::Beacon as usize];
+        let ch = self.slot(AdvChannel::Beacon);
         if ch.slot.is_registered() {
             0
         } else {
@@ -2484,14 +2315,14 @@ impl Air {
         }
     }
     pub fn reset_advertisement(&mut self) {
-        let ch = &mut self.channels[AdvChannel::Beacon as usize];
+        let ch = self.slot_mut(AdvChannel::Beacon);
         if !ch.slot.is_registered() {
             ch.reg.reset();
         }
         ch.tx_power_reported = false;
     }
     pub fn request_channel(&mut self, ch: AdvChannel, bytes: Vec<u8>) {
-        let c = &mut self.channels[ch as usize];
+        let c = self.slot_mut(ch);
         if !c.wanted && !c.slot.is_registered() {
             c.reg.reset();
         }
@@ -2506,7 +2337,7 @@ impl Air {
         (c.current, c.wanted) = (bytes, true);
     }
     pub fn release_channel(&mut self, ch: AdvChannel) {
-        let c = &mut self.channels[ch as usize];
+        let c = self.slot_mut(ch);
         (c.wanted, c.dirty) = (false, false);
         if !c.slot.is_registered() {
             c.reg.reset();
@@ -2518,19 +2349,17 @@ impl Air {
     pub fn reset_all_channels(&mut self) {
         for ch in AdvChannel::ALL {
             self.channel_removed(ch);
-            let c = &mut self.channels[ch as usize];
-            if !c.slot.is_registered() {
-                c.reg.reset();
-            }
+            let c = self.slot_mut(ch);
+            c.reg.reset();
             c.tx_power_reported = false;
         }
     }
     pub fn note_channel_settled(&mut self, ch: AdvChannel) {
-        let c = &mut self.channels[ch as usize];
+        let c = self.slot_mut(ch);
         (c.tx_power_reported, c.settle_since) = (true, None);
     }
     pub fn retire_channel(&mut self, ch: AdvChannel) {
-        let c = &mut self.channels[ch as usize];
+        let c = self.slot_mut(ch);
         match c.slot {
             AdvSlot::Registered => c.slot = AdvSlot::unreg(true),
             AdvSlot::Idle => (c.dirty, c.slot) = (false, AdvSlot::unreg(false)),
@@ -2538,7 +2367,7 @@ impl Air {
         }
     }
     pub fn channel_removed(&mut self, ch: AdvChannel) {
-        let c = &mut self.channels[ch as usize];
+        let c = self.slot_mut(ch);
         if c.slot.is_registered() {
             c.reg = Task::new(ADVERTISEMENT_POLICY);
         } else if matches!(c.reg.state(), TaskState::Succeeded { .. } | TaskState::Running { .. }) {
@@ -2603,25 +2432,16 @@ impl Air {
             }
             _ => None,
         };
-        if let AdvSlot::Unregistering { task, registered } = &c.slot {
-            let due = match task.state() {
-                TaskState::Idle => now,
-                _ => retry_due(task)?,
-            };
-            return Some(if *registered {
-                c.settle_at(now).map_or(due, |s| due.max(s))
-            } else {
-                due
-            });
-        }
-        ret!(!c.wanted || self.adv_blocked, None);
-        if let Some(u) = self.hold.ends_at(now) {
-            return Some(u);
-        }
-        match c.slot {
+        match &c.slot {
+            AdvSlot::Unregistering { task, registered } => {
+                let due =
+                    if matches!(task.state(), TaskState::Idle) { now } else { retry_due(task)? };
+                Some(if *registered { c.settle_at(now).map_or(due, |s| due.max(s)) } else { due })
+            }
+            _ if !c.wanted || self.adv_blocked => None,
+            _ if self.hold.active(now) => self.hold.ends_at(now),
             AdvSlot::Registered => c.dirty.then(|| c.settle_at(now)).flatten(),
             AdvSlot::Idle => retry_due(&c.reg),
-            AdvSlot::Unregistering { .. } => unreachable!(),
         }
     }
     pub fn duty_stop_due(&self, now: Instant) -> bool {
@@ -2642,35 +2462,37 @@ impl Air {
         [dl, self.hold.ends_at(now)].into_iter().flatten().filter(|at| *at > now).min()
     }
     pub fn scan_result(&mut self, accepted: bool, now: Instant) {
-        self.scan = if accepted {
-            ScanPhase::Active { checked_at: now, duty_until: self.scan_duty.map(|d| now + d.on) }
+        if accepted {
+            self.scan = ScanPhase::Active {
+                checked_at: now,
+                duty_until: self.scan_duty.map(|d| now + d.on),
+            };
         } else {
-            ScanPhase::Backoff { until: now + Duration::from_secs(1) }
-        };
+            self.set_backoff(now);
+        }
     }
     pub fn scan_stopped(&mut self, now: Instant) {
-        let rest = self.want_scan && !self.pairing_paused(now);
         self.scan_transport = None;
-        self.scan = if let Some(d) = self.scan_duty.filter(|_| rest) {
-            ScanPhase::Resting { until: now + d.off }
+        if let Some(d) = self.scan_duty.filter(|_| self.want_scan && !self.pairing_paused(now)) {
+            self.scan = ScanPhase::Resting { until: now + d.off };
         } else {
-            ScanPhase::Backoff { until: now + Duration::from_secs(1) }
-        };
+            self.set_backoff(now);
+        }
     }
     pub fn scan_filter_result(&mut self, tr: Option<&'static str>, ok: bool, now: Instant) {
         self.scan_transport = ok.then_some(tr).flatten();
         if !ok {
-            self.scan = ScanPhase::Backoff { until: now + Duration::from_secs(1) };
+            self.set_backoff(now);
         } else if matches!(self.scan, ScanPhase::Backoff { .. }) {
             self.scan = ScanPhase::Idle;
         }
     }
 }
 fn adv_service_data(payload: &[u8]) -> Variant<Box<dyn RefArg>> {
-    Variant(Box::new(HashMap::from([(
+    bluez::var(HashMap::from([(
         crate::fleet::crypto::FLEET_SERVICE_UUID.to_string(),
         Variant(payload.to_vec()),
-    )])))
+    )]))
 }
 fn accessory_file() -> Option<PathBuf> {
     Some(os::xdg_dir("XDG_CONFIG_HOME", ".config")?.join("fleetpods/accessory"))
@@ -2692,44 +2514,22 @@ fn store_configured_accessory(address: Option<Address>) {
 #[cfg(test)]
 mod fleet_reset_tests {
     use super::*;
-    use crate::fleet::envelope::{
-        AdminWrapKey, DeviceKeypair, RevocationNotice, RosterBody, RosterMember,
-        KDF_PROFILE_TEST_FAST,
-    };
-    use crate::fleet::members::GroupKey;
-    use crate::types::{FleetId, UnixMs};
-    use std::collections::VecDeque;
-    fn test_device_key() -> DeviceKeypair {
-        DeviceKeypair::from_secret([5; 32])
+    use crate::fleet::envelope::RevocationNotice;
+    use crate::fleet::testutil::{addr, adm, dev, fid, fleet as mk_fleet, sess};
+    const B: AdvChannel = AdvChannel::Beacon;
+    fn mac(s: &str) -> Address {
+        Address::parse(s).unwrap()
     }
     fn fleet() -> Fleet {
-        let (dev, admin, id) =
-            (test_device_key(), AdminKeypair::from_secret([7; 32]), FleetId::new([1; 16]));
-        let body = RosterBody {
-            id,
-            epoch: 1,
-            prev_hash: [0; 32],
-            issued_at: UnixMs(100),
-            admin_pk: admin.public(),
-            admin_keybox: AdminKeybox::wrap("secret", id, &admin, KDF_PROFILE_TEST_FAST).unwrap(),
-            admin_key_chain: vec![],
-            members: vec![RosterMember {
-                x25519_pk: dev.public(),
-                address: Address::parse("02:00:00:00:00:01").unwrap(),
-                label: "test-peer".into(),
-            }],
-        };
-        Fleet::seal(&body, &GroupKey::new([2; 32]), &admin, &dev, VecDeque::new()).unwrap()
+        mk_fleet(1, 2, 1, &adm(7), &[(5, "test-peer")])
     }
     fn session_with_worker(daemon: Daemon) -> (Session, Receiver<SecretJob>) {
-        let (_reports, inbox) = mpsc::channel();
-        let (jobs, worker) = mpsc::channel();
+        let ((_, inbox), (jobs, worker)) = (mpsc::channel(), mpsc::channel());
         let mut s = Session::shell(daemon, inbox);
         s.secrets = Some(jobs);
         (s, worker)
     }
-    fn attach_dead_secret(s: &mut Session) {
-        s.secrets = None;
+    fn dead_secret(s: &mut Session) {
         let (tx, rx) = mpsc::channel();
         drop(rx);
         s.secrets = Some(tx);
@@ -2740,9 +2540,12 @@ mod fleet_reset_tests {
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
     }
+    fn adv(air: &mut Air, ch: AdvChannel, at: Instant) -> Option<AdvertisementAction> {
+        air.advance_channel(ch, at, false)
+    }
     fn register_adv(air: &mut Air, ch: AdvChannel, payload: Vec<u8>, t0: Instant, settle: bool) {
         air.request_channel(ch, payload);
-        let Some(AdvertisementAction::Register(id)) = air.advance_channel(ch, t0, false) else {
+        let Some(AdvertisementAction::Register(id)) = adv(air, ch, t0) else {
             panic!("expected Register");
         };
         if settle {
@@ -2752,30 +2555,21 @@ mod fleet_reset_tests {
     }
     #[test]
     fn fleet_reset_requires_keyring_confirmation_and_preserves_accessory_keys() {
-        let mut daemon = Daemon::new("test-host");
-        daemon.set_device_key(test_device_key());
-        let saved = fleet();
+        let (mut daemon, saved, acc) = (Daemon::new("test-host"), fleet(), addr(9));
+        daemon.set_device_key(dev(5));
         daemon.membership.apply(saved.clone(), None).unwrap();
         let (mut s, worker) = session_with_worker(daemon);
-        let acc = Address::parse("02:00:00:00:00:09").unwrap();
         let keys = AccessoryKeys { irk: [3; 16], encryption: [4; 16] };
         s.daemon.membership.accessory_keys.insert(acc, keys.clone());
         let t = thread::spawn(move || {
-            let Ok(SecretJob::ResetFleet { reply: r, .. }) = worker.recv() else { panic!() };
-            r.send(Err("locked".into())).unwrap();
-            let Ok(SecretJob::ResetFleet { reply: r, .. }) = worker.recv() else { panic!() };
-            r.send(Ok(KeyringCleared::for_test())).unwrap();
+            for res in [Err("locked".into()), Ok(KeyringCleared::for_test())] {
+                let Ok(SecretJob::ResetFleet(_, reply)) = worker.recv() else { panic!() };
+                reply.send(res).unwrap();
+            }
         });
-        assert!(s
-            .command(Command::FleetReset, Clock::new(100, 100))
-            .unwrap()
-            .starts_with("error:"));
-        assert_eq!(s.daemon.saved_fleet(), Some(saved));
-        assert!(s
-            .command(Command::FleetReset, Clock::new(200, 200))
-            .unwrap()
-            .starts_with("Fleet reset"));
-        assert!(s.daemon.saved_fleet().is_none());
+        let reset = |s: &mut Session, t| s.command(Command::FleetReset, Clock::new(t, t)).unwrap();
+        assert!(reset(&mut s, 100).starts_with("error:") && s.daemon.saved_fleet() == Some(saved));
+        assert!(reset(&mut s, 200).starts_with("Fleet reset") && s.daemon.saved_fleet().is_none());
         assert_eq!(s.daemon.membership.accessory_keys.get(&acc), Some(&keys));
         t.join().unwrap();
     }
@@ -2784,7 +2578,6 @@ mod fleet_reset_tests {
         let mut daemon = Daemon::new("test-host");
         daemon.membership.mark_unavailable(false);
         let (mut s, worker) = session_with_worker(daemon);
-        // Initial poll triggers Reload immediately, then backs off 5s -> 15s -> 60s.
         for (t, expect) in [
             (1_000, true),
             (5_999, false),
@@ -2805,30 +2598,21 @@ mod fleet_reset_tests {
     fn advertisement_paces_updates_cancels_unstarted_removal_and_settles_on_tx_power() {
         let mut air = Air::default();
         let t0 = air.instant(MonoMs(0));
-        register_adv(&mut air, AdvChannel::Beacon, vec![1], t0, true);
-        assert_eq!(air.advance_channel(AdvChannel::Beacon, t0, false), None);
-        air.request_channel(AdvChannel::Beacon, vec![2]);
-        assert_eq!(
-            air.advance_channel(AdvChannel::Beacon, t0, false),
-            Some(AdvertisementAction::Update)
-        );
-        air.request_channel(AdvChannel::Beacon, vec![3]);
-        assert_eq!(air.advance_channel(AdvChannel::Beacon, t0 + ms(500), false), None);
-        air.release_channel(AdvChannel::Beacon);
-        assert_eq!(air.advance_channel(AdvChannel::Beacon, t0 + ms(600), false), None);
-        air.request_channel(AdvChannel::Beacon, vec![4]);
-        assert_eq!(air.advance_channel(AdvChannel::Beacon, t0 + sec(2), false), None);
-        air.note_channel_settled(AdvChannel::Beacon);
-        assert_eq!(
-            air.advance_channel(AdvChannel::Beacon, t0 + sec(2), false),
-            Some(AdvertisementAction::Update)
-        );
-        air.release_channel(AdvChannel::Beacon);
-        assert_eq!(air.advance_channel(AdvChannel::Beacon, t0 + sec(5), false), None);
-        assert!(matches!(
-            air.advance_channel(AdvChannel::Beacon, t0 + sec(7), false),
-            Some(AdvertisementAction::Unregister(_))
-        ));
+        register_adv(&mut air, B, vec![1], t0, true);
+        assert_eq!(adv(&mut air, B, t0), None);
+        air.request_channel(B, vec![2]);
+        assert_eq!(adv(&mut air, B, t0), Some(AdvertisementAction::Update));
+        air.request_channel(B, vec![3]);
+        assert_eq!(adv(&mut air, B, t0 + ms(500)), None);
+        air.release_channel(B);
+        assert_eq!(adv(&mut air, B, t0 + ms(600)), None);
+        air.request_channel(B, vec![4]);
+        assert_eq!(adv(&mut air, B, t0 + sec(2)), None);
+        air.note_channel_settled(B);
+        assert_eq!(adv(&mut air, B, t0 + sec(2)), Some(AdvertisementAction::Update));
+        air.release_channel(B);
+        assert_eq!(adv(&mut air, B, t0 + sec(5)), None);
+        assert!(matches!(adv(&mut air, B, t0 + sec(7)), Some(AdvertisementAction::Unregister(_))));
     }
     #[test]
     fn scan_timing_parses_fractions_and_rejects_invalid_values() {
@@ -2857,16 +2641,18 @@ mod fleet_reset_tests {
     fn scan_duty_cycles_on_and_off_windows_and_schedules_exact_wakes() {
         let mut air = Air::default();
         let t0 = air.instant(MonoMs(0));
-        air.want_scan = true;
-        air.scan_duty = Some(ScanDuty { on: ms(1_500), off: ms(500) });
+        (air.want_scan, air.scan_duty) = (true, Some(ScanDuty { on: ms(1_500), off: ms(500) }));
         air.scan_result(true, t0);
         assert!(!air.duty_stop_due(t0 + ms(1_499)) && air.duty_stop_due(t0 + ms(1_500)));
         assert_eq!(air.scan_wake(t0), Some(t0 + ms(1_500)));
         let t_stop = t0 + ms(1_500);
         air.scan_stopped(t_stop);
-        assert!(air.duty_resting(t_stop) && air.duty_resting(t_stop + ms(499)));
+        assert!(
+            air.duty_resting(t_stop)
+                && air.duty_resting(t_stop + ms(499))
+                && !air.duty_resting(t_stop + ms(500))
+        );
         assert_eq!(air.scan_wake(t_stop), Some(t_stop + ms(500)));
-        assert!(!air.duty_resting(t_stop + ms(500)));
         air.set_want_scan(false);
         air.scan_stopped(t_stop);
         assert!(
@@ -2877,32 +2663,31 @@ mod fleet_reset_tests {
     fn external_scan_pause_yields_radio_with_ttl_and_preserves_active_pairing() {
         let mut air = Air::default();
         let t0 = air.instant(MonoMs(0));
-        register_adv(&mut air, AdvChannel::Beacon, vec![1], t0, false);
+        register_adv(&mut air, B, vec![1], t0, false);
         air.hold.set_external(true, t0);
         assert!(air.pairing_paused(t0) && !air.hold.pairing_active(t0));
-        assert!(matches!(
-            air.advance_channel(AdvChannel::Beacon, t0, false),
-            Some(AdvertisementAction::Unregister(_))
-        ));
+        assert!(matches!(adv(&mut air, B, t0), Some(AdvertisementAction::Unregister(_))));
         assert!(
             air.pairing_paused(t0 + EXTERNAL_PAUSE - sec(1))
                 && !air.pairing_paused(t0 + EXTERNAL_PAUSE)
         );
-        let dev = Address::parse("02:00:00:00:00:aa").unwrap();
+        let dev = mac("02:00:00:00:00:aa");
         air.hold.set_external(true, t0);
         air.hold.observe_foreign(dev, true, false, t0 + sec(1));
         assert!(!air.hold.pairing_active(t0 + sec(1)));
         air.hold.set_external(false, t0 + sec(2));
-        assert!(air.pairing_paused(t0 + sec(2)) && air.pairing_paused(t0 + sec(30)));
-        assert!(!air.pairing_paused(t0 + sec(31)));
+        assert!(
+            air.pairing_paused(t0 + sec(2))
+                && air.pairing_paused(t0 + sec(30))
+                && !air.pairing_paused(t0 + sec(31))
+        );
         air.hold.pause_pairing(t0 + sec(32));
         assert!(air.hold.pairing_active(t0 + sec(32)));
     }
     #[test]
     fn foreign_pairing_is_edge_triggered_and_shortens_pause_on_bond() {
-        let mut air = Air::default();
+        let (mut air, dev) = (Air::default(), mac("02:00:00:00:00:bb"));
         let t0 = air.instant(MonoMs(0));
-        let dev = Address::parse("02:00:00:00:00:bb").unwrap();
         air.hold.observe_foreign(dev, true, false, t0);
         assert!(air.pairing_paused(t0 + sec(29)));
         air.hold.observe_foreign(dev, true, false, t0 + sec(20));
@@ -2916,18 +2701,15 @@ mod fleet_reset_tests {
     }
     #[test]
     fn preexisting_unbonded_foreign_device_does_not_black_out_radio_on_startup_or_disconnect() {
-        let mut air = Air::default();
+        let (mut air, mesh) = (Air::default(), mac("70:3E:97:8E:42:AF"));
         let t0 = air.instant(MonoMs(0));
-        let mesh = Address::parse("70:3E:97:8E:42:AF").unwrap();
         air.hold.seed_foreign(mesh);
-        air.hold.observe_foreign(mesh, true, false, t0);
-        assert!(!air.pairing_paused(t0) && !air.pairing_paused(t0 + sec(1)));
-        air.hold.observe_foreign(mesh, false, false, t0 + sec(5));
-        assert!(!air.pairing_paused(t0 + sec(5)));
-        air.hold.observe_foreign(mesh, true, false, t0 + sec(10));
-        assert!(!air.pairing_paused(t0 + sec(10)));
-        let new_dev = Address::parse("02:00:00:00:00:cc").unwrap();
-        air.hold.observe_foreign(new_dev, true, false, t0 + sec(15));
+        for (conn, dt) in [(true, 0), (false, 5), (true, 10)] {
+            air.hold.observe_foreign(mesh, conn, false, t0 + sec(dt));
+            assert!(!air.pairing_paused(t0 + sec(dt)));
+        }
+        assert!(!air.pairing_paused(t0 + sec(1)));
+        air.hold.observe_foreign(mac("02:00:00:00:00:cc"), true, false, t0 + sec(15));
         assert!(air.pairing_paused(t0 + sec(15)));
     }
     #[test]
@@ -2935,33 +2717,23 @@ mod fleet_reset_tests {
         let mut air = Air::default();
         let t0 = air.instant(MonoMs(0));
         air.adv_blocked = true;
-        air.request_channel(AdvChannel::Beacon, vec![1]);
-        assert!(air.advance_channel(AdvChannel::Beacon, t0, false).is_none());
-        assert!(air.channel_wake(AdvChannel::Beacon, t0).is_none());
+        air.request_channel(B, vec![1]);
+        assert!(adv(&mut air, B, t0).is_none() && air.channel_wake(B, t0).is_none());
         air.adv_blocked = false;
-        register_adv(&mut air, AdvChannel::Beacon, vec![1], t0, false);
+        register_adv(&mut air, B, vec![1], t0, false);
         air.adv_blocked = true;
-        assert!(matches!(
-            air.advance_channel(AdvChannel::Beacon, t0, false),
-            Some(AdvertisementAction::Unregister(_))
-        ));
+        assert!(matches!(adv(&mut air, B, t0), Some(AdvertisementAction::Unregister(_))));
     }
     #[test]
     fn dead_secret_worker_reports_failure_instead_of_stalling_pending_writes() {
         let (reports_tx, inbox) = mpsc::channel();
         let mut s = Session::shell(Daemon::new("test-host"), inbox);
         s.reports_tx = Some(reports_tx.into());
-        let (admin, dev) =
-            (AdminKeypair::from_secret([7; 32]), DeviceKeypair::from_secret([3; 32]));
-        let (id, addr) = (FleetId::new([1; 16]), Address::parse("10:00:00:00:00:01").unwrap());
-        let entry = keyring::StoredRevocation {
-            fleet_id: id,
-            device_pk: dev.public(),
-            address: addr,
-            notice: RevocationNotice::sign(id, 3, addr, dev.public(), &admin, vec![]),
-        };
-        attach_dead_secret(&mut s);
-        s.secret(SecretJob::PersistRevocation { id: WriteId(11), entry: Box::new(entry) });
+        let (id, a, pk) = (fid(1), addr(1), dev(3).public());
+        let notice = RevocationNotice::sign(id, 3, a, pk, &adm(7), vec![]);
+        let entry = keyring::StoredRevocation { fleet_id: id, device_pk: pk, address: a, notice };
+        dead_secret(&mut s);
+        s.secret(SecretJob::PersistRevocation(WriteId(11), Box::new(entry)));
         assert!(matches!(
             s.reports.try_recv(),
             Ok(Input::RevocationPersisted { id: WriteId(11), ok: false })
@@ -2969,8 +2741,8 @@ mod fleet_reset_tests {
         for (wid, item) in
             [(WriteId(12), KeyringCleanup::AdminKey), (WriteId(13), KeyringCleanup::LegacyV1)]
         {
-            attach_dead_secret(&mut s);
-            s.secret(SecretJob::DeleteKeyringItem { id: wid, item });
+            dead_secret(&mut s);
+            s.secret(SecretJob::DeleteKeyringItem(wid, item));
             assert!(matches!(
                 s.reports.try_recv(),
                 Ok(Input::KeyringItemDeleted { id, item: got, ok: false }) if id == wid && got == item
@@ -2980,35 +2752,29 @@ mod fleet_reset_tests {
     #[test]
     fn unlock_admin_rejection_after_fleet_change_clears_persisted_admin_and_returns_error() {
         let mut daemon = Daemon::new("test-host");
-        let addr = Address::parse("02:00:00:00:00:01").unwrap();
-        daemon.set_device_key(test_device_key());
-        daemon.set_local_address(Some(addr));
+        daemon.set_device_key(dev(5));
+        daemon.set_local_address(Some(addr(5)));
         daemon.restore_saved_fleet(fleet(), None);
         daemon.confirm_roster(MonoMs(100));
         let (mut s, worker) = session_with_worker(daemon);
-        let wrong_admin = AdminSession {
-            keypair: AdminKeypair::from_secret([99; 32]),
-            wrap_key: AdminWrapKey::from_parts([9; 32], [8; 16], KDF_PROFILE_TEST_FAST),
-        };
+        let wrong_admin = sess(&adm(99));
         let t = thread::spawn(move || {
-            let Ok(SecretJob::UnlockAdmin { reply, .. }) = worker.recv() else { panic!() };
+            let Ok(SecretJob::UnlockAdmin(_, reply)) = worker.recv() else { panic!() };
             reply.send(Ok(wrong_admin)).unwrap();
             assert!(matches!(
                 worker.recv(),
-                Ok(SecretJob::DeleteKeyringItem { item: KeyringCleanup::AdminKey, .. })
+                Ok(SecretJob::DeleteKeyringItem(_, KeyringCleanup::AdminKey))
             ));
         });
-        let reply = s
-            .command(
-                Command::Fleet(Ok(FleetCommand::AdminUnlock {
-                    passphrase: SecretText::new("secret".into()),
-                    stay_signed_in: true,
-                })),
-                Clock::new(100, 100),
-            )
-            .unwrap();
-        assert!(reply.starts_with("error:"), "unexpected reply: {reply}");
-        assert!(!s.daemon.admin_unlocked());
+        let cmd = Command::Fleet(Ok(FleetCommand::AdminUnlock {
+            passphrase: SecretText::new("secret".into()),
+            stay_signed_in: true,
+        }));
+        let reply = s.command(cmd, Clock::new(100, 100)).unwrap();
+        assert!(
+            reply.starts_with("error:") && !s.daemon.admin_unlocked(),
+            "unexpected reply: {reply}"
+        );
         t.join().unwrap();
     }
     #[test]
@@ -3025,51 +2791,42 @@ mod fleet_reset_tests {
     }
     #[test]
     fn multi_channel_air_keeps_beacon_control_and_setup_independent() {
-        let mut air = Air::default();
-        let t0 = Instant::now();
-        register_adv(&mut air, AdvChannel::Beacon, vec![11, 1, 2, 3], t0, false);
-        assert_eq!(air.channel_payload(AdvChannel::Beacon), &[11, 1, 2, 3]);
-        air.request_channel(AdvChannel::Beacon, vec![11, 4, 5, 6]);
+        let (mut air, t0, ctrl, setup) =
+            (Air::default(), Instant::now(), AdvChannel::Control, AdvChannel::Setup);
+        register_adv(&mut air, B, vec![11, 1, 2, 3], t0, false);
+        assert_eq!(air.channel_payload(B), &[11, 1, 2, 3]);
+        air.request_channel(B, vec![11, 4, 5, 6]);
+        assert_eq!(adv(&mut air, B, t0), Some(AdvertisementAction::Update));
+        register_adv(&mut air, ctrl, vec![8, 9, 9], t0, false);
         assert_eq!(
-            air.advance_channel(AdvChannel::Beacon, t0, false),
-            Some(AdvertisementAction::Update)
+            (air.channel_payload(ctrl), air.channel_payload(B)),
+            (&[8, 9, 9][..], &[11, 4, 5, 6][..])
         );
-        register_adv(&mut air, AdvChannel::Control, vec![8, 9, 9], t0, false);
-        assert_eq!(air.channel_payload(AdvChannel::Control), &[8, 9, 9]);
-        assert_eq!(air.channel_payload(AdvChannel::Beacon), &[11, 4, 5, 6]);
-        register_adv(&mut air, AdvChannel::Setup, vec![5, 2, 1], t0, false);
-        air.release_channel(AdvChannel::Control);
-        let Some(AdvertisementAction::Unregister(uid_c)) =
-            air.advance_channel(AdvChannel::Control, t0, false)
-        else {
+        register_adv(&mut air, setup, vec![5, 2, 1], t0, false);
+        air.release_channel(ctrl);
+        let Some(AdvertisementAction::Unregister(uid_c)) = adv(&mut air, ctrl, t0) else {
             panic!("expected control unregister")
         };
-        air.channel_removal_reply(AdvChannel::Control, uid_c, true, t0);
-        assert!(!air.channel_registered(AdvChannel::Control));
+        air.channel_removal_reply(ctrl, uid_c, true, t0);
         assert!(
-            air.channel_registered(AdvChannel::Beacon) && air.channel_registered(AdvChannel::Setup)
+            !air.channel_registered(ctrl)
+                && air.channel_registered(B)
+                && air.channel_registered(setup)
         );
     }
     #[test]
     fn pending_unpair_waits_for_grace_and_cancels_on_bluez_or_adapter_loss() {
-        let a = Address::parse("CC:22:FE:54:DF:C7").unwrap();
-        let t0 = Instant::now();
-        let mut p = Some((a, t0 + UNPAIR_GRACE));
-        assert_eq!(due_unpair(&mut p, BluezService::Ready, true, false, t0 + sec(1)), None);
-        assert!(p.is_some());
-        assert_eq!(due_unpair(&mut p, BluezService::Lost, true, false, t0 + UNPAIR_GRACE), None);
-        assert!(p.is_none());
-        let mut p = Some((a, t0 + UNPAIR_GRACE));
-        assert_eq!(due_unpair(&mut p, BluezService::Ready, false, false, t0 + UNPAIR_GRACE), None);
-        assert!(p.is_none());
-        let mut p = Some((a, t0 + UNPAIR_GRACE));
-        assert_eq!(due_unpair(&mut p, BluezService::Ready, true, true, t0 + UNPAIR_GRACE), None);
-        assert!(p.is_none());
-        let mut p = Some((a, t0 + UNPAIR_GRACE));
-        assert_eq!(
-            due_unpair(&mut p, BluezService::Ready, true, false, t0 + UNPAIR_GRACE),
-            Some(a)
-        );
-        assert!(p.is_none());
+        let (a, t0) = (mac("CC:22:FE:54:DF:C7"), Instant::now());
+        for (bz, ad, paired, dt, want_out, stays) in [
+            (BluezService::Ready, true, false, sec(1), None, true),
+            (BluezService::Lost, true, false, UNPAIR_GRACE, None, false),
+            (BluezService::Ready, false, false, UNPAIR_GRACE, None, false),
+            (BluezService::Ready, true, true, UNPAIR_GRACE, None, false),
+            (BluezService::Ready, true, false, UNPAIR_GRACE, Some(a), false),
+        ] {
+            let mut p = Some((a, t0 + UNPAIR_GRACE));
+            assert_eq!(due_unpair(&mut p, bz, ad, paired, t0 + dt), want_out);
+            assert_eq!(p.is_some(), stays);
+        }
     }
 }

@@ -1,30 +1,22 @@
 use crate::audio::mic::Motion;
 use crate::audio::play::{AudibleStream, PlayerSeen};
 use crate::audio::route::{Graph, Move, StreamTarget};
-use crate::daemon::{AdmissionPrereq, Daemon};
-use crate::fleet::{cppmsg::Letter, crypto::SecretBytes, envelope::AdminSession};
-use crate::fleet::{
-    members::{AccessoryKeys, Fleet},
-    radio::RepeatKind,
-    route::Answer,
-};
+use crate::daemon::{session::IdlePlayReason, AdmissionPrereq, Daemon, Displacement, SLOT_HOLD_MS};
+use crate::fleet::members::{AccessoryKeys, Fleet};
+use crate::fleet::{beacon, cppmsg, crypto::SecretBytes, envelope::AdminSession, presence, route};
+use crate::fleet::{cppmsg::Letter, radio::RepeatKind, route::Answer};
 use crate::linux::keyring::{Load as KeyringLoad, StoredRevocation};
 use crate::panel::ipc::Command;
 use crate::pods::lifecycle::{Profiles, RequestId};
-use crate::pods::{
-    link::InterruptReason,
-    setup::{self, Bud, Observation, Place},
-};
+use crate::pods::link::{FailReason, InterruptReason};
+use crate::pods::setup::{self, Bud, Observation, Place};
 use crate::types::{Address, Battery, Clock, Evidence, Generation};
 use std::collections::{BTreeMap, HashMap};
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyringCleanup {
-    AdminKey,
-    LegacyV1,
-}
-impl KeyringCleanup {
-    pub fn label(self) -> &'static str {
-        ["stale fleet admin key", "legacy fleet-v1 item"][self as usize]
+crate::fleet::wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum KeyringCleanup => label {
+        AdminKey = "stale fleet admin key",
+        LegacyV1 = "legacy fleet-v1 item",
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -157,15 +149,16 @@ impl Daemon {
         }
     }
     fn apply(&mut self, input: Input, now: Clock) {
+        use Input as I;
         match input {
-            Input::Transport { accessory: a, active } => {
+            I::Transport { accessory: a, active } => {
                 if active {
                     self.active_transports.insert(a);
                 } else {
                     self.active_transports.remove(&a);
                 }
             }
-            Input::Volume { accessory: a, level } if self.config.accessory == Some(a) => {
+            I::Volume { accessory: a, level } if self.config.accessory == Some(a) => {
                 let raw = level.min(127);
                 let chg = self
                     .last_graph
@@ -176,20 +169,20 @@ impl Daemon {
                     chg.then_some(now.unix).or_else(|| self.selected.pods_volume.and_then(|v| v.1));
                 self.selected.pods_volume = Some((raw, adj));
             }
-            Input::OutputRestarted { id, ok } if self.output.finish_recovery(id, ok) => {
+            I::OutputRestarted { id, ok } if self.output.finish_recovery(id, ok) => {
                 if ok {
                     self.session.output_recovery.rebuild_pause_until = Some(now.mono + 500);
                 } else {
                     self.output_recovery_failed("audio sink restart failed", now);
                 }
             }
-            Input::OutputStarted { id, ok } if self.output.finish_start(id, ok) => {
+            I::OutputStarted { id, ok } if self.output.finish_start(id, ok) => {
                 if self.session.output_recovery.finish_start(id, ok, now.mono) {
                     self.output_recovery_failed("audio output start failed", now);
                 }
             }
-            Input::Lid { open } => self.note_lid(open, now.mono),
-            Input::LinkFailed { generation: g, busy } if g == self.connection.generation => {
+            I::Lid { open } => self.note_lid(open, now.mono),
+            I::LinkFailed { generation: g, busy } if g == self.connection.generation => {
                 if self.connection.apple_reconnect() {
                     self.connection.note_socket(false, g);
                     return;
@@ -197,17 +190,13 @@ impl Daemon {
                 if !busy && !self.output.holding_takeover() {
                     self.output.fail_acquisition();
                 }
-                let r = if busy {
-                    crate::pods::link::FailReason::Busy
-                } else {
-                    crate::pods::link::FailReason::Transport
-                };
+                let r = if busy { FailReason::Busy } else { FailReason::Transport };
                 self.connection.setup_failed(g, r, now.mono, self.connection_intended());
             }
-            Input::Controller(addr) => self.set_local_address(Some(addr)),
-            Input::AirChannels(n) => self.air_channels = n.max(1),
-            Input::BluetoothConfig(cfg) => self.bluetooth_config = cfg,
-            Input::KnownAccessory { address: a, name, connected }
+            I::Controller(addr) => self.set_local_address(Some(addr)),
+            I::AirChannels(n) => self.air_channels = n.max(1),
+            I::BluetoothConfig(cfg) => self.bluetooth_config = cfg,
+            I::KnownAccessory { address: a, name, connected }
                 if self.config.accessory != Some(a) =>
             {
                 let was = self.tracked.get(&a).is_some_and(|r| r.bluez_connected);
@@ -226,7 +215,7 @@ impl Daemon {
                     }
                 }
             }
-            Input::Paired { address: a, name } if self.config.accessory.is_none_or(|s| s == a) => {
+            I::Paired { address: a, name } if self.config.accessory.is_none_or(|s| s == a) => {
                 let known = self.config.accessory == Some(a);
                 if !known {
                     self.activate_accessory(a, now);
@@ -244,14 +233,14 @@ impl Daemon {
                     self.claim_playback(now);
                 }
             }
-            Input::Unpaired { address } => self.unpaired(address, now),
-            Input::Bonded { address, saved } if self.config.accessory == Some(address) => {
+            I::Unpaired { address } => self.unpaired(address, now),
+            I::Bonded { address, saved } if self.config.accessory == Some(address) => {
                 self.bluetooth_bonded = Some(saved)
             }
-            Input::LinkReleased { accessory, generation, ok } => {
-                self.finish_admit(AdmissionPrereq::DropLink(generation), Some(accessory), ok, now);
+            I::LinkReleased { accessory, generation, ok } => {
+                self.finish_admit(AdmissionPrereq::DropLink(generation), Some(accessory), ok, now)
             }
-            Input::Bluez(up) => {
+            I::Bluez(up) => {
                 if !up {
                     if let Some(a) = self.config.accessory {
                         self.active_transports.remove(&a);
@@ -263,11 +252,9 @@ impl Daemon {
                 }
                 self.connection.bluez = Some(up);
             }
-            Input::AttachAvailable { generation } => self.attach_available(generation, now.mono),
-            Input::ControlSocket { up, generation } => {
-                self.control_socket_changed(up, generation, now)
-            }
-            Input::Accessory { generation: g, packet } if g == self.connection.generation => {
+            I::AttachAvailable { generation } => self.attach_available(generation, now.mono),
+            I::ControlSocket { up, generation } => self.control_socket_changed(up, generation, now),
+            I::Accessory { generation: g, packet } if g == self.connection.generation => {
                 if self.hear_microphone(&packet, now.mono) {
                     self.roster_probe.clear_for(g);
                     return;
@@ -275,61 +262,53 @@ impl Daemon {
                 let (follow, obs) =
                     self.connection.observe(&packet, g, self.local_address, now.mono);
                 if let Some(f) = follow {
-                    self.effects.control_out.push((g, f.bytes().to_vec()));
+                    self.queue_control(f.bytes().to_vec());
                     if f == setup::FollowUp::Notifications {
-                        self.effects.control_out.push((g, setup::request_keys().to_vec()));
+                        self.queue_control(setup::request_keys().to_vec());
                     }
                 }
                 obs.into_iter().for_each(|o| self.apply_observation(o, g, now));
             }
-            Input::KeyringWriteResult { id, ok, admin_persisted, clear_legacy_v1 } => {
-                self.finish_keyring_write(id, ok, admin_persisted, clear_legacy_v1, now.mono);
+            I::KeyringWriteResult { id, ok, admin_persisted, clear_legacy_v1 } => {
+                self.finish_keyring_write(id, ok, admin_persisted, clear_legacy_v1, now.mono)
             }
-            Input::RevocationPersisted { id, ok } => self.finish_revocation(id, ok, now.mono),
-            Input::KeyringItemDeleted { id, item, ok } => {
-                self.finish_cleanup(item, id, ok, now.mono)
-            }
-            Input::KeyringLoaded { load, keys, revocations } => {
+            I::RevocationPersisted { id, ok } => self.finish_revocation(id, ok, now.mono),
+            I::KeyringItemDeleted { id, item, ok } => self.finish_cleanup(item, id, ok, now.mono),
+            I::KeyringLoaded { load, keys, revocations } => {
                 self.keyring_loaded(load, keys, revocations)
             }
-            Input::Observation(obs) => self.apply_observation(obs, self.connection.generation, now),
-            Input::Proximity { address, payload } => self.hear_proximity(address, &payload, now),
-            Input::NearbyMetadata { address, name, rssi } => {
+            I::Observation(obs) => self.apply_observation(obs, self.connection.generation, now),
+            I::Proximity { address, payload } => self.hear_proximity(address, &payload, now),
+            I::NearbyMetadata { address, name, rssi } => {
                 self.nearby_pods.metadata(address, &name, rssi, now.mono);
                 self.refresh_nearby_accessory(now.mono);
             }
-            Input::Advertisement(bytes) => {
+            I::Advertisement(bytes) => {
                 if let Some(f) = self.radio_inbox.accept(&bytes, self.local_address, now.mono) {
-                    if let Some((l, n)) =
-                        crate::fleet::cppmsg::decode(&f.payload, self.enrollment.pake())
-                    {
+                    if let Some((l, n)) = cppmsg::decode(&f.payload, self.enrollment.pake()) {
                         if self.deliver_wire(f.source, l, n, now) {
                             self.radio_inbox.confirm_done(f.source, f.msg_id);
                         }
                     }
-                } else if bytes.first() == Some(&crate::fleet::beacon::VERSION) {
+                } else if bytes.first() == Some(&beacon::VERSION) {
                     if !self.hear_beacon(&bytes, now) {
                         self.check_stale_epoch_presence(&bytes, now);
                     }
-                } else if let Some(s) =
-                    crate::fleet::presence::observe(&bytes, self.local_address, now.unix)
-                {
+                } else if let Some(s) = presence::observe(&bytes, self.local_address, now.unix) {
                     if !self.membership.contains(s.address) {
                         self.discovery.record(s.address, s.name, s.sent, false, None, s.enrolled);
                     }
-                } else if let Some(m) =
-                    self.fleet_keys().and_then(|k| crate::fleet::route::read(&bytes, &k))
-                {
+                } else if let Some(m) = self.fleet_keys().and_then(|k| route::read(&bytes, &k)) {
                     self.hear_route(m, now);
                 }
             }
-            Input::KeyringLocked(locked) => {
+            I::KeyringLocked(locked) => {
                 if locked {
                     self.pause_fleet_with(false);
                 }
                 self.membership.set_locked(locked);
             }
-            Input::Microphone { streaming, muted } => {
+            I::Microphone { streaming, muted } => {
                 if self.ready() {
                     self.microphone.set_control_ready(true);
                 }
@@ -342,24 +321,25 @@ impl Daemon {
                     Motion::None => {}
                 }
             }
-            Input::Suspend => {
+            I::Suspend => {
                 self.suspending = true;
                 self.membership.reset_confirmations();
                 self.membership.lock_session_admin();
                 self.pause_fleet_with(false);
                 self.interrupt(InterruptReason::Suspend, now);
             }
-            Input::Resume => {
-                self.suspending = false;
+            I::Resume | I::BluezBack => {
+                if matches!(input, I::Resume) {
+                    self.suspending = false;
+                }
                 self.note_link_returned(now.mono);
             }
-            Input::BluezLost => {
+            I::BluezLost => {
                 self.active_transports.clear();
                 self.selected.pods_volume = None;
                 self.interrupt(InterruptReason::Bluez, now);
             }
-            Input::BluezBack => self.note_link_returned(now.mono),
-            Input::AdapterPower(up) => {
+            I::AdapterPower(up) => {
                 self.adapter_down = !up;
                 if up {
                     self.note_link_returned(now.mono);
@@ -367,7 +347,7 @@ impl Daemon {
                     self.interrupt(InterruptReason::Adapter, now);
                 }
             }
-            Input::AudioLost => {
+            I::AudioLost => {
                 self.lifecycle.audio_lost();
                 self.last_graph = None;
                 self.output.forget_server();
@@ -376,7 +356,7 @@ impl Daemon {
                 self.output_health.forget_server();
                 self.audio.clear_audible_streams(true);
             }
-            Input::ProfileResult { id, ok } => {
+            I::ProfileResult { id, ok } => {
                 if self.lifecycle.note_codec(id, ok, now.mono)
                     && !ok
                     && self.seat.failure.is_empty()
@@ -384,25 +364,25 @@ impl Daemon {
                     self.seat.note_failure("profile was not selected", now);
                 }
             }
-            Input::TransportReply { id, reply } => {
+            I::TransportReply { id, reply } => {
                 if self.lifecycle.note_audio(id, reply, now.mono)
                     && reply == TransportReply::Connected
                 {
                     self.output.extend_takeover(now.mono);
                 }
             }
-            Input::BluetoothProfiles(p) => self.lifecycle.note_profiles(p),
-            Input::HandsfreeReply { id, ok } => self.lifecycle.note_handsfree(id, ok),
-            Input::Players(p) => self.audio.startup_players(&p),
-            Input::Player { service, playing } => self.player_changed(service, playing, now),
-            Input::Audio(graph) => self.observe_audio_graph(&graph, now),
-            Input::AudibleStreams(streams) => {
-                let allow = !matches!(
-                    self.session.idle_play,
-                    Some((_, _, crate::daemon::session::IdlePlayReason::RemoteOwned))
-                ) && !(self.session.desk_idle_for(now.mono, 3_000)
-                    && (self.remote_is_playing(now)
-                        || (self.ready() && self.accessory.ownership.as_fresh() == Some(&false))));
+            I::BluetoothProfiles(p) => self.lifecycle.note_profiles(p),
+            I::HandsfreeReply { id, ok } => self.lifecycle.note_handsfree(id, ok),
+            I::Players(p) => self.audio.startup_players(&p),
+            I::Player { service, playing } => self.player_changed(service, playing, now),
+            I::Audio(graph) => self.observe_audio_graph(&graph, now),
+            I::AudibleStreams(streams) => {
+                let allow =
+                    !matches!(self.session.idle_play, Some((_, _, IdlePlayReason::RemoteOwned)))
+                        && !(self.session.desk_idle_for(now.mono, 3_000)
+                            && (self.remote_is_playing(now)
+                                || (self.ready()
+                                    && self.accessory.ownership.as_fresh() == Some(&false))));
                 let (claim, fresh) =
                     self.audio.update_audible_streams(&streams, allow, self.seat.stepped_aside());
                 if fresh {
@@ -417,9 +397,10 @@ impl Daemon {
         }
     }
     fn apply_observation(&mut self, obs: Observation, generation: Generation, now: Clock) {
+        use Observation as O;
         self.roster_probe.clear_for(generation);
         match obs {
-            Observation::BudBattery { bud, level, charging } => {
+            O::BudBattery { bud, level, charging } => {
                 if let Some(b) = Battery::new(level, charging) {
                     if bud == Bud::Headset {
                         self.accessory.headset = Evidence::fresh(b, now.mono);
@@ -428,39 +409,33 @@ impl Daemon {
                     }
                 }
             }
-            Observation::BudPlace { bud, place } if matches!(bud, Bud::Left | Bud::Right) => {
-                let (in_ear, in_case) = match place {
-                    Some(Place::InEar) => (Some(true), Some(false)),
-                    Some(Place::Out) => (Some(false), Some(false)),
-                    Some(Place::InCase) => (Some(false), Some(true)),
-                    None => (None, None),
-                };
+            O::BudPlace { bud, place } if matches!(bud, Bud::Left | Bud::Right) => {
+                let (in_ear, in_case) =
+                    (place.map(|p| p == Place::InEar), place.map(|p| p == Place::InCase));
                 self.accessory.note_placement(bud == Bud::Right, in_ear, in_case, now.mono);
                 self.note_ears(now.mono);
                 self.enforce_connection_admission(now.mono);
             }
-            Observation::BudPlace { .. } => {}
-            Observation::HeadWear { primary, secondary } => {
+            O::BudPlace { .. } => {}
+            O::HeadWear { primary, secondary } => {
                 self.accessory.note_control_head_wear(primary, secondary, now.mono);
                 self.note_ears(now.mono);
             }
-            Observation::CaseBattery { level, charging } => {
+            O::CaseBattery { level, charging } => {
                 if let Some(b) = Battery::new(level, charging) {
                     self.accessory.case_battery = Evidence::fresh(b, now.mono);
                 }
             }
-            Observation::Ownership(local) => self.observe_ownership(local, now),
-            Observation::Source { local, kind, remote } => {
-                self.observe_source(local, kind, remote, now)
-            }
-            Observation::Noise(mode) => self.accessory.noise = Evidence::fresh(mode, now.mono),
-            Observation::Identity { name, model } => {
+            O::Ownership(local) => self.observe_ownership(local, now),
+            O::Source { local, kind, remote } => self.observe_source(local, kind, remote, now),
+            O::Noise(mode) => self.accessory.noise = Evidence::fresh(mode, now.mono),
+            O::Identity { name, model } => {
                 let sku = if model.is_empty() { self.accessory.sku.clone() } else { model };
                 if !name.is_empty() || !sku.is_empty() {
                     self.set_identity(name, &sku);
                 }
             }
-            Observation::Keys { irk, encryption } => {
+            O::Keys { irk, encryption } => {
                 let keys = AccessoryKeys { irk, encryption };
                 if let Some(a) = self
                     .config
@@ -471,7 +446,7 @@ impl Daemon {
                     self.queue_accessory_keys();
                 }
             }
-            Observation::PodPeers { peers, owner } => {
+            O::PodPeers { peers, owner } => {
                 self.note_pod_peers(peers, now.unix);
                 if let (Some(owner), Some(local)) = (owner, self.local_address) {
                     let stale_owner = owner != local
@@ -490,23 +465,20 @@ impl Daemon {
                     }
                 }
             }
-            Observation::PeerName { address, label } => self.learn_apple_name(address, &label),
-            Observation::PeerPlaying { address, playing } => {
-                self.note_peer_playback(address, playing, now)
+            O::PeerName { address, label } => self.learn_apple_name(address, &label),
+            O::PeerPlaying { address, playing } => self.note_peer_playback(address, playing, now),
+            O::PriorityAcknowledged => {
+                self.finish_admit(AdmissionPrereq::PriorityAck, None, true, now)
             }
-            Observation::PriorityAcknowledged => {
-                self.selected.priority_until = None;
-                self.finish_admit(AdmissionPrereq::PriorityAck, None, true, now);
-            }
-            Observation::PeerReconnect(peer) => {
+            O::PeerReconnect(peer) => {
                 if !self.connection.apple_reconnect() && self.is_fleet_peer(peer) {
                     self.step_back(now);
                     self.effects.drop_link = true;
-                    self.hold.hold_slot(now.mono + crate::daemon::SLOT_HOLD_MS);
-                    self.hold.mark_displaced(crate::daemon::Displacement::BlockInputForever);
+                    self.hold.hold_slot(now.mono + SLOT_HOLD_MS);
+                    self.hold.mark_displaced(Displacement::BlockInputForever);
                 }
             }
-            Observation::Ready => self.control_ready(generation, now),
+            O::Ready => self.control_ready(generation, now),
         }
     }
     pub(crate) fn collect_background_effects(&mut self, now: Clock) -> Vec<Effect> {
@@ -526,8 +498,7 @@ impl Daemon {
         if let Some(from) = self.local_address {
             self.outbound.note_source(from, crate::linux::os::random_array);
             for (to, body) in std::mem::take(&mut self.outbox) {
-                if let Some(bytes) =
-                    crate::fleet::cppmsg::encode(&self.local_name, &body, self.enrollment.pake())
+                if let Some(bytes) = cppmsg::encode(&self.local_name, &body, self.enrollment.pake())
                 {
                     let repeat = match body {
                         Letter::RosterSync { .. } | Letter::Revoked(_) => RepeatKind::RosterSync,
@@ -558,9 +529,7 @@ impl Daemon {
             self.radio_silenced = false;
             self.collect_air(now, &mut effects);
         }
-        if let Some(bytes) = self.activity_preference.take_save() {
-            effects.push(Effect::StoreActivity(bytes));
-        }
+        effects.extend(self.activity_preference.take_save().map(Effect::StoreActivity));
         if std::mem::take(&mut self.roster_dirty) {
             effects.push(Effect::StoreWatermark(self.peers.export_air()));
         }

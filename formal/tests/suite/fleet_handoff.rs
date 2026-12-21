@@ -1,73 +1,48 @@
+use super::{host, make_ready, Props, Spec};
 use fleetpods::fleet::route::{Phase, Routing, Start};
 use fleetpods::pods::link::{Claim, Connection, FailReason, Stage};
 use fleetpods::types::{MonoMs, UnixMs};
-use stateright::{Model, Property};
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Bug {
-    None,
-    InfiniteRedialOnFailedLink,
-    StaleAdmissionRewindsConnecting,
-    SelfRetainOnStaleSeatedCache,
-}
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-struct HandoffState {
-    routing: Routing,
-    conn: Connection,
-    now: MonoMs,
-    open_count: u8,
-    admitted_tx: Option<u64>,
-    stale_tx: Option<u64>,
-    retained_self: bool,
-    rewound_connecting: bool,
-    ticks: u8,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Act {
-    StartRoute,
-    AdmitSuccess,
-    DeliverStaleAdmissionFailure,
-    LinkConnectFails,
-    LinkBecomesReady,
-    HelperAdmitsRequester(bool),
-    Tick(u64),
-}
-struct FleetHandoffModel(Bug);
-impl Model for FleetHandoffModel {
+const P: &[&str] = &[
+    "stale admission failure never rewinds Connecting phase",
+    "helper never retains the requester itself",
+    "unreachable pods bound link opens to retry budget (<= 5)",
+    "failed link retires Connecting/WaitingCompletion route",
+];
+bugs!(InfiniteRedialOnFailedLink, StaleAdmissionRewindsConnecting, SelfRetainOnStaleSeatedCache);
+state!(viol HandoffState {
+    routing: Routing, conn: Connection, now: MonoMs, open_count: u8,
+    admitted_tx: Option<u64>, stale_tx: Option<u64>, ticks: u8,
+});
+acts!(Act {
+    StartRoute, AdmitSuccess, DeliverStaleAdmissionFailure, LinkConnectFails,
+    LinkBecomesReady, HelperAdmitsRequester(bool), Tick(u64),
+});
+impl Spec for Bug {
     type State = HandoffState;
     type Action = Act;
-    fn init_states(&self) -> Vec<Self::State> {
-        vec![HandoffState::default()]
+    const PROPS: &'static [&'static str] = P.split_at(2).0;
+    fn actions(self, s: &HandoffState, out: &mut Vec<Act>) {
+        use Act::*;
+        let p = s.routing.phase;
+        push_if!(out,
+            p == Phase::Idle => StartRoute,
+            p == Phase::Idle && (s.viol & 2) == 0 && s.ticks == 0 => [HelperAdmitsRequester(true), HelperAdmitsRequester(false)],
+            p == Phase::WaitingAdmission => AdmitSuccess,
+            s.stale_tx.is_some() && p == Phase::Connecting => DeliverStaleAdmissionFailure,
+            s.conn.stage().is_opening() => [LinkConnectFails, LinkBecomesReady],
+            s.ticks < 6 => [Tick(1_000), Tick(16_000)],
+        );
     }
-    fn actions(&self, s: &Self::State, out: &mut Vec<Self::Action>) {
-        if s.routing.phase == Phase::Idle {
-            out.push(Act::StartRoute);
-            if !s.retained_self && s.ticks == 0 {
-                out.extend([Act::HelperAdmitsRequester(true), Act::HelperAdmitsRequester(false)]);
-            }
-        }
-        if s.routing.phase == Phase::WaitingAdmission {
-            out.push(Act::AdmitSuccess);
-        }
-        if s.stale_tx.is_some() && s.routing.phase == Phase::Connecting {
-            out.push(Act::DeliverStaleAdmissionFailure);
-        }
-        if s.conn.stage().is_opening() {
-            out.extend([Act::LinkConnectFails, Act::LinkBecomesReady]);
-        }
-        if s.ticks < 6 {
-            out.extend([Act::Tick(1_000), Act::Tick(16_000)]);
-        }
-    }
-    fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
-        let (local, peer) = (super::host(1), super::host(2));
-        let mut s = state.clone();
+    fn step(self, s: &mut HandoffState, action: Act) -> Option<()> {
+        use Act::*;
+        let (local, peer) = (host(1), host(2));
         match action {
-            Act::StartRoute => {
+            StartRoute => {
                 if let Start::Sent { tx } = s.routing.start(peer) {
                     s.stale_tx = Some(tx.saturating_sub(1));
                 }
             }
-            Act::AdmitSuccess => {
+            AdmitSuccess => {
                 let tx = s.routing.tx;
                 let _ = s.routing.admit(tx, None);
                 s.admitted_tx = Some(tx);
@@ -75,46 +50,37 @@ impl Model for FleetHandoffModel {
                     s.open_count = s.open_count.saturating_add(1);
                 }
             }
-            Act::DeliverStaleAdmissionFailure => {
+            DeliverStaleAdmissionFailure => {
                 let stale = s.stale_tx.take()?;
                 let (cur, before) = (s.routing.tx, s.routing.phase);
-                if self.0 == Bug::StaleAdmissionRewindsConnecting {
+                if self == Bug::StaleAdmissionRewindsConnecting {
                     s.routing.restart();
                 } else {
                     let _ = s.routing.fail(stale, "busy", UnixMs(s.now.0));
                     let _ = s.routing.fail(cur, "busy", UnixMs(s.now.0));
                 }
-                s.rewound_connecting |=
-                    before == Phase::Connecting && s.routing.phase != Phase::Connecting;
+                s.viol |=
+                    u8::from(before == Phase::Connecting && s.routing.phase != Phase::Connecting);
             }
-            Act::LinkConnectFails => {
+            LinkConnectFails => {
                 let gen = s.conn.generation;
                 s.conn.setup_failed(gen, FailReason::Transport, s.now, true);
             }
-            Act::LinkBecomesReady => {
-                let gen = s.conn.generation;
-                s.conn.bluez = Some(true);
-                s.conn.note_socket(true, gen);
-                let _ = s.conn.mark_ready(gen);
+            LinkBecomesReady => {
+                let _ = make_ready(&mut s.conn);
                 if let Some(tx) = s.admitted_tx {
                     let _ = s.routing.note_connecting(tx);
                     let _ = s.routing.complete(tx, true, UnixMs(s.now.0));
                 }
             }
-            Act::HelperAdmitsRequester(stale) => {
+            HelperAdmitsRequester(stale) => {
                 let mut helper = Routing::default();
                 assert!(helper.accept_request(local, 1));
-                let seated = if stale { vec![peer, local] } else { vec![peer] };
-                let retain = seated.into_iter().find(|&p| {
-                    p != peer && (self.0 == Bug::SelfRetainOnStaleSeatedCache || p != local)
-                });
+                let retain = (stale && self == Bug::SelfRetainOnStaleSeatedCache).then_some(local);
                 assert!(helper.grant(1, retain));
-                s.retained_self |= helper.retain == Some(local);
+                s.viol |= u8::from(helper.retain == Some(local)) << 1;
             }
-            Act::Tick(ms) => {
-                s.ticks += 1;
-                s.now = s.now.saturating_add(ms);
-            }
+            Tick(ms) => (s.ticks, s.now) = (s.ticks + 1, s.now.saturating_add(ms)),
         }
         let intended = matches!(s.routing.phase, Phase::Connecting | Phase::WaitingCompletion);
         let (prev_gen, prev_stage) = (s.conn.generation, s.conn.stage());
@@ -124,230 +90,144 @@ impl Model for FleetHandoffModel {
         {
             s.open_count = s.open_count.saturating_add(1);
         }
-        if self.0 != Bug::InfiniteRedialOnFailedLink && s.conn.stage() == Stage::Failed && intended
-        {
+        if self != Bug::InfiniteRedialOnFailedLink && s.conn.stage() == Stage::Failed && intended {
             s.routing.restart();
         }
-        Some(s)
+        Some(())
     }
-    fn properties(&self) -> Vec<Property<Self>> {
+    fn extra_props(self) -> Props<Self> {
         vec![
-            prop!("unreachable pods bound link opens to retry budget (<= 5)", |s| s.open_count
-                <= 5),
-            prop!("stale admission failure never rewinds Connecting phase", |s| {
-                !s.rewound_connecting
-            }),
-            prop!("helper never retains the requester itself", |s| !s.retained_self),
-            prop!("failed link retires Connecting/WaitingCompletion route", |s| {
+            prop!(P[2], |s| s.open_count <= 5),
+            prop!(P[3], |s| {
                 s.conn.stage() != Stage::Failed
                     || !matches!(s.routing.phase, Phase::Connecting | Phase::WaitingCompletion)
             }),
         ]
     }
 }
-suite_tests!(
-    "fleet_handoff",
-    FleetHandoffModel,
-    [
-        (
-            Bug::InfiniteRedialOnFailedLink,
-            "unreachable pods bound link opens to retry budget (<= 5)"
-        ),
-        (
-            Bug::StaleAdmissionRewindsConnecting,
-            "stale admission failure never rewinds Connecting phase"
-        ),
-        (Bug::SelfRetainOnStaleSeatedCache, "helper never retains the requester itself"),
-    ]
-);
+suite_tests!("fleet_handoff", [
+    InfiniteRedialOnFailedLink => 2, StaleAdmissionRewindsConnecting => 0,
+    SelfRetainOnStaleSeatedCache => 1
+]);
 mod three_host {
-    use super::super::host;
+    use super::super::{host, Spec};
     use fleetpods::fleet::route::{Intent, Phase, Routing, Start};
     use fleetpods::types::{MonoMs, UnixMs};
-    use stateright::{Model, Property};
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Bug {
-        None,
-        EvictIdleRemoteAudioOwner,
-        StuckPendingAdmission,
-        UpgradeRestartsTx,
-    }
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    enum Host {
-        A,
-        B,
-    }
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    enum Prereq {
-        LinkRelease(MonoMs),
-        PriorityAck(MonoMs),
-    }
-    #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-    struct ThreeHostState {
-        audio_owner: Option<Host>,
-        audio_playing: bool,
-        helper: Routing,
-        requester: Routing,
-        requester_intent: Intent,
-        pending: Option<Prereq>,
-        now: MonoMs,
-        steps: u8,
-        evicted_remote_owner: bool,
-        pending_stuck_after_timeout: bool,
-        upgrade_broke_or_restarted_tx: bool,
-    }
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    enum Act {
-        RequesterStartsBackground,
-        RequesterUpgradesToClaim(bool),
-        HelperReceivesRequest,
-        PrereqSucceeds,
-        PrereqLinkLost,
-        Tick(u64),
-    }
-    struct ThreeHostAdmissionModel(Bug);
+    const P: &[&str] = &[
+        "full-seat admission retains seated remote audio owner (idle or playing)",
+        "PendingAdmission always retires on timeout or link loss",
+        "upgrading an in-flight route claims audio without restarting tx",
+    ];
+    bugs!(EvictIdleRemoteAudioOwner, StuckPendingAdmission, UpgradeRestartsTx);
+    acts!(
+        #[derive(Copy)]
+        Host { A, B }
+    );
+    state!(viol ThreeHostState {
+        audio_owner: Option<Host>, audio_playing: bool, helper: Routing, requester: Routing,
+        requester_intent: Intent, pending: Option<MonoMs>, now: MonoMs, steps: u8,
+    });
+    acts!(Act {
+        RequesterStartsBackground, RequesterUpgradesToClaim(bool), HelperReceivesRequest,
+        PrereqSucceeds, PrereqLinkLost, Tick(u64),
+    });
     fn fail_both(s: &mut ThreeHostState, reason: &'static str) {
         let tx = s.helper.tx;
         let _ = s.helper.fail(tx, reason, UnixMs(s.now.0));
         let _ = s.requester.fail(tx, reason, UnixMs(s.now.0));
     }
-    impl Model for ThreeHostAdmissionModel {
+    impl Spec for Bug {
         type State = ThreeHostState;
         type Action = Act;
-        fn init_states(&self) -> Vec<Self::State> {
-            [
-                (Some(Host::B), true),
-                (Some(Host::B), false),
-                (Some(Host::A), true),
-                (Some(Host::A), false),
-                (None, false),
-            ]
-            .into_iter()
-            .map(|(audio_owner, audio_playing)| ThreeHostState {
-                audio_owner,
-                audio_playing,
-                now: MonoMs(1_000),
-                ..Default::default()
-            })
-            .collect()
+        const PROPS: &'static [&'static str] = P;
+        fn init(self) -> Vec<ThreeHostState> {
+            use Host::*;
+            [(Some(B), true), (Some(B), false), (Some(A), true), (Some(A), false), (None, false)]
+                .map(|(a, p)| ThreeHostState {
+                    audio_owner: a,
+                    audio_playing: p,
+                    now: MonoMs(1_000),
+                    ..Default::default()
+                })
+                .into()
         }
-        fn actions(&self, s: &Self::State, out: &mut Vec<Self::Action>) {
+        fn actions(self, s: &ThreeHostState, out: &mut Vec<Act>) {
+            use Act::*;
             if s.steps >= 5 {
                 return;
             }
-            if s.requester.phase == Phase::Idle {
-                out.push(Act::RequesterStartsBackground);
-            }
-            if matches!(
-                s.requester.phase,
-                Phase::WaitingAdmission | Phase::Connecting | Phase::WaitingCompletion
-            ) {
-                out.extend([
-                    Act::RequesterUpgradesToClaim(false),
-                    Act::RequesterUpgradesToClaim(true),
-                ]);
-            }
-            if s.requester.phase == Phase::WaitingAdmission && s.helper.phase == Phase::Idle {
-                out.push(Act::HelperReceivesRequest);
-            }
-            if s.pending.is_some() {
-                out.extend([Act::PrereqSucceeds, Act::PrereqLinkLost]);
-            }
-            out.extend([Act::Tick(5_000), Act::Tick(8_000)]);
+            let p = s.requester.phase;
+            push_if!(out,
+                p == Phase::Idle => RequesterStartsBackground,
+                matches!(p, Phase::WaitingAdmission | Phase::Connecting | Phase::WaitingCompletion) => [
+                    RequesterUpgradesToClaim(false), RequesterUpgradesToClaim(true)
+                ],
+                p == Phase::WaitingAdmission && s.helper.phase == Phase::Idle => HelperReceivesRequest,
+                s.pending.is_some() => [PrereqSucceeds, PrereqLinkLost],
+            );
+            out.extend([Tick(5_000), Tick(8_000)]);
         }
-        fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
+        fn step(self, s: &mut ThreeHostState, action: Act) -> Option<()> {
+            use Act::*;
             let (a, b, c) = (host(1), host(2), host(3));
-            let mut s = state.clone();
             s.steps += 1;
             match action {
-                Act::RequesterStartsBackground => {
+                RequesterStartsBackground => {
                     let _ = s.requester.start(a);
                 }
-                Act::RequesterUpgradesToClaim(claim_seat) => {
-                    let before_tx = s.requester.tx;
-                    let ok =
-                        matches!(s.requester.phase, Phase::WaitingAdmission | Phase::Connecting)
-                            || (!claim_seat && s.requester.phase == Phase::WaitingCompletion);
-                    if ok {
-                        if self.0 == Bug::UpgradeRestartsTx {
+                RequesterUpgradesToClaim(claim_seat) => {
+                    let (before_tx, p) = (s.requester.tx, s.requester.phase);
+                    if matches!(p, Phase::WaitingAdmission | Phase::Connecting)
+                        || (!claim_seat && p == Phase::WaitingCompletion)
+                    {
+                        if self == Bug::UpgradeRestartsTx {
                             s.requester.restart();
                             if matches!(s.requester.start(a), Start::Sent { .. }) {
                                 s.requester_intent = Intent::Claim;
                             }
-                            s.upgrade_broke_or_restarted_tx |= s.requester.tx != before_tx;
                         } else {
                             s.requester_intent = Intent::Claim;
-                            s.upgrade_broke_or_restarted_tx |=
-                                s.requester.tx != before_tx || s.requester_intent != Intent::Claim;
                         }
+                        let bad = s.requester.tx != before_tx
+                            || (self != Bug::UpgradeRestartsTx
+                                && s.requester_intent != Intent::Claim);
+                        s.viol |= u8::from(bad) << 2;
                     }
                 }
-                Act::HelperReceivesRequest => {
+                HelperReceivesRequest => {
                     let tx = s.requester.tx;
                     let keep_remote = s.audio_owner == Some(Host::B)
-                        && (s.audio_playing || self.0 != Bug::EvictIdleRemoteAudioOwner);
+                        && (s.audio_playing || self != Bug::EvictIdleRemoteAudioOwner);
                     let retain = if keep_remote { b } else { a };
-                    s.evicted_remote_owner |= s.audio_owner == Some(Host::B) && retain != b;
+                    s.viol |= u8::from(s.audio_owner == Some(Host::B) && retain != b);
                     assert!(s.helper.accept_request(c, tx));
                     assert!(s.helper.grant(tx, Some(retain)));
-                    s.pending = Some(if retain != a {
-                        Prereq::LinkRelease(s.now.saturating_add(8_000))
-                    } else {
-                        Prereq::PriorityAck(s.now.saturating_add(5_000))
-                    });
+                    s.pending = Some(s.now.saturating_add(if retain != a { 8_000 } else { 5_000 }));
                 }
-                Act::PrereqSucceeds => {
+                PrereqSucceeds => {
                     s.pending.take()?;
                     let _ = s.requester.admit(s.helper.tx, s.helper.retain);
                 }
-                Act::PrereqLinkLost => {
+                PrereqLinkLost => {
                     s.pending.take()?;
-                    fail_both(&mut s, "control_unavailable");
+                    fail_both(s, "control_unavailable");
                 }
-                Act::Tick(ms) => {
+                Tick(ms) => {
                     s.now = s.now.saturating_add(ms);
-                    if let Some(Prereq::LinkRelease(u) | Prereq::PriorityAck(u)) = s.pending {
-                        if s.now >= u {
-                            if self.0 == Bug::StuckPendingAdmission {
-                                s.pending_stuck_after_timeout = true;
-                            } else {
-                                s.pending = None;
-                                fail_both(&mut s, "timed_out");
-                            }
+                    if s.pending.is_some_and(|u| s.now >= u) {
+                        if self == Bug::StuckPendingAdmission {
+                            s.viol |= 2;
+                        } else {
+                            s.pending = None;
+                            fail_both(s, "timed_out");
                         }
                     }
                 }
             }
-            Some(s)
-        }
-        fn properties(&self) -> Vec<Property<Self>> {
-            vec![
-                prop!(
-                    "full-seat admission retains seated remote audio owner (idle or playing)",
-                    |s| { !s.evicted_remote_owner }
-                ),
-                prop!("PendingAdmission always retires on timeout or link loss", |s| {
-                    !s.pending_stuck_after_timeout
-                }),
-                prop!("upgrading an in-flight route claims audio without restarting tx", |s| {
-                    !s.upgrade_broke_or_restarted_tx
-                }),
-            ]
+            Some(())
         }
     }
-    suite_tests!(
-        "fleet_handoff_three_host",
-        ThreeHostAdmissionModel,
-        [
-            (
-                Bug::EvictIdleRemoteAudioOwner,
-                "full-seat admission retains seated remote audio owner (idle or playing)",
-            ),
-            (Bug::StuckPendingAdmission, "PendingAdmission always retires on timeout or link loss"),
-            (
-                Bug::UpgradeRestartsTx,
-                "upgrading an in-flight route claims audio without restarting tx",
-            ),
-        ]
-    );
+    suite_tests!("fleet_handoff_three_host", [
+        EvictIdleRemoteAudioOwner => 0, StuckPendingAdmission => 1, UpgradeRestartsTx => 2
+    ]);
 }

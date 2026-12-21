@@ -7,44 +7,26 @@ pub const ATTEMPT_LIMIT: u8 = 5;
 pub const TTL_MS: u64 = 120_000;
 const TOO_MANY_CODES: &str = "Too many incorrect codes. Start a new invitation.";
 const UPGRADE_KEY_MISMATCH: &str = "Could not verify your existing fleet key with this computer.";
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Phase {
-    Idle,
-    AwaitingAdmin,
-    Connecting,
-    Inviting,
-    WaitingOffer,
-    Incoming,
-    Exchanging,
-    WaitingAck,
-    WaitingCommit,
-    WaitingDone,
-    Success,
-    Error,
-    Expired,
-    Cancelled,
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Phase => wire {
+        Idle = "idle",
+        AwaitingAdmin = "awaiting_admin",
+        Connecting = "connecting",
+        Inviting = "inviting",
+        WaitingOffer = "waiting_offer",
+        Incoming = "incoming",
+        Exchanging = "exchanging",
+        WaitingAck = "waiting_ack",
+        WaitingCommit = "waiting_commit",
+        WaitingDone = "waiting_done",
+        Success = "success",
+        Error = "error",
+        Expired = "expired",
+        Cancelled = "cancelled",
+    }
 }
 impl Phase {
-    pub fn wire(self) -> &'static str {
-        const W: [&str; 14] = [
-            "idle",
-            "awaiting_admin",
-            "connecting",
-            "inviting",
-            "waiting_offer",
-            "incoming",
-            "exchanging",
-            "waiting_ack",
-            "waiting_commit",
-            "waiting_done",
-            "success",
-            "error",
-            "expired",
-            "cancelled",
-        ];
-        W[self as usize]
-    }
     pub fn active(self) -> bool {
         !matches!(self, Self::Idle | Self::Success | Self::Error | Self::Expired | Self::Cancelled)
     }
@@ -91,22 +73,21 @@ pub struct Exchange {
     pub(crate) state: ExchangeState,
 }
 impl Exchange {
-    fn new(
-        id: InvitationId,
-        p: Address,
-        n: &str,
-        now: MonoMs,
-        init: bool,
-        up: bool,
-        state: ExchangeState,
-    ) -> Self {
+    fn new(id: InvitationId, peer: Address, name: &str, now: MonoMs, state: ExchangeState) -> Self {
+        let initiator =
+            matches!(state, ExchangeState::AwaitingAdmin | ExchangeState::Connecting { .. });
+        let upgrading = matches!(
+            state,
+            ExchangeState::Connecting { auth: AuthKind::Legacy(_) }
+                | ExchangeState::WaitingOffer { legacy: Some(_), .. }
+        );
         Self {
             id,
-            peer: p,
-            peer_name: n.into(),
+            peer,
+            peer_name: name.into(),
             expiry: now.saturating_add(TTL_MS),
-            initiator: init,
-            upgrading: up,
+            initiator,
+            upgrading,
             pake: None,
             pending_admin: None,
             state,
@@ -237,20 +218,22 @@ impl Enrollment {
         self.current.as_ref().and_then(Exchange::displayed_code)
     }
     fn early(&self) -> bool {
+        use ExchangeState::*;
         self.current.as_ref().is_some_and(|e| {
-            matches!(
+            !matches!(
                 e.state,
-                ExchangeState::AwaitingAdmin
-                    | ExchangeState::Connecting { .. }
-                    | ExchangeState::Inviting { .. }
-                    | ExchangeState::WaitingOffer { .. }
-                    | ExchangeState::Incoming { .. }
-                    | ExchangeState::Exchanging { .. }
+                Persisting { .. } | WaitingDone { .. } | WaitingCommit | Finished { .. }
             )
         })
     }
     fn current_mut(&mut self, id: InvitationId) -> Option<&mut Exchange> {
         self.current.as_mut().filter(|e| e.id == id)
+    }
+    fn start(&mut self, a: (InvitationId, Address), n: &str, t: MonoMs, s: ExchangeState) -> bool {
+        self.remember_id(a.0);
+        self.last_reject_at = None;
+        self.current = Some(Exchange::new(a.0, a.1, n, t, s));
+        true
     }
     pub fn begin_outgoing(
         &mut self,
@@ -262,12 +245,7 @@ impl Enrollment {
         now: MonoMs,
     ) -> bool {
         ret!(p == l || !valid_name(n) || (self.phase().active() && !self.early()), false);
-        let up = matches!(auth, AuthKind::Legacy(_));
-        let _ = self.remember_id(id);
-        self.last_reject_at = None;
-        self.current =
-            Some(Exchange::new(id, p, n, now, true, up, ExchangeState::Connecting { auth }));
-        true
+        self.start((id, p), n, now, ExchangeState::Connecting { auth })
     }
     pub fn receive_incoming(
         &mut self,
@@ -279,8 +257,10 @@ impl Enrollment {
         now: MonoMs,
     ) -> bool {
         ret!(self.has_seen_id(id), false);
-        let up = leg.is_some();
-        if self.current.as_ref().is_some_and(|e| e.initiator && (up || !e.upgrading) && e.peer == p)
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|e| e.initiator && (leg.is_some() || !e.upgrading) && e.peer == p)
             && p.bytes() < l.bytes()
             && self.early()
         {
@@ -290,18 +270,12 @@ impl Enrollment {
             self.phase().active() || self.phase() == Phase::Success || p == l || !valid_name(n),
             false
         );
-        self.remember_id(id);
-        self.last_reject_at = None;
-        self.current = Some(Exchange::new(
-            id,
-            p,
+        self.start(
+            (id, p),
             n,
             now,
-            false,
-            up,
             ExchangeState::WaitingOffer { legacy: leg, requested_join: false },
-        ));
-        true
+        )
     }
     pub fn receive_join_needing_admin(
         &mut self,
@@ -311,11 +285,8 @@ impl Enrollment {
         id: InvitationId,
         now: MonoMs,
     ) -> bool {
-        ret!(p == l || !valid_name(n) || self.phase().active() || !self.remember_id(id), false);
-        self.last_reject_at = None;
-        self.current =
-            Some(Exchange::new(id, p, n, now, true, false, ExchangeState::AwaitingAdmin));
-        true
+        ret!(p == l || !valid_name(n) || self.phase().active() || self.has_seen_id(id), false);
+        self.start((id, p), n, now, ExchangeState::AwaitingAdmin)
     }
     pub fn approve_join_after_admin(&mut self, code: Code) -> Option<(InvitationId, Address)> {
         let e =
@@ -324,11 +295,8 @@ impl Enrollment {
         Some((e.id, e.peer))
     }
     pub fn mark_delivered(&mut self, id: InvitationId) -> bool {
-        let Some(e) =
-            self.current_mut(id).filter(|e| matches!(e.state, ExchangeState::Connecting { .. }))
-        else {
-            return false;
-        };
+        let Some(e) = self.current_mut(id) else { return false };
+        ret!(!matches!(e.state, ExchangeState::Connecting { .. }), false);
         let ExchangeState::Connecting { auth } =
             std::mem::replace(&mut e.state, ExchangeState::WaitingCommit)
         else {
@@ -418,11 +386,10 @@ impl Enrollment {
     }
     pub fn begin_persisting(&mut self, id: InvitationId, confirm: Option<[u8; 16]>) -> bool {
         let Some(e) = self.current_mut(id) else { return false };
-        let ok = if confirm.is_some() {
-            matches!(e.state, ExchangeState::Inviting { .. })
-        } else {
-            matches!(e.state, ExchangeState::Exchanging { .. })
-        };
+        let ok = matches!(
+            (&e.state, confirm.is_some()),
+            (ExchangeState::Inviting { .. }, true) | (ExchangeState::Exchanging { .. }, false)
+        );
         ret!(!ok || e.pake.is_none(), false);
         e.state = ExchangeState::Persisting { confirm };
         true
@@ -495,49 +462,29 @@ impl Enrollment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn addr(n: u8) -> Address {
-        Address::new([n, 9, 8, 7, 6, 5]).unwrap()
-    }
+    use crate::fleet::testutil::{addr, inv};
     #[test]
-    fn five_wrong_codes_stop_and_a_replay_does_not_burn_two_attempts() {
-        let (mut e, id) = (Enrollment::default(), InvitationId::new([9; 16]));
+    fn five_wrong_codes_stop_and_replay_and_third_party_guards() {
+        let (mut e, id, c) = (Enrollment::default(), inv(9), Code::parse("012345").unwrap());
         assert!(e.begin_outgoing(
             addr(1),
             addr(2),
             "xps",
-            AuthKind::Code(Code::parse("012345").unwrap()),
+            AuthKind::Code(c.clone()),
             id,
             MonoMs(0)
         ));
         assert!(e.mark_delivered(id) && e.displayed_code().as_deref() == Some("012345"));
         assert!(e.auth_rejected(id, 0, MonoMs(1_000)) && !e.auth_rejected(id, 0, MonoMs(1_000)));
         assert_eq!(e.current.as_ref().unwrap().code_attempt(), 1);
-        for attempt in 1..4 {
-            assert!(e.auth_rejected(id, attempt, MonoMs(1_000 + u64::from(attempt) * 1_500)));
+        for a in 1..4 {
+            assert!(e.auth_rejected(id, a, MonoMs(1_000 + u64::from(a) * 1_500)));
         }
-        assert_eq!(e.phase(), Phase::Inviting);
-        assert!(e.auth_rejected(id, 4, MonoMs(10_000)));
+        assert!(e.phase() == Phase::Inviting && e.auth_rejected(id, 4, MonoMs(10_000)));
         assert_eq!((e.phase(), e.displayed_code()), (Phase::Error, None));
-    }
-    #[test]
-    fn third_party_invite_cannot_displace_active_outgoing_invite() {
-        let (mut e, id) = (Enrollment::default(), InvitationId::new([9; 16]));
-        assert!(e.begin_outgoing(
-            addr(5),
-            addr(6),
-            "gram",
-            AuthKind::Code(Code::parse("012345").unwrap()),
-            id,
-            MonoMs(0)
-        ));
-        assert!(!e.receive_incoming(
-            addr(5),
-            addr(1),
-            "spoof",
-            None,
-            InvitationId::new([2; 16]),
-            MonoMs(10)
-        ));
-        assert_eq!((e.peer(), e.phase()), (Some((addr(6), "gram")), Phase::Connecting));
+        let mut e2 = Enrollment::default();
+        assert!(e2.begin_outgoing(addr(5), addr(6), "gram", AuthKind::Code(c), id, MonoMs(0)));
+        assert!(!e2.receive_incoming(addr(5), addr(1), "spoof", None, inv(2), MonoMs(10)));
+        assert_eq!((e2.peer(), e2.phase()), (Some((addr(6), "gram")), Phase::Connecting));
     }
 }

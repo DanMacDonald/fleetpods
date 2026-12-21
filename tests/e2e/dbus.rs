@@ -19,14 +19,10 @@ struct PrivateBus {
 impl PrivateBus {
     fn start(tag: &str) -> Self {
         let sandbox = Sandbox::new(tag);
+        let addr_arg = format!("--address=unix:tmpdir={}", sandbox.runtime.display());
+        let args = ["--session", "--nopidfile", "--nofork", &addr_arg, "--print-address=1"];
         let mut child = Command::new("dbus-daemon")
-            .args([
-                "--session",
-                "--nopidfile",
-                "--nofork",
-                &format!("--address=unix:tmpdir={}", sandbox.runtime.display()),
-                "--print-address=1",
-            ])
+            .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -37,8 +33,8 @@ impl PrivateBus {
         assert!(address.starts_with("unix:"));
         Self { child, address, _sandbox: sandbox }
     }
-    fn connect(&self) -> Connection {
-        let mut ch = Channel::open_private(&self.address).expect("open dbus");
+    fn open(address: &str) -> Connection {
+        let mut ch = Channel::open_private(address).expect("open dbus");
         ch.register().expect("register dbus");
         Connection::from(ch)
     }
@@ -49,34 +45,37 @@ impl Drop for PrivateBus {
         let _ = self.child.wait();
     }
 }
+fn wait_msg(rx: &mpsc::Receiver<Input>, mut pred: impl FnMut(Input) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        if rx.recv_timeout(rem).is_ok_and(&mut pred) {
+            return;
+        }
+    }
+    panic!("timed out waiting for D-Bus event");
+}
 #[test]
 fn players_discovers_tracks_and_controls_mock_mpris_over_real_dbus() {
+    const SVC: &str = "org.mpris.MediaPlayer2.fleetpodstest";
     let bus = PrivateBus::start("dbus-mpris");
-    let svc = "org.mpris.MediaPlayer2.fleetpodstest";
-    let (mock_addr, calls, playback) = (
-        bus.address.clone(),
-        Arc::new(Mutex::new(Vec::new())),
-        Arc::new(Mutex::new("Playing".to_string())),
-    );
-    let (calls_bg, playback_bg) = (Arc::clone(&calls), Arc::clone(&playback));
-    let ((ready_tx, ready_rx), (cmd_tx, cmd_rx)) =
-        (mpsc::channel(), mpsc::channel::<&'static str>());
-    let mock_thread = std::thread::spawn(move || {
-        let mut ch = Channel::open_private(&mock_addr).unwrap();
-        ch.register().unwrap();
-        let conn = Connection::from(ch);
-        conn.request_name(svc, false, true, false).unwrap();
+    let (mock_addr, calls) = (bus.address.clone(), Arc::new(Mutex::new(Vec::new())));
+    let calls_bg = Arc::clone(&calls);
+    let ((ready_tx, ready_rx), (cmd_tx, cmd_rx)) = (mpsc::channel(), mpsc::channel());
+    let mock = std::thread::spawn(move || {
+        let conn = PrivateBus::open(&mock_addr);
+        conn.request_name(SVC, false, true, false).unwrap();
         let _ = ready_tx.send(());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let send = |m: Message| {
+            let _ = conn.channel().send(m);
+            conn.channel().flush();
+        };
+        let (mut status, deadline) = ("Playing", Instant::now() + Duration::from_secs(5));
         while Instant::now() < deadline {
             match cmd_rx.try_recv() {
                 Ok("stop") => break,
-                Ok(status) => {
-                    *playback_bg.lock().unwrap() = status.into();
-                    let changed = HashMap::from([(
-                        "PlaybackStatus".to_string(),
-                        Variant(status.to_string()),
-                    )]);
+                Ok(next) => {
+                    status = next;
+                    let props = HashMap::from([("PlaybackStatus", Variant(status))]);
                     let sig = Message::new_signal(
                         "/org/mpris/MediaPlayer2",
                         "org.freedesktop.DBus.Properties",
@@ -85,11 +84,10 @@ fn players_discovers_tracks_and_controls_mock_mpris_over_real_dbus() {
                     .unwrap()
                     .append3(
                         "org.mpris.MediaPlayer2.Player",
-                        changed,
-                        Vec::<String>::new(),
+                        props,
+                        Vec::<&str>::new(),
                     );
-                    let _ = conn.channel().send(sig);
-                    conn.channel().flush();
+                    send(sig);
                 }
                 Err(_) => {}
             }
@@ -99,66 +97,48 @@ fn players_discovers_tracks_and_controls_mock_mpris_over_real_dbus() {
                     continue;
                 }
                 let member = msg.member().map(|m| m.to_string()).unwrap_or_default();
-                let reply = match member.as_str() {
-                    "Get" => {
-                        msg.method_return().append1(Variant(playback_bg.lock().unwrap().clone()))
-                    }
-                    "Pause" | "Play" => {
-                        calls_bg.lock().unwrap().push(member);
-                        msg.method_return()
-                    }
-                    _ => msg.method_return(),
-                };
-                let _ = conn.channel().send(reply);
-                conn.channel().flush();
+                let mut reply = msg.method_return();
+                if member == "Get" {
+                    reply = reply.append1(Variant(status));
+                } else if matches!(member.as_str(), "Pause" | "Play") {
+                    calls_bg.lock().unwrap().push(member);
+                }
+                send(reply);
             }
         }
     });
     ready_rx.recv_timeout(Duration::from_secs(2)).expect("mock ready");
     let (tx, rx) = mpsc::channel();
-    let mut handle =
-        players::spawn_on_address(bus.address.clone(), tx.into()).expect("spawn players");
-    let wait_msg = |pred: fn(Input) -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            assert!(!rem.is_zero(), "timed out waiting for D-Bus event");
-            if rx.recv_timeout(rem).is_ok_and(pred) {
-                return;
-            }
-        }
-    };
+    let mut handle = players::spawn_on_address(bus.address.clone(), tx.into()).expect("spawn");
     wait_msg(
-        |i| matches!(i, Input::Players(l) if l.iter().any(|p| p.service == "org.mpris.MediaPlayer2.fleetpodstest" && p.playing)),
+        &rx,
+        |i| matches!(i, Input::Players(l) if l.iter().any(|p| p.service == SVC && p.playing)),
     );
-    cmd_tx.send("Paused").unwrap();
-    wait_msg(
-        |i| matches!(i, Input::Player { service, playing: Some(false) } if service == "org.mpris.MediaPlayer2.fleetpodstest"),
-    );
-    cmd_tx.send("Stopped").unwrap();
-    wait_msg(
-        |i| matches!(i, Input::Player { service, playing: None } if service == "org.mpris.MediaPlayer2.fleetpodstest"),
-    );
-    handle.send(("Pause", vec![svc.into()]));
-    handle.send(("Play", vec![svc.into()]));
+    for (cmd, want) in [("Paused", Some(false)), ("Stopped", None)] {
+        cmd_tx.send(cmd).unwrap();
+        wait_msg(
+            &rx,
+            |i| matches!(i, Input::Player { service, playing } if service == SVC && playing == want),
+        );
+    }
+    for action in ["Pause", "Play"] {
+        handle.send((action, vec![SVC.into()]));
+    }
     super::wait_until(Duration::from_secs(2), || {
         calls.lock().unwrap().as_slice() == ["Pause", "Play"]
     });
     handle.stop();
     let _ = cmd_tx.send("stop");
-    mock_thread.join().unwrap();
+    mock.join().unwrap();
 }
 #[test]
 fn bluez_verified_message_rejects_spoofed_unicast_signal_on_real_dbus() {
     let bus = PrivateBus::start("dbus-spoof");
-    let (daemon_conn, legit, attacker) = (bus.connect(), bus.connect(), bus.connect());
-    let (daemon_u, legit_u) =
-        (daemon_conn.unique_name().to_string(), legit.unique_name().to_string());
-    daemon_conn
-        .add_match_no_cb(
-            &MatchRule::new_signal("org.freedesktop.login1.Manager", "PrepareForSleep").match_str(),
-        )
-        .unwrap();
+    let open = || PrivateBus::open(&bus.address);
+    let (daemon, legit, attacker) = (open(), open(), open());
+    let (daemon_u, legit_u) = (daemon.unique_name().to_string(), legit.unique_name().to_string());
+    let rule = MatchRule::new_signal("org.freedesktop.login1.Manager", "PrepareForSleep");
+    daemon.add_match_no_cb(&rule.match_str()).unwrap();
     for sender in [&attacker, &legit] {
         let mut sig = Message::new_signal(
             "/org/freedesktop/login1",
@@ -171,11 +151,11 @@ fn bluez_verified_message_rejects_spoofed_unicast_signal_on_real_dbus() {
         sender.channel().send(sig).unwrap();
         sender.channel().flush();
     }
-    let (mut rejected_spoof, mut accepted_genuine, deadline) =
+    let (mut rejected, mut accepted, deadline) =
         (false, false, Instant::now() + Duration::from_secs(2));
-    while Instant::now() < deadline && !(rejected_spoof && accepted_genuine) {
-        let _ = daemon_conn.channel().read_write(Some(Duration::from_millis(20)));
-        while let Some(msg) = daemon_conn.channel().pop_message() {
+    while Instant::now() < deadline && !(rejected && accepted) {
+        let _ = daemon.channel().read_write(Some(Duration::from_millis(20)));
+        while let Some(msg) = daemon.channel().pop_message() {
             if msg.member().as_deref() != Some("PrepareForSleep") {
                 continue;
             }
@@ -183,12 +163,12 @@ fn bluez_verified_message_rejects_spoofed_unicast_signal_on_real_dbus() {
             let verified = VerifiedMessage::verify(msg, Some(&legit_u), Some(&legit_u), |_| false);
             if from.as_deref() == Some(&attacker.unique_name()) {
                 assert!(verified.is_none());
-                rejected_spoof = true;
+                rejected = true;
             } else if from.as_deref() == Some(&legit_u) {
                 assert!(matches!(bluez::interpret(verified.unwrap()), Some(Notice::Sleep(true))));
-                accepted_genuine = true;
+                accepted = true;
             }
         }
     }
-    assert!(rejected_spoof && accepted_genuine);
+    assert!(rejected && accepted);
 }

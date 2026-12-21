@@ -129,10 +129,7 @@ impl<T> Evidence<T> {
         }
     }
     pub fn fresh_at(&self, now: MonoMs, ttl_ms: u64) -> Option<&T> {
-        match self {
-            Self::Fresh { value, at } if now.saturating_since(*at) <= ttl_ms => Some(value),
-            _ => None,
-        }
+        self.as_fresh().filter(|_| self.at().is_some_and(|at| now.saturating_since(at) <= ttl_ms))
     }
     pub fn known(&self) -> Option<&T> {
         match self {
@@ -195,6 +192,15 @@ pub fn parse_hex16(text: &str) -> Option<[u8; 16]> {
 pub fn hex16(bytes: &[u8; 16]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+macro_rules! wire_i64 {
+    ($($t:ty),+) => {
+        $(impl $t {
+            pub fn wire(self) -> i64 {
+                self as i64
+            }
+        })+
+    };
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoiseMode {
     Off = 0,
@@ -208,9 +214,6 @@ impl NoiseMode {
             [Self::Off, Self::Anc, Self::Transparency, Self::Adaptive].get(i).copied()
         })
     }
-    pub fn wire(self) -> i64 {
-        self as i64
-    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EarBehavior {
@@ -218,11 +221,6 @@ pub enum EarBehavior {
     PauseOne = 0,
     PauseBoth = 1,
     Disabled = 2,
-}
-impl EarBehavior {
-    pub fn wire(self) -> i64 {
-        self as i64
-    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Battery {
@@ -242,11 +240,7 @@ pub enum LidState {
     Open = 0,
     Closed = 1,
 }
-impl LidState {
-    pub fn wire(self) -> i64 {
-        self as i64
-    }
-}
+wire_i64!(NoiseMode, EarBehavior, LidState);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(i32)]
 pub enum Model {
@@ -265,48 +259,36 @@ pub enum Model {
     AirPodsPro3 = 11,
     AirPodsMax2 = 12,
 }
-const HEADSET: u8 = 1;
-const PRO: u8 = 2;
-const NO_NC: u8 = 4;
-const NO_OFF: u8 = 8;
-const ADAPTIVE: u8 = 16;
-const ONE_BUD: u8 = 32;
+const H: u8 = 1;
+const P: u8 = 2;
+const NC: u8 = 4;
+const NO: u8 = 8;
+const AD: u8 = 16;
+const OB: u8 = 32;
+const PAO: u8 = P | AD | OB;
 type ModelRow = (Model, u16, &'static [&'static str], &'static str, u8);
 const MODELS: [ModelRow; 12] = {
     use Model::*;
     [
-        (AirPods1, 0x0220, &["A1523", "A1722"], "AirPods", NO_NC),
-        (AirPods2, 0x0f20, &["A2032", "A2031"], "AirPods (2nd generation)", NO_NC),
-        (AirPods3, 0x1320, &["A2565", "A2564"], "AirPods (3rd generation)", NO_NC),
-        (AirPodsPro, 0x0e20, &["A2084", "A2083"], "AirPods Pro", PRO | ONE_BUD),
-        (
-            AirPodsPro2Lightning,
-            0x1420,
-            &["A2931", "A2699", "A2698"],
-            "AirPods Pro 2",
-            PRO | ADAPTIVE | ONE_BUD,
-        ),
-        (
-            AirPodsPro2Usbc,
-            0x2420,
-            &["A3047", "A3048", "A3049"],
-            "AirPods Pro 2 (USB-C)",
-            PRO | ADAPTIVE | ONE_BUD,
-        ),
-        (AirPodsMaxLightning, 0x0a20, &["A2096"], "AirPods Max", HEADSET),
-        (AirPodsMaxUsbc, 0x1f20, &["A3184"], "AirPods Max (USB-C)", HEADSET),
-        (AirPods4, 0x1920, &["A3053", "A3050", "A3054"], "AirPods 4", NO_NC),
-        (AirPods4Anc, 0x1b20, &["A3056", "A3055", "A3057"], "AirPods 4", ADAPTIVE | ONE_BUD),
-        (
-            AirPodsPro3,
-            0x2720,
-            &["A3063", "A3064", "A3065"],
-            "AirPods Pro 3",
-            PRO | NO_OFF | ADAPTIVE | ONE_BUD,
-        ),
-        (AirPodsMax2, 0x2d20, &["A3454"], "AirPods Max 2", HEADSET | ADAPTIVE),
+        (AirPods1, 0x0220, &["A1523", "A1722"], "AirPods", NC),
+        (AirPods2, 0x0f20, &["A2032", "A2031"], "AirPods (2nd generation)", NC),
+        (AirPods3, 0x1320, &["A2565", "A2564"], "AirPods (3rd generation)", NC),
+        (AirPodsPro, 0x0e20, &["A2084", "A2083"], "AirPods Pro", P | OB),
+        (AirPodsPro2Lightning, 0x1420, &["A2931", "A2699", "A2698"], "AirPods Pro 2", PAO),
+        (AirPodsPro2Usbc, 0x2420, &["A3047", "A3048", "A3049"], "AirPods Pro 2 (USB-C)", PAO),
+        (AirPodsMaxLightning, 0x0a20, &["A2096"], "AirPods Max", H),
+        (AirPodsMaxUsbc, 0x1f20, &["A3184"], "AirPods Max (USB-C)", H),
+        (AirPods4, 0x1920, &["A3053", "A3050", "A3054"], "AirPods 4", NC),
+        (AirPods4Anc, 0x1b20, &["A3056", "A3055", "A3057"], "AirPods 4", AD | OB),
+        (AirPodsPro3, 0x2720, &["A3063", "A3064", "A3065"], "AirPods Pro 3", PAO | NO),
+        (AirPodsMax2, 0x2d20, &["A3454"], "AirPods Max 2", H | AD),
     ]
 };
+macro_rules! model_caps {
+    ($($f:ident: $b:ident $op:tt 0),+ $(,)?) => {
+        $(pub fn $f(self) -> bool { self.caps() & $b $op 0 })+
+    };
+}
 impl Model {
     fn spec(self) -> Option<&'static ModelRow> {
         MODELS.get((self as usize).wrapping_sub(1))
@@ -326,27 +308,15 @@ impl Model {
     pub fn display_name(self) -> &'static str {
         self.spec().map_or("", |s| s.3)
     }
-    pub fn is_headset(self) -> bool {
-        self.caps() & HEADSET != 0
-    }
-    pub fn is_pro_series(self) -> bool {
-        self.caps() & PRO != 0
-    }
-    pub fn supports_noise_off(self) -> bool {
-        self.caps() & NO_OFF == 0
-    }
-    pub fn supports_noise_control(self) -> bool {
-        self.caps() & NO_NC == 0
-    }
-    pub fn supports_adaptive(self) -> bool {
-        self.caps() & ADAPTIVE != 0
-    }
-    pub fn supports_conversation_awareness(self) -> bool {
-        self.supports_adaptive()
-    }
-    pub fn supports_one_bud_anc(self) -> bool {
-        self.caps() & ONE_BUD != 0
-    }
+    model_caps!(
+        is_headset: H != 0,
+        is_pro_series: P != 0,
+        supports_noise_off: NO == 0,
+        supports_noise_control: NC == 0,
+        supports_adaptive: AD != 0,
+        supports_conversation_awareness: AD != 0,
+        supports_one_bud_anc: OB != 0,
+    );
     pub fn allows(self, mode: NoiseMode) -> bool {
         self.supports_noise_control()
             && match mode {

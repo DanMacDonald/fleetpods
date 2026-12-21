@@ -1,75 +1,45 @@
-use stateright::{Model, Property};
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Bug {
-    None,
-    PresenceMarksEpochSeen,
-    UnlockClearsInvalid,
-    MissingLoadResurrectsCache,
-    UnboundedSessionAdmin,
-    SameEpochSwapKeepsChecks,
-    LaggingPeerAloneActivatesRevokedHost,
-    RevocationPendingLeaksTraffic,
+use super::{guard, Props, Spec};
+const P: &[&str] = &[
+    "active_requires_fresh_unrevoked_exact_roster",
+    "session_admin_is_monotonically_bounded",
+    "invalid_and_missing_keyring_never_resurrect_fleet",
+    "no_live_traffic_when_suspended_locked_or_revocation_pending",
+    "shared_key_presence_never_marks_epoch_seen",
+];
+bugs! {
+    PresenceMarksEpochSeen, UnlockClearsInvalid, MissingLoadResurrectsCache,
+    UnboundedSessionAdmin, SameEpochSwapKeepsChecks, LaggingPeerAloneActivatesRevokedHost,
+    RevocationPendingLeaksTraffic
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Store {
-    Empty,
-    Open { hash: u8 },
-    Unavailable { invalid: bool, cached_hash: Option<u8> },
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum AdminKind {
-    Session { expires_at: u8 },
-    Persisted,
-}
+acts!(#[derive(Copy, Default)] Store {
+    #[default] Empty, Open { hash: u8 }, Unavailable { invalid: bool, cached_hash: Option<u8> },
+});
+acts!(#[derive(Copy)] AdminKind { Session { expires_at: u8 }, Persisted });
 const LEASE_TICKS: u8 = 2;
 const ADMIN_TTL_TICKS: u8 = 2;
 const MAX_TIME: u8 = 4;
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct State {
-    now: u8,
-    store: Store,
-    checks: Option<[Option<u8>; 2]>,
-    admin: Option<AdminKind>,
-    revocation_pending: bool,
-    revoked_persisted: bool,
-    world_revoked: bool,
-    peer_epoch_seen: u8,
-    pairwise_confirmed_mask: u8,
-    traffic_live: bool,
-    invalid_seen: bool,
-    missing_loaded: bool,
-    same_epoch_swapped: bool,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Action {
-    Tick,
-    ConfirmPeer(usize),
-    SharedKeyPresence(usize),
-    SameEpochSwap,
-    UnlockSessionAdmin,
-    UnlockPersistedAdmin,
-    Suspend,
-    KeyringLock,
-    KeyringUnlock,
-    KeyringMarkInvalid,
-    KeyringLoadMissing,
-    WorldRevokeHost,
-    ReceiveRevocationNotice,
-    PersistRevocationOk,
-    Restart,
-}
-struct AuthorityModel(Bug);
-impl AuthorityModel {
-    fn is_revalidated(&self, s: &State) -> bool {
+state!(#[derive(Copy)] State {
+    now: u8, store: Store, checks: Option<[Option<u8>; 2]>, admin: Option<AdminKind>,
+    revocation_pending: bool, revoked_persisted: bool, world_revoked: bool,
+    peer_epoch_seen: u8, pairwise_confirmed_mask: u8, traffic_live: bool,
+    invalid_seen: bool, missing_loaded: bool, same_epoch_swapped: bool,
+});
+acts!(#[derive(Copy)] Action {
+    Tick, ConfirmPeer(usize), SharedKeyPresence(usize), SameEpochSwap, UnlockAdmin(bool),
+    Suspend, KeyringUnavailable(bool), KeyringUnlock, KeyringLoadMissing,
+    WorldRevokeHost, ReceiveRevocationNotice, PersistRevocationOk, Restart,
+});
+impl Bug {
+    fn is_revalidated(self, s: &State) -> bool {
         let (Store::Open { .. }, Some(checks)) = (s.store, s.checks) else { return false };
         let fresh = |c: &Option<u8>| c.is_some_and(|u| s.now < u);
-        if self.0 == Bug::LaggingPeerAloneActivatesRevokedHost {
+        if self == Bug::LaggingPeerAloneActivatesRevokedHost {
             checks.iter().any(fresh)
         } else {
             checks.iter().all(fresh)
         }
     }
-    fn fleet_active(&self, s: &State) -> bool {
+    fn fleet_active(self, s: &State) -> bool {
         !s.revocation_pending && self.is_revalidated(s)
     }
     fn suspend_session(n: &mut State) {
@@ -80,204 +50,134 @@ impl AuthorityModel {
         n.traffic_live = false;
     }
     fn clear_fleet(n: &mut State) {
-        n.checks = None;
-        n.admin = None;
-        n.peer_epoch_seen = 0;
-        n.pairwise_confirmed_mask = 0;
-        n.traffic_live = false;
+        (n.checks, n.admin, n.peer_epoch_seen, n.pairwise_confirmed_mask, n.traffic_live) =
+            (None, None, 0, 0, false);
     }
 }
-impl Model for AuthorityModel {
+impl Spec for Bug {
     type State = State;
     type Action = Action;
-    fn init_states(&self) -> Vec<Self::State> {
+    fn init(self) -> Vec<State> {
         vec![State {
-            now: 0,
             store: Store::Open { hash: 1 },
             checks: Some([None, None]),
-            admin: None,
-            revocation_pending: false,
-            revoked_persisted: false,
-            world_revoked: false,
-            peer_epoch_seen: 0,
-            pairwise_confirmed_mask: 0,
-            traffic_live: false,
-            invalid_seen: false,
-            missing_loaded: false,
-            same_epoch_swapped: false,
+            ..State::default()
         }]
     }
-    fn actions(&self, s: &Self::State, out: &mut Vec<Self::Action>) {
-        if s.now < MAX_TIME {
-            out.push(Action::Tick);
-        }
-        if matches!(s.store, Store::Open { .. }) && !s.revocation_pending {
-            out.extend([
-                Action::ConfirmPeer(0),
-                Action::ConfirmPeer(1),
-                Action::SharedKeyPresence(1),
-            ]);
-            if !s.same_epoch_swapped {
-                out.push(Action::SameEpochSwap);
-            }
-            if self.fleet_active(s) && s.admin.is_none() {
-                out.extend([Action::UnlockSessionAdmin, Action::UnlockPersistedAdmin]);
-            }
-        }
-        out.push(Action::Suspend);
-        match s.store {
-            Store::Open { .. } => out.extend([Action::KeyringLock, Action::KeyringMarkInvalid]),
-            Store::Unavailable { .. } => {
-                out.extend([Action::KeyringUnlock, Action::KeyringLoadMissing])
-            }
-            Store::Empty => {}
-        }
-        if !s.world_revoked {
-            out.push(Action::WorldRevokeHost);
-        } else if !s.revocation_pending
-            && !s.revoked_persisted
-            && matches!(s.store, Store::Open { .. })
-        {
-            out.push(Action::ReceiveRevocationNotice);
-        }
-        if s.revocation_pending {
-            out.push(Action::PersistRevocationOk);
-        }
-        out.push(Action::Restart);
+    fn actions(self, s: &State, out: &mut Vec<Action>) {
+        use Action::*;
+        let open = matches!(s.store, Store::Open { .. });
+        let unrev = open && !s.revocation_pending;
+        out.extend([Suspend, Restart]);
+        push_if!(out,
+            s.now < MAX_TIME => Tick,
+            unrev => [ConfirmPeer(0), ConfirmPeer(1), SharedKeyPresence(1)],
+            unrev && !s.same_epoch_swapped => SameEpochSwap,
+            unrev && self.fleet_active(s) && s.admin.is_none() => [UnlockAdmin(true), UnlockAdmin(false)],
+            open => [KeyringUnavailable(false), KeyringUnavailable(true)],
+            matches!(s.store, Store::Unavailable { .. }) => [KeyringUnlock, KeyringLoadMissing],
+            !s.world_revoked => WorldRevokeHost,
+            s.world_revoked && unrev && !s.revoked_persisted => ReceiveRevocationNotice,
+            s.revocation_pending => PersistRevocationOk,
+        );
     }
-    fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
-        let mut n = *s;
+    fn step(self, n: &mut State, action: Action) -> Option<()> {
+        use Action::*;
+        let open_cached = |h: Option<u8>| h.map_or(Store::Empty, |hash| Store::Open { hash });
         match action {
-            Action::Tick => {
-                let was_active = self.fleet_active(s);
+            Tick => {
+                let was_active = self.fleet_active(n);
                 n.now += 1;
                 if let Some(checks) = &mut n.checks {
-                    for slot in checks.iter_mut() {
-                        if slot.is_some_and(|u| n.now >= u) {
-                            *slot = None;
-                        }
+                    for slot in checks.iter_mut().filter(|c| c.is_some_and(|u| n.now >= u)) {
+                        *slot = None;
                     }
                 }
-                if was_active && !self.fleet_active(&n) {
-                    n.traffic_live = false;
-                }
-                if self.0 != Bug::UnboundedSessionAdmin
+                n.traffic_live &= !was_active || self.fleet_active(n);
+                if self != Bug::UnboundedSessionAdmin
                     && matches!(n.admin, Some(AdminKind::Session { expires_at }) if n.now >= expires_at)
                 {
                     n.admin = None;
                 }
             }
-            Action::ConfirmPeer(peer) => {
+            ConfirmPeer(peer) => {
                 let Store::Open { hash } = n.store else { return None };
-                if n.revocation_pending || (peer == 0 && n.world_revoked && hash == 1) {
-                    return None;
-                }
+                guard(!n.revocation_pending && !(peer == 0 && n.world_revoked && hash == 1))?;
                 n.checks.get_or_insert([None, None])[peer] =
                     Some(n.now.saturating_add(LEASE_TICKS));
                 n.peer_epoch_seen |= 1 << peer;
                 n.pairwise_confirmed_mask |= 1 << peer;
-                if self.fleet_active(&n) {
-                    n.traffic_live = true;
-                }
+                n.traffic_live |= self.fleet_active(n);
             }
-            Action::SharedKeyPresence(peer) => {
-                if !matches!(n.store, Store::Open { .. }) || self.0 != Bug::PresenceMarksEpochSeen {
-                    return None;
-                }
+            SharedKeyPresence(peer) => {
+                let ok =
+                    matches!(n.store, Store::Open { .. }) && self == Bug::PresenceMarksEpochSeen;
+                guard(ok)?;
                 n.peer_epoch_seen |= 1 << peer;
             }
-            Action::SameEpochSwap => {
+            SameEpochSwap => {
                 let Store::Open { hash } = n.store else { return None };
-                if hash == 2 || n.revocation_pending {
-                    return None;
-                }
-                n.store = Store::Open { hash: 2 };
-                n.same_epoch_swapped = true;
+                guard(hash != 2 && !n.revocation_pending)?;
+                (n.store, n.same_epoch_swapped) = (Store::Open { hash: 2 }, true);
                 (n.peer_epoch_seen, n.pairwise_confirmed_mask) = (0, 0);
-                if self.0 != Bug::SameEpochSwapKeepsChecks {
+                if self != Bug::SameEpochSwapKeepsChecks {
                     (n.checks, n.traffic_live) = (None, false);
                 }
             }
-            Action::UnlockSessionAdmin => {
-                if !self.fleet_active(&n) {
-                    return None;
-                }
-                n.admin =
-                    Some(AdminKind::Session { expires_at: n.now.saturating_add(ADMIN_TTL_TICKS) });
-            }
-            Action::UnlockPersistedAdmin => {
-                if !self.fleet_active(&n) {
-                    return None;
-                }
-                n.admin = Some(AdminKind::Persisted);
-            }
-            Action::Suspend => Self::suspend_session(&mut n),
-            Action::KeyringLock => {
-                let Store::Open { hash } = n.store else { return None };
-                Self::suspend_session(&mut n);
-                n.store = Store::Unavailable { invalid: false, cached_hash: Some(hash) };
-            }
-            Action::KeyringMarkInvalid => {
-                let cached_hash = match n.store {
-                    Store::Open { hash } => Some(hash),
-                    Store::Unavailable { cached_hash, .. } => cached_hash,
-                    Store::Empty => None,
-                };
-                Self::suspend_session(&mut n);
-                n.invalid_seen = true;
-                n.store = Store::Unavailable { invalid: true, cached_hash };
-            }
-            Action::KeyringUnlock => {
-                let Store::Unavailable { invalid, cached_hash } = n.store else { return None };
-                if self.0 == Bug::UnlockClearsInvalid {
-                    n.store = cached_hash.map_or(Store::Empty, |hash| Store::Open { hash });
-                } else if !invalid {
-                    n.store = Store::Open { hash: cached_hash? };
+            UnlockAdmin(session) => {
+                guard(self.fleet_active(n))?;
+                n.admin = Some(if session {
+                    AdminKind::Session { expires_at: n.now.saturating_add(ADMIN_TTL_TICKS) }
                 } else {
-                    return None;
-                }
+                    AdminKind::Persisted
+                });
             }
-            Action::KeyringLoadMissing => {
+            Suspend => Self::suspend_session(n),
+            KeyringUnavailable(invalid) => {
+                let Store::Open { hash } = n.store else { return None };
+                Self::suspend_session(n);
+                n.invalid_seen |= invalid;
+                n.store = Store::Unavailable { invalid, cached_hash: Some(hash) };
+            }
+            KeyringUnlock => {
+                let Store::Unavailable { invalid, cached_hash } = n.store else { return None };
+                guard(!invalid || self == Bug::UnlockClearsInvalid)?;
+                n.store = if self == Bug::UnlockClearsInvalid {
+                    open_cached(cached_hash)
+                } else {
+                    Store::Open { hash: cached_hash? }
+                };
+            }
+            KeyringLoadMissing => {
                 let Store::Unavailable { cached_hash, .. } = n.store else { return None };
-                if n.revocation_pending {
-                    return None;
-                }
+                guard(!n.revocation_pending)?;
                 n.missing_loaded = true;
-                Self::clear_fleet(&mut n);
-                if self.0 == Bug::MissingLoadResurrectsCache {
-                    n.store = cached_hash.map_or(Store::Empty, |hash| Store::Open { hash });
+                Self::clear_fleet(n);
+                if self == Bug::MissingLoadResurrectsCache {
+                    n.store = open_cached(cached_hash);
                 } else {
                     (n.store, n.invalid_seen) = (Store::Empty, false);
                 }
             }
-            Action::WorldRevokeHost => {
+            WorldRevokeHost => {
                 n.world_revoked = true;
                 if let Some(checks) = &mut n.checks {
                     checks[0] = None;
                 }
-                if !self.fleet_active(&n) {
-                    n.traffic_live = false;
-                }
+                n.traffic_live &= self.fleet_active(n);
             }
-            Action::ReceiveRevocationNotice => {
-                if !n.world_revoked || n.revocation_pending {
-                    return None;
-                }
+            ReceiveRevocationNotice => {
+                guard(n.world_revoked && !n.revocation_pending)?;
                 (n.revocation_pending, n.checks) = (true, None);
-                if self.0 != Bug::RevocationPendingLeaksTraffic {
-                    n.traffic_live = false;
-                }
+                n.traffic_live &= self == Bug::RevocationPendingLeaksTraffic;
             }
-            Action::PersistRevocationOk => {
-                if !n.revocation_pending {
-                    return None;
-                }
+            PersistRevocationOk => {
+                guard(n.revocation_pending)?;
                 (n.revocation_pending, n.revoked_persisted, n.store) = (false, true, Store::Empty);
-                Self::clear_fleet(&mut n);
+                Self::clear_fleet(n);
             }
-            Action::Restart => {
-                n.traffic_live = false;
-                n.revocation_pending = false;
+            Restart => {
+                (n.traffic_live, n.revocation_pending) = (false, false);
                 (n.peer_epoch_seen, n.pairwise_confirmed_mask) = (0, 0);
                 if matches!(n.admin, Some(AdminKind::Session { .. })) {
                     n.admin = None;
@@ -289,57 +189,38 @@ impl Model for AuthorityModel {
                 }
             }
         }
-        Some(n)
+        Some(())
     }
-    fn properties(&self) -> Vec<Property<Self>> {
+    fn extra_props(self) -> Props<Self> {
         vec![
-            prop!("active_requires_fresh_unrevoked_exact_roster", |m, s| {
-                if !m.fleet_active(s) {
-                    return true;
-                }
-                let Store::Open { hash } = s.store else { return false };
-                !s.revocation_pending
-                    && s.checks.is_some_and(|c| c.iter().all(|v| v.is_some_and(|u| s.now < u)))
-                    && !(s.world_revoked && hash == 1)
-                    && !(s.same_epoch_swapped && hash == 2 && s.pairwise_confirmed_mask != 0b11)
+            prop!(P[0], |m, s| {
+                !m.fleet_active(s)
+                    || matches!(s.store, Store::Open { hash }
+                        if !s.revocation_pending
+                            && s.checks.is_some_and(|c| c.iter().all(|v| v.is_some_and(|u| s.now < u)))
+                            && !(s.world_revoked && hash == 1)
+                            && !(s.same_epoch_swapped && hash == 2 && s.pairwise_confirmed_mask != 0b11))
             }),
-            prop!("session_admin_is_monotonically_bounded", |m, s| {
-                !(m.fleet_active(s) && s.admin.is_some())
-                    || match s.admin {
-                        Some(AdminKind::Session { expires_at }) => s.now < expires_at,
-                        Some(AdminKind::Persisted) => true,
-                        None => false,
-                    }
+            prop!(P[1], |m, s| {
+                !m.fleet_active(s)
+                    || !matches!(s.admin, Some(AdminKind::Session { expires_at }) if s.now >= expires_at)
             }),
-            prop!("invalid_and_missing_keyring_never_resurrect_fleet", |s| {
+            prop!(P[2], |s| {
                 (!s.invalid_seen || !matches!(s.store, Store::Open { .. }))
                     && (!s.missing_loaded || matches!(s.store, Store::Empty))
             }),
-            prop!("no_live_traffic_when_suspended_locked_or_revocation_pending", |m, s| {
+            prop!(P[3], |m, s| {
                 !s.traffic_live
                     || (m.fleet_active(s)
                         && !s.revocation_pending
                         && matches!(s.store, Store::Open { .. }))
             }),
-            prop!("shared_key_presence_never_marks_epoch_seen", |s| {
-                (s.peer_epoch_seen & !s.pairwise_confirmed_mask) == 0
-            }),
+            prop!(P[4], |s| (s.peer_epoch_seen & !s.pairwise_confirmed_mask) == 0),
         ]
     }
 }
-suite_tests!(
-    "fleet_authority",
-    AuthorityModel,
-    [
-        (Bug::PresenceMarksEpochSeen, "shared_key_presence_never_marks_epoch_seen"),
-        (Bug::UnlockClearsInvalid, "invalid_and_missing_keyring_never_resurrect_fleet"),
-        (Bug::MissingLoadResurrectsCache, "invalid_and_missing_keyring_never_resurrect_fleet"),
-        (Bug::UnboundedSessionAdmin, "session_admin_is_monotonically_bounded"),
-        (Bug::SameEpochSwapKeepsChecks, "active_requires_fresh_unrevoked_exact_roster"),
-        (Bug::LaggingPeerAloneActivatesRevokedHost, "active_requires_fresh_unrevoked_exact_roster"),
-        (
-            Bug::RevocationPendingLeaksTraffic,
-            "no_live_traffic_when_suspended_locked_or_revocation_pending"
-        ),
-    ]
-);
+suite_tests!("fleet_authority", [
+    PresenceMarksEpochSeen => 4, UnlockClearsInvalid => 2, MissingLoadResurrectsCache => 2,
+    UnboundedSessionAdmin => 1, SameEpochSwapKeepsChecks => 0,
+    LaggingPeerAloneActivatesRevokedHost => 0, RevocationPendingLeaksTraffic => 3
+]);

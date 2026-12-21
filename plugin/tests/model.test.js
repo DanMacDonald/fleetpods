@@ -31,7 +31,6 @@ check("valid status parses ok", parsed.ok, true)
 check("unavailable pod resets to LEVEL_UNKNOWN", parsed.right.level, Model.LEVEL_UNKNOWN)
 check("unavailable pod clears stale inEar", parsed.right.inEar, false)
 check("available pod parses level and placement", [parsed.left.level, parsed.left.inEar, parsed.left.outOfCase], [80, true, true])
-check("ear_detection_behavior parses", parsed.earDetectionBehavior, Model.EAR_PAUSE_BOTH_OUT)
 check("devices normalize hyphenated MACs", parsed.devices["AA:BB:CC:DD:EE:01"].label, "iPhone")
 check("invalid accessory MACs rejected", parsed.accessories.length, 2)
 check("nearbyAccessory selects fresh unselected headset", Model.nearbyAccessory(parsed.accessories, 10000).label, "AirPods Max")
@@ -160,6 +159,14 @@ check("incoming host keeps Apple tray visible while peer vacates left Omarchy se
 const gramBeforeVacate = stepStatus(null, 9000, { local_address: peerAddr, local_name: "lg-gram", connected: true, bluez_connected: true, control_connection: { stage: "ready" }, connected_peers: [peerAddr, mbpAddr], peer_list_updated_ms: 9000, audio_owner: { holder: "remote", playing: true }, remote_source_address: mbpAddr, roster_audio_owner: mbpAddr, devices: fleetWithApple, fleet: { enrolled: true, phase: "idle", routing: { phase: "idle", busy: false } } })
 const gramDuringHandover = stepStatus(gramBeforeVacate, 9200, { local_address: peerAddr, local_name: "lg-gram", connected: false, bluez_connected: false, control_connection: { stage: "idle" }, connected_peers: [], peer_list_updated_ms: 0, audio_owner: { holder: "remote", playing: true }, remote_source_address: mbpAddr, roster_audio_owner: mbpAddr, devices: fleetWithApple, fleet: { enrolled: true, phase: "idle", routing: { phase: "waiting_connection", busy: true, peer: localAddr, retain: mbpAddr } } })
 check("outgoing host keeps Apple tray visible while vacating left Omarchy seat during handover", [gramDuringHandover.seat.appleTrayAvailable, appleTrayOf(gramDuringHandover).waiting.map((d) => d.label)], [true, ["iPhone"]])
+check("unseated observer keeps Apple tray when peers hold both seats", [xpsBeforeJoin.seat.seats.apple.length, xpsBeforeJoin.seat.seats.omarchy.length, xpsBeforeJoin.seat.appleTrayAvailable, appleTrayOf(xpsBeforeJoin).waiting.length], [0, 2, true, 1])
+
+const threeWait = [{ address: peerAddr, label: "lg-gram" }, { address: mbpAddr, label: "omarchy-mbp" }, { address: localAddr, label: "omarchy-xps" }]
+check("trayDevices keeps incoming and departed peers when 3 wait during background seat switch", [
+  Model.trayDevices(threeWait, { [localAddr]: 500 }, { incoming: mbpAddr }).map(d => d.address),
+  Model.trayDevices(threeWait, { [mbpAddr]: 100, [localAddr]: 500 }, { incoming: mbpAddr }).map(d => d.address),
+  Model.trayDevices(threeWait, { [localAddr]: 500, [mbpAddr]: 600 }, { incoming: mbpAddr }).map(d => d.address),
+], [[mbpAddr, localAddr], [mbpAddr, localAddr], [mbpAddr, localAddr]])
 
 if (failures > 0) Deno.exit(1)
 console.log("model.test.js: all checks passed")

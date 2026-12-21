@@ -1,9 +1,9 @@
-use super::crypto::{aead_open_zero, aead_seal_zero, hkdf_sha256, rand_bytes, Reader, SecretBytes};
+use super::crypto::{
+    aead_open_zero, aead_seal_zero, hkdf_sha256, rand_bytes, Key32, Reader, SecretBytes,
+};
 use super::members::{GroupKey, MEMBER_LIMIT};
 use crate::types::{valid_name, Address, FleetId, UnixMs};
 use argon2::{Algorithm, Argon2, Params, Version};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use rand::seq::SliceRandom;
@@ -35,46 +35,28 @@ fn verify_ed25519(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     VerifyingKey::from_bytes(pk)
         .is_ok_and(|vk| vk.verify_strict(msg, &Signature::from_bytes(sig)).is_ok())
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum EnvelopeError {
-    PassphraseTooShort,
-    PassphraseTooLong,
-    WrongPassphrase,
-    UnsupportedKdfProfile,
-    InvalidMembers,
-    TooManyMembers,
-    WeakPublicKey,
-    NotForRecipient,
-    Malformed,
-    InvalidSignature,
-    ForeignFleet,
-    StaleEpoch,
-    NotAMember,
-    Crypto,
-}
-impl EnvelopeError {
-    pub fn message(self) -> &'static str {
-        [
-            "Passphrase must be at least 6 characters.",
-            "Passphrase is too long.",
-            "Incorrect fleet passphrase.",
-            "Unsupported fleet passphrase format.",
-            "Invalid fleet member list.",
-            "Fleet member limit reached.",
-            "Invalid peer public key.",
-            "Envelope is not addressed to this computer.",
-            "Malformed fleet roster envelope.",
-            "Fleet roster signature verification failed.",
-            "Roster belongs to a different fleet.",
-            "Roster update is older than current fleet state.",
-            "This computer is not listed in the fleet roster.",
-            "Fleet cryptography operation failed.",
-        ][self as usize]
+wire_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum EnvelopeError => message {
+        PassphraseTooShort = "Passphrase must be at least 6 characters.",
+        PassphraseTooLong = "Passphrase is too long.",
+        WrongPassphrase = "Incorrect fleet passphrase.",
+        UnsupportedKdfProfile = "Unsupported fleet passphrase format.",
+        InvalidMembers = "Invalid fleet member list.",
+        TooManyMembers = "Fleet member limit reached.",
+        WeakPublicKey = "Invalid peer public key.",
+        NotForRecipient = "Envelope is not addressed to this computer.",
+        Malformed = "Malformed fleet roster envelope.",
+        InvalidSignature = "Fleet roster signature verification failed.",
+        ForeignFleet = "Roster belongs to a different fleet.",
+        StaleEpoch = "Roster update is older than current fleet state.",
+        NotAMember = "This computer is not listed in the fleet roster.",
+        Crypto = "Fleet cryptography operation failed.",
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SealedEnvelope(Vec<u8>);
+sealed_wire!(SealedEnvelope, |b| !b.is_empty()
+    && b.len() <= MAX_ENVELOPE_BYTES
+    && b[0] == ENVELOPE_VERSION);
 impl Deref for SealedEnvelope {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
@@ -82,13 +64,6 @@ impl Deref for SealedEnvelope {
     }
 }
 impl SealedEnvelope {
-    pub fn from_wire(bytes: Vec<u8>) -> Option<Self> {
-        (!bytes.is_empty() && bytes.len() <= MAX_ENVELOPE_BYTES && bytes[0] == ENVELOPE_VERSION)
-            .then_some(Self(bytes))
-    }
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
     pub fn hash(&self) -> [u8; 32] {
         envelope_hash(&self.0)
     }
@@ -166,10 +141,7 @@ impl AdminWrapKey {
 }
 impl fmt::Debug for AdminWrapKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AdminWrapKey")
-            .field("profile", &self.profile)
-            .field("key", &"[redacted]")
-            .finish()
+        write!(f, "AdminWrapKey {{ profile: {}, key: [redacted] }}", self.profile)
     }
 }
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
@@ -202,10 +174,7 @@ impl AdminSession {
 }
 impl fmt::Debug for AdminSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AdminSession")
-            .field("public", &hex8(&self.keypair.public()))
-            .field("secret", &"[redacted]")
-            .finish()
+        write!(f, "AdminSession {{ public: {}, secret: [redacted] }}", hex8(&self.keypair.public()))
     }
 }
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -216,17 +185,16 @@ pub struct AdminKeybox {
     pub sealed: [u8; 48],
 }
 type Res<T> = Result<T, EnvelopeError>;
+type Chain = Vec<AdminRotationLink>;
 fn keybox_key_aad(
     id: FleetId,
     pk: [u8; 32],
-    prof: u8,
-    s: &[u8; 16],
-    n: &[u8; 12],
+    w: (u8, &[u8; 16], &[u8; 12]),
     kek: &[u8; 32],
-) -> Res<(Zeroizing<[u8; 32]>, Vec<u8>)> {
+) -> Res<(Key32, Vec<u8>)> {
     let info = [b"fleetpods-admin-v2".as_slice(), &id.bytes(), &pk].concat();
-    let key = hkdf_sha256(Some(n), kek, &info).ok_or(EnvelopeError::Crypto)?;
-    Ok((key, [&info[..], &[prof], s, n].concat()))
+    let key = hkdf_sha256(Some(w.2), kek, &info).ok_or(EnvelopeError::Crypto)?;
+    Ok((key, [&info[..], &[w.0], w.1, w.2].concat()))
 }
 impl AdminKeybox {
     pub fn wrap(pw: &str, id: FleetId, admin: &AdminKeypair, profile: u8) -> Res<Self> {
@@ -246,7 +214,7 @@ impl AdminKeybox {
     pub fn wrap_with_key(w: &AdminWrapKey, id: FleetId, admin: &AdminKeypair) -> Res<Self> {
         let nonce = rand_bytes::<12>();
         let (key, aad) =
-            keybox_key_aad(id, admin.public(), w.profile, &w.salt, &nonce, w.key_bytes())?;
+            keybox_key_aad(id, admin.public(), (w.profile, &w.salt, &nonce), w.key_bytes())?;
         let sealed = aead_seal_zero(&key, &aad, admin.secret_bytes())
             .and_then(|ct| ct.try_into().ok())
             .ok_or(EnvelopeError::Crypto)?;
@@ -260,7 +228,7 @@ impl AdminKeybox {
     ) -> Res<(AdminKeypair, AdminWrapKey)> {
         ret!(pw.is_empty() || pw.len() > MAX_PASSPHRASE_LEN, Err(EnvelopeError::WrongPassphrase));
         let kek = derive_kek(pw, &self.salt, self.profile)?;
-        let (key, aad) = keybox_key_aad(id, pk, self.profile, &self.salt, &self.nonce, &kek)?;
+        let (key, aad) = keybox_key_aad(id, pk, (self.profile, &self.salt, &self.nonce), &kek)?;
         let pt = aead_open_zero(&key, &aad, &self.sealed).ok_or(EnvelopeError::WrongPassphrase)?;
         let sec = Zeroizing::new(
             <[u8; 32]>::try_from(pt.as_slice()).map_err(|_| EnvelopeError::WrongPassphrase)?,
@@ -271,7 +239,7 @@ impl AdminKeybox {
             .ok_or(EnvelopeError::WrongPassphrase)
     }
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.push(self.profile);
+        out.extend([self.profile]);
         out.extend(self.salt);
         out.extend(self.nonce);
         out.extend(self.sealed);
@@ -319,12 +287,8 @@ fn revocation_message(id: FleetId, epoch: u32, addr: Address, pk: [u8; 32]) -> V
     [b"fleetpods-revoke-v1".as_slice(), &id.bytes(), &epoch.to_be_bytes(), &addr.bytes(), &pk]
         .concat()
 }
-fn revoke_key_aad(
-    eph: [u8; 32],
-    sh: &[u8],
-    target: [u8; 32],
-) -> Option<(Zeroizing<[u8; 32]>, Vec<u8>)> {
-    let key = hkdf_sha256(Some(&eph), sh, &[REVOKE_SEAL_INFO, &target].concat())?;
+fn revoke_key_aad(eph: [u8; 32], sh: &[u8], tgt: [u8; 32]) -> Option<(Key32, Vec<u8>)> {
+    let key = hkdf_sha256(Some(&eph), sh, &[REVOKE_SEAL_INFO, &tgt].concat())?;
     Some((key, [REVOKE_SEAL_INFO, &eph].concat()))
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,22 +298,10 @@ pub struct RevocationNotice {
     pub admin_key_chain: Vec<AdminRotationLink>,
     pub signature: [u8; 64],
 }
-#[derive(Clone, PartialEq, Eq)]
-pub struct SealedRevocation(Vec<u8>);
-impl fmt::Debug for SealedRevocation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SealedRevocation").field("len", &self.0.len()).finish()
-    }
-}
+sealed_wire!(SealedRevocation, |b| (Self::MIN_WIRE_LEN..=Self::MAX_WIRE_LEN).contains(&b.len()));
 impl SealedRevocation {
     pub const MIN_WIRE_LEN: usize = 32 + 101 + 16;
     pub const MAX_WIRE_LEN: usize = 32 + 101 + MAX_ADMIN_CHAIN * ROTATION_LINK_LEN + 16;
-    pub fn from_wire(bytes: Vec<u8>) -> Option<Self> {
-        (Self::MIN_WIRE_LEN..=Self::MAX_WIRE_LEN).contains(&bytes.len()).then_some(Self(bytes))
-    }
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
     pub fn open(&self, device: &DeviceKeypair) -> Option<RevocationNotice> {
         ret!(!(Self::MIN_WIRE_LEN..=Self::MAX_WIRE_LEN).contains(&self.0.len()), None);
         let (&eph_pk, ct) = self.0.split_first_chunk::<32>()?;
@@ -476,41 +428,28 @@ impl RosterBody {
         }
         Ok(out)
     }
-    pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8]), EnvelopeError> {
-        let mut r = Reader::new(bytes);
-        let mal = EnvelopeError::Malformed;
-        let (id, epoch, prev_hash, issued_at, admin_pk) = (
-            FleetId::new(r.take::<16>().ok_or(mal)?),
-            r.u32().ok_or(mal)?,
-            r.take::<32>().ok_or(mal)?,
-            r.unix().ok_or(mal)?,
-            r.take::<32>().ok_or(mal)?,
-        );
-        let admin_keybox = AdminKeybox::decode(&mut r).ok_or(mal)?;
-        let admin_key_chain = decode_chain(&mut r).ok_or(mal)?;
-        let count = usize::from(r.u8().ok_or(mal)?);
-        ret!(count == 0 || count > MEMBER_LIMIT, Err(EnvelopeError::InvalidMembers));
-        let members = r
-            .read_vec(count, |r| {
-                let (x25519_pk, address, len) = (r.take::<32>()?, r.addr()?, usize::from(r.u8()?));
-                (1..=64).contains(&len).then(|| {
-                    std::str::from_utf8(r.take_slice(len)?).ok().map(|s| RosterMember {
-                        x25519_pk,
-                        address,
-                        label: s.into(),
-                    })
-                })?
-            })
-            .ok_or(mal)?;
+    pub fn decode(bytes: &[u8]) -> Res<(Self, &[u8])> {
+        let (mut r, mal) = (Reader::new(bytes), EnvelopeError::Malformed);
         let body = Self {
-            id,
-            epoch,
-            prev_hash,
-            issued_at,
-            admin_pk,
-            admin_keybox,
-            admin_key_chain,
-            members,
+            id: FleetId::new(r.take::<16>().ok_or(mal)?),
+            epoch: r.u32().ok_or(mal)?,
+            prev_hash: r.take::<32>().ok_or(mal)?,
+            issued_at: r.unix().ok_or(mal)?,
+            admin_pk: r.take::<32>().ok_or(mal)?,
+            admin_keybox: AdminKeybox::decode(&mut r).ok_or(mal)?,
+            admin_key_chain: decode_chain(&mut r).ok_or(mal)?,
+            members: {
+                let n = usize::from(r.u8().ok_or(mal)?);
+                ret!(n == 0 || n > MEMBER_LIMIT, Err(EnvelopeError::InvalidMembers));
+                r.read_vec(n, |r| {
+                    Some(RosterMember {
+                        x25519_pk: r.take::<32>()?,
+                        address: r.addr()?,
+                        label: r.read_str_u8(64)?.into(),
+                    })
+                })
+                .ok_or(mal)?
+            },
         };
         body.validate()?;
         Ok((body, r.rest()))
@@ -529,21 +468,17 @@ pub fn slot_bucket(member_count: usize) -> usize {
 pub fn envelope_hash(raw: &[u8]) -> [u8; 32] {
     Sha256::digest(raw).into()
 }
-pub fn seal_envelope(
-    body: &RosterBody,
-    fk: &GroupKey,
-    signer: &AdminKeypair,
-) -> Res<SealedEnvelope> {
-    ret!(signer.public() != body.admin_pk, Err(EnvelopeError::InvalidSignature));
-    let body_bytes = body.encode()?;
+pub fn seal_envelope(b: &RosterBody, k: &GroupKey, s: &AdminKeypair) -> Res<SealedEnvelope> {
+    ret!(s.public() != b.admin_pk, Err(EnvelopeError::InvalidSignature));
+    let body_bytes = b.encode()?;
     let eph = DeviceKeypair::generate();
-    let (eph_pk, bucket) = (eph.public(), slot_bucket(body.members.len()));
+    let (eph_pk, bucket) = (eph.public(), slot_bucket(b.members.len()));
     let slot_aad = [&[ENVELOPE_VERSION][..], &eph_pk].concat();
     let mut slots = Vec::with_capacity(bucket);
-    for m in &body.members {
-        let shared = eph.diffie_hellman(m.x25519_pk).ok_or(EnvelopeError::WeakPublicKey)?;
-        let wk = derive_wrap_key(eph_pk, shared.as_ref(), ENVELOPE_VERSION, m.x25519_pk)?;
-        let slot: [u8; SLOT_LEN] = aead_seal_zero(&wk, &slot_aad, fk.as_bytes())
+    for m in &b.members {
+        let sh = eph.diffie_hellman(m.x25519_pk).ok_or(EnvelopeError::WeakPublicKey)?;
+        let wk = derive_wrap_key(eph_pk, sh.as_ref(), ENVELOPE_VERSION, m.x25519_pk)?;
+        let slot: [u8; SLOT_LEN] = aead_seal_zero(&wk, &slot_aad, k.as_bytes())
             .and_then(|ct| ct.try_into().ok())
             .ok_or(EnvelopeError::Crypto)?;
         slots.push(slot);
@@ -555,24 +490,22 @@ pub fn seal_envelope(
     header.extend(eph_pk);
     header.push(bucket as u8);
     slots.iter().for_each(|s| header.extend(s));
-    let sig = signer.sign(&roster_sig_message(&header, &body_bytes));
+    let sig = s.sign(&roster_sig_message(&header, &body_bytes));
     let body_len = u16::try_from(body_bytes.len()).map_err(|_| EnvelopeError::Malformed)?;
     let padded = (2 + body_bytes.len() + 64).div_ceil(BODY_PAD_BUCKET) * BODY_PAD_BUCKET;
     let mut pt = Zeroizing::new(vec![0u8; padded]);
     pt[..2].copy_from_slice(&body_len.to_be_bytes());
     pt[2..2 + body_bytes.len()].copy_from_slice(&body_bytes);
     pt[padded - 64..].copy_from_slice(&sig);
-    let ct = aead_seal_zero(&*derive_body_key(eph_pk, fk.as_bytes())?, &header, &pt)
+    let ct = aead_seal_zero(&*derive_body_key(eph_pk, k.as_bytes())?, &header, &pt)
         .ok_or(EnvelopeError::Crypto)?;
     let raw = [header, ct].concat();
     (raw.len() <= MAX_ENVELOPE_BYTES).then_some(SealedEnvelope(raw)).ok_or(EnvelopeError::Malformed)
 }
-pub fn open_envelope(raw: &[u8], device: &DeviceKeypair) -> Result<OpenedEnvelope, EnvelopeError> {
+pub fn open_envelope(raw: &[u8], device: &DeviceKeypair) -> Res<OpenedEnvelope> {
     let mal = EnvelopeError::Malformed;
     ret!(raw.len() < 34 + SLOT_LEN + 16 || raw.len() > MAX_ENVELOPE_BYTES, Err(mal));
-    let mut r = Reader::new(raw);
-    let (ver, eph_pk, slots) =
-        (r.u8().ok_or(mal)?, r.take::<32>().ok_or(mal)?, usize::from(r.u8().ok_or(mal)?));
+    let (ver, eph_pk, slots) = (raw[0], raw[1..33].try_into().unwrap(), usize::from(raw[33]));
     let hdr_len = 34 + slots * SLOT_LEN;
     ret!(
         ver != ENVELOPE_VERSION || slots == 0 || slots > MEMBER_LIMIT || raw.len() < hdr_len + 80,
@@ -580,22 +513,15 @@ pub fn open_envelope(raw: &[u8], device: &DeviceKeypair) -> Result<OpenedEnvelop
     );
     let (header, ct) = raw.split_at(hdr_len);
     let shared = device.diffie_hellman(eph_pk).ok_or(EnvelopeError::WeakPublicKey)?;
-    let wk = derive_wrap_key(eph_pk, shared.as_ref(), ver, device.public())?;
-    let cipher =
-        ChaCha20Poly1305::new_from_slice(wk.as_ref()).map_err(|_| EnvelopeError::Crypto)?;
-    let aad = [&[ver][..], &eph_pk].concat();
+    let (wk, aad) = (
+        derive_wrap_key(eph_pk, shared.as_ref(), ver, device.public())?,
+        [&[ver][..], &eph_pk].concat(),
+    );
     let fleet_key = raw[34..hdr_len]
         .as_chunks::<SLOT_LEN>()
         .0
         .iter()
-        .find_map(|chunk| {
-            let pt = Zeroizing::new(
-                cipher
-                    .decrypt(Nonce::from_slice(&[0; 12]), Payload { msg: chunk, aad: &aad })
-                    .ok()?,
-            );
-            Some(GroupKey::new(*Zeroizing::new(<[u8; 32]>::try_from(pt.as_slice()).ok()?)))
-        })
+        .find_map(|c| aead_open_zero(&wk, &aad, c)?.as_slice().try_into().ok().map(GroupKey::new))
         .ok_or(EnvelopeError::NotForRecipient)?;
     let pt =
         aead_open_zero(&*derive_body_key(eph_pk, fleet_key.as_bytes())?, header, ct).ok_or(mal)?;
@@ -610,8 +536,8 @@ pub fn open_envelope(raw: &[u8], device: &DeviceKeypair) -> Result<OpenedEnvelop
         Err(mal)
     );
     let body_bytes = &pt[2..2 + body_len];
-    let admin_pk: [u8; 32] = body_bytes[60..92].try_into().map_err(|_| mal)?;
-    let sig: [u8; 64] = pt[pt.len() - 64..].try_into().map_err(|_| mal)?;
+    let admin_pk: [u8; 32] = body_bytes[60..92].try_into().unwrap();
+    let sig: [u8; 64] = pt[pt.len() - 64..].try_into().unwrap();
     ret!(
         !verify_ed25519(&admin_pk, &roster_sig_message(header, body_bytes), &sig),
         Err(EnvelopeError::InvalidSignature)
@@ -645,33 +571,27 @@ pub fn verify_admin_continuity(
     tgt: [u8; 32],
     ch: &[AdminRotationLink],
 ) -> Res<()> {
-    ret!(ch.len() > MAX_ADMIN_CHAIN, Err(EnvelopeError::InvalidSignature));
+    let err = EnvelopeError::InvalidSignature;
+    ret!(ch.len() > MAX_ADMIN_CHAIN, Err(err));
     let mut seen = BTreeSet::new();
-    for (i, link) in ch.iter().enumerate() {
+    for (i, l) in ch.iter().enumerate() {
         ret!(
-            VerifyingKey::from_bytes(&link.new_pk).is_err()
-                || !seen.insert(link.new_pk)
-                || verify_ed25519(
-                    &link.new_pk,
-                    &rotation_message(id, link.new_pk, link.new_pk),
-                    &link.sig
-                )
-                || (i > 0 && !link.verify(id, ch[i - 1].new_pk)),
-            Err(EnvelopeError::InvalidSignature)
+            VerifyingKey::from_bytes(&l.new_pk).is_err()
+                || !seen.insert(l.new_pk)
+                || verify_ed25519(&l.new_pk, &rotation_message(id, l.new_pk, l.new_pk), &l.sig)
+                || (i > 0 && !l.verify(id, ch[i - 1].new_pk)),
+            Err(err)
         );
     }
     let ok = if tgt == pin {
         ch.is_empty() || ch.last().map(|l| l.new_pk) == Some(tgt)
     } else {
-        let start = ch.iter().rposition(|l| l.new_pk == pin).map_or(0, |idx| idx + 1);
-        start < ch.len() && ch[start].verify(id, pin) && ch.last().map(|l| l.new_pk) == Some(tgt)
+        let s = ch.iter().rposition(|l| l.new_pk == pin).map_or(0, |i| i + 1);
+        s < ch.len() && ch[s].verify(id, pin) && ch.last().map(|l| l.new_pk) == Some(tgt)
     };
-    ok.then_some(()).ok_or(EnvelopeError::InvalidSignature)
+    ok.then_some(()).ok_or(err)
 }
-pub fn push_rotation_link(
-    ch: &[AdminRotationLink],
-    l: AdminRotationLink,
-) -> Vec<AdminRotationLink> {
+pub fn push_rotation_link(ch: &[AdminRotationLink], l: AdminRotationLink) -> Chain {
     let mut next = ch.to_vec();
     next.push(l);
     if let Some(n) = next.len().checked_sub(MAX_ADMIN_CHAIN) {
@@ -679,7 +599,7 @@ pub fn push_rotation_link(
     }
     next
 }
-fn derive_kek(pw: &str, salt: &[u8; 16], profile: u8) -> Res<Zeroizing<[u8; 32]>> {
+fn derive_kek(pw: &str, salt: &[u8; 16], profile: u8) -> Res<Key32> {
     let (m, t) = match profile {
         KDF_PROFILE_ARGON2ID_V1 => (65_536, 3),
         #[cfg(any(test, feature = "accept"))]
@@ -693,11 +613,11 @@ fn derive_kek(pw: &str, salt: &[u8; 16], profile: u8) -> Res<Zeroizing<[u8; 32]>
         .map_err(|_| EnvelopeError::Crypto)?;
     Ok(out)
 }
-fn derive_wrap_key(eph: [u8; 32], sh: &[u8], v: u8, pk: [u8; 32]) -> Res<Zeroizing<[u8; 32]>> {
+fn derive_wrap_key(eph: [u8; 32], sh: &[u8], v: u8, pk: [u8; 32]) -> Res<Key32> {
     hkdf_sha256(Some(&eph), sh, &[b"fleetpods-wrap-v2".as_slice(), &[v], &pk].concat())
         .ok_or(EnvelopeError::Crypto)
 }
-fn derive_body_key(eph: [u8; 32], fk: &[u8; 32]) -> Res<Zeroizing<[u8; 32]>> {
+fn derive_body_key(eph: [u8; 32], fk: &[u8; 32]) -> Res<Key32> {
     hkdf_sha256(Some(&eph), fk, b"fleetpods-roster-body-v2").ok_or(EnvelopeError::Crypto)
 }
 fn roster_sig_message(header: &[u8], body: &[u8]) -> Vec<u8> {
@@ -712,225 +632,113 @@ fn hex8(b: &[u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn addr(n: u8) -> Address {
-        Address::new([0x10, 0x20, 0x30, 0x40, 0x50, n]).unwrap()
+    use crate::fleet::testutil::{adm, body, dev, fid, issue};
+    use EnvelopeError::*;
+    fn with(mut b: RosterBody, prev: [u8; 32], at: u64, ch: Vec<AdminRotationLink>) -> RosterBody {
+        (b.prev_hash, b.issued_at, b.admin_key_chain) = (prev, UnixMs(at), ch);
+        b
     }
-    fn member(dev: &DeviceKeypair, n: u8, name: &str) -> RosterMember {
-        RosterMember { x25519_pk: dev.public(), address: addr(n), label: name.into() }
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn issue(
-        id: FleetId,
-        epoch: u32,
-        prev_hash: [u8; 32],
-        issued_at: u64,
-        admin: &AdminKeypair,
-        pass: &str,
-        key: u8,
-        chain: Vec<AdminRotationLink>,
-        members: Vec<RosterMember>,
-        opener: &DeviceKeypair,
-    ) -> (RosterBody, SealedEnvelope, OpenedEnvelope) {
-        let body = RosterBody {
-            id,
-            epoch,
-            prev_hash,
-            issued_at: UnixMs(issued_at),
-            admin_pk: admin.public(),
-            admin_keybox: AdminKeybox::wrap(pass, id, admin, KDF_PROFILE_TEST_FAST).unwrap(),
-            admin_key_chain: chain,
-            members,
-        };
-        let raw = seal_envelope(&body, &GroupKey::new([key; 32]), admin).unwrap();
-        let opened = open_envelope(&raw, opener).unwrap();
-        (body, raw, opened)
+    fn tr(x: &OpenedEnvelope, y: &OpenedEnvelope) -> Res<()> {
+        verify_transition((&x.body, x.hash), (&y.body, y.hash))
     }
     #[test]
     fn argon2id_standard_profile_round_trip_and_length_bounds() {
-        let (id, admin) = (FleetId::new([7; 16]), AdminKeypair::generate());
-        assert_eq!(
-            AdminKeybox::wrap("12345", id, &admin, KDF_PROFILE_ARGON2ID_V1).err(),
-            Some(EnvelopeError::PassphraseTooShort)
-        );
-        let kb = AdminKeybox::wrap("hunter", id, &admin, KDF_PROFILE_ARGON2ID_V1).unwrap();
-        assert_eq!(
-            kb.unwrap_session("hunter", id, admin.public()).unwrap().0.public(),
-            admin.public()
-        );
-        assert_eq!(
-            kb.unwrap_session("wrong!", id, admin.public()).err(),
-            Some(EnvelopeError::WrongPassphrase)
-        );
-        assert_eq!(
-            kb.unwrap_session("hunter", FleetId::new([8; 16]), admin.public()).err(),
-            Some(EnvelopeError::WrongPassphrase)
-        );
+        let (id, a, p) = (fid(7), AdminKeypair::generate(), KDF_PROFILE_ARGON2ID_V1);
+        assert_eq!(AdminKeybox::wrap("12345", id, &a, p).err(), Some(PassphraseTooShort));
+        let kb = AdminKeybox::wrap("hunter", id, &a, p).unwrap();
+        assert_eq!(kb.unwrap_session("hunter", id, a.public()).unwrap().0.public(), a.public());
+        assert_eq!(kb.unwrap_session("wrong!", id, a.public()).err(), Some(WrongPassphrase));
+        assert_eq!(kb.unwrap_session("hunter", fid(8), a.public()).err(), Some(WrongPassphrase));
     }
     #[test]
     fn envelope_round_trip_revocation_tamper_and_ble_size_budgets() {
-        let id = FleetId::new([1; 16]);
-        let (a, b, c) =
-            (DeviceKeypair::generate(), DeviceKeypair::generate(), DeviceKeypair::generate());
-        let (admin1, admin2, admin3) =
-            (AdminKeypair::generate(), AdminKeypair::generate(), AdminKeypair::generate());
-        let two = || vec![member(&a, 1, "omarchy-xps"), member(&b, 2, "omarchy-mbp")];
-        let three = || {
-            vec![
-                member(&a, 1, "omarchy-xps"),
-                member(&b, 2, "omarchy-mbp"),
-                member(&c, 3, "lg-gram"),
-            ]
-        };
-        let tr = |x: &OpenedEnvelope, y: &OpenedEnvelope| {
-            verify_transition((&x.body, x.hash), (&y.body, y.hash))
-        };
-        let (_, raw1, open_a) =
-            issue(id, 1, [0; 32], 1_000, &admin1, "secret", 0x11, vec![], two(), &a);
-        assert!(raw1.len() <= 5 * crate::fleet::radio::CHUNK);
-        let open_b = open_envelope(&raw1, &b).unwrap();
-        assert_eq!((&open_a.fleet_key, open_b.body.members.len()), (&GroupKey::new([0x11; 32]), 2));
-        assert_eq!(open_envelope(&raw1, &c).err(), Some(EnvelopeError::NotForRecipient));
-        let mut tampered = raw1.to_vec();
-        tampered[40] ^= 0x01;
-        assert!(open_envelope(&tampered, &a).is_err() || open_envelope(&tampered, &b).is_err());
-        let (mut body2, raw2, open_b2) =
-            issue(id, 2, open_a.hash, 2_000, &admin1, "secret", 0x22, vec![], three(), &b);
-        assert!(raw2.len() <= 6 * crate::fleet::radio::CHUNK);
-        body2.members[0].label = "xps".into();
+        let (id, a1, a2, a3) = (fid(1), adm(1), adm(2), adm(3));
+        let two = [(1, "omarchy-xps"), (2, "omarchy-mbp")];
+        let three = [(1, "omarchy-xps"), (2, "omarchy-mbp"), (3, "lg-gram")];
+        let (_, r1, oa) = issue(body(1, 1, &a1, &two), 0x11, &a1, 1);
+        assert!(r1.len() <= 5 * crate::fleet::radio::CHUNK);
+        let ob = open_envelope(&r1, &dev(2)).unwrap();
+        assert_eq!((&oa.fleet_key, ob.body.members.len()), (&GroupKey::new([0x11; 32]), 2));
+        assert_eq!(open_envelope(&r1, &dev(3)).err(), Some(NotForRecipient));
+        let mut tam = r1.to_vec();
+        tam[40] ^= 0x01;
+        assert!(open_envelope(&tam, &dev(1)).is_err() || open_envelope(&tam, &dev(2)).is_err());
+        let (mut b2, r2, o2) =
+            issue(with(body(1, 2, &a1, &three), oa.hash, 2_000, vec![]), 0x22, &a1, 2);
+        assert!(r2.len() <= 6 * crate::fleet::radio::CHUNK);
+        b2.members[0].label = "xps".into();
+        assert_eq!(r2.len(), seal_envelope(&b2, &GroupKey::new([0x22; 32]), &a1).unwrap().len());
+        assert!(tr(&ob, &o2).is_ok());
+        assert_eq!(open_envelope(&r2, &dev(3)).unwrap().fleet_key, GroupKey::new([0x22; 32]));
+        let l1 = AdminRotationLink::sign(id, &a1, a2.public());
+        let (_, r3, o3) =
+            issue(with(body(1, 3, &a2, &two), o2.hash, 3_000, vec![l1.clone()]), 0x33, &a2, 2);
+        assert!(open_envelope(&r3, &dev(3)).err() == Some(NotForRecipient) && tr(&o2, &o3).is_ok());
+        let fb =
+            with(body(1, 4, &a1, &[(2, "omarchy-mbp"), (3, "lg-gram")]), o3.hash, 4_000, vec![]);
+        let (_, _, forged) = issue(fb, 0x99, &a1, 2);
         assert_eq!(
-            raw2.len(),
-            seal_envelope(&body2, &GroupKey::new([0x22; 32]), &admin1).unwrap().len()
+            (tr(&o3, &forged).err(), tr(&o3, &o2).err()),
+            (Some(InvalidSignature), Some(StaleEpoch))
         );
-        tr(&open_b, &open_b2).unwrap();
-        assert_eq!(open_envelope(&raw2, &c).unwrap().fleet_key, GroupKey::new([0x22; 32]));
-        let link1 = AdminRotationLink::sign(id, &admin1, admin2.public());
-        let (_, raw3, open_b3) = issue(
-            id,
-            3,
-            open_b2.hash,
-            3_000,
-            &admin2,
-            "secret",
-            0x33,
-            vec![link1.clone()],
-            two(),
-            &b,
-        );
-        assert_eq!(open_envelope(&raw3, &c).err(), Some(EnvelopeError::NotForRecipient));
-        tr(&open_b2, &open_b3).unwrap();
-        let (_, _, forged) = issue(
-            id,
-            4,
-            open_b3.hash,
-            4_000,
-            &admin1,
-            "evilpw",
-            0x99,
-            vec![],
-            vec![member(&b, 2, "omarchy-mbp"), member(&c, 3, "lg-gram")],
-            &b,
-        );
-        assert_eq!(tr(&open_b3, &forged).err(), Some(EnvelopeError::InvalidSignature));
-        assert_eq!(tr(&open_b3, &open_b2).err(), Some(EnvelopeError::StaleEpoch));
-        let link2 = AdminRotationLink::sign(id, &admin2, admin3.public());
-        let (_, _, open_b4) = issue(
-            id,
-            4,
-            open_b3.hash,
-            4_000,
-            &admin3,
-            "newpass",
-            0x44,
-            vec![link1, link2],
-            two(),
-            &b,
-        );
-        tr(&open_b, &open_b4).unwrap();
-        tr(&open_b3, &open_b4).unwrap();
+        let l2 = AdminRotationLink::sign(id, &a2, a3.public());
+        let (_, _, o4) =
+            issue(with(body(1, 4, &a3, &two), o3.hash, 4_000, vec![l1, l2]), 0x44, &a3, 2);
+        assert!(tr(&ob, &o4).is_ok() && tr(&o3, &o4).is_ok());
     }
     #[test]
     fn equal_epoch_conflict_converges_deterministically() {
-        let id = FleetId::new([9; 16]);
-        let (a, b, admin) =
-            (DeviceKeypair::generate(), DeviceKeypair::generate(), AdminKeypair::generate());
-        let members = vec![member(&a, 1, "xps"), member(&b, 2, "mbp")];
-        let (_, _, early) =
-            issue(id, 2, [1; 32], 1_000, &admin, "secret", 1, vec![], members.clone(), &a);
-        let (_, _, late) = issue(id, 2, [1; 32], 2_000, &admin, "secret", 2, vec![], members, &a);
-        assert!(verify_transition((&early.body, early.hash), (&late.body, late.hash)).is_ok());
-        assert_eq!(
-            verify_transition((&late.body, late.hash), (&early.body, early.hash)).err(),
-            Some(EnvelopeError::StaleEpoch)
-        );
+        let (a, h) = (adm(9), [(1, "xps"), (2, "mbp")]);
+        let (_, _, e) = issue(with(body(9, 2, &a, &h), [1; 32], 1_000, vec![]), 1, &a, 1);
+        let (_, _, l) = issue(with(body(9, 2, &a, &h), [1; 32], 2_000, vec![]), 2, &a, 1);
+        assert!(tr(&e, &l).is_ok() && tr(&l, &e).err() == Some(StaleEpoch));
     }
     #[test]
     fn debug_redacts_device_and_admin_secrets() {
-        let (dev, adm) =
-            (DeviceKeypair::from_secret([0xab; 32]), AdminKeypair::from_secret([0xcd; 32]));
-        let wrap = AdminWrapKey::from_parts([0xef; 32], [0x12; 16], KDF_PROFILE_TEST_FAST);
-        let sess = AdminSession { keypair: adm.clone(), wrap_key: wrap.clone() };
-        assert!(!format!("{dev:?}").contains("abab") && !format!("{adm:?}").contains("cdcd"));
-        assert!(!format!("{wrap:?}").contains("efef"));
-        assert!(!format!("{sess:?}").contains("cdcd") && !format!("{sess:?}").contains("efef"));
+        let (d, a) = (dev(0xab), adm(0xcd));
+        let w = AdminWrapKey::from_parts([0xef; 32], [0x12; 16], KDF_PROFILE_TEST_FAST);
+        let s = AdminSession { keypair: a.clone(), wrap_key: w.clone() };
+        assert!(!format!("{d:?}").contains("abab") && !format!("{a:?}").contains("cdcd"));
+        assert!(!format!("{w:?}").contains("efef") && !format!("{s:?}").contains("cdcd"));
+        assert!(!format!("{s:?}").contains("efef"));
     }
     #[test]
     fn admin_session_wraps_rotated_key_without_reprompting_passphrase() {
-        let (id, admin1, admin2) =
-            (FleetId::new([0x44; 16]), AdminKeypair::generate(), AdminKeypair::generate());
-        let (box1, wrap1) =
-            AdminKeybox::wrap_session("hunter2", id, &admin1, KDF_PROFILE_TEST_FAST).unwrap();
-        let sess1 = AdminSession { keypair: admin1, wrap_key: wrap1 };
-        let encoded = sess1.encode();
-        let decoded = AdminSession::decode(&encoded).unwrap();
-        assert_eq!(decoded, sess1);
-        assert!(AdminSession::decode(&encoded[..32]).is_none());
-        let box2 = AdminKeybox::wrap_with_key(&decoded.wrap_key, id, &admin2).unwrap();
-        assert_ne!(box1.nonce, box2.nonce);
-        let (opened2, wrap2) = box2.unwrap_session("hunter2", id, admin2.public()).unwrap();
-        assert_eq!((opened2.public(), &wrap2), (admin2.public(), &decoded.wrap_key));
-        assert_eq!(
-            box2.unwrap_session("wrongpw", id, admin2.public()).err(),
-            Some(EnvelopeError::WrongPassphrase)
-        );
+        let (id, a1, a2) = (fid(0x44), adm(1), adm(2));
+        let (b1, w1) =
+            AdminKeybox::wrap_session("hunter2", id, &a1, KDF_PROFILE_TEST_FAST).unwrap();
+        let s1 = AdminSession { keypair: a1, wrap_key: w1 };
+        let enc = s1.encode();
+        let dec = AdminSession::decode(&enc).unwrap();
+        assert!(dec == s1 && AdminSession::decode(&enc[..32]).is_none());
+        let b2 = AdminKeybox::wrap_with_key(&dec.wrap_key, id, &a2).unwrap();
+        assert_ne!(b1.nonce, b2.nonce);
+        let (o2, w2) = b2.unwrap_session("hunter2", id, a2.public()).unwrap();
+        assert_eq!((o2.public(), &w2), (a2.public(), &dec.wrap_key));
+        assert_eq!(b2.unwrap_session("wrongpw", id, a2.public()).err(), Some(WrongPassphrase));
     }
     #[test]
     fn non_canonical_padding_and_invalid_admin_chains_are_rejected() {
-        let id = FleetId::new([0x55; 16]);
-        let (a, b) = (DeviceKeypair::generate(), DeviceKeypair::generate());
-        let (admin1, admin2) = (AdminKeypair::generate(), AdminKeypair::generate());
-        let (_, raw, _) = issue(
-            id,
-            1,
-            [0; 32],
-            1_000,
-            &admin1,
-            "secret",
-            0x33,
-            vec![],
-            vec![member(&a, 1, "xps"), member(&b, 2, "gram")],
-            &a,
-        );
-        let hdr_len = 34 + usize::from(raw[33]) * SLOT_LEN;
-        let header = &raw[..hdr_len];
-        let body_key = derive_body_key(raw[1..33].try_into().unwrap(), &[0x33; 32]).unwrap();
-        let pt = aead_open_zero(&body_key, header, &raw[hdr_len..]).unwrap();
+        let (id, a1, a2) = (fid(0x55), adm(1), adm(2));
+        let (_, raw, _) = issue(body(0x55, 1, &a1, &[(1, "xps"), (2, "gram")]), 0x33, &a1, 1);
+        let n = 34 + usize::from(raw[33]) * SLOT_LEN;
+        let (hdr, bk) =
+            (&raw[..n], derive_body_key(raw[1..33].try_into().unwrap(), &[0x33; 32]).unwrap());
+        let pt = aead_open_zero(&bk, hdr, &raw[n..]).unwrap();
         let bloated = [&pt[..pt.len() - 64], &[0; BODY_PAD_BUCKET], &pt[pt.len() - 64..]].concat();
-        let forged = [header, &aead_seal_zero(&body_key, header, &bloated).unwrap()].concat();
-        assert_eq!(open_envelope(&forged, &a).err(), Some(EnvelopeError::Malformed));
+        let forged = [hdr, &aead_seal_zero(&bk, hdr, &bloated).unwrap()].concat();
+        assert_eq!(open_envelope(&forged, &dev(1)).err(), Some(Malformed));
         let ok = |f: &AdminKeypair, t: &AdminKeypair, c: &[AdminRotationLink]| {
             verify_admin_continuity(id, f.public(), t.public(), c).is_ok()
         };
-        let self_link = AdminRotationLink::sign(id, &admin1, admin1.public());
-        assert!(!self_link.verify(id, admin1.public()) && !ok(&admin1, &admin1, &[self_link]));
-        let (l12, l21) = (
-            AdminRotationLink::sign(id, &admin1, admin2.public()),
-            AdminRotationLink::sign(id, &admin2, admin1.public()),
-        );
-        assert!(!ok(&admin1, &admin2, &[l12.clone(), l21.clone(), l12.clone()]));
-        let f_a1 = AdminRotationLink { new_pk: admin1.public(), sig: [0; 64] };
-        let b_a2 = AdminRotationLink { new_pk: admin2.public(), sig: [0; 64] };
-        assert!(ok(&admin1, &admin2, &[f_a1.clone(), l12.clone()]));
-        assert!(ok(&admin1, &admin1, &[b_a2, l21]));
-        assert!(!ok(&admin1, &admin2, &[l12.clone(), f_a1, l12]));
+        let self_l = AdminRotationLink::sign(id, &a1, a1.public());
+        assert!(!self_l.verify(id, a1.public()) && !ok(&a1, &a1, &[self_l]));
+        let l12 = AdminRotationLink::sign(id, &a1, a2.public());
+        let l21 = AdminRotationLink::sign(id, &a2, a1.public());
+        assert!(!ok(&a1, &a2, &[l12.clone(), l21.clone(), l12.clone()]));
+        let f1 = AdminRotationLink { new_pk: a1.public(), sig: [0; 64] };
+        let b2 = AdminRotationLink { new_pk: a2.public(), sig: [0; 64] };
+        assert!(ok(&a1, &a2, &[f1.clone(), l12.clone()]) && ok(&a1, &a1, &[b2, l21]));
+        assert!(!ok(&a1, &a2, &[l12.clone(), f1, l12]));
     }
 }

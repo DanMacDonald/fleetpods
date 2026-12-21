@@ -1,18 +1,14 @@
-use fleetpods::linux::{
-    os,
-    paths::{self, SessionPaths},
-    session::Session,
-};
+use fleetpods::linux::{os, paths, session::Session};
 use fleetpods::panel::ipc::{self, Incoming};
 use fleetpods::types::Clock;
 use std::io::{self, Read, Write};
-use std::os::{
-    fd::AsRawFd,
-    unix::fs::PermissionsExt,
-    unix::net::{UnixListener, UnixStream},
+use std::os::unix::{
+    fs::PermissionsExt,
+    net::{UnixListener, UnixStream},
 };
 use std::{
     env, fs,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -30,7 +26,7 @@ fn main() {
         eprintln!("fleetpodsd: {err}");
         std::process::exit(1);
     };
-    let paths = session_paths().unwrap_or_else(|e| die(e));
+    let paths = session_paths().unwrap_or_else(|e| die(e.to_string()));
     let listener = bind_socket(&paths.socket).unwrap_or_else(|e| die(e.to_string()));
     os::install_stop_signals();
     let boot = Boot(os::boot_us(), std::cell::Cell::new(None));
@@ -98,17 +94,15 @@ impl Boot {
         Clock::new(mono as u64, (mono + offset).max(0) as u64)
     }
 }
-fn session_paths() -> Result<SessionPaths, String> {
-    let rt = PathBuf::from(
-        env::var_os("XDG_RUNTIME_DIR")
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| paths::PathError::RuntimeMissing.to_string())?,
-    );
-    let meta =
-        fs::symlink_metadata(&rt).map_err(|_| paths::PathError::RuntimeMissing.to_string())?;
-    let state = os::xdg_dir("XDG_STATE_HOME", ".local/state")
-        .ok_or_else(|| paths::PathError::StateMissing.to_string())?;
-    paths::resolve(&rt, &meta, &state).map_err(|e| e.to_string())
+fn session_paths() -> Result<paths::SessionPaths, paths::PathError> {
+    let rt = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or(paths::PathError::RuntimeMissing)?;
+    let meta = fs::symlink_metadata(&rt).map_err(|_| paths::PathError::RuntimeMissing)?;
+    let state =
+        os::xdg_dir("XDG_STATE_HOME", ".local/state").ok_or(paths::PathError::StateMissing)?;
+    paths::resolve(&rt, &meta, &state)
 }
 fn bind_socket(path: &Path) -> io::Result<UnixListener> {
     if path.exists() {
@@ -133,10 +127,8 @@ fn publish(path: &Path, body: &str, previous: &mut String) -> io::Result<()> {
     Ok(())
 }
 fn same_user(stream: &UnixStream) -> bool {
-    let (mut cred, mut len) = (
-        libc::ucred { pid: 0, uid: 0, gid: 0 },
-        std::mem::size_of::<libc::ucred>() as libc::socklen_t,
-    );
+    let (mut cred, mut len): (libc::ucred, _) =
+        (unsafe { std::mem::zeroed() }, std::mem::size_of::<libc::ucred>() as libc::socklen_t);
     let rc = unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),
@@ -154,13 +146,9 @@ fn read_command(stream: &mut UnixStream) -> Option<ipc::Command> {
         (zeroize::Zeroizing::new(Vec::new()), zeroize::Zeroizing::new([0u8; 1024]));
     while buf.len() <= ipc::MAX_BYTES {
         match stream.read(&mut *tmp) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                break
-            }
-            Err(_) => return None,
+            _ => break,
         }
         match ipc::push(&buf) {
             Incoming::NeedMore => {}

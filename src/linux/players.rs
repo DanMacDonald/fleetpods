@@ -1,6 +1,6 @@
 use crate::audio::play::PlayerSeen;
 use crate::linux::bluez::{self, Props};
-use crate::linux::os::{poll_in_or_wake, Wake, WakingSender, Worker};
+use crate::linux::os::{poll_in_or_wake, wait_retry, Wake, WakingSender, Worker};
 use crate::step::Input;
 use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
 use dbus::{blocking::Connection, message::Message};
@@ -9,31 +9,18 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 pub type Handle = Worker<(&'static str, Vec<String>)>;
 type Players = HashMap<String, (String, bool)>;
+const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
+const MPRIS_PLAYER: &str = "org.mpris.MediaPlayer2.Player";
+const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 fn spawn_with(
     rep: WakingSender<Input>,
     f: impl Fn() -> Option<Connection> + Send + 'static,
 ) -> Option<Handle> {
     Worker::spawn("fleetpods-mpris", move |jobs, wake| loop {
-        if let Some(bus) = f() {
-            if run(bus, &jobs, &rep, &wake) {
-                break;
-            }
-        }
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            loop {
-                match jobs.try_recv() {
-                    Ok(None) | Err(mpsc::TryRecvError::Disconnected) => return,
-                    Ok(Some(_)) => {}
-                    Err(mpsc::TryRecvError::Empty) => break,
-                }
-            }
-            let rem = deadline.saturating_duration_since(std::time::Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            wake.wait(rem.as_millis().clamp(1, i32::MAX as u128) as i32);
-            wake.drain();
+        if f().is_some_and(|bus| run(bus, &jobs, &rep, &wake))
+            || !wait_retry(&jobs, &wake, Duration::from_secs(2), |_| {})
+        {
+            break;
         }
     })
 }
@@ -68,30 +55,20 @@ fn run(
         loop {
             match jobs.try_recv() {
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => return true,
-                Ok(Some((method, names))) => {
-                    for svc in names {
-                        let _ = bus
-                            .with_proxy(&svc, "/org/mpris/MediaPlayer2", Duration::from_millis(200))
-                            .method_call::<(), _, _, _>(
-                                "org.mpris.MediaPlayer2.Player",
-                                method,
-                                (),
-                            );
-                    }
-                }
+                Ok(Some((m, names))) => names.into_iter().for_each(|svc| {
+                    let p = bus.with_proxy(&svc, MPRIS_PATH, Duration::from_millis(200));
+                    let _ = p.method_call::<(), _, _, _>(MPRIS_PLAYER, m, ());
+                }),
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
         let ready = poll_in_or_wake(fd, Some(wake.raw()), -1).unwrap_or(false);
         wake.drain();
-        if !ready {
-            continue;
-        }
-        if bus.channel().read_write(Some(Duration::ZERO)).is_err() {
-            return false;
-        }
-        while let Some(msg) = bus.channel().pop_message() {
-            apply(&bus, rep, &mut players, msg);
+        if ready {
+            ret!(bus.channel().read_write(Some(Duration::ZERO)).is_err(), false);
+            while let Some(msg) = bus.channel().pop_message() {
+                apply(&bus, rep, &mut players, msg);
+            }
         }
     }
 }
@@ -102,7 +79,7 @@ fn startup(bus: &Connection, players: &mut Players) -> Option<Vec<PlayerSeen>> {
         .ok()?;
     let mut seen: Vec<_> = names
         .into_iter()
-        .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
+        .filter(|n| n.starts_with(MPRIS_PREFIX))
         .filter_map(|service| {
             let (owner, playing) =
                 bluez::name_owner(bus, &service, 80).zip(status(bus, &service))?;
@@ -117,12 +94,11 @@ fn apply(bus: &Connection, rep: &WakingSender<Input>, players: &mut Players, msg
     match (msg.interface().as_deref(), msg.member().as_deref()) {
         (Some("org.freedesktop.DBus"), Some("NameOwnerChanged")) => {
             let Ok((service, _, new)) = msg.read3::<String, String, String>() else { return };
-            ret!(!service.starts_with("org.mpris.MediaPlayer2."));
+            ret!(!service.starts_with(MPRIS_PREFIX));
             if new.is_empty() {
-                if let Some(o) =
-                    players.iter().find(|(_, (s, _))| s == &service).map(|(o, _)| o.clone())
-                {
-                    players.remove(&o);
+                let n = players.len();
+                players.retain(|_, (s, _)| *s != service);
+                if players.len() < n {
                     let _ = rep.send(Input::Player { service, playing: None });
                 }
             } else if let Some(playing) = status(bus, &service) {
@@ -135,7 +111,7 @@ fn apply(bus: &Connection, rep: &WakingSender<Input>, players: &mut Players, msg
                 return;
             };
             let Ok((pi, changed)) = msg.read2::<String, Props>() else { return };
-            ret!(pi != "org.mpris.MediaPlayer2.Player");
+            ret!(pi != MPRIS_PLAYER);
             let playing = match changed.get("PlaybackStatus").and_then(|v| v.0.as_str()) {
                 Some("Playing") => Some(true),
                 Some("Paused") => Some(false),
@@ -151,8 +127,8 @@ fn apply(bus: &Connection, rep: &WakingSender<Input>, players: &mut Players, msg
     }
 }
 fn status(bus: &Connection, name: &str) -> Option<bool> {
-    bus.with_proxy(name, "/org/mpris/MediaPlayer2", Duration::from_millis(80))
-        .get::<String>("org.mpris.MediaPlayer2.Player", "PlaybackStatus")
+    bus.with_proxy(name, MPRIS_PATH, Duration::from_millis(80))
+        .get::<String>(MPRIS_PLAYER, "PlaybackStatus")
         .ok()
         .map(|v| v == "Playing")
 }

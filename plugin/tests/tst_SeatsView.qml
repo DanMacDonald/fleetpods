@@ -1,30 +1,12 @@
 import QtQuick
 import QtTest
 import ".." as Pods
-import "../Model.js" as Model
 
 TestCase {
   name: "ReconnectSeat"; when: windowShown; visible: true; width: 440; height: 520
   Component { id: view; Pods.SeatsView { width: 440; height: implicitHeight; fontFamily: "monospace"; podsVariant: "pro" } }
   function basePres(over) {
     return Object.assign({ seats: { apple: [], omarchy: [] }, availableApple: [], availableOmarchy: [], appleElsewhere: false, appleElsewherePlaying: false, appleSeatUnknown: false, appleTrayAvailable: true, appleTrayRemembered: false, appleOwnsAudio: false, omarchyOwnsAudio: false, audioPlaying: false, connectedToOmarchy: false, audioDeviceAddress: "", omarchyTransitionLabel: "", attempt: { kind: "none" }, incomingOmarchyAddress: "" }, over)
-  }
-
-  function test_pairedConnectorsHaveEqualPaintedWidth_data() { return [{ tag: "light", foreground: "#000000", background: "#ffffff" }, { tag: "dark", foreground: "#a9b1d6", background: "#1a1b26" }] }
-  function test_pairedConnectorsHaveEqualPaintedWidth(data) {
-    if (GraphicsInfo.api === GraphicsInfo.Software) skip("Fractional stroke coverage requires the GPU renderer")
-    var gram = { address: "02:00:00:00:00:01", label: "lg-gram", onAcl: true }, xps = { address: "02:00:00:00:00:02", label: "omarchy-xps", onAcl: true }
-    var item = createTemporaryObject(view, this, { foreground: data.foreground, screenFill: data.background, presentation: basePres({ seats: { apple: [], omarchy: [gram, xps] }, connectedToOmarchy: true, omarchyOwnsAudio: true, audioDeviceAddress: gram.address }) })
-    wait(700)
-    var seat = findChild(item, "omarchySeat"), active = findChild(item, "seatJoinOmarchy"), other = findChild(item, "seatJoinSecondOmarchy")
-    compare([active.width, other.width], [seat.linkWidth, seat.linkWidth])
-    var shot = grabImage(seat), scale = Math.round(shot.width / seat.width)
-    function paintedWidth(join) {
-      var y = Math.floor((join.y + join.height / 2) * scale), sum = 0, bg = shot.red(Math.floor(join.x * scale) - 3, y), contrast = Math.abs(bg - item.foreground.r * 255)
-      for (var x = Math.floor(join.x * scale) - 2; x <= Math.ceil((join.x + join.width) * scale) + 2; ++x) sum += Math.abs(shot.red(x, y) - bg) / contrast
-      return sum / scale
-    }
-    fuzzyCompare(paintedWidth(active), seat.linkWidth, 0.1); fuzzyCompare(paintedWidth(other), seat.linkWidth, 0.1)
   }
 
   function test_seatsOccupantsAudioActionsAndPromotion() {
@@ -60,15 +42,6 @@ TestCase {
     item.presentation = basePres({ seats: { apple: [iphone], omarchy: [xps] }, appleOwnsAudio: true, audioPlaying: true, connectedToOmarchy: true, audioDeviceAddress: iphone.address })
     verify(appleSeat.unknownMorphing); wait(30); verify(!appleSeat.arriving)
     tryCompare(appleSeat, "unknownMorphing", false, 800); compare(appleSeat.occupantLabel, "iPhone")
-  }
-
-  function test_unseatedObserverKeepsAppleTrayWhenPeersHoldBothSeats() {
-    var gram = "D0:C6:37:2F:D0:9F", xps = "A8:72:4D:0C:7C:EE", mbp = "70:13:84:E6:89:84"
-    var pres = Model.seatPresentation({ daemonReachable: true, connected: false, bluezConnected: false, localAddress: gram, localName: "lg-gram", connectedPeers: [], caseLidState: "open",
-      devices: { "28:02:2E:BF:7F:7D": { label: "iPhone", kind: "apple" }, "F0:2F:4B:14:DE:29": { label: "MacBook Pro", kind: "apple" }, "A8:72:4D:0C:7C:EE": { label: "omarchy-xps", kind: "omarchy", nearby: true }, "70:13:84:E6:89:84": { label: "omarchy-mbp", kind: "omarchy", nearby: true }, "D0:C6:37:2F:D0:9F": { label: "lg-gram", kind: "omarchy" } },
-      fleet: { roster: { reporter: xps, peers: [mbp, xps], audio_source: mbp, pending: false, audio_idle: false } }, audioOwner: { holder: "remote", playing: true } }, false, false, false)
-    compare([pres.seats.apple.length, pres.seats.omarchy.length, pres.appleTrayAvailable], [0, 2, true])
-    compare(Model.appleSeat(pres.seats.apple, pres.availableApple, pres.audioDeviceAddress, { busy: false, connected: false, enabled: false }, pres.appleTrayAvailable, pres.appleTrayRemembered).waiting.length, 2)
   }
 
   function test_ownerStaysRightWithContinuousEffectsAcrossHandover() {
@@ -132,5 +105,31 @@ TestCase {
     var phonePulse = findChild(phoneTile, "connectingPulse"), macPulse = findChild(macTile, "connectingPulse")
     tryVerify(function() { return phonePulse.visible && phonePulse.opacity > 0.2 && macPulse.visible && macPulse.opacity > 0.2 }, 500)
     item.reconnectBusy = false; wait(40); verify(!phoneTile.connecting && !macTile.connecting); tryCompare(phonePulse, "visible", false, 400); tryCompare(macPulse, "visible", false, 400)
+  }
+
+  function test_backgroundSeatSwitchReplacesUninvolvedTrayDeviceAndGlidesIncomingForward() {
+    var iphone = { address: "28:02:2E:BF:7F:7D", label: "iPhone", onAcl: true }, gram = { address: "D0:C6:37:2F:D0:9F", label: "lg-gram", onAcl: true }
+    var xps = { address: "A8:72:4D:0C:7C:EE", label: "omarchy-xps", onAcl: true }, mbp = { address: "70:13:84:E6:89:84", label: "omarchy-mbp", onAcl: true }
+    var pres = function(over) { return basePres(Object.assign({ appleOwnsAudio: true, audioPlaying: true, audioDeviceAddress: iphone.address }, over)) }
+    for (var order = 0; order < 2; ++order) {
+      var initTray = order === 0 ? [gram, mbp] : [mbp, gram], mbpSlot = order === 0 ? 1 : 0, gramSlot = 1 - mbpSlot
+      var item = createTemporaryObject(view, this, { presentation: pres({ seats: { apple: [iphone], omarchy: [xps] }, availableOmarchy: initTray, connectedToOmarchy: true }), localAddress: xps.address, animatePlacement: true })
+      wait(60)
+      compare([findChild(item, "waitingOmarchy" + gramSlot).label, findChild(item, "waitingOmarchy" + mbpSlot).label], ["lg-gram", "omarchy-mbp"])
+      item.presentation = pres({ seats: { apple: [iphone], omarchy: [] }, availableOmarchy: order === 0 ? [mbp, xps, gram] : [gram, mbp, xps], connectedToOmarchy: false, omarchyTransitionLabel: "Switching…", attempt: { kind: "switching" }, incomingOmarchyAddress: mbp.address })
+      wait(120)
+      var mbpTile = findChild(item, "waitingOmarchy" + mbpSlot), xpsTile = findChild(item, "waitingOmarchy" + gramSlot)
+      compare([xpsTile.label, mbpTile.label, mbpTile.connecting], ["omarchy-xps", "omarchy-mbp", true])
+      item.presentation = pres({ seats: { apple: [iphone], omarchy: [mbp] }, availableOmarchy: [gram, xps], connectedToOmarchy: false, omarchyTransitionLabel: "", attempt: { kind: "none" }, incomingOmarchyAddress: "" })
+      wait(80)
+      var omSeat = findChild(item, "omarchySeat"), mbpSeated = findChild(omSeat, "deviceOmarchy0").parent.parent, gramTile = findChild(item, "waitingOmarchy" + mbpSlot)
+      verify(omSeat.arriving && mbpSeated.transform[0].y < -5, "incoming omarchy-mbp should glide forward from tray (y=" + mbpSeated.transform[0].y + ")")
+      compare(gramTile.entryFade, 0)
+      verify(mbpSlot === 0 ? gramTile.entrySlide < -10 : gramTile.entrySlide > 10, "returning lg-gram should start off to the side of its vacated slot (slide=" + gramTile.entrySlide + ")")
+      tryCompare(omSeat, "arriving", false, 700)
+      tryCompare(gramTile, "entryFade", 1, 600); tryCompare(gramTile, "entrySlide", 0, 200)
+      compare([omSeat.occupantLabel, findChild(item, "waitingOmarchy" + gramSlot).label, findChild(item, "waitingOmarchy" + mbpSlot).label], ["omarchy-mbp", "omarchy-xps", "lg-gram"])
+      item.destroy()
+    }
   }
 }

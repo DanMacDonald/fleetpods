@@ -107,76 +107,79 @@ pub fn decode(payload: &[u8], pake: Option<&Pake>) -> Option<(Letter, Option<Str
     let mut r = Reader::new(payload);
     ret!(r.u8()? != WIRE_V2, None);
     let tag = r.u8()?;
+    let rest = |r: Reader<'_>| r.rest().to_vec();
     match tag {
         13 => {
             return Some((
-                Letter::RosterSync { envelope: SealedEnvelope::from_wire(r.rest().to_vec())? },
+                Letter::RosterSync { envelope: SealedEnvelope::from_wire(rest(r))? },
                 None,
             ))
         }
-        14 => {
-            return Some((Letter::RosterAck(SealedRosterAck::from_wire(r.rest().to_vec())?), None))
-        }
-        16 => {
-            return Some((Letter::Revoked(SealedRevocation::from_wire(r.rest().to_vec())?), None))
-        }
+        14 => return Some((Letter::RosterAck(SealedRosterAck::from_wire(rest(r))?), None)),
+        16 => return Some((Letter::Revoked(SealedRevocation::from_wire(rest(r))?), None)),
         _ => {}
     }
     let id = InvitationId::new(r.take::<16>()?);
     let mut sender_name = None;
+    let name =
+        |r: &mut Reader<'_>| r.read_str_u8(MAX_NAME).filter(|n| valid_name(n)).map(str::to_owned);
     let letter = match tag {
         1 | 2 => {
-            let name = read_name(&mut r)?;
-            sender_name = Some(name.clone());
+            let n = name(&mut r)?;
+            sender_name = Some(n.clone());
             if tag == 1 {
-                Letter::JoinRequest { id, name }
+                Letter::JoinRequest { id, name: n }
             } else {
-                Letter::Hello { id, name }
+                Letter::Hello { id, name: n }
             }
         }
         15 => {
-            let (name, sent, mac) = (read_name(&mut r)?, r.unix()?, r.take::<16>()?);
-            sender_name = Some(name.clone());
-            Letter::UpgradeHello { id, name, sent, mac }
+            let (n, sent, mac) = (name(&mut r)?, r.unix()?, r.take::<16>()?);
+            sender_name = Some(n.clone());
+            Letter::UpgradeHello { id, name: n, sent, mac }
         }
         3 => {
-            sender_name = Some(read_name(&mut r)?);
+            sender_name = Some(name(&mut r)?);
             Letter::Ack { id }
         }
-        4 => Letter::Offer { id, attempt: r.u8()?, public: read_bytes_u8(&mut r)? },
+        4 => Letter::Offer { id, attempt: r.u8()?, public: r.read_bytes_u8()? },
         5 => Letter::Response {
             id,
             attempt: r.u8()?,
-            public: read_bytes_u8(&mut r)?,
+            public: r.read_bytes_u8()?,
             sealed_pk: r.take::<48>()?,
         },
         6 => {
             let confirm = r.take::<16>()?;
-            let envelope = SealedEnvelope::from_wire(r.rest().to_vec())?;
-            return Some((Letter::Grant { id, confirm, envelope }, None));
+            return Some((
+                Letter::Grant { id, confirm, envelope: SealedEnvelope::from_wire(rest(r))? },
+                None,
+            ));
         }
         7..=9 => {
-            let exp = [b"stored".as_slice(), b"commit", b"done"][usize::from(tag - 7)];
-            ret!(pake?.open(&read_bytes_u8(&mut r)?)? != exp, None);
-            [Letter::Saved { id }, Letter::Commit { id }, Letter::Done { id }]
-                .into_iter()
-                .nth(usize::from(tag - 7))?
+            let i = usize::from(tag - 7);
+            ret!(
+                pake?.open(&r.read_bytes_u8()?)? != [b"stored".as_slice(), b"commit", b"done"][i],
+                None
+            );
+            [Letter::Saved { id }, Letter::Commit { id }, Letter::Done { id }].into_iter().nth(i)?
         }
         10 => {
             let proof = r.take::<32>()?;
-            let sealed_done = match (read_opt_bytes_u8(&mut r)?, pake) {
+            let sealed_done = match (r.read_opt_bytes_u8()?, pake) {
                 (Some(b), Some(p)) => Some((p.open(&b).as_deref() == Some(b"done")).then_some(b)?),
                 _ => None,
             };
             Letter::Dismiss { id, proof, sealed_done }
         }
         11 => {
-            let raw = read_opt_bytes_u8(&mut r)?;
-            let sealed = if let Some(p) = pake.filter(|p| p.is_ready()) {
-                let b = raw?;
-                Some((p.open(&b).as_deref() == Some(b"cancel")).then_some(b)?)
-            } else {
-                None
+            let raw = r.read_opt_bytes_u8()?;
+            let sealed = match pake.filter(|p| p.is_ready()) {
+                Some(p) => {
+                    let b = raw?;
+                    Some((p.open(&b).as_deref() == Some(b"cancel")).then_some(b)?)
+                }
+                None => None,
             };
             Letter::Cancel { id, sealed }
         }
@@ -196,12 +199,6 @@ pub fn decode(payload: &[u8], pake: Option<&Pake>) -> Option<(Letter, Option<Str
 fn push_name(out: &mut Vec<u8>, name: &str) -> Option<()> {
     (name.len() <= MAX_NAME).then(|| push_bytes_u8(out, name.as_bytes()))?
 }
-fn read_name(r: &mut Reader<'_>) -> Option<String> {
-    let len = usize::from(r.u8()?);
-    let name =
-        (1..=MAX_NAME).contains(&len).then(|| std::str::from_utf8(r.take_slice(len)?).ok())??;
-    valid_name(name).then(|| name.into())
-}
 fn push_bytes_u8(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
     let len = u8::try_from(bytes.len()).ok().filter(|&n| n > 0)?;
     out.push(len);
@@ -209,21 +206,12 @@ fn push_bytes_u8(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
     Some(())
 }
 fn push_opt_bytes_u8(out: &mut Vec<u8>, bytes: Option<&[u8]>) -> Option<()> {
-    match bytes {
-        Some(b) => push_bytes_u8(out, b),
-        None => {
-            out.push(0);
-            Some(())
-        }
+    if let Some(b) = bytes {
+        push_bytes_u8(out, b)
+    } else {
+        out.push(0);
+        Some(())
     }
-}
-fn read_bytes_u8(r: &mut Reader<'_>) -> Option<Vec<u8>> {
-    let len = usize::from(r.u8()?).checked_sub(1)? + 1;
-    Some(r.take_slice(len)?.to_vec())
-}
-fn read_opt_bytes_u8(r: &mut Reader<'_>) -> Option<Option<Vec<u8>>> {
-    let len = usize::from(r.u8()?);
-    Some(if len == 0 { None } else { Some(r.take_slice(len)?.to_vec()) })
 }
 pub(crate) fn b64(bytes: &[u8]) -> String {
     const D: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -257,13 +245,7 @@ pub(crate) fn unb64(text: &str) -> Option<Vec<u8>> {
         let c2 = if p2 { (b & 0x0f == 0).then_some(0)? } else { val(c[2])? };
         let c3 = if p3 { (c2 & 0x03 == 0).then_some(0)? } else { val(c[3])? };
         let n = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c2) << 6) | u32::from(c3);
-        out.push((n >> 16) as u8);
-        if !p2 {
-            out.push((n >> 8) as u8);
-        }
-        if !p3 {
-            out.push(n as u8);
-        }
+        out.extend(&n.to_be_bytes()[1..4 - usize::from(p2) - usize::from(p3)]);
     }
     Some(out)
 }
@@ -271,42 +253,37 @@ pub(crate) fn unb64(text: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::fleet::crypto::{enrollment_context, FleetKeys, Pake, RosterAckProof};
-    use crate::fleet::envelope::{DeviceKeypair, RevocationNotice};
+    use crate::fleet::envelope::RevocationNotice;
     use crate::fleet::radio::CHUNK;
-    use crate::types::Address;
-    fn addr(b: u8) -> Address {
-        Address::new([b, 1, 2, 3, 4, 5]).unwrap()
-    }
+    use crate::fleet::testutil::{addr, dev, inv, pake_pair};
     fn enc(name: &str, letter: &Letter, pake: Option<&Pake>) -> Vec<u8> {
         encode(name, letter, pake).unwrap()
     }
     #[test]
     fn binary_control_letters_fit_single_ble_fragment_and_cancel_requires_seal() {
-        let id = InvitationId::new([7; 16]);
+        let id = inv(7);
         let bad = enc("bad\nname", &Letter::Hello { id, name: "bad\nname".into() }, None);
         assert!(decode(&bad, None).is_none());
         let ctx = enrollment_context(id, true, addr(1), addr(2), "xps", "gram", 0);
-        let (mut inv, offer) = Pake::start(true, b"123456", &ctx);
-        let (mut join, resp) = Pake::start(false, b"123456", &ctx);
-        assert!(join.finish(&offer) && inv.finish(&resp));
-        let offer_wire = enc("xps", &Letter::Offer { id, attempt: 0, public: offer }, None);
-        assert!(offer_wire.len() <= CHUNK);
-        let dev = DeviceKeypair::from_secret([0x42; 32]);
-        let sealed_pk = join.seal_response_pk(dev.public()).unwrap();
-        let resp_wire =
-            enc("gram", &Letter::Response { id, attempt: 0, public: resp, sealed_pk }, None);
-        assert!(resp_wire.len() <= CHUNK && !resp_wire.windows(32).any(|w| w == dev.public()));
+        let (inv_p, join, offer, resp) = pake_pair(b"123456", b"123456", &ctx);
+        assert!(enc("xps", &Letter::Offer { id, attempt: 0, public: offer }, None).len() <= CHUNK);
+        let pk = dev(0x42).public();
+        let sealed_pk = join.seal_response_pk(pk).unwrap();
+        let rw = enc("gram", &Letter::Response { id, attempt: 0, public: resp, sealed_pk }, None);
+        assert!(rw.len() <= CHUNK && !rw.windows(32).any(|w| w == pk));
         assert!(matches!(
-            decode(&resp_wire, None),
-            Some((Letter::Response { sealed_pk: got, .. }, None))
-                if inv.open_response_pk(&got).map(|k| k.0) == Some(dev.public())
+            decode(&rw, None),
+            Some((Letter::Response { sealed_pk: g, .. }, None))
+                if inv_p.open_response_pk(&g).map(|k| k.0) == Some(pk)
         ));
-        let plain_cancel = enc("xps", &Letter::Cancel { id, sealed: None }, None);
-        assert!(plain_cancel.len() <= CHUNK && decode(&plain_cancel, None).is_some());
-        assert!(decode(&plain_cancel, Some(&join)).is_none());
-        let sealed_cancel = enc("xps", &Letter::Cancel { id, sealed: inv.seal(b"cancel") }, None);
-        assert!(sealed_cancel.len() <= CHUNK);
-        assert!(matches!(decode(&sealed_cancel, Some(&join)), Some((Letter::Cancel { .. }, _))));
+        let plain = enc("xps", &Letter::Cancel { id, sealed: None }, None);
+        assert!(plain.len() <= CHUNK && decode(&plain, None).is_some());
+        assert!(decode(&plain, Some(&join)).is_none());
+        let sc = enc("xps", &Letter::Cancel { id, sealed: inv_p.seal(b"cancel") }, None);
+        assert!(
+            sc.len() <= CHUNK
+                && matches!(decode(&sc, Some(&join)), Some((Letter::Cancel { .. }, _)))
+        );
         let fk = FleetKeys { id: [1; 16], key: [2; 32] };
         let ack = RosterAckProof::sign(&fk, 4, &[9; 32], addr(2), addr(1), &[3; 32])
             .seal_wire(&fk)
@@ -317,13 +294,13 @@ mod tests {
             admin_key_chain: vec![],
             signature: [7; 64],
         }
-        .seal_for(dev.public())
+        .seal_for(pk)
         .unwrap();
-        let rev_wire = enc("xps", &Letter::Revoked(rev), None);
-        assert!(!rev_wire.windows(32).any(|w| w == [3; 32]) && rev_wire.len() <= CHUNK * 2);
+        let rw = enc("xps", &Letter::Revoked(rev), None);
+        assert!(!rw.windows(32).any(|w| w == [3; 32]) && rw.len() <= CHUNK * 2);
         for w in [
             enc("gram", &Letter::Saved { id }, Some(&join)),
-            enc("xps", &Letter::Commit { id }, Some(&inv)),
+            enc("xps", &Letter::Commit { id }, Some(&inv_p)),
             enc("gram", &Letter::Done { id }, Some(&join)),
             enc("gram", &Letter::RosterAck(ack), None),
         ] {
@@ -331,17 +308,11 @@ mod tests {
         }
         assert_eq!(unb64(&b64(b"hello!")), Some(b"hello!".to_vec()));
         assert!(unb64("AA==AA==").is_none() && unb64("AA=B").is_none() && unb64("AB==").is_none());
-    }
-    #[test]
-    fn unauthenticated_cancel_with_sealed_bytes_cannot_spoof_authenticated_cancel() {
-        let id = InvitationId::new([7; 16]);
         let forged =
             enc("xps", &Letter::Cancel { id, sealed: Some(vec![0xde, 0xad, 0xbe, 0xef]) }, None);
-        assert!(matches!(decode(&forged, None).unwrap().0, Letter::Cancel { sealed: None, .. }));
         let (unready, _) = Pake::start(true, b"123456", b"ctx");
-        assert!(matches!(
-            decode(&forged, Some(&unready)).unwrap().0,
-            Letter::Cancel { sealed: None, .. }
-        ));
+        for p in [None, Some(&unready)] {
+            assert!(matches!(decode(&forged, p).unwrap().0, Letter::Cancel { sealed: None, .. }));
+        }
     }
 }

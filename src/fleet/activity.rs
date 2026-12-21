@@ -43,39 +43,28 @@ impl Preference {
         self.floors.entry((fleet, accessory)).and_modify(|f| *f = (*f).max(at)).or_insert(at);
         super::crypto::cap_oldest(&mut self.floors, MAX_FLOORS, |&at| at);
     }
-    pub fn note_local(&mut self, fleet: [u8; 16], accessory: Address, owner: Address, now: UnixMs) {
+    pub fn note_local(&mut self, fleet: [u8; 16], acc: Address, owner: Address, now: UnixMs) {
         let prev = self
-            .record(fleet, accessory)
+            .record(fleet, acc)
             .map(|r| r.at.0)
-            .max(self.floors.get(&(fleet, accessory)).map(|at| at.0))
+            .max(self.floors.get(&(fleet, acc)).map(|at| at.0))
             .unwrap_or(0);
-        self.merge(Record {
-            fleet,
-            accessory,
-            owner,
-            at: UnixMs(now.0.max(prev.saturating_add(1))),
-        });
+        let at = UnixMs(now.0.max(prev.saturating_add(1)));
+        self.merge(Record { fleet, accessory: acc, owner, at });
     }
     #[cfg(feature = "formal")]
     pub fn merge_record(&mut self, record: Record) -> bool {
         self.merge(record)
     }
-    fn merge(&mut self, record: Record) -> bool {
-        let existing = self.record(record.fleet, record.accessory);
-        ret!(
-            (existing.is_none()
-                && self
-                    .floors
-                    .get(&(record.fleet, record.accessory))
-                    .is_some_and(|&f| record.at <= f))
-                || existing.is_some_and(|old| {
-                    (old.at, old.owner.bytes()) >= (record.at, record.owner.bytes())
-                }),
-            false
-        );
-        self.records.insert(record.accessory, record);
+    fn merge(&mut self, r: Record) -> bool {
+        let floor = self.floors.get(&(r.fleet, r.accessory)).is_some_and(|&f| r.at <= f);
+        let stale = self
+            .record(r.fleet, r.accessory)
+            .map_or(floor, |o| (o.at, o.owner.bytes()) >= (r.at, r.owner.bytes()));
+        ret!(stale, false);
+        self.records.insert(r.accessory, r);
         super::crypto::cap_oldest(&mut self.records, MAX_RECORDS, |r| r.at);
-        self.raise_floor(record.fleet, record.accessory, record.at);
+        self.raise_floor(r.fleet, r.accessory, r.at);
         self.dirty = true;
         true
     }
@@ -183,9 +172,7 @@ impl Preference {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn addr(n: u8) -> Address {
-        Address::new([2, 0, 0, 0, 0, n]).unwrap()
-    }
+    use crate::fleet::testutil::addr;
     fn rec(owner: u8, at: u64) -> Record {
         Record { fleet: [3; 16], accessory: addr(9), owner: addr(owner), at: UnixMs(at) }
     }
@@ -230,18 +217,12 @@ mod tests {
         p.select_accessory(Some(max));
         p.note_local([3; 16], max, addr(2), UnixMs(2_000));
         p.select_accessory(Some(pro));
-        assert_eq!(
-            (p.record([3; 16], pro).map(|r| r.owner), p.record([3; 16], max).map(|r| r.owner)),
-            (Some(addr(1)), Some(addr(2)))
-        );
+        let owners = |x: &Preference| {
+            (x.record([3; 16], pro).map(|r| r.owner), x.record([3; 16], max).map(|r| r.owner))
+        };
+        assert_eq!(owners(&p), (Some(addr(1)), Some(addr(2))));
         let mut restored = Preference::default();
         restored.restore(&p.take_save().unwrap());
-        assert_eq!(
-            (
-                restored.record([3; 16], pro).map(|r| r.owner),
-                restored.record([3; 16], max).map(|r| r.owner)
-            ),
-            (Some(addr(1)), Some(addr(2)))
-        );
+        assert_eq!(owners(&restored), (Some(addr(1)), Some(addr(2))));
     }
 }
