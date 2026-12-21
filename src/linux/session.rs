@@ -1687,7 +1687,11 @@ impl Radio {
         };
         self.note_device(&dev);
         self.report_known_accessories(Some(dev.address));
+        let was_connected = self.selected.as_ref().and_then(|s| s.connected);
         self.note_connected(dev.connected);
+        if dev.connected && was_connected == Some(false) && self.bluez == BluezService::Ready {
+            self.link.defer_attach = false;
+        }
         ret!(!dev.connected || self.link.defer_attach);
         if !self.link.socket.is_open() && !self.link.socket.connecting() {
             self.link.defer_attach = true;

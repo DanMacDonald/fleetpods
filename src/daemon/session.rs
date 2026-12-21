@@ -336,6 +336,9 @@ impl Daemon {
             && !self.routing_busy()
             && !self.hold.passive_blocked(m)
             && self.connection_hold(m).is_none()
+            && !self
+                .fresh_active_roster(now)
+                .is_some_and(|r| r.peers.iter().any(|&p| self.is_fleet_peer(p)))
             && self
                 .preferred_connector()
                 .zip(self.local_address)
@@ -589,8 +592,9 @@ impl Daemon {
     }
     pub fn note_socket(&mut self, up: bool, generation: Generation, now: MonoMs) {
         ret!(generation != self.connection.generation);
+        let was_ready = self.ready();
         if !up {
-            if self.ready() && !self.routing_busy() {
+            if was_ready && !self.routing_busy() {
                 self.hold.hold_slot(now + DISPLACEMENT_HOLD_MS);
             }
             if let Some(other) = self.pod_pair_other() {
@@ -602,16 +606,27 @@ impl Daemon {
                     && !self.seat.held()
                     && !self.routing.phase.busy()
                 {
-                    let playing = self.peer_playback.get(&other).is_some_and(|p| p.playing);
+                    let playing = self.peer_playback.get(&other).is_some_and(|p| p.playing)
+                        || (self
+                            .accessory
+                            .source
+                            .known()
+                            .is_some_and(|s| !s.local && s.kind.is_playing())
+                            && self.accessory.remote_address.known() == Some(&other));
                     self.hold.mark_displaced(if playing {
                         Displacement::BlockInputUntil(now + OUTSIDE_PLAYING_HOLD_MS)
                     } else {
                         Displacement::PassiveOnly
                     });
                 }
+            } else if was_ready
+                && !self.hold.is_displaced()
+                && !self.seat.held()
+                && !self.routing.phase.busy()
+            {
+                self.hold.mark_displaced(Displacement::PassiveOnly);
             }
         }
-        let was_ready = self.ready();
         if self.connection.note_socket(up, generation) || (!up && was_ready) {
             self.session.pending_join.clear_background();
             self.drop_reports();
@@ -817,25 +832,36 @@ impl Daemon {
             self.session.intent = Intent::None;
         }
     }
-    pub(crate) fn attach_available(&mut self, generation: Generation, now: MonoMs) {
-        if !self.preferred_connection_allowed() {
+    pub(crate) fn attach_available(&mut self, generation: Generation, now: Clock) {
+        let m = now.mono;
+        let peer_seated = self
+            .fresh_active_roster(now)
+            .is_some_and(|r| r.peers.iter().any(|&p| self.is_fleet_peer(p)));
+        if !self.preferred_connection_allowed()
+            || self.disconnected()
+            || peer_seated
+            || self.hold.is_block_input_forever()
+            || self.hold.owner_blocked(m)
+        {
             self.effects.drop_link |= generation == self.connection.generation
                 && self.connection.bluez == Some(true)
                 && !self.ready();
             return;
         }
         ret!(
-            self.hold.passive_blocked(now)
-                || generation != self.connection.generation
-                || self.connection.stage() != Stage::Idle
+            generation != self.connection.generation
                 || self.connection.bluez != Some(true)
                 || self.routing.phase.busy()
                 || self.radio_quiet()
-                || !self.enforce_connection_admission(now)
+                || !self.enforce_connection_admission(m)
                 || self.accessory.head_worn() == Some(false)
         );
+        if self.connection.interrupt_reason() == Some(InterruptReason::LinkLost) {
+            self.connection.prepare();
+        }
+        ret!(self.connection.stage() != Stage::Idle);
         self.session.pending_join = PendingJoin::Background;
-        self.open_connection(now);
+        self.open_connection(m);
     }
     pub(super) fn open_connection(&mut self, now: MonoMs) {
         ret!(self.config.accessory.is_none() || !self.enforce_connection_admission(now));
@@ -1155,6 +1181,11 @@ impl Daemon {
     pub(crate) fn control_ready(&mut self, generation: Generation, now: Clock) {
         ret!(!self.connection.mark_ready(generation));
         self.hold.clear();
+        if let Some(rec) =
+            self.preferred_connector().filter(|r| Some(r.owner) == self.local_address)
+        {
+            self.activity_preference.mark_attempted(rec);
+        }
         self.session.pending_join.clear_background();
         self.microphone.set_control_ready(true);
         self.session.link_ready_at = Some(now.mono);

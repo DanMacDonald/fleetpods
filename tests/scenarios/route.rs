@@ -192,6 +192,7 @@ fn a19_c_apple_reconnect_keeps_preferred_peer_off_after_slot_hold() {
     assert_eq!(w.cmd("gram", "connect").trim(), "accepted");
     w.run_for(500);
     assert_eq!(w.cmd("xps", "activity").trim(), "ignored");
+    w.defer_input("xps", Input::Observation(Observation::PriorityAcknowledged));
     w.wait(6_000, |w| w.stage("gram") == "ready");
     assert_ne!(w.str_at("gram", "fleet.routing.error"), "interrupted");
 }

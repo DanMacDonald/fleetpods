@@ -4,6 +4,7 @@ use crate::types::{Address, MonoMs, UnixMs};
 use std::collections::BTreeMap;
 const LIFETIME_MS: u64 = 15_000;
 const SETTLE_MS: u64 = 2_000;
+const UNAVAILABLE_RESET_MS: u64 = 15_000;
 const MAGIC_V1: &[u8] = b"FPAC1";
 const MAGIC_V2: &[u8] = b"FPAC2";
 const MAX_RECORDS: usize = 16;
@@ -21,6 +22,7 @@ pub struct Preference {
     floors: BTreeMap<([u8; 16], Address), UnixMs>,
     dirty: bool,
     available_since: Option<MonoMs>,
+    unavailable_since: Option<MonoMs>,
     attempted: Option<Record>,
 }
 type FloorMap = BTreeMap<([u8; 16], Address), UnixMs>;
@@ -86,13 +88,21 @@ impl Preference {
         self.attempted.take_if(|r| r.owner == owner);
     }
     pub fn select_accessory(&mut self, _accessory: Option<Address>) {
-        (self.available_since, self.attempted) = (None, None);
+        (self.available_since, self.unavailable_since, self.attempted) = (None, None, None);
+    }
+    pub fn mark_attempted(&mut self, record: Record) {
+        self.attempted = Some(record);
     }
     pub fn observe_availability(&mut self, available: bool, now: MonoMs) {
         if available {
+            self.unavailable_since = None;
             self.available_since.get_or_insert(now);
         } else {
-            (self.available_since, self.attempted) = (None, None);
+            self.available_since = None;
+            let since = *self.unavailable_since.get_or_insert(now);
+            if now.saturating_since(since) >= UNAVAILABLE_RESET_MS {
+                self.attempted = None;
+            }
         }
     }
     pub fn take_wake(&mut self, record: Record, local: Address, now: MonoMs) -> bool {
@@ -224,5 +234,20 @@ mod tests {
         let mut restored = Preference::default();
         restored.restore(&p.take_save().unwrap());
         assert_eq!(owners(&restored), (Some(addr(1)), Some(addr(2))));
+    }
+    #[test]
+    fn transient_unavailability_does_not_reset_wake_attempt() {
+        let mut p = Preference::default();
+        p.note_local([3; 16], addr(9), addr(1), UnixMs(1_000));
+        let r = p.record([3; 16], addr(9)).unwrap();
+        p.mark_attempted(r);
+        p.observe_availability(false, MonoMs(2_000));
+        p.observe_availability(false, MonoMs(16_999));
+        p.observe_availability(true, MonoMs(17_000));
+        assert!(!p.take_wake(r, addr(1), MonoMs(20_000)));
+        p.observe_availability(false, MonoMs(21_000));
+        p.observe_availability(false, MonoMs(21_000 + UNAVAILABLE_RESET_MS));
+        p.observe_availability(true, MonoMs(40_000));
+        assert!(p.take_wake(r, addr(1), MonoMs(40_000 + SETTLE_MS)));
     }
 }

@@ -128,6 +128,9 @@ impl ReopenHold {
         }
         self.owner != OwnerHold::Idle
     }
+    pub fn is_block_input_forever(&self) -> bool {
+        self.displaced == Displacement::BlockInputForever
+    }
     pub fn outside_playing_blocks_input(&self, now: MonoMs) -> bool {
         matches!(self.displaced, Displacement::BlockInputForever)
             || matches!(self.displaced, Displacement::BlockInputUntil(u) if now.0 < u.0)
@@ -1202,10 +1205,13 @@ impl Daemon {
         reply_line(msg)
     }
     pub(crate) fn pod_pair_other(&self) -> Option<Address> {
-        let (local, peers) = (self.local_address?, self.pod_peers());
-        (peers.len() == 2 && peers.contains(&local))
-            .then(|| peers.iter().copied().find(|p| *p != local))
-            .flatten()
+        let local = self.local_address?;
+        let from = |peers: &[Address]| {
+            (peers.len() == 2 && peers.contains(&local))
+                .then(|| peers.iter().copied().find(|p| *p != local))
+                .flatten()
+        };
+        from(self.pod_peers()).or_else(|| self.direct_audio_peers().and_then(|(p, _)| from(&p)))
     }
     pub(crate) fn note_link_returned(&mut self, at: MonoMs) {
         ret!(
@@ -4991,5 +4997,39 @@ mod tests {
         let b = d.dec(gram, 100).roster.unwrap();
         assert_eq!((b.peers, b.audio_source), (vec![iphone, xps], Some(iphone)));
         assert_eq!(d.admission_retain(gram, at(200)), Some(iphone));
+    }
+    #[test]
+    fn airpods_max2_cup_drop_and_reattach_avoid_phantom_redial_and_zombie_links() {
+        let (xps, mbp, iphone, pods) = (addr(1), addr(2), addr(7), addr(9));
+        let mut d = rig("xps", 1, Some((3, 0x11)), Some(pods));
+        let keys = fkeys(3, 0x11);
+        d.connect(Max2, 0).obs(
+            Obs::Source { local: false, kind: SourceKind::Media.wire(), remote: Some(iphone) },
+            100,
+        );
+        d.activity_preference.note_local(keys.id, pods, xps, at(100).unix);
+        d.wear(true, true, 150);
+        let gen = d.connection.generation;
+        d.ev(In::ControlSocket { up: false, generation: gen }, 1_000).ev(In::Bluez(false), 1_050);
+        assert!(d.hold.outside_playing_blocks_input(at(1_100).mono));
+        // Brief ear-cup lift/re-seat past the 5s slot hold must not trigger a phantom wake dial.
+        d.accessory.note_head_worn(false, at(7_000).mono);
+        d.tick(7_100);
+        d.accessory.note_head_worn(true, at(9_000).mono);
+        assert!(!has!(d.tick(12_000).fx, Ef::OpenLink { .. }));
+        // If AirPods Max 2 itself re-establishes BlueZ ACL, attach the AAP control channel instead of squatting.
+        let gen = d.connection.generation;
+        d.ev(In::Bluez(true), 12_500).ev(In::AttachAvailable { generation: gen }, 12_550);
+        assert!(has!(d.fx, Ef::OpenLink { .. }) && !has!(d.fx, Ef::Disconnect { .. }));
+        // When a fleet peer already holds the seat, neither wake nor incoming BlueZ may raw-dial over it.
+        let mut d2 = rig("xps", 1, Some((3, 0x11)), Some(pods));
+        d2.accessory.model = Max2;
+        d2.activity_preference.note_local(keys.id, pods, xps, at(1_000).unix);
+        d2.accessory.note_head_worn(true, at(1_000).mono);
+        d2.hr((mbp, 1), &[iphone, mbp], Some(iphone), RF::AudioIdle, 2_000);
+        assert!(!has!(d2.tick(5_000).fx, Ef::OpenLink { .. }));
+        let gen2 = d2.connection.generation;
+        d2.ev(In::Bluez(true), 5_100).ev(In::AttachAvailable { generation: gen2 }, 5_150);
+        assert!(!has!(d2.fx, Ef::OpenLink { .. }) && has!(d2.fx, Ef::Disconnect { .. }));
     }
 }

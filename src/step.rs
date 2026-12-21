@@ -252,7 +252,7 @@ impl Daemon {
                 }
                 self.connection.bluez = Some(up);
             }
-            I::AttachAvailable { generation } => self.attach_available(generation, now.mono),
+            I::AttachAvailable { generation } => self.attach_available(generation, now),
             I::ControlSocket { up, generation } => self.control_socket_changed(up, generation, now),
             I::Accessory { generation: g, packet } if g == self.connection.generation => {
                 if self.hear_microphone(&packet, now.mono) {
