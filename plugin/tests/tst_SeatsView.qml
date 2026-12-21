@@ -111,24 +111,30 @@ TestCase {
     var iphone = { address: "28:02:2E:BF:7F:7D", label: "iPhone", onAcl: true }, gram = { address: "D0:C6:37:2F:D0:9F", label: "lg-gram", onAcl: true }
     var xps = { address: "A8:72:4D:0C:7C:EE", label: "omarchy-xps", onAcl: true }, mbp = { address: "70:13:84:E6:89:84", label: "omarchy-mbp", onAcl: true }
     var pres = function(over) { return basePres(Object.assign({ appleOwnsAudio: true, audioPlaying: true, audioDeviceAddress: iphone.address }, over)) }
-    for (var order = 0; order < 2; ++order) {
-      var initTray = order === 0 ? [gram, mbp] : [mbp, gram], mbpSlot = order === 0 ? 1 : 0, gramSlot = 1 - mbpSlot
-      var item = createTemporaryObject(view, this, { presentation: pres({ seats: { apple: [iphone], omarchy: [xps] }, availableOmarchy: initTray, connectedToOmarchy: true }), localAddress: xps.address, animatePlacement: true })
+    // Case 0: mbp (slot 0) takes seat from xps -> lg-gram returns to slot 1 sliding in from the right.
+    // Case 1: gram (slot 1) takes seat from xps -> omarchy-mbp returns to slot 0 sliding in from the left.
+    var cases = [
+      { inc: mbp, other: gram, incSlot: 0, retSlot: 1, finalTray: ["omarchy-xps", "lg-gram"], saved: [gram.address, mbp.address] },
+      { inc: gram, other: mbp, incSlot: 1, retSlot: 0, finalTray: ["omarchy-mbp", "omarchy-xps"], saved: [gram.address, mbp.address] },
+    ]
+    for (var c = 0; c < cases.length; ++c) {
+      var tc = cases[c], otherSlot = 1 - tc.incSlot
+      var item = createTemporaryObject(view, this, { presentation: pres({ seats: { apple: [iphone], omarchy: [xps] }, availableOmarchy: [gram, mbp], connectedToOmarchy: true }), savedOrders: { omarchy: { tray: tc.saved } }, localAddress: xps.address, animatePlacement: true })
       wait(60)
-      compare([findChild(item, "waitingOmarchy" + gramSlot).label, findChild(item, "waitingOmarchy" + mbpSlot).label], ["lg-gram", "omarchy-mbp"])
-      item.presentation = pres({ seats: { apple: [iphone], omarchy: [] }, availableOmarchy: order === 0 ? [mbp, xps, gram] : [gram, mbp, xps], connectedToOmarchy: false, omarchyTransitionLabel: "Switching…", attempt: { kind: "switching" }, incomingOmarchyAddress: mbp.address })
+      compare([findChild(item, "waitingOmarchy0").label, findChild(item, "waitingOmarchy1").label], ["omarchy-mbp", "lg-gram"])
+      item.presentation = pres({ seats: { apple: [iphone], omarchy: [] }, availableOmarchy: [gram, mbp, xps], connectedToOmarchy: false, omarchyTransitionLabel: "Switching…", attempt: { kind: "switching" }, incomingOmarchyAddress: tc.inc.address })
       wait(120)
-      var mbpTile = findChild(item, "waitingOmarchy" + mbpSlot), xpsTile = findChild(item, "waitingOmarchy" + gramSlot)
-      compare([xpsTile.label, mbpTile.label, mbpTile.connecting], ["omarchy-xps", "omarchy-mbp", true])
-      item.presentation = pres({ seats: { apple: [iphone], omarchy: [mbp] }, availableOmarchy: [gram, xps], connectedToOmarchy: false, omarchyTransitionLabel: "", attempt: { kind: "none" }, incomingOmarchyAddress: "" })
+      var incTile = findChild(item, "waitingOmarchy" + tc.incSlot), xpsTile = findChild(item, "waitingOmarchy" + otherSlot)
+      compare([xpsTile.label, incTile.label, incTile.connecting], ["omarchy-xps", tc.inc.label, true])
+      item.presentation = pres({ seats: { apple: [iphone], omarchy: [tc.inc] }, availableOmarchy: [xps, tc.other], connectedToOmarchy: false, omarchyTransitionLabel: "", attempt: { kind: "none" }, incomingOmarchyAddress: "" })
       wait(80)
-      var omSeat = findChild(item, "omarchySeat"), mbpSeated = findChild(omSeat, "deviceOmarchy0").parent.parent, gramTile = findChild(item, "waitingOmarchy" + mbpSlot)
-      verify(omSeat.arriving && mbpSeated.transform[0].y < -5, "incoming omarchy-mbp should glide forward from tray (y=" + mbpSeated.transform[0].y + ")")
-      compare(gramTile.entryFade, 0)
-      verify(mbpSlot === 0 ? gramTile.entrySlide < -10 : gramTile.entrySlide > 10, "returning lg-gram should start off to the side of its vacated slot (slide=" + gramTile.entrySlide + ")")
+      var omSeat = findChild(item, "omarchySeat"), seated = findChild(omSeat, "deviceOmarchy0").parent.parent, retTile = findChild(item, "waitingOmarchy" + tc.retSlot)
+      verify(omSeat.arriving && seated.transform[0].y < -5, "incoming device should glide forward from tray (y=" + seated.transform[0].y + ")")
+      compare(retTile.entryFade, 0)
+      verify(tc.retSlot === 0 ? retTile.entrySlide < -10 : retTile.entrySlide > 10, "returning device should start off to the side (slide=" + retTile.entrySlide + ")")
       tryCompare(omSeat, "arriving", false, 700)
-      tryCompare(gramTile, "entryFade", 1, 600); tryCompare(gramTile, "entrySlide", 0, 200)
-      compare([omSeat.occupantLabel, findChild(item, "waitingOmarchy" + gramSlot).label, findChild(item, "waitingOmarchy" + mbpSlot).label], ["omarchy-mbp", "omarchy-xps", "lg-gram"])
+      tryCompare(retTile, "entryFade", 1, 600); tryCompare(retTile, "entrySlide", 0, 200)
+      compare([omSeat.occupantLabel, findChild(item, "waitingOmarchy0").label, findChild(item, "waitingOmarchy1").label], [tc.inc.label, tc.finalTray[0], tc.finalTray[1]])
       item.destroy()
     }
   }

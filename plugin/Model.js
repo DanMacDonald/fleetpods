@@ -103,7 +103,7 @@ function availableDevices(kind, peers, names, localAddr, remoteAddr, localOnAcl,
   else applePadDevices(peers, names, remoteAddr).forEach(function (d) { seated[d.address] = true })
   for (var k in names || {}) { var id = normalizeAddress(k); if (id && !seen[id]) { seen[id] = true; roster.push(peerInfo(id, "", "", names)) } }
   return roster.filter(function (d) { var l = String(d.label || "").trim(); return d.kind === kind && !seated[d.address] && !(kind === "omarchy" && d.discovered && d.nearby === false && peers.indexOf(d.address) === -1) && (kind !== "apple" || (!!l && l !== "Apple device" && l !== "Unknown" && normalizeAddress(l) !== d.address)) }).sort(function (a, b) {
-    return (kind === "omarchy" && legacy.length ? (legacy.indexOf(b.address) >= 0 ? 1 : 0) - (legacy.indexOf(a.address) >= 0 ? 1 : 0) : 0) || (Number(!!b.discovered) - Number(!!a.discovered)) || (kind === "apple" ? Number(!!names[b.address].model) - Number(!!names[a.address].model) : 0)
+    return (kind === "omarchy" && legacy.length ? (legacy.indexOf(b.address) >= 0 ? 1 : 0) - (legacy.indexOf(a.address) >= 0 ? 1 : 0) : 0) || (Number(!!b.discovered) - Number(!!a.discovered)) || (kind === "apple" ? Number(!!names[b.address].model) - Number(!!names[a.address].model) : 0) || (a.address < b.address ? -1 : a.address > b.address ? 1 : 0)
   })
 }
 function seatOccupants(peers, localAddr, localName, extraNames, linuxOnAcl, remoteAddr) {
@@ -229,12 +229,12 @@ function orderSeatedPair(list, activeAddress, soloKey, prevPairOrder) {
   return pick(normalizeAddress(soloKey)) || (a < b ? [byKey[a], byKey[b]] : [byKey[b], byKey[a]])
 }
 function trayDevices(waiting, departedAt, opts) {
-  var dep = departedAt || {}, key = function (d) { return normalizeAddress(d && d.address || "") }, lastKey = normalizeAddress(opts && opts.lastOccupant || ""), rank = function (d) { var k = key(d); return dep[k] || (k && k === lastKey ? 1 : 0) }, o = (waiting || []).slice().sort(function (a, b) { return rank(a) - rank(b) })
+  var dep = departedAt || {}, key = function (d) { return normalizeAddress(d && d.address || "") }, lastKey = normalizeAddress(opts && opts.lastOccupant || ""), rank = function (d) { var k = key(d); return dep[k] || (k && k === lastKey ? 1 : 0) }, cmp = function (a, b) { var ka = key(a), kb = key(b); return (Number(!!b.discovered) - Number(!!a.discovered)) || (ka < kb ? -1 : ka > kb ? 1 : 0) }, o = (waiting || []).slice().sort(function (a, b) { return rank(a) - rank(b) || cmp(a, b) })
   var incKey = normalizeAddress(opts && opts.incoming || ""), inc = incKey ? o.find(function (d) { return key(d) === incKey }) : null
   var base = o.length <= 2 ? o : inc ? [inc, o[o.length - 1] === inc ? o[o.length - 2] : o[o.length - 1]] : [o[0], o[o.length - 1]]; if (!opts) return base
   if (opts.held && opts.held.length) { var skip = {}; (opts.seated || []).concat(base).forEach(function (d) { skip[key(d)] = true }); opts.held.forEach(function (d) { var k = key(d); if (!skip[k]) { skip[k] = true; base.push(d) } }); base = base.slice(0, 2) }
   var reorder = function (ord) { if (ord && ord.length === 2 && ord.indexOf(key(base[0])) >= 0 && ord.indexOf(key(base[1])) >= 0) base.sort(function (a, b) { return ord.indexOf(key(a)) - ord.indexOf(key(b)) }) }
-  if (base.length === 2) { if (!(key(base[0]) in dep) && !(key(base[1]) in dep)) reorder(opts.savedOrder); reorder(opts.pairOrder) }; return base
+  if (base.length === 2) { if (!incKey) base.sort(cmp); reorder(opts.pairOrder) }; return base
 }
 function seatDeviceLit(d, seat, owns) { return !!d && d.onAcl !== false && !!owns && (seat.audioDeviceAddress !== "" ? normalizeAddress(d.address) === seat.audioDeviceAddress : seat.devices.length === 1) }
 function clearHandedOver(s) { s.handedOver = null; s.handedOverAddress = ""; s.handedOverUntil = 0 }

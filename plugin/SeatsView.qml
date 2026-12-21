@@ -172,13 +172,12 @@ Item {
       onShownChanged: syncDevices(); Component.onCompleted: { syncDevices(); initialized = true }
       function syncDevices() {
         const before = []; for (var b = 0; b < waitingModel.count; ++b) before.push(waitingModel.get(b).key); const eff = shown.slice(); shrank = eff.length < waitingModel.count
-        if (before.length === 2 && eff.length === 2) { const i0 = before.indexOf(root.norm(eff[0])), i1 = before.indexOf(root.norm(eff[1])); if ((i0 === 1 && i1 !== 1) || (i1 === 0 && i0 !== 0)) eff.reverse() }
+        const incKey = root.norm(seat.layout.incomingAddress || (seat.incomingDevice ? root.norm(seat.incomingDevice) : seat.incomingAddress))
+        if (incKey && before.length === 2 && eff.length === 2) { const i0 = before.indexOf(root.norm(eff[0])), i1 = before.indexOf(root.norm(eff[1])); if ((i0 === 1 && i1 !== 1) || (i1 === 0 && i0 !== 0)) eff.reverse() }
         var removed = false
         for (var i = waitingModel.count - 1; i >= 0; --i) if (!eff.some(function (d) { return root.norm(d) === waitingModel.get(i).key })) { waitingDevices.itemAt(i).recordPlacement(); waitingModel.remove(i); removed = true }
         const slideEligible = initialized && before.length > 0
         for (var at = 0; at < eff.length; ++at) { var dev = eff[at], key = root.norm(dev), found = -1; for (var j = at; j < waitingModel.count; ++j) if (waitingModel.get(j).key === key) { found = j; break }; if (found < 0) waitingModel.insert(at, { key: key, device: dev, slideIn: slideEligible, waitForVacate: removed }); else { if (found !== at) waitingModel.move(found, at, 1); waitingModel.setProperty(at, "device", dev) } }
-        const last = seat.lastOccupantAddress, risen = seat.lastPairOrder.length === 2 && waitingModel.count === 2 && seat.lastPairOrder.indexOf(waitingModel.get(0).key) >= 0 && seat.lastPairOrder.indexOf(waitingModel.get(1).key) >= 0
-        if (!risen && before.length === 1 && last !== "" && before.indexOf(last) < 0 && last !== root.norm(seat.occupant)) for (var m = 0; m < waitingModel.count; ++m) if (waitingModel.get(m).key === last && m < waitingModel.count - 1) { waitingModel.move(m, waitingModel.count - 1, 1); break }
         if (seat.orderName && waitingModel.count === 2) { const drawn = [waitingModel.get(0).key, waitingModel.get(1).key]; if (!root.sameOrder(drawn, seat.savedOrder.tray)) root.orderDrawn(seat.orderName, "tray", drawn) }
       }
       ListModel { id: waitingModel; dynamicRoles: true }

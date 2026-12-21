@@ -167,6 +167,10 @@ check("trayDevices keeps incoming and departed peers when 3 wait during backgrou
   Model.trayDevices(threeWait, { [mbpAddr]: 100, [localAddr]: 500 }, { incoming: mbpAddr }).map(d => d.address),
   Model.trayDevices(threeWait, { [localAddr]: 500, [mbpAddr]: 600 }, { incoming: mbpAddr }).map(d => d.address),
 ], [[mbpAddr, localAddr], [mbpAddr, localAddr], [mbpAddr, localAddr]])
+check("trayDevices keeps steady-state tray order canonical across hosts regardless of input or savedOrder", [
+  Model.trayDevices([{ address: peerAddr, label: "lg-gram" }, { address: mbpAddr, label: "omarchy-mbp" }], {}, { savedOrder: [peerAddr, mbpAddr] }).map(d => d.address),
+  Model.trayDevices([{ address: mbpAddr, label: "omarchy-mbp" }, { address: peerAddr, label: "lg-gram" }], {}, { savedOrder: [peerAddr, mbpAddr] }).map(d => d.address),
+], [[mbpAddr, peerAddr], [mbpAddr, peerAddr]])
 
 if (failures > 0) Deno.exit(1)
 console.log("model.test.js: all checks passed")
