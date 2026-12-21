@@ -327,3 +327,26 @@ fn a19_d_activity_claims_empty_omarchy_seat_while_iphone_plays() {
     assert_eq!(w.cmd("gram", "activity").trim(), "ignored");
     assert_eq!(w["gram"].connect_attempts, right_after_drop);
 }
+#[test]
+fn overlapping_background_activity_takeovers_converge_on_latest_host() {
+    let mut w = World::joined_trio().case(true);
+    let (mbp, iphone) = (w["mbp"].addr(), w.iphone());
+    w.connect("mbp", 5_000).iphone_owns_with_relay("mbp", true).run_for(1_500);
+    assert_eq!(w.stage("mbp"), "ready");
+    assert!(w.roster_peers("xps").contains(&mbp.display()));
+    assert!(w.roster_peers("gram").contains(&mbp.display()));
+    // Fault xps's first connect so mbp stays in WaitingConnection(xps) while gram overlaps.
+    w.fail_connect("xps");
+    assert_eq!(w.cmd("xps", "activity").trim(), "accepted");
+    w.run_for(300);
+    assert_eq!(w.str_at("mbp", "fleet.routing.phase"), "waiting_connection");
+    assert_ne!(w.stage("mbp"), "ready");
+    // While xps's background takeover is still in flight, user triggers activity on gram.
+    assert_eq!(w.cmd("gram", "activity").trim(), "accepted");
+    w.wait(6_000, |w| w.stage("gram") == "ready");
+    w.run_for(1_500);
+    assert!(w.stage("gram") == "ready" && w.stage("xps") != "ready" && w.stage("mbp") != "ready");
+    assert_eq!(w.str_at("mbp", "fleet.routing.phase"), "success");
+    assert_eq!(w.str_at("mbp", "fleet.routing.retain"), iphone.display());
+    assert_ne!(w.str_at("gram", "fleet.routing.phase"), "failed");
+}

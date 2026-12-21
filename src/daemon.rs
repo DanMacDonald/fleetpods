@@ -1783,6 +1783,16 @@ impl Daemon {
         if !rem.is_empty() {
             if !self.ready() && flag != RosterFlag::Pending {
                 self.route_air.observed_handover.take_if(|h| rem.contains(&h.incoming));
+                if self.routing.phase == Phase::WaitingConnection
+                    && self.route_air.pending_admission.is_none()
+                    && rem.contains(&rep)
+                    && self.routing.peer != Some(rep)
+                    && self.preferred_connector().is_some_and(|r| r.owner == rep)
+                {
+                    self.routing.peer = Some(rep);
+                    let tx = self.routing.tx;
+                    let _ = self.routing.complete(tx, false, now.unix);
+                }
             }
             self.roster_dirty |= self.selected.pod_peers.adopt_order(&rem);
             self.selected.held_roster = Some((rep, rem.clone()));
@@ -2168,12 +2178,35 @@ impl Daemon {
                 if self.routing.fail(tx, other.text(), now.unix) {
                     self.outbound.route = None;
                 }
-                if other == Answer::Unavailable && self.output.wants_output() {
-                    self.session.pending_join.clear_background();
-                    self.begin_direct_open(now);
-                } else if other == Answer::Unavailable && self.session.pending_join.is_background()
+                if other == Answer::Unavailable
+                    && (self.output.wants_output() || self.session.pending_join.is_background())
                 {
-                    self.open_background_connection(now);
+                    let next_seated = match self.activity_target(now) {
+                        ActivityTarget::One(p)
+                            if p != msg.source
+                                && self
+                                    .fresh_active_roster(now)
+                                    .is_some_and(|r| r.peers.contains(&p)) =>
+                        {
+                            Some(p)
+                        }
+                        _ => None,
+                    };
+                    if let Some(peer) = next_seated {
+                        if self.start_route(peer) {
+                            return;
+                        }
+                    }
+                    if self.output.wants_output() {
+                        self.session.pending_join.clear_background();
+                        self.begin_direct_open(now);
+                    } else {
+                        let allow_outside = self.accessory.ble_streaming()
+                            && self.fresh_active_roster(now).is_none_or(|r| {
+                                !r.peers.iter().any(|&p| p != msg.source && self.is_fleet_peer(p))
+                            });
+                        self.open_background_connection_with(now, allow_outside);
+                    }
                 } else {
                     self.session.pending_join.clear_background();
                 }
@@ -2306,20 +2339,35 @@ impl Daemon {
                 return;
             }
         }
-        let (mut answer, mut retain) = if self.routing_busy() {
-            (Answer::Busy, None)
+        let superseded_waiting = self.routing.phase == Phase::WaitingConnection
+            && self.route_air.pending_admission.is_none()
+            && !self.ready()
+            && self.config.accessory == Some(msg.accessory)
+            && self.routing.peer != Some(msg.source)
+            && self.preferred_connector().is_some_and(|r| r.owner == msg.source);
+        let (mut answer, mut retain, already_vacated) = if superseded_waiting {
+            let keep =
+                self.routing.retain.filter(|&r| r != msg.source && Some(r) != self.local_address);
+            self.abort_routing();
+            if let Some(stay) = keep {
+                (Answer::Ok, Some(stay), true)
+            } else {
+                (Answer::Unavailable, None, false)
+            }
+        } else if self.routing_busy() {
+            (Answer::Busy, None, false)
         } else if !self.ready() || self.config.accessory != Some(msg.accessory) {
-            (Answer::Unavailable, None)
+            (Answer::Unavailable, None, false)
         } else if let Some(keep) = self.admission_retain(msg.source, now) {
-            (Answer::Ok, Some(keep))
+            (Answer::Ok, Some(keep), false)
         } else {
-            (Answer::RosterChanged, None)
+            (Answer::RosterChanged, None, false)
         };
         if let Some(stay) = retain {
             let tx = u64::from_be_bytes(msg.transaction);
             if !self.routing.accept_request(msg.source, tx) || !self.routing.grant(tx, retain) {
                 (answer, retain) = (Answer::Busy, None);
-            } else {
+            } else if !already_vacated {
                 let prereq = if Some(stay) != self.local_address {
                     self.step_back(now);
                     self.effects.drop_link = true;
@@ -2341,7 +2389,9 @@ impl Daemon {
                 }
             }
         }
-        if self.reply_route(&msg, RouteKind::Admission, answer, retain, now) {
+        if self.reply_route(&msg, RouteKind::Admission, answer, retain, now)
+            && answer != Answer::Busy
+        {
             self.route_air.record_water(msg.source, msg.source_session, msg.sequence);
         }
     }
@@ -2371,8 +2421,10 @@ impl Daemon {
         ) else {
             return false;
         };
-        self.route_air.reply =
-            Some((inc.source, inc.source_session, inc.sequence, (now.unix, pkt.clone())));
+        if res != Answer::Busy {
+            self.route_air.reply =
+                Some((inc.source, inc.source_session, inc.sequence, (now.unix, pkt.clone())));
+        }
         let max_air =
             if kind == RouteKind::Admission && res == Answer::Ok && self.routing.phase.busy() {
                 route_air::LIFETIME_MS

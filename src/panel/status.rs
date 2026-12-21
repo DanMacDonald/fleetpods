@@ -103,7 +103,11 @@ pub fn project(d: &Daemon, now: Clock) -> Value {
     status.extend(as_map(json!({
         "pairing_mode": d.config.accessory.is_none() && d.connection.bluez != Some(true) && acc.pairing(now.mono),
         "lid_updated_ms": unix_at(now, acc.lid.at()), "case_confirmed_docked": acc.both_docked(),
-        "waiting_for_playback": d.hold.is_displaced(),
+        "waiting_for_playback": d.hold.is_block_input_forever()
+            || (d.hold.outside_playing_blocks_input(now.mono)
+                && !(d.accessory.ble_streaming()
+                    && d.fresh_active_roster(now)
+                        .is_none_or(|r| !r.peers.iter().any(|p| d.is_fleet_peer(*p))))),
         "reported_ownership": acc.ownership.known().copied().map_or(-1, i64::from),
         "audio_source_local": acc.source.known().map(|s| s.local).map_or(-1, i64::from),
         "audio_source_type": acc.source.known().map_or(-1, |s| i64::from(s.kind.wire())),

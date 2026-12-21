@@ -269,7 +269,7 @@ impl Daemon {
         self.session.resumed_players.extend(players.iter().map(|p| (p.clone(), now)));
         effects.push(Effect::ResumePlayers(players));
     }
-    fn start_route(&mut self, peer: Address) -> bool {
+    pub(super) fn start_route(&mut self, peer: Address) -> bool {
         self.connection.prepare();
         matches!(self.routing.start(peer), Start::Sent { .. } | Start::Duplicate)
     }
@@ -743,7 +743,11 @@ impl Daemon {
     pub(super) fn open_background_connection(&mut self, now: Clock) {
         self.open_background_connection_with(now, false);
     }
-    fn open_background_connection_with(&mut self, now: Clock, allow_outside_playing: bool) -> bool {
+    pub(super) fn open_background_connection_with(
+        &mut self,
+        now: Clock,
+        allow_outside_playing: bool,
+    ) -> bool {
         if self.background_connection_allowed_with(now, allow_outside_playing) {
             self.session.pending_join = PendingJoin::Background;
             self.begin_direct_open(now);
