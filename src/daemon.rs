@@ -3130,20 +3130,28 @@ impl Daemon {
             }
             ret!(!roster.peers.is_empty(), ActivityTarget::None);
         }
-        let mut found = None;
+        let (mut seated, mut unknown, mut unknown_count) = (None, None, 0usize);
         for host in self.discovery.hosts().iter().filter(|h| reachable(h.address)) {
             let roster = self.config.accessory.and_then(|a| {
                 self.peers.fresh_from(now, a, host.address).filter(|r| {
                     Some(r.air_session) == host.session && r.flag != RosterFlag::Pending
                 })
             });
-            if !roster.map_or(local_avail, |r| r.peers.contains(&host.address)) {
-                continue;
+            match roster {
+                Some(r) if r.peers.contains(&host.address) => {
+                    ret!(seated.is_some(), ActivityTarget::Several);
+                    seated = Some(host.address);
+                }
+                None if local_avail => {
+                    unknown = Some(host.address);
+                    unknown_count += 1;
+                }
+                _ => {}
             }
-            ret!(found.is_some(), ActivityTarget::Several);
-            found = Some(host.address);
         }
-        found.map_or(ActivityTarget::None, ActivityTarget::One)
+        seated
+            .or_else(|| (unknown_count == 1).then_some(unknown).flatten())
+            .map_or(ActivityTarget::None, ActivityTarget::One)
     }
     fn reconnect_peers(&self) -> Vec<Address> {
         self.pod_peers().iter().copied().filter(|p| self.is_fleet_peer(*p)).collect()
@@ -5031,5 +5039,23 @@ mod tests {
         let gen2 = d2.connection.generation;
         d2.ev(In::Bluez(true), 5_100).ev(In::AttachAvailable { generation: gen2 }, 5_150);
         assert!(!has!(d2.fx, Ef::OpenLink { .. }) && has!(d2.fx, Ef::Disconnect { .. }));
+    }
+    #[test]
+    fn three_host_activity_connects_when_all_fleet_peers_are_disconnected() {
+        let (xps, gram, mbp, pods) = (addr(1), addr(2), addr(3), addr(9));
+        let fleet = fl_m(4, 9, 1, 1_000, &trio());
+        let (keys, mut d) = (fleet.keys(), rig("xps", 1, None, Some(pods)));
+        d.restore_fleet(fleet);
+        d.accessory.model = Max2;
+        d.accessory.note_head_worn(true, at(1_000).mono);
+        d.accessory.note_advertisement(at(1_000).mono, air::BleLinkState::from_raw(9));
+        d.hold.mark_displaced(Displacement::BlockInputUntil(
+            at(1_000).mono + OUTSIDE_PLAYING_HOLD_MS,
+        ));
+        d.ad(bcn!(&keys, gram, 2, 1, 1_000), 1_000);
+        d.ad(bcn!(&keys, mbp, 3, 1, 1_000), 1_000);
+        assert_eq!(d.cmd(Cmd::Activity, 1_100).reply(), Some("accepted\n"));
+        assert!(has!(d.fx, Ef::OpenLink { .. }));
+        assert_eq!(d.preferred_connector().map(|r| r.owner), Some(xps));
     }
 }
