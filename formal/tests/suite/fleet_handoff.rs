@@ -231,3 +231,233 @@ mod three_host {
         EvictIdleRemoteAudioOwner => 0, StuckPendingAdmission => 1, UpgradeRestartsTx => 2
     ]);
 }
+mod three_host_overlap {
+    use super::super::{accessory, host, Spec};
+    use fleetpods::daemon::formal_reopen::{
+        can_supersede_waiting, select_activity_fallback, ActivityTarget,
+    };
+    use fleetpods::fleet::activity::Preference;
+    use fleetpods::fleet::route::{Answer, Phase, Routing, Start};
+    use fleetpods::types::{MonoMs, UnixMs};
+    const FLEET: [u8; 16] = [7; 16];
+    const P: &[&str] = &[
+        "Answer::Busy never poisons route watermark or blocks retry with same sequence",
+        "latest preferred requester supersedes WaitingConnection once helper vacates",
+        "disconnected 3-host fleet never returns ActivityTarget::Several for empty peers",
+        "hear_roster from superseding preferred host retires helper WaitingConnection",
+    ];
+    bugs!(
+        BusyPoisonsWatermark,
+        NoSupersedeWaiting,
+        TwoUnknownPeersReturnSeveral,
+        NoHearRosterSupersede
+    );
+    state!(viol OverlapState {
+        pref: Preference,
+        a_routing: Routing,
+        a_ready: bool,
+        a_pending_drop: bool,
+        a_water: [u64; 2],
+        a_busy_sent: [Option<u64>; 2],
+        a_reply: Option<(u8, u64, Answer)>,
+        req_routing: [Routing; 2],
+        req_seq: [u64; 2],
+        req_connected: [bool; 2],
+        now: MonoMs,
+        steps: u8,
+    });
+    acts!(Act {
+        Activity(u8),
+        DeliverRequest(u8),
+        DropLinkDone,
+        DeliverOk(u8),
+        ConnectAndPublishRoster(u8),
+        DirectConnectAndPublishRoster(u8),
+        CheckEmptySeatFallback(Option<bool>, Option<bool>),
+    });
+    impl Spec for Bug {
+        type State = OverlapState;
+        type Action = Act;
+        const PROPS: &'static [&'static str] = P;
+        fn init(self) -> Vec<OverlapState> {
+            vec![OverlapState { a_ready: true, now: MonoMs(1_000), ..Default::default() }]
+        }
+        fn actions(self, s: &OverlapState, out: &mut Vec<Act>) {
+            use Act::*;
+            if s.steps >= 7 {
+                return;
+            }
+            let pref_owner = s.pref.record(FLEET, accessory()).map(|r| r.owner);
+            for i in [0u8, 1] {
+                let r = &s.req_routing[usize::from(i)];
+                let addr = if i == 0 { host(2) } else { host(3) };
+                push_if!(out,
+                    !r.phase.busy() && !s.req_connected[usize::from(i)] => Activity(i),
+                    r.phase == Phase::WaitingAdmission => DeliverRequest(i),
+                    r.phase == Phase::WaitingAdmission
+                        && s.a_reply == Some((i, s.req_seq[usize::from(i)], Answer::Ok))
+                        => DeliverOk(i),
+                    r.phase == Phase::Connecting => ConnectAndPublishRoster(i),
+                    !s.a_ready
+                        && !s.a_pending_drop
+                        && !s.req_connected[usize::from(i)]
+                        && pref_owner == Some(addr)
+                        && s.a_routing.phase == Phase::WaitingConnection
+                        && s.a_routing.peer != Some(addr)
+                        => DirectConnectAndPublishRoster(i),
+                );
+            }
+            push_if!(out,
+                s.a_pending_drop => DropLinkDone,
+                s.steps == 0 => [
+                    CheckEmptySeatFallback(None, None),
+                    CheckEmptySeatFallback(None, Some(false)),
+                    CheckEmptySeatFallback(Some(false), Some(false)),
+                    CheckEmptySeatFallback(Some(true), None),
+                ],
+            );
+        }
+        fn step(self, s: &mut OverlapState, action: Act) -> Option<()> {
+            use Act::*;
+            let (a, b, c, iphone) = (host(1), host(2), host(3), host(4));
+            let peer_of = |i: u8| if i == 0 { b } else { c };
+            let acc = accessory();
+            s.steps += 1;
+            match action {
+                Activity(i) => {
+                    let idx = usize::from(i);
+                    s.now = s.now.saturating_add(100);
+                    s.pref.note_local(FLEET, acc, peer_of(i), UnixMs(s.now.0));
+                    s.req_routing[idx].clear_failed();
+                    if matches!(s.req_routing[idx].start(a), Start::Sent { .. }) {
+                        s.req_seq[idx] += 1;
+                    }
+                }
+                DeliverRequest(i) => {
+                    let idx = usize::from(i);
+                    let src = peer_of(i);
+                    let seq = s.req_seq[idx];
+                    let tx = s.req_routing[idx].tx;
+                    let pref_owner = s.pref.record(FLEET, acc).map(|r| r.owner);
+                    if seq <= s.a_water[idx] {
+                        if s.a_busy_sent[idx] == Some(seq)
+                            && s.a_reply.is_none_or(|(ri, rq, _)| ri != i || rq != seq)
+                        {
+                            s.viol |= 1;
+                        }
+                        return Some(());
+                    }
+                    let real_supersede = can_supersede_waiting(
+                        s.a_routing.phase,
+                        s.a_pending_drop,
+                        s.a_ready,
+                        s.a_routing.peer,
+                        src,
+                        pref_owner,
+                    );
+                    let supersede = real_supersede && self != Bug::NoSupersedeWaiting;
+                    if supersede {
+                        s.a_routing.restart();
+                        s.a_routing.clear_failed();
+                        assert!(s.a_routing.accept_request(src, tx));
+                        assert!(s.a_routing.grant(tx, Some(iphone)));
+                        s.a_water[idx] = seq;
+                        s.a_reply = Some((i, seq, Answer::Ok));
+                    } else if s.a_routing.phase.busy() {
+                        if real_supersede {
+                            s.viol |= 1 << 1;
+                        }
+                        let _ = s.req_routing[idx].peer_busy(tx);
+                        s.a_busy_sent[idx] = Some(seq);
+                        if self == Bug::BusyPoisonsWatermark {
+                            s.a_water[idx] = seq;
+                        }
+                    } else if s.a_ready {
+                        assert!(s.a_routing.accept_request(src, tx));
+                        assert!(s.a_routing.grant(tx, Some(iphone)));
+                        s.a_pending_drop = true;
+                        s.a_water[idx] = seq;
+                    } else {
+                        s.a_water[idx] = seq;
+                        s.a_reply = Some((i, seq, Answer::Unavailable));
+                        let _ = s.req_routing[idx].fail(tx, "control_unavailable", UnixMs(s.now.0));
+                    }
+                }
+                DropLinkDone => {
+                    s.a_pending_drop = false;
+                    s.a_ready = false;
+                    let admitted = if s.a_routing.peer == Some(b) { 0u8 } else { 1u8 };
+                    let seq = s.req_seq[usize::from(admitted)];
+                    s.a_reply = Some((admitted, seq, Answer::Ok));
+                }
+                DeliverOk(i) => {
+                    let idx = usize::from(i);
+                    let tx = s.req_routing[idx].tx;
+                    let _ = s.req_routing[idx].admit(tx, Some(iphone));
+                }
+                ConnectAndPublishRoster(i) | DirectConnectAndPublishRoster(i) => {
+                    let idx = usize::from(i);
+                    let src = peer_of(i);
+                    if matches!(action, ConnectAndPublishRoster(_)) {
+                        let tx = s.req_routing[idx].tx;
+                        let _ = s.req_routing[idx].note_connecting(tx);
+                        let _ = s.req_routing[idx].complete(tx, false, UnixMs(s.now.0));
+                    } else {
+                        s.req_routing[idx].restart();
+                        s.req_routing[idx].clear_failed();
+                    }
+                    s.req_connected[idx] = true;
+                    let pref_owner = s.pref.record(FLEET, acc).map(|r| r.owner);
+                    if can_supersede_waiting(
+                        s.a_routing.phase,
+                        s.a_pending_drop,
+                        s.a_ready,
+                        s.a_routing.peer,
+                        src,
+                        pref_owner,
+                    ) {
+                        if self == Bug::NoHearRosterSupersede {
+                            s.viol |= 1 << 3;
+                        } else {
+                            s.a_routing.peer = Some(src);
+                            let atx = s.a_routing.tx;
+                            assert!(s.a_routing.complete(atx, false, UnixMs(s.now.0)));
+                        }
+                    } else if s.a_routing.phase == Phase::WaitingConnection
+                        && s.a_routing.peer == Some(src)
+                    {
+                        let atx = s.a_routing.tx;
+                        let _ = s.a_routing.complete(atx, false, UnixMs(s.now.0));
+                    }
+                }
+                CheckEmptySeatFallback(p0, p1) => {
+                    let got = if self == Bug::TwoUnknownPeersReturnSeveral
+                        && p0.is_none()
+                        && p1.is_none()
+                    {
+                        ActivityTarget::Several
+                    } else {
+                        select_activity_fallback([(b, p0), (c, p1)], true)
+                    };
+                    let any_seated = p0 == Some(true) || p1 == Some(true);
+                    let unknown = usize::from(p0.is_none()) + usize::from(p1.is_none());
+                    let bad = if any_seated {
+                        got != ActivityTarget::One(if p0 == Some(true) { b } else { c })
+                    } else if unknown == 1 {
+                        got != ActivityTarget::One(if p0.is_none() { b } else { c })
+                    } else {
+                        got != ActivityTarget::None
+                    };
+                    s.viol |= u8::from(bad) << 2;
+                }
+            }
+            Some(())
+        }
+    }
+    suite_tests!("fleet_handoff_three_host_overlap", [
+        BusyPoisonsWatermark => 0,
+        NoSupersedeWaiting => 1,
+        TwoUnknownPeersReturnSeveral => 2,
+        NoHearRosterSupersede => 3,
+    ]);
+}

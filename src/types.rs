@@ -105,7 +105,7 @@ impl Clock {
         })
     }
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Evidence<T> {
     #[default]
     Unknown,
@@ -201,7 +201,7 @@ macro_rules! wire_i64 {
         })+
     };
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NoiseMode {
     Off = 0,
     Anc = 1,
@@ -215,14 +215,14 @@ impl NoiseMode {
         })
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum EarBehavior {
     #[default]
     PauseOne = 0,
     PauseBoth = 1,
     Disabled = 2,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Battery {
     level: u8,
     pub charging: bool,
@@ -235,13 +235,13 @@ impl Battery {
         self.level
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LidState {
     Open = 0,
     Closed = 1,
 }
 wire_i64!(NoiseMode, EarBehavior, LidState);
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(i32)]
 pub enum Model {
     #[default]

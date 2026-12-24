@@ -70,10 +70,12 @@ mod bluez_adv;
 mod fleet_authority;
 mod fleet_handoff;
 mod fleet_roster;
+mod mpris_ear_hold;
 mod pods_lifecycle;
 mod session_ownership;
 mod stem_pause_handoff;
 mod suspend_wake;
+mod wear_telemetry;
 pub type Props<T> = Vec<Property<Run<T>>>;
 pub struct Run<T>(pub T);
 pub trait Viol {

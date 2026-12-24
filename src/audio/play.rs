@@ -17,6 +17,7 @@ pub enum EarAction {
     Resume(Vec<String>),
 }
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "formal", derive(PartialEq, Eq, Hash))]
 struct Ears {
     settled: Option<u8>,
     pending: Option<(u8, MonoMs)>,
@@ -36,6 +37,7 @@ fn valid_service(s: &str) -> bool {
     !s.is_empty() && s.chars().count() <= 256
 }
 #[derive(Default)]
+#[cfg_attr(feature = "formal", derive(Clone, Debug, PartialEq, Eq, Hash))]
 pub struct Audio {
     pub local_playing: bool,
     ears: Ears,
@@ -204,6 +206,10 @@ impl Audio {
         } else {
             EarAction::Hold
         }
+    }
+    #[cfg(feature = "formal")]
+    pub fn ear_paused(&self) -> bool {
+        self.ears.pause.is_some()
     }
     pub fn release_ear_pause(&mut self) -> Vec<String> {
         let Some((players, _)) = self.ears.pause.take() else { return Vec::new() };

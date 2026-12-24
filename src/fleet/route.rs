@@ -14,7 +14,7 @@ pub enum Kind {
     Complete = 4,
 }
 wire_enum! {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum Answer => text {
         Ok = "ok",
         Busy = "peer_busy",

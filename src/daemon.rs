@@ -58,7 +58,10 @@ const ROUTE_COMPLETE_AIR_MS: u64 = 3_000;
 #[cfg(feature = "formal")]
 pub mod formal_reopen {
     pub use super::session::StemPhase;
-    pub use super::{ReopenHold, OUTSIDE_PLAYING_HOLD_MS};
+    pub use super::{
+        can_supersede_waiting, select_activity_fallback, ActivityTarget, ReopenHold,
+        OUTSIDE_PLAYING_HOLD_MS,
+    };
     pub const REOPEN_HOLD_MS: u64 = super::REOPEN_HOLD_MS;
     pub const SLOT_HOLD_MS: u64 = super::SLOT_HOLD_MS;
     pub const PAUSE_OWNERSHIP_HOLD_MS: u64 = super::PAUSE_OWNERSHIP_HOLD_MS;
@@ -343,11 +346,47 @@ impl IdleClaim {
         *self = Self::default();
     }
 }
-#[derive(Clone, Copy)]
-enum ActivityTarget {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ActivityTarget {
     None,
     One(Address),
     Several,
+}
+pub fn can_supersede_waiting(
+    phase: Phase,
+    pending_admission: bool,
+    ready: bool,
+    waiting_peer: Option<Address>,
+    candidate: Address,
+    preferred_owner: Option<Address>,
+) -> bool {
+    phase == Phase::WaitingConnection
+        && !pending_admission
+        && !ready
+        && waiting_peer != Some(candidate)
+        && preferred_owner == Some(candidate)
+}
+pub fn select_activity_fallback(
+    peers: impl IntoIterator<Item = (Address, Option<bool>)>,
+    local_avail: bool,
+) -> ActivityTarget {
+    let (mut seated, mut unknown, mut unknown_count) = (None, None, 0usize);
+    for (addr, peer_seated) in peers {
+        match peer_seated {
+            Some(true) => {
+                ret!(seated.is_some(), ActivityTarget::Several);
+                seated = Some(addr);
+            }
+            None if local_avail => {
+                unknown = Some(addr);
+                unknown_count += 1;
+            }
+            _ => {}
+        }
+    }
+    seated
+        .or_else(|| (unknown_count == 1).then_some(unknown).flatten())
+        .map_or(ActivityTarget::None, ActivityTarget::One)
 }
 const BEACON_ACTIVE_HEARTBEAT_MS: u64 = 10_000;
 const BEACON_IDLE_HEARTBEAT_MS: u64 = 12_000;
@@ -1783,11 +1822,14 @@ impl Daemon {
         if !rem.is_empty() {
             if !self.ready() && flag != RosterFlag::Pending {
                 self.route_air.observed_handover.take_if(|h| rem.contains(&h.incoming));
-                if self.routing.phase == Phase::WaitingConnection
-                    && self.route_air.pending_admission.is_none()
-                    && rem.contains(&rep)
-                    && self.routing.peer != Some(rep)
-                    && self.preferred_connector().is_some_and(|r| r.owner == rep)
+                if can_supersede_waiting(
+                    self.routing.phase,
+                    self.route_air.pending_admission.is_some(),
+                    self.ready(),
+                    self.routing.peer,
+                    rep,
+                    self.preferred_connector().map(|r| r.owner),
+                ) && rem.contains(&rep)
                 {
                     self.routing.peer = Some(rep);
                     let tx = self.routing.tx;
@@ -2339,12 +2381,15 @@ impl Daemon {
                 return;
             }
         }
-        let superseded_waiting = self.routing.phase == Phase::WaitingConnection
-            && self.route_air.pending_admission.is_none()
-            && !self.ready()
-            && self.config.accessory == Some(msg.accessory)
-            && self.routing.peer != Some(msg.source)
-            && self.preferred_connector().is_some_and(|r| r.owner == msg.source);
+        let superseded_waiting = self.config.accessory == Some(msg.accessory)
+            && can_supersede_waiting(
+                self.routing.phase,
+                self.route_air.pending_admission.is_some(),
+                self.ready(),
+                self.routing.peer,
+                msg.source,
+                self.preferred_connector().map(|r| r.owner),
+            );
         let (mut answer, mut retain, already_vacated) = if superseded_waiting {
             let keep =
                 self.routing.retain.filter(|&r| r != msg.source && Some(r) != self.local_address);
@@ -3182,28 +3227,20 @@ impl Daemon {
             }
             ret!(!roster.peers.is_empty(), ActivityTarget::None);
         }
-        let (mut seated, mut unknown, mut unknown_count) = (None, None, 0usize);
-        for host in self.discovery.hosts().iter().filter(|h| reachable(h.address)) {
-            let roster = self.config.accessory.and_then(|a| {
-                self.peers.fresh_from(now, a, host.address).filter(|r| {
-                    Some(r.air_session) == host.session && r.flag != RosterFlag::Pending
-                })
+        let candidates =
+            self.discovery.hosts().iter().filter(|h| reachable(h.address)).map(|host| {
+                let peer_seated = self
+                    .config
+                    .accessory
+                    .and_then(|a| {
+                        self.peers.fresh_from(now, a, host.address).filter(|r| {
+                            Some(r.air_session) == host.session && r.flag != RosterFlag::Pending
+                        })
+                    })
+                    .map(|r| r.peers.contains(&host.address));
+                (host.address, peer_seated)
             });
-            match roster {
-                Some(r) if r.peers.contains(&host.address) => {
-                    ret!(seated.is_some(), ActivityTarget::Several);
-                    seated = Some(host.address);
-                }
-                None if local_avail => {
-                    unknown = Some(host.address);
-                    unknown_count += 1;
-                }
-                _ => {}
-            }
-        }
-        seated
-            .or_else(|| (unknown_count == 1).then_some(unknown).flatten())
-            .map_or(ActivityTarget::None, ActivityTarget::One)
+        select_activity_fallback(candidates, local_avail)
     }
     fn reconnect_peers(&self) -> Vec<Address> {
         self.pod_peers().iter().copied().filter(|p| self.is_fleet_peer(*p)).collect()

@@ -3,7 +3,7 @@ use crate::types::{Address, Battery, EarBehavior, Evidence, LidState, Model, Mon
 pub const REPORT_TTL_MS: u64 = 120_000;
 pub const BLE_LINK_TTL_MS: u64 = 20_000;
 const PAIRING_TTL_MS: u64 = 3_000;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SourceKind {
     Inactive,
     Call,
@@ -31,23 +31,23 @@ impl SourceKind {
         !matches!(self, Self::Inactive)
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SourceReport {
     pub local: bool,
     pub kind: SourceKind,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Placement {
     pub in_ear: Option<bool>,
     pub in_case: Option<bool>,
     pub from_control: bool,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum HeadWear {
     Advertised(bool),
     Control { primary: Option<bool>, secondary: Option<bool> },
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Accessory {
     pub name: String,
     pub model: Model,
