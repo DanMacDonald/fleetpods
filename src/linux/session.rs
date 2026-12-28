@@ -1569,7 +1569,7 @@ impl Radio {
                 self.emit(Input::AdapterPower(up));
             }
             Notice::DiscoveryStopped(path) if self.ad_path() == Some(path.as_str()) => {
-                self.air.scan_result(false, Instant::now());
+                self.air.discovery_stopped(Instant::now());
             }
             Notice::Transport { device: Some(accessory), active } => {
                 self.emit(Input::Transport { accessory, active })
@@ -2518,6 +2518,12 @@ impl Air {
             ScanPhase::Backoff { until: now + Duration::from_secs(1) }
         };
     }
+    pub fn discovery_stopped(&mut self, now: Instant) {
+        // BlueZ signals our own stop after replying to it; that must not end the duty rest.
+        if !self.duty_resting(now) {
+            self.scan_result(false, now);
+        }
+    }
     pub fn scan_filter_result(&mut self, tr: Option<&'static str>, ok: bool, now: Instant) {
         self.scan_transport = ok.then_some(tr).flatten();
         if !ok {
@@ -2733,6 +2739,21 @@ mod fleet_reset_tests {
         assert!(
             !air.duty_resting(t_stop) && !matches!(air.scan_phase(), ScanPhase::Resting { .. })
         );
+    }
+    #[test]
+    fn discovery_stopped_signal_after_stop_reply_keeps_the_duty_rest() {
+        let mut air = Air::default();
+        let t0 = air.instant(MonoMs(0));
+        air.want_scan = true;
+        air.scan_duty = Some(ScanDuty { on: sec(1), off: sec(4) });
+        air.scan_result(true, t0);
+        air.scan_stopped(t0 + sec(1));
+        air.discovery_stopped(t0 + sec(1));
+        air.scan_filter_result(None, true, t0 + sec(1));
+        assert!(air.duty_resting(t0 + ms(4_999)) && !air.duty_resting(t0 + sec(5)));
+        air.scan_result(true, t0 + sec(5));
+        air.discovery_stopped(t0 + ms(5_500));
+        assert!(air.scan_backoff_active(t0 + ms(5_500)));
     }
     #[test]
     fn external_scan_pause_yields_radio_with_ttl_and_preserves_active_pairing() {
