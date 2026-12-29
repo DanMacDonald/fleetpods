@@ -5171,4 +5171,34 @@ mod tests {
         assert_eq!(d2.accessory.wearing(), Some(false));
         assert!(d2.accessory.playback_blocked());
     }
+    #[test]
+    fn active_remote_playback_yields_even_within_user_intent_window() {
+        let (iphone, pods) = (addr(5), addr(9));
+        let sk = || pair_s(SPK, PODS_SINK, pods);
+        let mut d = ready_max2("A3454");
+        d.step_back(at(100));
+        d.players(&[(BRAVE, true)], 150).sinks(SPK, sk(), 150).sinks(PODS_SINK, sk(), 200);
+        d.own(true, 300);
+        assert!(d.wants() && d.seat.user_intent_fresh(at(5_000).mono));
+        // Even well inside the 30s user intent window, active remote playback must yield.
+        d.obs(Obs::Ownership(false), 5_000)
+            .obs(Obs::Source { local: false, kind: 2, remote: Some(iphone) }, 5_100);
+        assert!(!d.wants() && d.seat.stepped_aside());
+    }
+    #[test]
+    fn background_connect_wireplumber_default_switch_does_not_claim_from_playing_apple() {
+        use crate::pods::air::BleLinkState;
+        let pods = addr(9);
+        let sk = || pair_s(SPK, PODS_SINK, pods);
+        let mut d = rig("xps", 1, None, Some(pods));
+        d.accessory.note_model(Max2);
+        d.accessory.note_head_worn(true, at(0).mono);
+        d.accessory.note_advertisement(at(0).mono, BleLinkState::from_raw(9));
+        // Activity opens a background connection while Apple device is streaming; WirePlumber
+        // exposes the BlueZ sink in one graph and promotes it to default sink in the next.
+        assert_eq!(d.cmd(Cmd::Activity, 100).reply(), Some("accepted\n"));
+        assert!(!d.ready() && !d.wants());
+        d.sinks(SPK, sk(), 200).sinks(PODS_SINK, sk(), 250);
+        assert!(!d.wants() && !d.claims());
+    }
 }

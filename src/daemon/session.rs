@@ -354,7 +354,7 @@ impl Daemon {
             .take_if(|(u, _, _)| m >= *u)
             .is_some_and(|(_, p, _)| p && !self.owns_airpods())
         {
-            self.yield_to_remote_report(now);
+            self.yield_to_remote_report(self.remote_is_playing(now), now);
         }
         self.introduce_peers();
         self.claim_idle_on_activity(now);
@@ -1236,7 +1236,7 @@ impl Daemon {
                     self.emit_ownership_claim();
                 }
             }
-            self.yield_to_remote_report(now);
+            self.yield_to_remote_report(false, now);
         }
     }
     pub(crate) fn observe_source(
@@ -1262,11 +1262,11 @@ impl Daemon {
                 self.note_peer_active_playback(addr, now.mono);
             }
             self.session.clear_stem_pause();
-            self.yield_to_remote_report(now);
+            self.yield_to_remote_report(true, now);
         }
     }
-    fn yield_to_remote_report(&mut self, now: Clock) {
-        ret!(self.seat.user_intent_fresh(now.mono));
+    fn yield_to_remote_report(&mut self, active_remote_play: bool, now: Clock) {
+        ret!(!active_remote_play && self.seat.user_intent_fresh(now.mono));
         if let Some((until, pending, _)) = &mut self.session.claim_settle {
             if now.mono < *until {
                 *pending = true;
@@ -1326,6 +1326,8 @@ impl Daemon {
             if sel_pods
                 && !own
                 && existed
+                && self.ready()
+                && !self.session.pending_join.is_background()
                 && !self.output.wants_output()
                 && !(self.off_ear_settled(now.mono) && self.accessory.playback_blocked())
             {
